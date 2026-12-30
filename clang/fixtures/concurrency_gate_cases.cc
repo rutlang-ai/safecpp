@@ -16192,4 +16192,422 @@ void test_r44_conversion_overload_selection_bad() {
     std::invoke(&r44_spawn_cref, vvp); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
+// ===========================================================================
+// Round 45 regressions:
+//   Preserve separate subobject identities (mutex, owner_path) for guards
+//   inside arrays, aggregates, and lambda captures that refer to the same
+//   mutex, across member operations, moves, swaps, std::exchange, CFG joins,
+//   and scope-exit destruction.
+// ===========================================================================
+
+struct R45RecursivePair {
+    std::unique_lock<std::recursive_mutex> a;
+    std::unique_lock<std::recursive_mutex> b;
+};
+
+struct R45NestedRecursive {
+    std::unique_lock<std::recursive_mutex> inner[2];
+};
+
+void test_r45_recursive_array_elem0_release_leak_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    (void)g[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_array_elem1_release_leak_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    (void)g[1].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_std_array_elem0_release_leak_bad(std::recursive_mutex& rm) {
+    std::array<std::unique_lock<std::recursive_mutex>, 2> g = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    (void)g[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_struct_field_release_leak_bad(std::recursive_mutex& rm) {
+    R45RecursivePair p{
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    (void)p.a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_nested_array_release_leak_bad(std::recursive_mutex& rm) {
+    R45NestedRecursive n{{
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    }};
+    (void)n.inner[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_array_move_out_elem_release_leak_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    auto u = std::move(g[0]);
+    (void)u.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_array_exchange_elem_release_leak_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    (void)std::exchange(g[0], {}).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_array_ref_lambda_release_leak_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    [&g] { (void)g[0].release(); }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_val_lambda_capture_release_leak_bad(std::recursive_mutex& rm) {
+    auto fn = [a = std::unique_lock<std::recursive_mutex>(rm),
+               b = std::unique_lock<std::recursive_mutex>(rm)]() mutable {
+        (void)a.release();
+    };
+    fn();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_temp_val_lambda_capture_release_leak_bad(std::recursive_mutex& rm) {
+    [a = std::unique_lock<std::recursive_mutex>(rm),
+     b = std::unique_lock<std::recursive_mutex>(rm)]() mutable {
+        (void)a.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_moved_struct_field_release_leak_bad(std::recursive_mutex& rm) {
+    R45RecursivePair p{
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    auto p2 = std::move(p);
+    (void)p2.a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_swapped_struct_field_release_leak_bad(std::recursive_mutex& rm) {
+    R45RecursivePair p1{
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    R45RecursivePair p2{};
+    std::swap(p1, p2);
+    (void)p2.a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_branch_release_one_leak_bad(std::recursive_mutex& rm, bool cond) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    if (cond) {
+        (void)g[0].release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_branch_release_both_unlock_one_leak_bad(std::recursive_mutex& rm,
+                                                                bool cond) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    if (cond) {
+        (void)g[0].release();
+        (void)g[1].release();
+        rm.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_recursive_branch_unlock_one_release_other_leak_bad(std::recursive_mutex& rm,
+                                                                 bool cond) {
+    std::unique_lock<std::recursive_mutex> g[] = {
+        std::unique_lock<std::recursive_mutex>(rm),
+        std::unique_lock<std::recursive_mutex>(rm),
+    };
+    if (cond) {
+        g[0].unlock();
+        (void)g[1].release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_shared_array_same_mutex_double_lock_bad(std::shared_mutex& sm) {
+    std::shared_lock<std::shared_mutex> s[] = {
+        std::shared_lock<std::shared_mutex>(sm),
+        std::shared_lock<std::shared_mutex>(sm), // expected-warning {{double lock of non-recursive mutex on same path}}
+    };
+    (void)s;
+}
+
+void test_r45_shared_array_same_mutex_defer_release_leak_bad(std::shared_mutex& sm) {
+    std::shared_lock<std::shared_mutex> s[] = {
+        std::shared_lock<std::shared_mutex>(sm),
+        std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+    };
+    (void)s[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_shared_array_same_mutex_handoff_release_leak_bad(std::shared_mutex& sm) {
+    std::shared_lock<std::shared_mutex> s[] = {
+        std::shared_lock<std::shared_mutex>(sm),
+        std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+    };
+    s[0].unlock();
+    s[1].lock();
+    (void)s[1].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_shared_array_distinct_release_leak_bad(std::shared_mutex& sm1,
+                                                     std::shared_mutex& sm2) {
+    std::shared_lock<std::shared_mutex> s[] = {
+        std::shared_lock<std::shared_mutex>(sm1),
+        std::shared_lock<std::shared_mutex>(sm2),
+    };
+    (void)s[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_nonrec_array_same_mutex_handoff_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g[] = {
+        std::unique_lock<std::mutex>(m),
+        std::unique_lock<std::mutex>(m, std::defer_lock),
+    };
+    g[0].unlock();
+    g[1].lock();
+    (void)g[1].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r45_same_mutex_subobject_guards_ok(std::recursive_mutex& rm,
+                                             std::shared_mutex& sm1,
+                                             std::shared_mutex& sm2,
+                                             std::mutex& m,
+                                             bool cond,
+                                             int idx) {
+    // Normal scope exit unlocks both recursive acquisitions cleanly.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        (void)g;
+    }
+
+    // Manual unlock balances released g[0]; g[1] unlocks at scope exit.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        (void)g[0].release();
+        rm.unlock();
+    }
+
+    // Chained g[0].release()->unlock() balances g[0]; g[1] unlocks at scope exit.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        g[0].release()->unlock();
+    }
+
+    // g[0].unlock() unlocks once; g[1] unlocks once at scope exit.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        g[0].unlock();
+    }
+
+    // Re-locking g[0] after unlocking balances cleanly at scope exit.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        g[0].unlock();
+        g[0].lock();
+    }
+
+    // std::array normal exit and balanced release.
+    {
+        std::array<std::unique_lock<std::recursive_mutex>, 2> g = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        (void)g;
+    }
+    {
+        std::array<std::unique_lock<std::recursive_mutex>, 2> g = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        (void)g[0].release();
+        rm.unlock();
+    }
+
+    // Struct pair normal exit, move, swap, and balanced release.
+    {
+        R45RecursivePair p{
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        auto p2 = std::move(p);
+        (void)p2.a.release();
+        rm.unlock();
+    }
+    {
+        R45RecursivePair p1{
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        R45RecursivePair p2{};
+        std::swap(p1, p2);
+    }
+
+    // Move out element, exchange element, and ref/value lambdas balanced cleanly.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        auto u = std::move(g[0]);
+        (void)u.release();
+        rm.unlock();
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        (void)std::exchange(g[0], {}).release();
+        rm.unlock();
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        [&g] { (void)g[0].release(); }();
+        rm.unlock();
+    }
+    {
+        auto fn = [a = std::unique_lock<std::recursive_mutex>(rm),
+                   b = std::unique_lock<std::recursive_mutex>(rm)]() mutable {
+            (void)a.release();
+        };
+        fn();
+        rm.unlock();
+    }
+    {
+        [a = std::unique_lock<std::recursive_mutex>(rm),
+         b = std::unique_lock<std::recursive_mutex>(rm)]() mutable {
+            (void)a.release();
+        }();
+        rm.unlock();
+    }
+
+    // Branching CFG join clean cases.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        if (cond) {
+            g[0].unlock();
+        }
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        if (cond) {
+            (void)g[0].release();
+            rm.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        if (cond) {
+            g[0].unlock();
+            (void)g[1].release();
+            rm.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        if (cond) {
+            (void)g[0].release();
+            (void)g[1].release();
+            rm.unlock();
+            rm.unlock();
+        }
+    }
+
+    // Dynamic index on guard array stays free of false positives.
+    {
+        std::unique_lock<std::recursive_mutex> g[] = {
+            std::unique_lock<std::recursive_mutex>(rm),
+            std::unique_lock<std::recursive_mutex>(rm),
+        };
+        if (idx == 0 || idx == 1) {
+            g[idx].unlock();
+        }
+    }
+
+    // std::shared_lock clean cases (distinct mutexes and same-mutex defer handoff).
+    {
+        std::shared_lock<std::shared_mutex> s[] = {
+            std::shared_lock<std::shared_mutex>(sm1),
+            std::shared_lock<std::shared_mutex>(sm2),
+        };
+        (void)s;
+    }
+    {
+        std::shared_lock<std::shared_mutex> s[] = {
+            std::shared_lock<std::shared_mutex>(sm1),
+            std::shared_lock<std::shared_mutex>(sm2),
+        };
+        (void)s[0].release();
+        sm1.unlock_shared();
+    }
+    {
+        std::shared_lock<std::shared_mutex> s[] = {
+            std::shared_lock<std::shared_mutex>(sm1),
+            std::shared_lock<std::shared_mutex>(sm1, std::defer_lock),
+        };
+        s[0].unlock();
+        s[1].lock();
+    }
+
+    // Non-recursive std::unique_lock same-mutex defer handoff stays clean.
+    {
+        std::unique_lock<std::mutex> g[] = {
+            std::unique_lock<std::mutex>(m),
+            std::unique_lock<std::mutex>(m, std::defer_lock),
+        };
+        g[0].unlock();
+        g[1].lock();
+    }
+}
+
 #pragma clang diagnostic pop

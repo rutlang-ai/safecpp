@@ -6531,6 +6531,20 @@ struct ClassifiedGuardTarget {
     WrappedGuardRef wrapped_guard;
 };
 
+struct AdoptedTargetKey {
+    MutexKey mutex;
+    GuardSubobjectPath owner_path;
+
+    bool operator==(const AdoptedTargetKey& o) const {
+        return mutex == o.mutex && owner_path == o.owner_path;
+    }
+    bool operator!=(const AdoptedTargetKey& o) const { return !(*this == o); }
+    bool operator<(const AdoptedTargetKey& o) const {
+        if (mutex != o.mutex) return mutex < o.mutex;
+        return owner_path < o.owner_path;
+    }
+};
+
 struct AdoptedTarget {
     bool is_recursive = false;
     bool is_shared = false;
@@ -6538,7 +6552,6 @@ struct AdoptedTarget {
     uint8_t own_count = 1;
     bool has_branch_vals = false;
     bool may_be_disassociated = false;
-    GuardSubobjectPath owner_path;
     LockVal on_owns;
     LockVal on_not_owns;
     llvm::SmallVector<WrappedGuardRef, 1> wrapped_guards;
@@ -6547,7 +6560,7 @@ struct AdoptedTarget {
         return is_recursive == o.is_recursive && is_shared == o.is_shared && bits == o.bits &&
                own_count == o.own_count && has_branch_vals == o.has_branch_vals &&
                may_be_disassociated == o.may_be_disassociated &&
-               owner_path == o.owner_path && wrapped_guards == o.wrapped_guards &&
+               wrapped_guards == o.wrapped_guards &&
                (!has_branch_vals || (on_owns == o.on_owns && on_not_owns == o.on_not_owns));
     }
     bool operator!=(const AdoptedTarget& o) const { return !(*this == o); }
@@ -6558,7 +6571,7 @@ struct AdoptedGuard {
     static constexpr uint8_t UnlockedByGuard = 1u << 1;
     static constexpr uint8_t Released = 1u << 2;
 
-    std::map<MutexKey, AdoptedTarget> targets;
+    std::map<AdoptedTargetKey, AdoptedTarget> targets;
 
     bool operator==(const AdoptedGuard& o) const { return targets == o.targets; }
     bool operator!=(const AdoptedGuard& o) const { return !(*this == o); }
@@ -6629,10 +6642,24 @@ struct MutexCfgState {
     llvm::DenseSet<const FieldDecl*> escaped_field_bool_guards;
     bool escaped_this = false;
 
+    static uint8_t count_guard_own_depth(const AdoptedGuard& g, const MutexKey& key) {
+        unsigned sum = 0;
+        for (auto it = g.targets.lower_bound(AdoptedTargetKey{key, GuardSubobjectPath{}});
+             it != g.targets.end() && it->first.mutex == key; ++it) {
+            if ((it->second.bits & AdoptedGuard::Owns) &&
+                (it->second.bits & AdoptedGuard::Released) == 0) {
+                sum += it->second.own_count;
+            }
+        }
+        return static_cast<uint8_t>(std::min<unsigned>(sum, LockVal::MaxExactDepth + 1));
+    }
+
     static uint8_t missing_target_bit(const std::map<MutexKey, LockVal>& missing_locks,
                                       const std::map<MutexKey, LockVal>& present_locks,
                                       const MutexKey& key,
-                                      const AdoptedTarget& present) {
+                                      const AdoptedTarget& present,
+                                      uint8_t missing_own_count = 0,
+                                      uint8_t present_own_count = 0) {
         auto mlit = missing_locks.find(key);
         if (mlit == missing_locks.end() || !mlit->second.may_be_locked()) {
             return AdoptedGuard::UnlockedByGuard;
@@ -6641,11 +6668,16 @@ struct MutexCfgState {
             (present.bits & AdoptedGuard::Released) == 0) {
             auto plit = present_locks.find(key);
             if (plit != present_locks.end()) {
-                LockVal after_own_unlock = plit->second;
-                for (uint8_t i = 0; i < present.own_count; ++i) {
-                    after_own_unlock = after_own_unlock.on_unlock(present.is_shared);
+                const uint8_t p_cnt = present_own_count ? present_own_count : present.own_count;
+                LockVal present_after_dtor = plit->second;
+                for (uint8_t i = 0; i < p_cnt; ++i) {
+                    present_after_dtor = present_after_dtor.on_unlock(present.is_shared);
                 }
-                if ((mlit->second.bits & ~after_own_unlock.bits) == 0) {
+                LockVal missing_after_dtor = mlit->second;
+                for (uint8_t i = 0; i < missing_own_count; ++i) {
+                    missing_after_dtor = missing_after_dtor.on_unlock(present.is_shared);
+                }
+                if ((missing_after_dtor.bits & ~present_after_dtor.bits) == 0) {
                     return AdoptedGuard::UnlockedByGuard;
                 }
             }
@@ -6659,14 +6691,35 @@ struct MutexCfgState {
                                         const std::map<MutexKey, LockVal>& og_locks,
                                         bool preserve_branch_vals) {
         bool changed = false;
-        for (const auto& [key, ot] : og.targets) {
-            auto tit = dst.targets.find(key);
+        std::map<MutexKey, std::pair<uint8_t, uint8_t>> own_depths;
+        auto get_own_depths = [&](const MutexKey& key) -> std::pair<uint8_t, uint8_t> {
+            auto it = own_depths.find(key);
+            if (it != own_depths.end()) return it->second;
+            const std::pair<uint8_t, uint8_t> val{count_guard_own_depth(dst, key),
+                                                  count_guard_own_depth(og, key)};
+            own_depths.emplace(key, val);
+            return val;
+        };
+        for (const auto& [tkey, ot] : og.targets) {
+            if (!dst.targets.count(tkey)) {
+                (void)get_own_depths(tkey.mutex);
+            }
+        }
+        for (const auto& [tkey, dt] : dst.targets) {
+            if (!og.targets.count(tkey)) {
+                (void)get_own_depths(tkey.mutex);
+            }
+        }
+
+        for (const auto& [tkey, ot] : og.targets) {
+            auto tit = dst.targets.find(tkey);
             if (tit == dst.targets.end()) {
+                const auto [dst_cnt, og_cnt] = get_own_depths(tkey.mutex);
                 AdoptedTarget t = ot;
-                t.bits |= missing_target_bit(dst_locks, og_locks, key, ot);
+                t.bits |= missing_target_bit(dst_locks, og_locks, tkey.mutex, ot, dst_cnt, og_cnt);
                 t.has_branch_vals = false;
                 t.may_be_disassociated = true;
-                dst.targets.emplace(key, std::move(t));
+                dst.targets.emplace(tkey, std::move(t));
                 changed = true;
             } else {
                 AdoptedTarget& dt = tit->second;
@@ -6675,8 +6728,6 @@ struct MutexCfgState {
                 const bool merged_shared = dt.is_shared || ot.is_shared;
                 const bool merged_disassoc =
                     dt.may_be_disassociated || ot.may_be_disassociated;
-                const GuardSubobjectPath merged_path =
-                    (dt.owner_path == ot.owner_path) ? dt.owner_path : GuardSubobjectPath{};
                 uint8_t merged_count = dt.own_count;
                 if (dt.own_count != ot.own_count) {
                     merged_count = std::min(dt.own_count, ot.own_count);
@@ -6684,14 +6735,12 @@ struct MutexCfgState {
                 }
                 if (merged_bits != dt.bits || merged_rec != dt.is_recursive ||
                     merged_shared != dt.is_shared || merged_count != dt.own_count ||
-                    merged_disassoc != dt.may_be_disassociated ||
-                    merged_path != dt.owner_path) {
+                    merged_disassoc != dt.may_be_disassociated) {
                     dt.bits = merged_bits;
                     dt.is_recursive = merged_rec;
                     dt.is_shared = merged_shared;
                     dt.own_count = merged_count;
                     dt.may_be_disassociated = merged_disassoc;
-                    dt.owner_path = merged_path;
                     changed = true;
                 }
                 for (const WrappedGuardRef& wg : ot.wrapped_guards) {
@@ -6709,9 +6758,11 @@ struct MutexCfgState {
                 }
             }
         }
-        for (auto& [key, dt] : dst.targets) {
-            if (!og.targets.count(key)) {
-                const uint8_t extra = missing_target_bit(og_locks, dst_locks, key, dt);
+        for (auto& [tkey, dt] : dst.targets) {
+            if (!og.targets.count(tkey)) {
+                const auto [dst_cnt, og_cnt] = get_own_depths(tkey.mutex);
+                const uint8_t extra =
+                    missing_target_bit(og_locks, dst_locks, tkey.mutex, dt, og_cnt, dst_cnt);
                 const uint8_t merged_bits = dt.bits | extra;
                 if (merged_bits != dt.bits) {
                     dt.bits = merged_bits;
@@ -6728,7 +6779,7 @@ struct MutexCfgState {
             }
         }
         if (dst.targets.size() > 1) {
-            for (auto& [key, dt] : dst.targets) {
+            for (auto& [tkey, dt] : dst.targets) {
                 if (dt.has_branch_vals) {
                     dt.has_branch_vals = false;
                     changed = true;
@@ -6742,8 +6793,17 @@ struct MutexCfgState {
                                             const std::map<MutexKey, LockVal>& dst_locks,
                                             const std::map<MutexKey, LockVal>& missing_locks) {
         bool changed = false;
-        for (auto& [key, dt] : dst.targets) {
-            const uint8_t extra = missing_target_bit(missing_locks, dst_locks, key, dt);
+        std::map<MutexKey, uint8_t> dst_own_depths;
+        for (const auto& [tkey, dt] : dst.targets) {
+            if (!dst_own_depths.count(tkey.mutex)) {
+                dst_own_depths.emplace(tkey.mutex, count_guard_own_depth(dst, tkey.mutex));
+            }
+        }
+        for (auto& [tkey, dt] : dst.targets) {
+            const uint8_t dst_cnt = dst_own_depths[tkey.mutex];
+            const uint8_t extra =
+                missing_target_bit(missing_locks, dst_locks, tkey.mutex, dt, /*missing_own=*/0,
+                                   dst_cnt);
             const uint8_t merged_bits = dt.bits | extra;
             if (merged_bits != dt.bits) {
                 dt.bits = merged_bits;
@@ -6829,7 +6889,8 @@ struct MutexCfgState {
                 mod = true;
             }
             auto record_lock_targets = [&](const AdoptedGuard& g) {
-                for (const auto& [key, target] : g.targets) {
+                for (const auto& [tkey, target] : g.targets) {
+                    const MutexKey& key = tkey.mutex;
                     LockVal lv = LockVal::unlocked(target.is_recursive);
                     if (auto lit = absent_side_locks.find(key); lit != absent_side_locks.end()) {
                         lv = lit->second;
@@ -8311,15 +8372,15 @@ GuardCtorKind classify_lock_guard_ctor(
                 if (auto it = state.adopted_guards.find(lookup_var);
                     it != state.adopted_guards.end()) {
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (!lookup_path.empty() && target.owner_path != lookup_path) continue;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (!lookup_path.empty() && tkey.owner_path != lookup_path) continue;
                         ++matched_count;
                     }
                     const bool is_multi = matched_count > 1;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (!lookup_path.empty() && target.owner_path != lookup_path) continue;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (!lookup_path.empty() && tkey.owner_path != lookup_path) continue;
                         out.push_back(ClassifiedGuardTarget{
-                            key, target.is_recursive, target.is_shared, is_multi,
+                            tkey.mutex, target.is_recursive, target.is_shared, is_multi,
                             WrappedGuardRef{lookup_var, lookup_path}});
                     }
                 }
@@ -14316,8 +14377,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                           bool is_rec) {
         LockVal val = get_lock_val(state, key, is_rec);
         for (const auto& [bte, tg] : state.temp_guards) {
-            if (auto it = tg.acquired_guard.targets.find(key);
-                it != tg.acquired_guard.targets.end()) {
+            for (auto it = tg.acquired_guard.targets.lower_bound(
+                     AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 it != tg.acquired_guard.targets.end() && it->first.mutex == key; ++it) {
                 if (it->second.bits & AdoptedGuard::Owns) {
                     val.is_recursive = val.is_recursive || it->second.is_recursive;
                     for (uint8_t i = 0; i < it->second.own_count; ++i) {
@@ -14373,8 +14435,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         MutexCfgState& state,
         llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
         const AdoptedGuard& acquired) {
-        for (const auto& [key, target] : acquired.targets) {
+        for (const auto& [tkey, target] : acquired.targets) {
             if (!(target.bits & AdoptedGuard::Owns)) continue;
+            const MutexKey& key = tkey.mutex;
             LockVal lv = get_lock_val(state, key, target.is_recursive);
             for (uint8_t i = 0; i < target.own_count; ++i) {
                 lv = lv.on_lock(target.is_shared);
@@ -14422,7 +14485,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             expr_guards.erase(ce);
         }
         for (auto& [vd, ag] : state.adopted_guards) {
-            if (auto it = ag.targets.find(key); it != ag.targets.end()) {
+            for (auto it = ag.targets.lower_bound(AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 it != ag.targets.end() && it->first.mutex == key; ++it) {
                 it->second.has_branch_vals = false;
             }
         }
@@ -14430,7 +14494,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             tg.absent_locks.erase(key);
             for (auto& [src, amg] : tg.moved_from_guards) {
                 if (amg.has_absent) {
-                    if (auto it = amg.guard.targets.find(key); it != amg.guard.targets.end()) {
+                    for (auto it = amg.guard.targets.lower_bound(
+                             AdoptedTargetKey{key, GuardSubobjectPath{}});
+                         it != amg.guard.targets.end() && it->first.mutex == key; ++it) {
                         it->second.has_branch_vals = false;
                     }
                 }
@@ -14439,8 +14505,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     static void merge_adopted_guard_into(AdoptedGuard& dst, const AdoptedGuard& add) {
-        for (const auto& [key, at] : add.targets) {
-            auto [it, inserted] = dst.targets.try_emplace(key, at);
+        for (const auto& [tkey, at] : add.targets) {
+            auto [it, inserted] = dst.targets.try_emplace(tkey, at);
             if (inserted) continue;
             AdoptedTarget& dt = it->second;
             const bool d_owns = (dt.bits & AdoptedGuard::Owns) != 0;
@@ -14453,9 +14519,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             dt.is_recursive |= at.is_recursive;
             dt.is_shared |= at.is_shared;
             dt.has_branch_vals = false;
-            if (dt.owner_path != at.owner_path) {
-                dt.owner_path.clear();
-            }
             for (const WrappedGuardRef& wg : at.wrapped_guards) {
                 add_wrapped_guard(dt.wrapped_guards, wg);
             }
@@ -14471,16 +14534,43 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    static AdoptedGuard repath_adopted_guard(AdoptedGuard&& src,
+                                             const GuardSubobjectPath& new_path,
+                                             bool clear_branch_vals = false) {
+        AdoptedGuard out;
+        for (auto& [tkey, target] : src.targets) {
+            if (clear_branch_vals) target.has_branch_vals = false;
+            AdoptedGuard single;
+            single.targets.emplace(AdoptedTargetKey{tkey.mutex, new_path}, std::move(target));
+            merge_adopted_guard_into(out, single);
+        }
+        return out;
+    }
+
+    static AdoptedGuard prepend_path_to_adopted_guard(AdoptedGuard&& src,
+                                                      const GuardSubobjectPath& prefix,
+                                                      bool clear_branch_vals = false) {
+        if (prefix.empty() && !clear_branch_vals) return std::move(src);
+        AdoptedGuard out;
+        for (auto& [tkey, target] : src.targets) {
+            if (clear_branch_vals) target.has_branch_vals = false;
+            AdoptedTargetKey new_key{tkey.mutex, tkey.owner_path.prepend(prefix)};
+            out.targets.emplace(std::move(new_key), std::move(target));
+        }
+        return out;
+    }
+
     static AdoptedGuard extract_targets_for_path(AdoptedGuard& src,
                                                  const GuardSubobjectPath& path) {
         AdoptedGuard out;
         if (path.empty()) return out;
         for (auto it = src.targets.begin(); it != src.targets.end();) {
-            if (it->second.owner_path.starts_with(path)) {
+            if (it->first.owner_path.starts_with(path)) {
+                AdoptedTargetKey new_key{it->first.mutex,
+                                         it->first.owner_path.strip_prefix(path)};
                 AdoptedTarget t = std::move(it->second);
-                t.owner_path = t.owner_path.strip_prefix(path);
                 t.has_branch_vals = false;
-                out.targets.emplace(it->first, std::move(t));
+                out.targets.emplace(std::move(new_key), std::move(t));
                 it = src.targets.erase(it);
             } else {
                 ++it;
@@ -14490,7 +14580,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     static AdoptedGuard make_adopted_guard(llvm::ArrayRef<ClassifiedGuardTarget> targets,
-                                           uint8_t default_bits) {
+                                           uint8_t default_bits,
+                                           const GuardSubobjectPath& owner_path = {}) {
         AdoptedGuard g;
         for (const ClassifiedGuardTarget& ct : targets) {
             const uint8_t bits =
@@ -14499,7 +14590,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     : default_bits;
             AdoptedTarget t{ct.is_recursive, ct.is_shared, bits, /*own_count=*/1};
             add_wrapped_guard(t.wrapped_guards, ct.wrapped_guard);
-            auto [it, inserted] = g.targets.try_emplace(ct.key, std::move(t));
+            auto [it, inserted] =
+                g.targets.try_emplace(AdoptedTargetKey{ct.key, owner_path}, std::move(t));
             if (!inserted) {
                 it->second.is_recursive |= ct.is_recursive;
                 it->second.is_shared |= ct.is_shared;
@@ -14512,7 +14604,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     static AdoptedGuard make_deferred_guard(const MutexCfgState& state,
-                                            llvm::ArrayRef<ClassifiedGuardTarget> targets) {
+                                            llvm::ArrayRef<ClassifiedGuardTarget> targets,
+                                            const GuardSubobjectPath& owner_path = {}) {
         AdoptedGuard g;
         for (const ClassifiedGuardTarget& ct : targets) {
             const LockVal prev = get_lock_val(state, ct.key, ct.is_recursive);
@@ -14521,7 +14614,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                      : AdoptedGuard::UnlockedByGuard;
             AdoptedTarget t{ct.is_recursive, ct.is_shared, bits, /*own_count=*/1};
             add_wrapped_guard(t.wrapped_guards, ct.wrapped_guard);
-            auto [it, inserted] = g.targets.try_emplace(ct.key, std::move(t));
+            auto [it, inserted] =
+                g.targets.try_emplace(AdoptedTargetKey{ct.key, owner_path}, std::move(t));
             if (!inserted) {
                 it->second.is_recursive |= ct.is_recursive;
                 it->second.is_shared |= ct.is_shared;
@@ -14831,27 +14925,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             invalidate_temp_moved_from(state, wg.var);
             auto it = state.adopted_guards.find(wg.var);
             if (it == state.adopted_guards.end()) continue;
-            auto tit = it->second.targets.find(key);
-            if (tit == it->second.targets.end()) continue;
-            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
-                tit->second.owner_path != wg.path) {
-                continue;
-            }
             unsigned wg_matches = 0;
             if (wg.path.empty()) {
                 wg_matches = it->second.targets.size();
             } else {
-                for (const auto& [k, t] : it->second.targets) {
-                    if (t.owner_path == wg.path) ++wg_matches;
+                for (const auto& [tkey, t] : it->second.targets) {
+                    if (tkey.owner_path == wg.path) ++wg_matches;
                 }
             }
             const bool multi = is_multi_target || (wg_matches > 1);
-            tit->second.bits = multi ? static_cast<uint8_t>(AdoptedGuard::Owns |
-                                                            AdoptedGuard::UnlockedByGuard)
-                                     : AdoptedGuard::Owns;
-            tit->second.has_branch_vals = false;
-            for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
-                worklist.push_back(nested);
+            for (auto tit = it->second.targets.lower_bound(
+                     AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 tit != it->second.targets.end() && tit->first.mutex == key; ++tit) {
+                if (!wg.path.empty() && !tit->first.owner_path.empty() &&
+                    tit->first.owner_path != wg.path) {
+                    continue;
+                }
+                tit->second.bits = multi ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                                AdoptedGuard::UnlockedByGuard)
+                                         : AdoptedGuard::Owns;
+                tit->second.has_branch_vals = false;
+                for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
+                    worklist.push_back(nested);
+                }
             }
         }
     }
@@ -14874,36 +14970,38 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             invalidate_temp_moved_from(state, wg.var);
             auto it = state.adopted_guards.find(wg.var);
             if (it == state.adopted_guards.end()) continue;
-            auto tit = it->second.targets.find(key);
-            if (tit == it->second.targets.end()) continue;
-            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
-                tit->second.owner_path != wg.path) {
-                continue;
-            }
             unsigned wg_matches = 0;
             if (wg.path.empty()) {
                 wg_matches = it->second.targets.size();
             } else {
-                for (const auto& [k, t] : it->second.targets) {
-                    if (t.owner_path == wg.path) ++wg_matches;
+                for (const auto& [tkey, t] : it->second.targets) {
+                    if (tkey.owner_path == wg.path) ++wg_matches;
                 }
             }
-            const bool already_released =
-                prev.may_be_locked() &&
-                (!is_recursive || (tit->second.bits & AdoptedGuard::Released) != 0);
-            const uint8_t not_own_bits =
-                already_released ? AdoptedGuard::Released : AdoptedGuard::UnlockedByGuard;
-            tit->second.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
-            if (allow_branch_vals && wg_matches == 1 &&
-                (wg.path.empty() || tit->second.owner_path == wg.path)) {
-                tit->second.has_branch_vals = true;
-                tit->second.on_owns = prev.on_lock(is_shared);
-                tit->second.on_not_owns = prev;
-            } else {
-                tit->second.has_branch_vals = false;
-            }
-            for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
-                worklist.push_back(nested);
+            for (auto tit = it->second.targets.lower_bound(
+                     AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 tit != it->second.targets.end() && tit->first.mutex == key; ++tit) {
+                if (!wg.path.empty() && !tit->first.owner_path.empty() &&
+                    tit->first.owner_path != wg.path) {
+                    continue;
+                }
+                const bool already_released =
+                    prev.may_be_locked() &&
+                    (!is_recursive || (tit->second.bits & AdoptedGuard::Released) != 0);
+                const uint8_t not_own_bits =
+                    already_released ? AdoptedGuard::Released : AdoptedGuard::UnlockedByGuard;
+                tit->second.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                if (allow_branch_vals && wg_matches == 1 &&
+                    (wg.path.empty() || tit->first.owner_path == wg.path)) {
+                    tit->second.has_branch_vals = true;
+                    tit->second.on_owns = prev.on_lock(is_shared);
+                    tit->second.on_not_owns = prev;
+                } else {
+                    tit->second.has_branch_vals = false;
+                }
+                for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
+                    worklist.push_back(nested);
+                }
             }
         }
     }
@@ -14926,26 +15024,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             invalidate_temp_moved_from(state, wg.var);
             auto it = state.adopted_guards.find(wg.var);
             if (it == state.adopted_guards.end()) continue;
-            auto tit = it->second.targets.find(key);
-            if (tit == it->second.targets.end()) continue;
-            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
-                tit->second.owner_path != wg.path) {
-                continue;
-            }
-            const bool next_released =
-                cur_released || ((tit->second.bits & AdoptedGuard::Released) != 0);
-            if (!cur_released) {
-                tit->second.bits = (tit->second.bits & AdoptedGuard::Released)
-                                       ? AdoptedGuard::Released
-                                       : AdoptedGuard::UnlockedByGuard;
-            } else {
-                tit->second.bits |= (tit->second.bits & AdoptedGuard::Released)
-                                        ? AdoptedGuard::Released
-                                        : AdoptedGuard::UnlockedByGuard;
-            }
-            tit->second.has_branch_vals = false;
-            for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
-                worklist.push_back({nested, next_released});
+            for (auto tit = it->second.targets.lower_bound(
+                     AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 tit != it->second.targets.end() && tit->first.mutex == key; ++tit) {
+                if (!wg.path.empty() && !tit->first.owner_path.empty() &&
+                    tit->first.owner_path != wg.path) {
+                    continue;
+                }
+                const bool next_released =
+                    cur_released || ((tit->second.bits & AdoptedGuard::Released) != 0);
+                if (!cur_released) {
+                    tit->second.bits = (tit->second.bits & AdoptedGuard::Released)
+                                           ? AdoptedGuard::Released
+                                           : AdoptedGuard::UnlockedByGuard;
+                } else {
+                    tit->second.bits |= (tit->second.bits & AdoptedGuard::Released)
+                                            ? AdoptedGuard::Released
+                                            : AdoptedGuard::UnlockedByGuard;
+                }
+                tit->second.has_branch_vals = false;
+                for (const WrappedGuardRef& nested : tit->second.wrapped_guards) {
+                    worklist.push_back({nested, next_released});
+                }
             }
         }
     }
@@ -14954,8 +15054,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         MutexCfgState& state,
         llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
         const AdoptedGuard& guard) {
-        for (const auto& [key, target] : guard.targets) {
+        for (const auto& [tkey, target] : guard.targets) {
             if (!(target.bits & AdoptedGuard::Owns)) continue;
+            const MutexKey& key = tkey.mutex;
             const LockVal prev = get_lock_val(state, key, target.is_recursive);
             invalidate_guards_for_mutex(state, expr_guards, key);
             LockVal unlocked = prev;
@@ -14963,12 +15064,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 unlocked = unlocked.on_unlock(target.is_shared);
             }
             const bool may_be_released = (target.bits & AdoptedGuard::Released) != 0;
-            if (!may_be_released) {
-                state.locks[key] = unlocked;
-            } else {
-                LockVal after = prev;
-                after.join_from(unlocked);
-                state.locks[key] = after;
+            LockVal next = unlocked;
+            if (may_be_released) {
+                next = prev;
+                next.join_from(unlocked);
+            }
+            state.locks[key] = next;
+            if (!next.may_be_locked()) {
+                for (auto& [vd, g] : state.adopted_guards) {
+                    for (auto tit = g.targets.lower_bound(
+                             AdoptedTargetKey{key, GuardSubobjectPath{}});
+                         tit != g.targets.end() && tit->first.mutex == key; ++tit) {
+                        if ((tit->second.bits & AdoptedGuard::Owns) == 0 &&
+                            (tit->second.bits & AdoptedGuard::Released) != 0) {
+                            tit->second.bits = AdoptedGuard::UnlockedByGuard;
+                        }
+                    }
+                }
             }
             if (!target.wrapped_guards.empty()) {
                 mark_wrapped_guards_unlocked(state, key, target.wrapped_guards, may_be_released);
@@ -14984,7 +15096,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         SourceRange diag_range,
         bool diagnose,
         SourceLocation override_loc,
-        SourceRange override_range) {
+        SourceRange override_range,
+        const GuardSubobjectPath& owner_path = {}) {
         for (const ClassifiedGuardTarget& ct : targets) {
             const LockVal prev = get_lock_val(state, ct.key, ct.is_recursive);
             const LockVal eff = get_effective_lock_val(state, ct.key, ct.is_recursive);
@@ -15004,27 +15117,31 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                              ct.is_multi_target_inner);
             }
         }
-        return make_adopted_guard(targets, AdoptedGuard::Owns);
+        return make_adopted_guard(targets, AdoptedGuard::Owns, owner_path);
     }
 
     static void mark_unlocked_guards_released(MutexCfgState& state, const MutexKey& key) {
         for (auto& [vd, g] : state.adopted_guards) {
-            auto it = g.targets.find(key);
-            if (it == g.targets.end()) continue;
-            if (!(it->second.bits & AdoptedGuard::UnlockedByGuard)) continue;
-            it->second.bits = static_cast<uint8_t>(
-                (it->second.bits & ~AdoptedGuard::UnlockedByGuard) | AdoptedGuard::Released);
-            it->second.has_branch_vals = false;
-        }
-        for (auto& [bte, tg] : state.temp_guards) {
-            for (auto& [src, amg] : tg.moved_from_guards) {
-                if (!amg.has_absent) continue;
-                auto it = amg.guard.targets.find(key);
-                if (it == amg.guard.targets.end()) continue;
+            for (auto it = g.targets.lower_bound(AdoptedTargetKey{key, GuardSubobjectPath{}});
+                 it != g.targets.end() && it->first.mutex == key; ++it) {
                 if (!(it->second.bits & AdoptedGuard::UnlockedByGuard)) continue;
                 it->second.bits = static_cast<uint8_t>(
                     (it->second.bits & ~AdoptedGuard::UnlockedByGuard) | AdoptedGuard::Released);
                 it->second.has_branch_vals = false;
+            }
+        }
+        for (auto& [bte, tg] : state.temp_guards) {
+            for (auto& [src, amg] : tg.moved_from_guards) {
+                if (!amg.has_absent) continue;
+                for (auto it = amg.guard.targets.lower_bound(
+                         AdoptedTargetKey{key, GuardSubobjectPath{}});
+                     it != amg.guard.targets.end() && it->first.mutex == key; ++it) {
+                    if (!(it->second.bits & AdoptedGuard::UnlockedByGuard)) continue;
+                    it->second.bits = static_cast<uint8_t>(
+                        (it->second.bits & ~AdoptedGuard::UnlockedByGuard) |
+                        AdoptedGuard::Released);
+                    it->second.has_branch_vals = false;
+                }
             }
         }
     }
@@ -15045,7 +15162,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 bits = static_cast<uint8_t>(AdoptedGuard::Owns | AdoptedGuard::Released);
             }
             AdoptedTarget target{ct.is_recursive, ct.is_shared, bits, /*own_count=*/1};
-            target.owner_path = owner_path;
             add_wrapped_guard(target.wrapped_guards, ct.wrapped_guard);
             const bool allow_branch =
                 !merge_into_owner && targets.size() == 1 && !ct.is_multi_target_inner;
@@ -15061,7 +15177,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 mark_wrapped_guards_try_acquired(state, ct.key, ct.wrapped_guard, ct.is_recursive,
                                                  ct.is_shared, prev, allow_branch);
             }
-            auto [it, inserted] = g.targets.try_emplace(ct.key, std::move(target));
+            auto [it, inserted] = g.targets.try_emplace(AdoptedTargetKey{ct.key, owner_path},
+                                                        std::move(target));
             if (!inserted) {
                 it->second.is_recursive |= ct.is_recursive;
                 it->second.is_shared |= ct.is_shared;
@@ -15163,14 +15280,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         auto put_slot = [&](const VarDecl* v, const GuardSubobjectPath& p, AdoptedGuard& g) {
             if (g.targets.empty()) return;
-            for (auto& [k, t] : g.targets) {
-                t.owner_path = p;
-                t.has_branch_vals = false;
-            }
+            AdoptedGuard placed =
+                prepend_path_to_adopted_guard(std::move(g), p, /*clear_branch_vals=*/true);
             if (p.empty()) {
-                state.adopted_guards[v] = std::move(g);
+                state.adopted_guards[v] = std::move(placed);
             } else {
-                merge_adopted_guard_into(state.adopted_guards[v], g);
+                merge_adopted_guard_into(state.adopted_guards[v], placed);
             }
         };
 
@@ -15284,12 +15399,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // Apply a single FieldEffect to one target entry in `guard.targets`.
         // Returns true if the target was erased from `guard.targets`.
         auto apply_effect_to_target = [&](AdoptedGuard& guard,
-                                          std::map<MutexKey, AdoptedTarget>::iterator& tit,
+                                          std::map<AdoptedTargetKey, AdoptedTarget>::iterator& tit,
                                           const VarDecl* guard_owner_var,
                                           const LambdaCallOpSummary::FieldEffect& fe,
                                           bool is_multi_target,
                                           bool allow_try_entries) {
-            const MutexKey key = tit->first;
+            const MutexKey key = tit->first.mutex;
+            const GuardSubobjectPath owner_path = tit->first.owner_path;
             AdoptedTarget& target = tit->second;
 
             const bool in_may_own = (target.bits & AdoptedGuard::Owns) != 0;
@@ -15484,7 +15600,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     pending_try_guard.entries.push_back(TryLockEntry{
                         key, target.is_recursive, on_true.lock, on_false.lock,
                         guard_owner_var,
-                        guard_owner_var ? target.owner_path : GuardSubobjectPath{},
+                        guard_owner_var ? owner_path : GuardSubobjectPath{},
                         on_true.guard_bits, on_false.guard_bits});
                 }
             }
@@ -15492,7 +15608,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (overall.detached_only) {
                 if (guard_owner_var) {
                     detach_guard_slot_from_try_guards(state, expr_guards, guard_owner_var,
-                                                      target.owner_path);
+                                                      owner_path);
                 }
                 tit = guard.targets.erase(tit);
             } else {
@@ -15534,13 +15650,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                           bool use_aggregate_bits) {
             std::map<LambdaCaptureSlot, unsigned> slot_counts;
             if (!use_aggregate_bits) {
-                for (const auto& [key, target] : guard.targets) {
+                for (const auto& [tkey, target] : guard.targets) {
                     if (!filter_owner_path.empty() &&
-                        !target.owner_path.starts_with(filter_owner_path)) {
+                        !tkey.owner_path.starts_with(filter_owner_path)) {
                         continue;
                     }
                     if (auto slot =
-                            resolve_owned_slot_for_target(target.owner_path, filter_owner_path)) {
+                            resolve_owned_slot_for_target(tkey.owner_path, filter_owner_path)) {
                         ++slot_counts[*slot];
                     }
                 }
@@ -15551,9 +15667,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 (!use_aggregate_bits || summary.lock_capture_fields.size() == 1);
 
             for (auto tit = guard.targets.begin(); tit != guard.targets.end();) {
-                const AdoptedTarget& target = tit->second;
+                const GuardSubobjectPath& owner_path = tit->first.owner_path;
                 if (!filter_owner_path.empty() &&
-                    !target.owner_path.starts_with(filter_owner_path)) {
+                    !owner_path.starts_with(filter_owner_path)) {
                     ++tit;
                     continue;
                 }
@@ -15561,7 +15677,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 LambdaCallOpSummary::FieldEffect fe;
                 bool is_multi_target = false;
                 if (!use_aggregate_bits) {
-                    if (auto slot = resolve_owned_slot_for_target(target.owner_path,
+                    if (auto slot = resolve_owned_slot_for_target(owner_path,
                                                                   filter_owner_path)) {
                         auto fit = summary.slot_effects.find(*slot);
                         if (fit == summary.slot_effects.end() ||
@@ -15626,27 +15742,41 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             } else if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
                 if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
                     apply_to_adopted_guard(it->second.adopted_guard, nullptr, GuardSubobjectPath{},
-                                           /*use_aggregate_bits=*/true);
-                    if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
-                            aggregate_lock_field_effect()) {
-                        const uint8_t exit_bits = agg->from_owns.exit_bits;
+                                           /*use_aggregate_bits=*/false);
+                    const std::optional<LambdaCallOpSummary::FieldEffect> agg =
+                        aggregate_lock_field_effect();
+                    bool reported_temp_dl = false;
+                    for (auto tit = it->second.acquired_guard.targets.begin();
+                         tit != it->second.acquired_guard.targets.end();) {
+                        const MutexKey key = tit->first.mutex;
+                        const AdoptedTarget& target = tit->second;
+                        std::optional<LambdaCallOpSummary::FieldEffect> eff;
+                        if (auto slot = resolve_owned_slot_for_target(tit->first.owner_path,
+                                                                      GuardSubobjectPath{})) {
+                            if (auto fit = summary.slot_effects.find(*slot);
+                                fit != summary.slot_effects.end()) {
+                                eff = fit->second;
+                            }
+                        } else {
+                            eff = agg;
+                        }
+                        if (!eff) {
+                            ++tit;
+                            continue;
+                        }
+                        const uint8_t exit_bits = eff->from_owns.exit_bits;
                         const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
                         const bool may_unlocked =
                             (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
                         const bool may_released =
                             (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
-                        if (diagnose && agg->from_owns.internal_double_lock) {
-                            for (const auto& [key, target] : it->second.acquired_guard.targets) {
-                                if ((target.bits & AdoptedGuard::Owns) && !target.is_recursive) {
-                                    report(diag_loc, diag_range, DiagKind::DoubleLock,
-                                           kDiagDoubleLock);
-                                    break;
-                                }
-                            }
+                        if (diagnose && !reported_temp_dl && eff->from_owns.internal_double_lock &&
+                            (target.bits & AdoptedGuard::Owns) && !target.is_recursive) {
+                            report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                            reported_temp_dl = true;
                         }
                         if (may_released) {
-                            for (const auto& [key, target] : it->second.acquired_guard.targets) {
-                                if (!(target.bits & AdoptedGuard::Owns)) continue;
+                            if (target.bits & AdoptedGuard::Owns) {
                                 LockVal lv = get_lock_val(state, key, target.is_recursive);
                                 for (uint8_t i = 0; i < target.own_count; ++i) {
                                     lv = lv.on_lock(target.is_shared);
@@ -15661,11 +15791,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 }
                             }
                             if (!may_own) {
-                                it->second.acquired_guard.targets.clear();
+                                tit = it->second.acquired_guard.targets.erase(tit);
+                                continue;
                             }
                         } else if (!may_own && may_unlocked) {
-                            it->second.acquired_guard.targets.clear();
+                            tit = it->second.acquired_guard.targets.erase(tit);
+                            continue;
                         }
+                        ++tit;
                     }
                     if (it->second.adopted_guard.targets.empty() &&
                         it->second.acquired_guard.targets.empty()) {
@@ -15860,10 +15993,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             handled_exact_paths.insert(full_path);
                         }
                         unsigned matched_count = 0;
-                        for (const auto& [key, target] : it->second.targets) {
+                        for (const auto& [tkey, target] : it->second.targets) {
                             const bool matches =
-                                coarse_base ? target.owner_path.starts_with(base.base_path)
-                                            : (target.owner_path == full_path);
+                                coarse_base ? tkey.owner_path.starts_with(base.base_path)
+                                            : (tkey.owner_path == full_path);
                             if (matches) ++matched_count;
                         }
                         if (matched_count == 0) continue;
@@ -15872,8 +16005,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         for (auto tit = it->second.targets.begin();
                              tit != it->second.targets.end();) {
                             const bool matches =
-                                coarse_base ? tit->second.owner_path.starts_with(base.base_path)
-                                            : (tit->second.owner_path == full_path);
+                                coarse_base ? tit->first.owner_path.starts_with(base.base_path)
+                                            : (tit->first.owner_path == full_path);
                             if (!matches) {
                                 ++tit;
                                 continue;
@@ -15889,8 +16022,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         fe.from_not_owns.exit_bits |= LambdaCallOpSummary::MayUnlocked;
                         for (auto tit = it->second.targets.begin();
                              tit != it->second.targets.end();) {
-                            if (!tit->second.owner_path.starts_with(base.base_path) ||
-                                handled_exact_paths.count(tit->second.owner_path)) {
+                            if (!tit->first.owner_path.starts_with(base.base_path) ||
+                                handled_exact_paths.count(tit->first.owner_path)) {
                                 ++tit;
                                 continue;
                             }
@@ -15940,7 +16073,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             state.locks[key] = next;
             if (!next.may_be_locked()) {
                 for (auto& [vd, g] : state.adopted_guards) {
-                    if (auto tit = g.targets.find(key); tit != g.targets.end()) {
+                    for (auto tit = g.targets.lower_bound(
+                             AdoptedTargetKey{key, GuardSubobjectPath{}});
+                         tit != g.targets.end() && tit->first.mutex == key; ++tit) {
                         if ((tit->second.bits & AdoptedGuard::Owns) == 0 &&
                             (tit->second.bits & AdoptedGuard::Released) != 0) {
                             tit->second.bits = AdoptedGuard::UnlockedByGuard;
@@ -16001,7 +16136,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (it != state.adopted_guards.end()) {
                 if (is_bool_conv || gname == "owns_lock") {
                     if (it->second.targets.size() == 1 && call->getType()->isBooleanType()) {
-                        const auto& [key, target] = *it->second.targets.begin();
+                        const auto& [tkey, target] = *it->second.targets.begin();
+                        const MutexKey& key = tkey.mutex;
                         const uint8_t bits = target.bits;
                         const bool may_own = (bits & AdoptedGuard::Owns) != 0;
                         const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
@@ -16034,15 +16170,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (gname == "mutex") {
                     if (it->second.targets.size() == 1) {
-                        const auto& [key, target] = *it->second.targets.begin();
+                        const auto& [tkey, target] = *it->second.targets.begin();
                         if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                            expr_mutex_ptrs[call] = AdoptedMutex{tkey.mutex, target.is_recursive};
                         }
                     }
                 } else if (gname == "unlock") {
                     invalidate_temp_moved_from(state, vd);
                     apply_guard_unlock(state, expr_guards, it->second);
-                    for (auto& [key, target] : it->second.targets) {
+                    for (auto& [tkey, target] : it->second.targets) {
                         target.bits = (target.bits & AdoptedGuard::Released)
                                           ? AdoptedGuard::Released
                                           : AdoptedGuard::UnlockedByGuard;
@@ -16051,9 +16187,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (gname == "release") {
                     invalidate_temp_moved_from(state, vd);
                     if (it->second.targets.size() == 1) {
-                        const auto& [key, target] = *it->second.targets.begin();
+                        const auto& [tkey, target] = *it->second.targets.begin();
                         if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                            expr_mutex_ptrs[call] = AdoptedMutex{tkey.mutex, target.is_recursive};
                         }
                     }
                     detach_guard_var_from_try_guards(state, expr_guards, vd);
@@ -16061,7 +16197,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (gname == "lock") {
                     invalidate_temp_moved_from(state, vd);
                     const bool multi = it->second.targets.size() > 1;
-                    for (auto& [key, target] : it->second.targets) {
+                    for (auto& [tkey, target] : it->second.targets) {
+                        const MutexKey& key = tkey.mutex;
                         const LockVal prev = get_lock_val(state, key, target.is_recursive);
                         const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
                         if (diagnose && !target.is_recursive && eff.may_be_locked()) {
@@ -16084,7 +16221,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                            gname == "try_lock_until") {
                     invalidate_temp_moved_from(state, vd);
                     if (it->second.targets.size() == 1) {
-                        auto& [key, target] = *it->second.targets.begin();
+                        auto& [tkey, target] = *it->second.targets.begin();
+                        const MutexKey& key = tkey.mutex;
                         const LockVal prev = get_lock_val(state, key, target.is_recursive);
                         const LockVal on_success = prev.on_lock(target.is_shared);
                         const LockVal on_failure = prev;
@@ -16112,7 +16250,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                              prev, /*allow_branch_vals=*/true);
                         }
                     } else {
-                        for (auto& [key, target] : it->second.targets) {
+                        for (auto& [tkey, target] : it->second.targets) {
+                            const MutexKey& key = tkey.mutex;
                             const LockVal prev = get_lock_val(state, key, target.is_recursive);
                             const bool already_released =
                                 (target.bits & AdoptedGuard::Released) != 0 ||
@@ -16144,9 +16283,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const MutexKey* found_key = nullptr;
                     const AdoptedTarget* found_target = nullptr;
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (target.owner_path != mref.path) continue;
-                        found_key = &key;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path != mref.path) continue;
+                        found_key = &tkey.mutex;
                         found_target = &target;
                         ++matched_count;
                     }
@@ -16186,14 +16325,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (gname == "unlock") {
                     AdoptedGuard matched;
-                    for (auto& [key, target] : it->second.targets) {
-                        if (target.owner_path != mref.path) continue;
-                        matched.targets.emplace(key, target);
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path != mref.path) continue;
+                        matched.targets.emplace(tkey, target);
                     }
                     if (!matched.targets.empty()) {
                         apply_guard_unlock(state, expr_guards, matched);
-                        for (auto& [key, target] : it->second.targets) {
-                            if (target.owner_path != mref.path) continue;
+                        for (auto& [tkey, target] : it->second.targets) {
+                            if (tkey.owner_path != mref.path) continue;
                             target.bits = (target.bits & AdoptedGuard::Released)
                                               ? AdoptedGuard::Released
                                               : AdoptedGuard::UnlockedByGuard;
@@ -16203,9 +16342,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (gname == "release") {
                     AdoptedGuard removed = extract_targets_for_path(it->second, mref.path);
                     if (removed.targets.size() == 1) {
-                        const auto& [key, target] = *removed.targets.begin();
+                        const auto& [tkey, target] = *removed.targets.begin();
                         if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                            expr_mutex_ptrs[call] = AdoptedMutex{tkey.mutex, target.is_recursive};
                         }
                     }
                     detach_guard_slot_from_try_guards(state, expr_guards, mref.owner_var,
@@ -16215,12 +16354,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (gname == "lock") {
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (target.owner_path == mref.path) ++matched_count;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path == mref.path) ++matched_count;
                     }
                     const bool multi = matched_count > 1;
-                    for (auto& [key, target] : it->second.targets) {
-                        if (target.owner_path != mref.path) continue;
+                    for (auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path != mref.path) continue;
+                        const MutexKey& key = tkey.mutex;
                         const LockVal prev = get_lock_val(state, key, target.is_recursive);
                         const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
                         if (diagnose && !target.is_recursive && eff.may_be_locked()) {
@@ -16242,12 +16382,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (gname == "try_lock" || gname == "try_lock_for" ||
                            gname == "try_lock_until") {
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (target.owner_path == mref.path) ++matched_count;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path == mref.path) ++matched_count;
                     }
                     const bool single = (matched_count == 1);
-                    for (auto& [key, target] : it->second.targets) {
-                        if (target.owner_path != mref.path) continue;
+                    for (auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path != mref.path) continue;
+                        const MutexKey& key = tkey.mutex;
                         const LockVal prev = get_lock_val(state, key, target.is_recursive);
                         const LockVal on_success = prev.on_lock(target.is_shared);
                         const LockVal on_failure = prev;
@@ -16284,9 +16425,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const MutexKey* found_key = nullptr;
                     const AdoptedTarget* found_target = nullptr;
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.targets) {
-                        if (target.owner_path != mref.path) continue;
-                        found_key = &key;
+                    for (const auto& [tkey, target] : it->second.targets) {
+                        if (tkey.owner_path != mref.path) continue;
+                        found_key = &tkey.mutex;
                         found_target = &target;
                         ++matched_count;
                     }
@@ -16306,9 +16447,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const MutexKey* found_key = nullptr;
                     const AdoptedTarget* found_target = nullptr;
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : g.targets) {
-                        if (exact_sub && target.owner_path != temp_ref.path) continue;
-                        found_key = &key;
+                    for (const auto& [tkey, target] : g.targets) {
+                        if (exact_sub && tkey.owner_path != temp_ref.path) continue;
+                        found_key = &tkey.mutex;
                         found_target = &target;
                         ++matched_count;
                     }
@@ -16364,13 +16505,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (gname == "lock" && !it->second.adopted_guard.targets.empty()) {
                     unsigned matched_count = 0;
-                    for (const auto& [key, target] : it->second.adopted_guard.targets) {
-                        if (exact_sub && target.owner_path != temp_ref.path) continue;
+                    for (const auto& [tkey, target] : it->second.adopted_guard.targets) {
+                        if (exact_sub && tkey.owner_path != temp_ref.path) continue;
                         ++matched_count;
                     }
                     const bool multi = matched_count > 1;
-                    for (auto& [key, target] : it->second.adopted_guard.targets) {
-                        if (exact_sub && target.owner_path != temp_ref.path) continue;
+                    for (auto& [tkey, target] : it->second.adopted_guard.targets) {
+                        if (exact_sub && tkey.owner_path != temp_ref.path) continue;
+                        const MutexKey& key = tkey.mutex;
                         const LockVal prev = get_lock_val(state, key, target.is_recursive);
                         const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
                         if (diagnose && !target.is_recursive && eff.may_be_locked()) {
@@ -17191,11 +17333,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                                it->second.acquired_guard);
                                     auto store = [&](AdoptedGuard& g) {
                                         if (g.targets.empty()) return;
-                                        for (auto& [k, t] : g.targets) {
-                                            t.has_branch_vals = false;
-                                            t.owner_path.clear();
-                                        }
-                                        merge_adopted_guard_into(state.adopted_guards[canon], g);
+                                        AdoptedGuard placed = repath_adopted_guard(
+                                            std::move(g), GuardSubobjectPath{},
+                                            /*clear_branch_vals=*/true);
+                                        merge_adopted_guard_into(state.adopted_guards[canon],
+                                                                 placed);
                                     };
                                     store(it->second.acquired_guard);
                                     store(it->second.adopted_guard);
@@ -17467,11 +17609,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                        it->second.acquired_guard);
                             auto store = [&](AdoptedGuard& g) {
                                 if (g.targets.empty()) return;
-                                for (auto& [k, t] : g.targets) {
-                                    t.has_branch_vals = false;
-                                    t.owner_path.clear();
-                                }
-                                merge_adopted_guard_into(state.adopted_guards[lhs], g);
+                                AdoptedGuard placed = repath_adopted_guard(
+                                    std::move(g), GuardSubobjectPath{}, /*clear_branch_vals=*/true);
+                                merge_adopted_guard_into(state.adopted_guards[lhs], placed);
                             };
                             store(it->second.acquired_guard);
                             store(it->second.adopted_guard);
@@ -17499,12 +17639,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (src) {
                         if (auto it = state.adopted_guards.find(src);
                             it != state.adopted_guards.end()) {
-                            AdoptedGuard moved = std::move(it->second);
+                            AdoptedGuard moved = repath_adopted_guard(
+                                std::move(it->second), dst_path, /*clear_branch_vals=*/true);
                             state.adopted_guards.erase(it);
-                            for (auto& [k, t] : moved.targets) {
-                                t.owner_path = dst_path;
-                                t.has_branch_vals = false;
-                            }
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var],
                                                      moved);
                             if (lhs_mref.is_exact()) {
@@ -17523,13 +17660,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             if (it->second.targets.empty()) {
                                 state.adopted_guards.erase(it);
                             }
-                            for (auto& [k, t] : moved.targets) {
-                                t.owner_path = dst_path;
-                                t.has_branch_vals = false;
-                            }
                             if (!moved.targets.empty()) {
+                                AdoptedGuard placed = repath_adopted_guard(
+                                    std::move(moved), dst_path, /*clear_branch_vals=*/true);
                                 merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var],
-                                                         moved);
+                                                         placed);
                                 if (lhs_mref.is_exact()) {
                                     remap_guard_slot_in_try_guards(
                                         state, expr_guards, src_mref.owner_var, src_mref.path,
@@ -17549,13 +17684,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         const GuardCtorKind kind = classify_lock_guard_ctor(
                             context, rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, targets);
                         if (kind == GuardCtorKind::Adopt) {
-                            AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                            for (auto& [k, t] : g.targets) t.owner_path = dst_path;
+                            AdoptedGuard g =
+                                make_adopted_guard(targets, AdoptedGuard::Owns, dst_path);
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var], g);
                         } else if (kind == GuardCtorKind::Defer) {
                             if (!dst_path.empty()) {
-                                AdoptedGuard g = make_deferred_guard(state, targets);
-                                for (auto& [k, t] : g.targets) t.owner_path = dst_path;
+                                AdoptedGuard g = make_deferred_guard(state, targets, dst_path);
                                 merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var],
                                                          g);
                             }
@@ -17566,8 +17700,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (kind == GuardCtorKind::Acquire) {
                             AdoptedGuard g = apply_acquire_guard_targets(
                                 state, expr_guards, targets, rhs_ctor->getBeginLoc(),
-                                rhs_ctor->getSourceRange(), diagnose, override_loc, override_range);
-                            for (auto& [k, t] : g.targets) t.owner_path = dst_path;
+                                rhs_ctor->getSourceRange(), diagnose, override_loc, override_range,
+                                dst_path);
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var], g);
                         }
                     } else if (const CXXBindTemporaryExpr* rhs_bte =
@@ -17578,12 +17712,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                        it->second.acquired_guard);
                             auto store = [&](AdoptedGuard& g) {
                                 if (g.targets.empty()) return;
-                                for (auto& [k, t] : g.targets) {
-                                    t.has_branch_vals = false;
-                                    t.owner_path = dst_path;
-                                }
+                                AdoptedGuard placed = repath_adopted_guard(
+                                    std::move(g), dst_path, /*clear_branch_vals=*/true);
                                 merge_adopted_guard_into(
-                                    state.adopted_guards[lhs_mref.owner_var], g);
+                                    state.adopted_guards[lhs_mref.owner_var], placed);
                             };
                             store(it->second.acquired_guard);
                             store(it->second.adopted_guard);
@@ -17721,15 +17853,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     auto store_into_dst = [&](AdoptedGuard& moved) {
                         if (moved.targets.empty()) return;
-                        for (auto& [k, t] : moved.targets) {
-                            t.has_branch_vals = false;
-                            if (dst_is_exact_slot) {
-                                t.owner_path = t.owner_path.prepend(lhs_mref.path);
-                            } else if (!dst_is_whole) {
-                                t.owner_path.clear();
-                            }
+                        AdoptedGuard placed;
+                        if (dst_is_exact_slot) {
+                            placed = prepend_path_to_adopted_guard(
+                                std::move(moved), lhs_mref.path, /*clear_branch_vals=*/true);
+                        } else if (!dst_is_whole) {
+                            placed = repath_adopted_guard(
+                                std::move(moved), GuardSubobjectPath{},
+                                /*clear_branch_vals=*/true);
+                        } else {
+                            for (auto& [tkey, t] : moved.targets) t.has_branch_vals = false;
+                            placed = std::move(moved);
                         }
-                        merge_adopted_guard_into(state.adopted_guards[dst_owner], moved);
+                        merge_adopted_guard_into(state.adopted_guards[dst_owner], placed);
                     };
                     if (src) {
                         if (auto it = state.adopted_guards.find(src);
@@ -17857,24 +17993,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                             invalidate_temp_moved_from(state, moved_vd);
                                             if (ctor_owner.var) {
                                                 if (ctor_owner.var != moved_vd) {
-                                                    AdoptedGuard moved = std::move(it->second);
+                                                    AdoptedGuard moved = repath_adopted_guard(
+                                                        std::move(it->second), ctor_owner.path,
+                                                        /*clear_branch_vals=*/true);
                                                     state.adopted_guards.erase(it);
-                                                    for (auto& [key, target] : moved.targets) {
-                                                        target.has_branch_vals = false;
-                                                        target.owner_path = ctor_owner.path;
-                                                    }
                                                     merge_adopted_guard_into(
                                                         state.adopted_guards[ctor_owner.var],
                                                         moved);
                                                 }
                                             } else if (ctor_temp.bte) {
                                                 TempGuard& tg = state.temp_guards[ctor_temp.bte];
-                                                AdoptedGuard moved = std::move(it->second);
+                                                AdoptedGuard moved = repath_adopted_guard(
+                                                    std::move(it->second), ctor_temp.path,
+                                                    /*clear_branch_vals=*/true);
                                                 state.adopted_guards.erase(it);
-                                                for (auto& [key, target] : moved.targets) {
-                                                    target.has_branch_vals = false;
-                                                    target.owner_path = ctor_temp.path;
-                                                }
                                                 merge_adopted_guard_into(tg.adopted_guard, moved);
                                                 tg.moved_from_guards.try_emplace(moved_vd);
                                             } else {
@@ -17913,22 +18045,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                             }
                                             if (!moved.targets.empty()) {
                                                 if (ctor_owner.var) {
-                                                    for (auto& [key, target] : moved.targets) {
-                                                        target.has_branch_vals = false;
-                                                        target.owner_path = ctor_owner.path;
-                                                    }
+                                                    AdoptedGuard placed = repath_adopted_guard(
+                                                        std::move(moved), ctor_owner.path,
+                                                        /*clear_branch_vals=*/true);
                                                     merge_adopted_guard_into(
                                                         state.adopted_guards[ctor_owner.var],
-                                                        moved);
+                                                        placed);
                                                 } else if (ctor_temp.bte) {
-                                                    for (auto& [key, target] : moved.targets) {
-                                                        target.has_branch_vals = false;
-                                                        target.owner_path = ctor_temp.path;
-                                                    }
+                                                    AdoptedGuard placed = repath_adopted_guard(
+                                                        std::move(moved), ctor_temp.path,
+                                                        /*clear_branch_vals=*/true);
                                                     merge_adopted_guard_into(
                                                         state.temp_guards[ctor_temp.bte]
                                                             .adopted_guard,
-                                                        moved);
+                                                        placed);
                                                 } else {
                                                     apply_guard_unlock(state, expr_guards, moved);
                                                 }
@@ -17957,31 +18087,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                     state, expr_guards, it->second.acquired_guard);
                                                 auto store = [&](AdoptedGuard& g) {
                                                     if (g.targets.empty()) return;
-                                                    for (auto& [key, target] : g.targets) {
-                                                        target.has_branch_vals = false;
-                                                        target.owner_path = ctor_owner.path;
-                                                    }
+                                                    AdoptedGuard placed = repath_adopted_guard(
+                                                        std::move(g), ctor_owner.path,
+                                                        /*clear_branch_vals=*/true);
                                                     merge_adopted_guard_into(
-                                                        state.adopted_guards[ctor_owner.var], g);
+                                                        state.adopted_guards[ctor_owner.var],
+                                                        placed);
                                                 };
                                                 store(it->second.acquired_guard);
                                                 store(it->second.adopted_guard);
                                                 state.temp_guards.erase(it);
                                             } else if (ctor_temp.bte &&
                                                        ctor_temp.bte != rhs_bte) {
-                                                AdoptedGuard acq =
-                                                    std::move(it->second.acquired_guard);
-                                                AdoptedGuard adp =
-                                                    std::move(it->second.adopted_guard);
+                                                AdoptedGuard acq = repath_adopted_guard(
+                                                    std::move(it->second.acquired_guard),
+                                                    ctor_temp.path, /*clear_branch_vals=*/true);
+                                                AdoptedGuard adp = repath_adopted_guard(
+                                                    std::move(it->second.adopted_guard),
+                                                    ctor_temp.path, /*clear_branch_vals=*/true);
                                                 state.temp_guards.erase(it);
-                                                for (auto& [key, target] : acq.targets) {
-                                                    target.has_branch_vals = false;
-                                                    target.owner_path = ctor_temp.path;
-                                                }
-                                                for (auto& [key, target] : adp.targets) {
-                                                    target.has_branch_vals = false;
-                                                    target.owner_path = ctor_temp.path;
-                                                }
                                                 TempGuard& dst_tg =
                                                     state.temp_guards[ctor_temp.bte];
                                                 merge_adopted_guard_into(dst_tg.acquired_guard,
@@ -18020,12 +18144,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 context, ctor, state, expr_mutex_ptrs, &mutated_ptrs, targets);
             if (kind == GuardCtorKind::Adopt) {
                 if (owner.var) {
-                    AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
+                    AdoptedGuard g =
+                        make_adopted_guard(targets, AdoptedGuard::Owns, owner.path);
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 } else if (temp_bte) {
-                    AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                    for (auto& [k, t] : g.targets) t.owner_path = temp_target.path;
+                    AdoptedGuard g =
+                        make_adopted_guard(targets, AdoptedGuard::Owns, temp_target.path);
                     merge_adopted_guard_into(state.temp_guards[temp_bte].adopted_guard, g);
                 } else {
                     AdoptedGuard adopted = make_adopted_guard(targets, AdoptedGuard::Owns);
@@ -18036,20 +18160,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     (!owner.path.empty() ||
                      is_std_lock_guard_record(
                          owner.var->getType().getNonReferenceType()->getAsCXXRecordDecl()))) {
-                    AdoptedGuard g = make_deferred_guard(state, targets);
-                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
+                    AdoptedGuard g = make_deferred_guard(state, targets, owner.path);
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 } else if (temp_bte) {
-                    AdoptedGuard g = make_deferred_guard(state, targets);
-                    for (auto& [k, t] : g.targets) t.owner_path = temp_target.path;
+                    AdoptedGuard g = make_deferred_guard(state, targets, temp_target.path);
                     merge_adopted_guard_into(state.temp_guards[temp_bte].adopted_guard, g);
                 }
             } else if (kind == GuardCtorKind::Acquire) {
                 if (owner.var) {
                     AdoptedGuard g = apply_acquire_guard_targets(
                         state, expr_guards, targets, ctor->getBeginLoc(), ctor->getSourceRange(),
-                        diagnose, override_loc, override_range);
-                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
+                        diagnose, override_loc, override_range, owner.path);
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 } else if (temp_bte) {
                     TempGuard& tg = state.temp_guards[temp_bte];
@@ -18057,7 +18178,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     for (const ClassifiedGuardTarget& ct : targets) {
                         const LockVal eff =
                             get_effective_lock_val(state, ct.key, ct.is_recursive);
-                        const bool dup_in_ctor = added.targets.count(ct.key) > 0;
+                        const AdoptedTargetKey tkey{ct.key, temp_target.path};
+                        const bool dup_in_ctor = added.targets.count(tkey) > 0;
                         if (diagnose && !ct.is_recursive && (eff.may_be_locked() || dup_in_ctor)) {
                             report_double_lock(ctor->getBeginLoc(), ctor->getSourceRange());
                         }
@@ -18067,9 +18189,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                        AdoptedGuard::UnlockedByGuard)
                                 : AdoptedGuard::Owns;
                         AdoptedTarget t{ct.is_recursive, ct.is_shared, bits, /*own_count=*/1};
-                        t.owner_path = temp_target.path;
                         add_wrapped_guard(t.wrapped_guards, ct.wrapped_guard);
-                        auto [it, inserted] = added.targets.try_emplace(ct.key, std::move(t));
+                        auto [it, inserted] = added.targets.try_emplace(tkey, std::move(t));
                         if (!inserted) {
                             it->second.is_recursive |= ct.is_recursive;
                             it->second.is_shared |= ct.is_shared;
@@ -18103,43 +18224,37 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                  owner.path,
                                                  /*merge_into_owner=*/true);
                 } else if (temp_bte) {
-                    AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                    for (auto& [k, t] : g.targets) t.owner_path = temp_target.path;
+                    AdoptedGuard g =
+                        make_adopted_guard(targets, AdoptedGuard::Owns, temp_target.path);
                     merge_adopted_guard_into(state.temp_guards[temp_bte].acquired_guard, g);
                 }
             } else if (const CXXConstructorDecl* cd = ctor->getConstructor();
                        cd && cd->isMoveConstructor() && ctor->getNumArgs() == 1) {
                 const bool is_lock_move = is_unique_or_shared_lock_record(cd->getParent());
+                auto place_moved = [&](AdoptedGuard&& g,
+                                       const GuardSubobjectPath& dst_path) -> AdoptedGuard {
+                    if (is_lock_move) {
+                        return repath_adopted_guard(std::move(g), dst_path,
+                                                    /*clear_branch_vals=*/true);
+                    }
+                    return prepend_path_to_adopted_guard(std::move(g), dst_path,
+                                                         /*clear_branch_vals=*/true);
+                };
                 if (const VarDecl* src = extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
                     invalidate_temp_moved_from(state, src);
                     if (auto it = state.adopted_guards.find(src);
                         it != state.adopted_guards.end()) {
                         if (owner.var) {
                             if (owner.var != src) {
-                                AdoptedGuard moved = std::move(it->second);
+                                AdoptedGuard moved = place_moved(std::move(it->second), owner.path);
                                 state.adopted_guards.erase(it);
-                                for (auto& [key, target] : moved.targets) {
-                                    target.has_branch_vals = false;
-                                    if (is_lock_move) {
-                                        target.owner_path = owner.path;
-                                    } else if (!owner.path.empty()) {
-                                        target.owner_path = target.owner_path.prepend(owner.path);
-                                    }
-                                }
                                 merge_adopted_guard_into(state.adopted_guards[owner.var], moved);
                             }
                         } else if (temp_bte) {
                             TempGuard& tg = state.temp_guards[temp_bte];
-                            AdoptedGuard moved = std::move(it->second);
+                            AdoptedGuard moved =
+                                place_moved(std::move(it->second), temp_target.path);
                             state.adopted_guards.erase(it);
-                            for (auto& [key, target] : moved.targets) {
-                                target.has_branch_vals = false;
-                                if (is_lock_move) {
-                                    target.owner_path = temp_target.path;
-                                } else if (!temp_target.path.empty()) {
-                                    target.owner_path = target.owner_path.prepend(temp_target.path);
-                                }
-                            }
                             merge_adopted_guard_into(tg.adopted_guard, moved);
                             tg.moved_from_guards.try_emplace(src);
                         } else {
@@ -18159,25 +18274,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         if (!moved.targets.empty()) {
                             if (owner.var) {
-                                for (auto& [key, target] : moved.targets) {
-                                    if (is_lock_move) {
-                                        target.owner_path = owner.path;
-                                    } else if (!owner.path.empty()) {
-                                        target.owner_path = target.owner_path.prepend(owner.path);
-                                    }
-                                }
-                                merge_adopted_guard_into(state.adopted_guards[owner.var], moved);
+                                AdoptedGuard placed = place_moved(std::move(moved), owner.path);
+                                merge_adopted_guard_into(state.adopted_guards[owner.var], placed);
                             } else if (temp_bte) {
-                                for (auto& [key, target] : moved.targets) {
-                                    if (is_lock_move) {
-                                        target.owner_path = temp_target.path;
-                                    } else if (!temp_target.path.empty()) {
-                                        target.owner_path =
-                                            target.owner_path.prepend(temp_target.path);
-                                    }
-                                }
+                                AdoptedGuard placed =
+                                    place_moved(std::move(moved), temp_target.path);
                                 merge_adopted_guard_into(
-                                    state.temp_guards[temp_bte].adopted_guard, moved);
+                                    state.temp_guards[temp_bte].adopted_guard, placed);
                             } else {
                                 apply_guard_unlock(state, expr_guards, moved);
                             }
@@ -18199,36 +18302,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                        it->second.acquired_guard);
                             auto store = [&](AdoptedGuard& g) {
                                 if (g.targets.empty()) return;
-                                for (auto& [key, target] : g.targets) {
-                                    target.has_branch_vals = false;
-                                    if (is_lock_move) {
-                                        target.owner_path = owner.path;
-                                    } else if (!owner.path.empty()) {
-                                        target.owner_path = target.owner_path.prepend(owner.path);
-                                    }
-                                }
-                                merge_adopted_guard_into(state.adopted_guards[owner.var], g);
+                                AdoptedGuard placed = place_moved(std::move(g), owner.path);
+                                merge_adopted_guard_into(state.adopted_guards[owner.var], placed);
                             };
                             store(it->second.acquired_guard);
                             store(it->second.adopted_guard);
                             state.temp_guards.erase(it);
                         } else if (temp_bte && temp_bte != rhs_bte) {
-                            AdoptedGuard acq = std::move(it->second.acquired_guard);
-                            AdoptedGuard adp = std::move(it->second.adopted_guard);
+                            AdoptedGuard acq =
+                                place_moved(std::move(it->second.acquired_guard), temp_target.path);
+                            AdoptedGuard adp =
+                                place_moved(std::move(it->second.adopted_guard), temp_target.path);
                             state.temp_guards.erase(it);
-                            auto adjust = [&](AdoptedGuard& g) {
-                                for (auto& [key, target] : g.targets) {
-                                    target.has_branch_vals = false;
-                                    if (is_lock_move) {
-                                        target.owner_path = temp_target.path;
-                                    } else if (!temp_target.path.empty()) {
-                                        target.owner_path =
-                                            target.owner_path.prepend(temp_target.path);
-                                    }
-                                }
-                            };
-                            adjust(acq);
-                            adjust(adp);
                             TempGuard& dst_tg = state.temp_guards[temp_bte];
                             merge_adopted_guard_into(dst_tg.acquired_guard, acq);
                             merge_adopted_guard_into(dst_tg.adopted_guard, adp);
@@ -18479,18 +18564,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         // Step 2: Assign arg1's replacement ownership to arg0.
                         auto store_into_arg0 = [&](AdoptedGuard& moved, bool preserve_branch) {
                             if (moved.targets.empty() || !dst_owner) return;
-                            for (auto& [k, t] : moved.targets) {
-                                if (!preserve_branch) t.has_branch_vals = false;
-                                if (lhs_is_exact_member_local) {
-                                    t.owner_path = t.owner_path.prepend(lhs_mref.path);
-                                } else if (lhs_is_dynamic_member_local || is_lock_exchange) {
-                                    t.owner_path.clear();
+                            AdoptedGuard placed;
+                            if (lhs_is_exact_member_local) {
+                                placed = prepend_path_to_adopted_guard(
+                                    std::move(moved), lhs_mref.path,
+                                    /*clear_branch_vals=*/!preserve_branch);
+                            } else if (lhs_is_dynamic_member_local || is_lock_exchange) {
+                                placed = repath_adopted_guard(
+                                    std::move(moved), GuardSubobjectPath{},
+                                    /*clear_branch_vals=*/!preserve_branch);
+                            } else {
+                                if (!preserve_branch) {
+                                    for (auto& [tkey, t] : moved.targets) t.has_branch_vals = false;
                                 }
+                                placed = std::move(moved);
                             }
                             if (lhs_is_whole_local && !state.adopted_guards.count(dst_owner)) {
-                                state.adopted_guards[dst_owner] = std::move(moved);
+                                state.adopted_guards[dst_owner] = std::move(placed);
                             } else {
-                                merge_adopted_guard_into(state.adopted_guards[dst_owner], moved);
+                                merge_adopted_guard_into(state.adopted_guards[dst_owner], placed);
                             }
                         };
 
@@ -18609,27 +18701,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     lhs_is_whole_local && is_lock_exchange &&
                                     result_owner.path.empty() &&
                                     !state.adopted_guards.count(result_owner.var);
-                                for (auto& [k, t] : old_guard.targets) {
-                                    if (!preserve_branch) t.has_branch_vals = false;
-                                    if (!result_owner.path.empty()) {
-                                        t.owner_path = t.owner_path.prepend(result_owner.path);
-                                    }
-                                }
+                                AdoptedGuard placed = prepend_path_to_adopted_guard(
+                                    std::move(old_guard), result_owner.path,
+                                    /*clear_branch_vals=*/!preserve_branch);
                                 if (preserve_branch) {
-                                    state.adopted_guards[result_owner.var] = std::move(old_guard);
+                                    state.adopted_guards[result_owner.var] = std::move(placed);
                                 } else {
                                     merge_adopted_guard_into(
-                                        state.adopted_guards[result_owner.var], old_guard);
+                                        state.adopted_guards[result_owner.var], placed);
                                 }
                             } else if (result_temp.bte) {
                                 TempGuard& tg = state.temp_guards[result_temp.bte];
-                                for (auto& [k, t] : old_guard.targets) {
-                                    t.has_branch_vals = false;
-                                    if (!result_temp.path.empty()) {
-                                        t.owner_path = t.owner_path.prepend(result_temp.path);
-                                    }
-                                }
-                                merge_adopted_guard_into(tg.adopted_guard, old_guard);
+                                AdoptedGuard placed = prepend_path_to_adopted_guard(
+                                    std::move(old_guard), result_temp.path,
+                                    /*clear_branch_vals=*/true);
+                                merge_adopted_guard_into(tg.adopted_guard, placed);
                                 if (lhs_is_whole_local && !state.adopted_guards.count(lhs)) {
                                     tg.moved_from_guards.try_emplace(lhs);
                                 }
@@ -18686,7 +18772,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (auto it = state.adopted_guards.find(vd);
                                     it != state.adopted_guards.end()) {
                                     const bool multi = it->second.targets.size() > 1;
-                                    for (auto& [key, target] : it->second.targets) {
+                                    for (auto& [tkey, target] : it->second.targets) {
+                                        const MutexKey& key = tkey.mutex;
                                         const LockVal prev =
                                             get_lock_val(state, key, target.is_recursive);
                                         const LockVal eff = get_effective_lock_val(
@@ -18718,12 +18805,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
                                     unsigned matched_count = 0;
-                                    for (const auto& [key, target] : it->second.targets) {
-                                        if (target.owner_path == mref.path) ++matched_count;
+                                    for (const auto& [tkey, target] : it->second.targets) {
+                                        if (tkey.owner_path == mref.path) ++matched_count;
                                     }
                                     const bool multi = matched_count > 1;
-                                    for (auto& [key, target] : it->second.targets) {
-                                        if (target.owner_path != mref.path) continue;
+                                    for (auto& [tkey, target] : it->second.targets) {
+                                        if (tkey.owner_path != mref.path) continue;
+                                        const MutexKey& key = tkey.mutex;
                                         const LockVal prev =
                                             get_lock_val(state, key, target.is_recursive);
                                         const LockVal eff = get_effective_lock_val(
@@ -18791,16 +18879,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                  const GuardSubobjectPath& path,
                                                  AdoptedGuard& guard) {
                         unsigned matched_count = 0;
-                        const MutexKey* single_key = nullptr;
+                        const AdoptedTargetKey* single_tkey = nullptr;
                         AdoptedTarget* single_target = nullptr;
-                        for (auto& [key, target] : guard.targets) {
-                            if (!path.empty() && target.owner_path != path) continue;
-                            single_key = &key;
+                        for (auto& [tkey, target] : guard.targets) {
+                            if (!path.empty() && tkey.owner_path != path) continue;
+                            single_tkey = &tkey;
                             single_target = &target;
                             ++matched_count;
                         }
                         if (matched_count == 1) {
-                            const MutexKey& key = *single_key;
+                            const MutexKey& key = single_tkey->mutex;
                             AdoptedTarget& target = *single_target;
                             const LockVal eff =
                                 get_effective_lock_val(state, key, target.is_recursive);
@@ -18822,10 +18910,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                         : AdoptedGuard::UnlockedByGuard);
                             succ_locks[key] = succ_locks[key].on_lock(target.is_shared);
                             guard_updates.push_back(
-                                GuardUpdate{owner_var, target.owner_path, key, fail_bits});
+                                GuardUpdate{owner_var, single_tkey->owner_path, key, fail_bits});
                         } else if (matched_count > 1) {
-                            for (auto& [key, target] : guard.targets) {
-                                if (!path.empty() && target.owner_path != path) continue;
+                            for (auto& [tkey, target] : guard.targets) {
+                                if (!path.empty() && tkey.owner_path != path) continue;
+                                const MutexKey& key = tkey.mutex;
                                 const LockVal eff =
                                     get_effective_lock_val(state, key, target.is_recursive);
                                 if (diagnose && !target.is_recursive &&
@@ -18926,9 +19015,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         const LockVal& succ = succ_locks[gu.key];
                         if (auto it = state.adopted_guards.find(gu.vd);
                             it != state.adopted_guards.end()) {
-                            if (auto tit = it->second.targets.find(gu.key);
-                                tit != it->second.targets.end() &&
-                                tit->second.owner_path == gu.path) {
+                            if (auto tit = it->second.targets.find(
+                                    AdoptedTargetKey{gu.key, gu.path});
+                                tit != it->second.targets.end()) {
                                 tit->second.bits =
                                     static_cast<uint8_t>(AdoptedGuard::Owns | gu.fail_bits);
                                 if (!is_multi_key && key_arg_count[gu.key] == 1) {
@@ -19234,9 +19323,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (entry.guard_var) {
                 if (auto it = edge_state.adopted_guards.find(entry.guard_var);
                     it != edge_state.adopted_guards.end()) {
-                    if (auto tit = it->second.targets.find(entry.key);
-                        tit != it->second.targets.end() &&
-                        tit->second.owner_path == entry.guard_path) {
+                    if (auto tit = it->second.targets.find(
+                            AdoptedTargetKey{entry.key, entry.guard_path});
+                        tit != it->second.targets.end()) {
                         const uint8_t new_bits = locked_on_branch ? entry.guard_bits_on_success
                                                                   : entry.guard_bits_on_failure;
                         if (new_bits == 0) {

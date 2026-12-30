@@ -2251,6 +2251,66 @@ template <typename It>
 It rotate(It first, It, It) {
     return first;
 }
+template <typename Policy, typename It>
+It rotate(Policy&&, It first, It, It) {
+    return first;
+}
+template <typename BiIt>
+void reverse(BiIt, BiIt) {}
+template <typename Policy, typename BiIt>
+void reverse(Policy&&, BiIt, BiIt) {}
+template <typename RandIt>
+void sort(RandIt, RandIt) {}
+template <typename RandIt, typename Comp>
+void sort(RandIt, RandIt, Comp) {}
+template <typename Policy, typename RandIt>
+void sort(Policy&&, RandIt, RandIt) {}
+template <typename Policy, typename RandIt, typename Comp>
+void sort(Policy&&, RandIt, RandIt, Comp) {}
+template <typename RandIt>
+void stable_sort(RandIt, RandIt) {}
+template <typename RandIt, typename Comp>
+void stable_sort(RandIt, RandIt, Comp) {}
+template <typename RandIt>
+void partial_sort(RandIt, RandIt, RandIt) {}
+template <typename RandIt, typename Comp>
+void partial_sort(RandIt, RandIt, RandIt, Comp) {}
+template <typename RandIt>
+void nth_element(RandIt, RandIt, RandIt) {}
+template <typename RandIt, typename Comp>
+void nth_element(RandIt, RandIt, RandIt, Comp) {}
+template <typename BiIt>
+void inplace_merge(BiIt, BiIt, BiIt) {}
+template <typename BiIt, typename Comp>
+void inplace_merge(BiIt, BiIt, BiIt, Comp) {}
+template <typename RandIt, typename URBG>
+void shuffle(RandIt, RandIt, URBG&&) {}
+template <typename RandIt>
+void random_shuffle(RandIt, RandIt) {}
+template <typename RandIt>
+void make_heap(RandIt, RandIt) {}
+template <typename RandIt>
+void push_heap(RandIt, RandIt) {}
+template <typename RandIt>
+void pop_heap(RandIt, RandIt) {}
+template <typename RandIt>
+void sort_heap(RandIt, RandIt) {}
+template <typename BiIt>
+bool next_permutation(BiIt, BiIt) {
+    return true;
+}
+template <typename BiIt>
+bool prev_permutation(BiIt, BiIt) {
+    return true;
+}
+template <typename FwdIt1, typename FwdIt2>
+FwdIt2 swap_ranges(FwdIt1, FwdIt1, FwdIt2 first2) {
+    return first2;
+}
+template <typename Policy, typename FwdIt1, typename FwdIt2>
+FwdIt2 swap_ranges(Policy&&, FwdIt1, FwdIt1, FwdIt2 first2) {
+    return first2;
+}
 template <typename OutIt, typename T>
 void fill(OutIt, OutIt, const T&) {}
 template <typename Policy, typename OutIt, typename T>
@@ -2652,6 +2712,10 @@ inline constexpr __iter_move_fn iter_move{};
 }  // namespace _Cpo
 
 struct __swap_ranges_fn {
+    template <typename I1, typename S1, typename I2, typename S2>
+    in_in_result<I1, I2> operator()(I1 first1, S1, I2 first2, S2) const {
+        return {first1, first2};
+    }
     template <typename R1, typename R2>
     auto operator()(R1&& r1, R2&& r2) const {
         return in_in_result<decltype(r1.begin()), decltype(r2.begin())>{r1.begin(), r2.begin()};
@@ -2660,12 +2724,124 @@ struct __swap_ranges_fn {
 inline constexpr __swap_ranges_fn swap_ranges{};
 
 struct __next_permutation_fn {
+    template <typename I, typename S>
+    in_found_result<I> operator()(I first, S) const {
+        return {first, true};
+    }
     template <typename R>
     auto operator()(R&& r) const {
         return in_found_result<decltype(r.begin())>{r.begin(), true};
     }
 };
 inline constexpr __next_permutation_fn next_permutation{};
+
+struct __prev_permutation_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return in_found_result<decltype(r.begin())>{r.begin(), true};
+    }
+};
+inline constexpr __prev_permutation_fn prev_permutation{};
+
+struct __reverse_fn {
+    template <typename I, typename S>
+    I operator()(I first, S) const {
+        return first;
+    }
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.begin();
+    }
+};
+inline constexpr __reverse_fn reverse{};
+
+struct __sort_fn {
+    template <typename I, typename S>
+    I operator()(I first, S) const {
+        return first;
+    }
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.begin();
+    }
+};
+inline constexpr __sort_fn sort{};
+
+struct __stable_sort_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.begin();
+    }
+};
+inline constexpr __stable_sort_fn stable_sort{};
+
+struct __rotate_fn {
+    template <typename I, typename S>
+    subrange<I> operator()(I first, I, S) const {
+        return {first, first};
+    }
+    template <typename R, typename I>
+    auto operator()(R&& r, I) const {
+        return subrange<decltype(r.begin())>{r.begin(), r.end()};
+    }
+};
+inline constexpr __rotate_fn rotate{};
+
+struct __partial_sort_fn {
+    template <typename R, typename I>
+    auto operator()(R&& r, I) const {
+        return r.begin();
+    }
+};
+inline constexpr __partial_sort_fn partial_sort{};
+
+struct __nth_element_fn {
+    template <typename R, typename I>
+    auto operator()(R&& r, I) const {
+        return r.begin();
+    }
+};
+inline constexpr __nth_element_fn nth_element{};
+
+struct __inplace_merge_fn {
+    template <typename R, typename I>
+    auto operator()(R&& r, I) const {
+        return r.begin();
+    }
+};
+inline constexpr __inplace_merge_fn inplace_merge{};
+
+struct __partition_fn {
+    template <typename R, typename Pred>
+    auto operator()(R&& r, Pred) const {
+        return subrange<decltype(r.begin())>{r.begin(), r.end()};
+    }
+};
+inline constexpr __partition_fn partition{};
+
+struct __make_heap_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.begin();
+    }
+};
+inline constexpr __make_heap_fn make_heap{};
+
+struct __pop_heap_fn {
+    template <typename R>
+    auto operator()(R&& r) const {
+        return r.begin();
+    }
+};
+inline constexpr __pop_heap_fn pop_heap{};
+
+struct __shuffle_fn {
+    template <typename R, typename Gen>
+    auto operator()(R&& r, Gen&&) const {
+        return r.begin();
+    }
+};
+inline constexpr __shuffle_fn shuffle{};
 
 struct __copy_n_fn {
     template <typename I, typename O>
@@ -22674,6 +22850,509 @@ void ok_r50_lifetime_extended_temp_negative_controls(std::vector<int>& outer,
         }
         use_int(cb());
     }
+}
+
+// =========================================================================
+// Round-51 tests: permutation, reordering, and swap_ranges element origins
+// =========================================================================
+
+struct R51Box {
+    std::vector<int> inner;
+    std::vector<int> other;
+};
+
+struct R51StrAndVec {
+    std::vector<int> vec;
+    std::string str;
+};
+
+struct R51Holder {
+    std::vector<std::vector<int>> v;
+};
+
+struct R51DummyRng {};
+
+// --- Positive (MUST warn) ---
+
+int bad_r51_codex_reverse_repro() {
+    std::vector<std::vector<int>> v;
+    v.push_back(std::vector<int>(1, 42));
+    v.push_back(std::vector<int>(1, 7));
+    auto it = v[0].begin();
+    std::reverse(v.begin(), v.end());
+    v[1].reserve(64);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_sort_and_stable_sort() {
+    std::vector<std::vector<int>> v1;
+    v1.push_back(std::vector<int>(1, 42));
+    v1.push_back(std::vector<int>(1, 7));
+    auto it1 = v1[0].begin();
+    std::sort(v1.begin(), v1.end());
+    v1[1].reserve(64);
+
+    std::vector<std::vector<int>> v2;
+    v2.push_back(std::vector<int>(1, 42));
+    v2.push_back(std::vector<int>(1, 7));
+    auto it2 = v2[0].begin();
+    std::stable_sort(v2.begin(), v2.end());
+    v2[1].clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_rotate_partial_sort_nth_inplace_merge() {
+    std::vector<std::vector<int>> v1;
+    v1.push_back(std::vector<int>(1, 1));
+    v1.push_back(std::vector<int>(1, 2));
+    auto it1 = v1[0].begin();
+    std::rotate(v1.begin(), v1.begin() + 1, v1.end());
+    v1[1].reserve(64);
+
+    std::vector<std::vector<int>> v2;
+    v2.push_back(std::vector<int>(1, 1));
+    v2.push_back(std::vector<int>(1, 2));
+    auto it2 = v2[0].begin();
+    std::partial_sort(v2.begin(), v2.begin() + 1, v2.end());
+    v2[1].reserve(64);
+
+    std::vector<std::vector<int>> v3;
+    v3.push_back(std::vector<int>(1, 1));
+    v3.push_back(std::vector<int>(1, 2));
+    auto it3 = v3[0].begin();
+    std::nth_element(v3.begin(), v3.begin() + 1, v3.end());
+    v3[1].reserve(64);
+
+    std::vector<std::vector<int>> v4;
+    v4.push_back(std::vector<int>(1, 1));
+    v4.push_back(std::vector<int>(1, 2));
+    auto it4 = v4[0].begin();
+    std::inplace_merge(v4.begin(), v4.begin() + 1, v4.end());
+    v4[1].reserve(64);
+
+    return *it1 + *it2 + *it3 + *it4; // expected-warning 4 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_partition_shuffle_heap_next_prev_perm() {
+    auto pred = [](const std::vector<int>& x) { return !x.empty(); };
+    R51DummyRng rng;
+
+    std::vector<std::vector<int>> v1;
+    v1.push_back(std::vector<int>(1, 1));
+    v1.push_back(std::vector<int>(1, 2));
+    auto it1 = v1[0].begin();
+    (void)std::partition(v1.begin(), v1.end(), pred);
+    v1[1].reserve(64);
+
+    std::vector<std::vector<int>> v2;
+    v2.push_back(std::vector<int>(1, 1));
+    v2.push_back(std::vector<int>(1, 2));
+    auto it2 = v2[0].begin();
+    (void)std::stable_partition(v2.begin(), v2.end(), pred);
+    v2[1].reserve(64);
+
+    std::vector<std::vector<int>> v3;
+    v3.push_back(std::vector<int>(1, 1));
+    v3.push_back(std::vector<int>(1, 2));
+    auto it3 = v3[0].begin();
+    std::shuffle(v3.begin(), v3.end(), rng);
+    v3[1].reserve(64);
+
+    std::vector<std::vector<int>> v4;
+    v4.push_back(std::vector<int>(1, 1));
+    v4.push_back(std::vector<int>(1, 2));
+    auto it4 = v4[0].begin();
+    std::make_heap(v4.begin(), v4.end());
+    v4[1].reserve(64);
+
+    std::vector<std::vector<int>> v5;
+    v5.push_back(std::vector<int>(1, 1));
+    v5.push_back(std::vector<int>(1, 2));
+    auto it5 = v5[0].begin();
+    std::pop_heap(v5.begin(), v5.end());
+    v5[1].reserve(64);
+
+    std::vector<std::vector<int>> v6;
+    v6.push_back(std::vector<int>(1, 1));
+    v6.push_back(std::vector<int>(1, 2));
+    auto it6 = v6[0].begin();
+    (void)std::next_permutation(v6.begin(), v6.end());
+    v6[1].reserve(64);
+
+    std::vector<std::vector<int>> v7;
+    v7.push_back(std::vector<int>(1, 1));
+    v7.push_back(std::vector<int>(1, 2));
+    auto it7 = v7[0].begin();
+    (void)std::prev_permutation(v7.begin(), v7.end());
+    v7[1].reserve(64);
+
+    return *it1 + *it2 + *it3 + *it4 + *it5 + *it6 + *it7; // expected-warning 7 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_ranges_and_execution_policy() {
+    std::vector<std::vector<int>> v1;
+    v1.push_back(std::vector<int>(1, 1));
+    v1.push_back(std::vector<int>(1, 2));
+    auto it1 = v1[0].begin();
+    std::ranges::reverse(v1);
+    v1[1].reserve(64);
+
+    std::vector<std::vector<int>> v2;
+    v2.push_back(std::vector<int>(1, 1));
+    v2.push_back(std::vector<int>(1, 2));
+    auto it2 = v2[0].begin();
+    std::ranges::sort(v2);
+    v2[1].reserve(64);
+
+    std::vector<std::vector<int>> v3;
+    v3.push_back(std::vector<int>(1, 1));
+    v3.push_back(std::vector<int>(1, 2));
+    auto it3 = v3[0].begin();
+    std::ranges::rotate(v3, v3.begin() + 1);
+    v3[1].reserve(64);
+
+    std::vector<std::vector<int>> v4;
+    v4.push_back(std::vector<int>(1, 1));
+    v4.push_back(std::vector<int>(1, 2));
+    auto it4 = v4[0].begin();
+    std::reverse(std::execution::seq, v4.begin(), v4.end());
+    v4[1].reserve(64);
+
+    std::vector<std::vector<int>> v5;
+    v5.push_back(std::vector<int>(1, 1));
+    v5.push_back(std::vector<int>(1, 2));
+    auto it5 = v5[0].begin();
+    std::sort(std::execution::seq, v5.begin(), v5.end());
+    v5[1].reserve(64);
+
+    return *it1 + *it2 + *it3 + *it4 + *it5; // expected-warning 5 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_swap_ranges_same_and_distinct_and_scope_exit() {
+    std::vector<std::vector<int>> same;
+    same.push_back(std::vector<int>(1, 1));
+    same.push_back(std::vector<int>(1, 2));
+    auto it_same = same[0].begin();
+    (void)std::swap_ranges(same.begin(), same.begin() + 1, same.begin() + 1);
+    same[1].reserve(64);
+
+    std::vector<std::vector<int>> a;
+    std::vector<std::vector<int>> b;
+    a.push_back(std::vector<int>(1, 1));
+    b.push_back(std::vector<int>(1, 2));
+    auto it_a = a[0].begin();
+    (void)std::swap_ranges(a.begin(), a.end(), b.begin());
+    b[0].reserve(64);
+
+    std::vector<std::vector<int>> c;
+    std::vector<std::vector<int>> d;
+    c.push_back(std::vector<int>(1, 1));
+    d.push_back(std::vector<int>(1, 2));
+    auto it_c = c[0].begin();
+    (void)std::ranges::swap_ranges(c, d);
+    d[0].clear();
+
+    std::vector<std::vector<int>> outer;
+    outer.push_back(std::vector<int>(1, 42));
+    auto it_scope = outer[0].begin();
+    {
+        std::vector<std::vector<int>> inner;
+        inner.push_back(std::vector<int>(1, 7));
+        (void)std::swap_ranges(outer.begin(), outer.end(), inner.begin());
+    }
+    return *it_same + *it_a + *it_c + *it_scope; // expected-warning 4 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_nested_box_member_and_std_array() {
+    std::vector<R51Box> boxes;
+    boxes.push_back(R51Box{std::vector<int>(1, 1), std::vector<int>(1, 2)});
+    boxes.push_back(R51Box{std::vector<int>(1, 3), std::vector<int>(1, 4)});
+    auto it_box = boxes[0].inner.begin();
+    std::reverse(boxes.begin(), boxes.end());
+    boxes[1].inner.reserve(64);
+
+    R51Holder h;
+    h.v.push_back(std::vector<int>(1, 1));
+    h.v.push_back(std::vector<int>(1, 2));
+    auto it_mem = h.v[0].begin();
+    std::reverse(h.v.begin(), h.v.end());
+    h.v[1].reserve(64);
+
+    std::array<std::vector<int>, 2> arr{std::vector<int>(1, 1), std::vector<int>(1, 2)};
+    auto it_arr = arr[0].begin();
+    std::reverse(arr.begin(), arr.end());
+    arr[1].reserve(64);
+
+    return *it_box + *it_mem + *it_arr; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r51_string_sso_reverse_and_sibling_struct() {
+    std::vector<std::string> vs;
+    vs.push_back(std::string("hi"));
+    vs.push_back(std::string("yo"));
+    std::string_view sv = vs[0];
+    std::reverse(vs.begin(), vs.end());
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<R51StrAndVec> mixed;
+    mixed.push_back(R51StrAndVec{std::vector<int>(1, 1), std::string("a")});
+    mixed.push_back(R51StrAndVec{std::vector<int>(1, 2), std::string("b")});
+    std::string_view msv = mixed[0].str;
+    std::reverse(mixed.begin(), mixed.end());
+    use_sv(msv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r51_shared_ptr_and_unique_ptr_permutations(std::vector<std::unique_ptr<int>>& param_ups) {
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    owners.push_back(p);
+    owners.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it1 = p->begin();
+    p.reset();
+    std::reverse(owners.begin(), owners.end());
+    owners[1].reset();
+
+    std::vector<std::shared_ptr<std::vector<int>>> owners2;
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    owners2.push_back(p2);
+    owners2.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it2 = p2->begin();
+    std::reverse(owners2.begin(), owners2.end());
+    p2.reset();
+    owners2[1].reset();
+
+    std::vector<std::shared_ptr<std::vector<int>>> s1;
+    std::vector<std::shared_ptr<std::vector<int>>> s2;
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    s1.push_back(p3);
+    s2.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it3 = p3->begin();
+    p3.reset();
+    (void)std::swap_ranges(s1.begin(), s1.end(), s2.begin());
+    s2[0].reset();
+
+    std::vector<std::shared_ptr<std::vector<int>>> i1;
+    std::vector<std::shared_ptr<std::vector<int>>> i2;
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    i1.push_back(p4);
+    i2.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it4 = p4->begin();
+    p4.reset();
+    std::iter_swap(i1.begin(), i2.begin());
+    i2[0].reset();
+
+    int* up_p = param_ups[0].get();
+    std::reverse(param_ups.begin(), param_ups.end());
+    param_ups[1].reset();
+
+    return *it1 + *it2 + *it3 + *it4 + *up_p; // expected-warning 5 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+std::function<int()> bad_r51_reverse_array_callbacks() {
+    int x = 1;
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [&x] { return x; };
+    cbs[1] = [] { return 1; };
+    std::reverse(cbs.begin(), cbs.end());
+    return cbs[1]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r51_swap_ranges_array_callbacks() {
+    int x = 1;
+    std::array<std::function<int()>, 2> a;
+    a[0] = [&x] { return x; };
+    a[1] = [] { return 1; };
+    std::array<std::function<int()>, 2> b;
+    b[0] = [] { return 2; };
+    b[1] = [] { return 3; };
+    (void)std::swap_ranges(a.begin(), a.end(), b.begin());
+    return b[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r51_iter_swap_array_callbacks() {
+    int x = 1;
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [&x] { return x; };
+    cbs[1] = [] { return 1; };
+    std::iter_swap(cbs.begin(), cbs.begin() + 1);
+    return cbs[1]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_r51_swap_ranges_callbacks_escape_to_param(std::vector<std::function<int()>>& out_cbs) {
+    int x = 1;
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [&x] { return x; };
+    cbs[1] = [] { return 1; };
+    (void)std::swap_ranges(cbs.begin(), cbs.end(), out_cbs.begin()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_r51_reverse_array_expired_local_callback() {
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [] { return 1; };
+    cbs[1] = [] { return 2; };
+    {
+        int local = 42;
+        cbs[0] = [&local] { return local; };
+        std::reverse(cbs.begin(), cbs.end());
+    }
+    return cbs[1](); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_r51_list_reverse_and_sort() {
+    std::list<std::vector<int>> l;
+    l.push_back(std::vector<int>(1, 42));
+    l.push_back(std::vector<int>(1, 7));
+    auto it1 = l.front().begin();
+    l.reverse();
+    l.back().reserve(64);
+
+    std::list<std::vector<int>> l2;
+    l2.push_back(std::vector<int>(1, 42));
+    l2.push_back(std::vector<int>(1, 7));
+    auto& r = l2.front();
+    l2.sort();
+    auto it2 = r.begin();
+    l2.back().reserve(64);
+
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Negative (must NOT warn) ---
+
+int ok_r51_permutations_without_mutation() {
+    std::vector<std::vector<int>> v;
+    v.push_back(std::vector<int>(1, 42));
+    v.push_back(std::vector<int>(1, 7));
+    auto it = v[0].begin();
+    auto outer = v.begin();
+    std::reverse(v.begin(), v.end());
+    std::sort(v.begin(), v.end());
+    std::rotate(v.begin(), v.begin() + 1, v.end());
+    std::ranges::reverse(v);
+    std::ranges::sort(v);
+    int acc = *it + static_cast<int>(outer->size());
+
+    std::vector<int> prim;
+    prim.push_back(2);
+    prim.push_back(1);
+    auto pit = prim.begin();
+    std::sort(prim.begin(), prim.end());
+    std::reverse(prim.begin(), prim.end());
+    acc += *pit;
+
+    std::vector<std::vector<int>> a;
+    std::vector<std::vector<int>> b;
+    a.push_back(std::vector<int>(1, 1));
+    b.push_back(std::vector<int>(1, 2));
+    auto it_a = a[0].begin();
+    auto outer_a = a.begin();
+    (void)std::swap_ranges(a.begin(), a.end(), b.begin());
+    acc += *it_a + static_cast<int>(outer_a->size());
+
+    // Outer iterator / primitive element survives clearing the OTHER swapped container.
+    std::vector<int> p1;
+    std::vector<int> p2;
+    p1.push_back(1);
+    p2.push_back(2);
+    auto pit1 = p1.begin();
+    (void)std::swap_ranges(p1.begin(), p1.end(), p2.begin());
+    p2.clear();
+    acc += *pit1;
+
+    // Slot reference `r` stays bound to `v1[0]`, not destroyed when `v2` exits scope.
+    std::vector<std::vector<int>> s1;
+    s1.push_back(std::vector<int>(1, 1));
+    auto& slot_ref = s1[0];
+    {
+        std::vector<std::vector<int>> s2;
+        s2.push_back(std::vector<int>(1, 2));
+        (void)std::swap_ranges(s1.begin(), s1.end(), s2.begin());
+    }
+    acc += slot_ref[0];
+
+    // Distinct field of Box is not invalidated.
+    std::vector<R51Box> boxes;
+    boxes.push_back(R51Box{std::vector<int>(1, 1), std::vector<int>(1, 2)});
+    boxes.push_back(R51Box{std::vector<int>(1, 3), std::vector<int>(1, 4)});
+    auto it_inner = boxes[0].inner.begin();
+    std::reverse(boxes.begin(), boxes.end());
+    boxes[1].other.reserve(64);
+    acc += *it_inner;
+
+    // Sibling vector inside struct with std::string is not invalidated by string SSO swap.
+    std::vector<R51StrAndVec> mixed;
+    mixed.push_back(R51StrAndVec{std::vector<int>(1, 1), std::string("a")});
+    mixed.push_back(R51StrAndVec{std::vector<int>(1, 2), std::string("b")});
+    auto it_mvec = mixed[0].vec.begin();
+    std::reverse(mixed.begin(), mixed.end());
+    acc += *it_mvec;
+
+    // Provably empty / singleton no-op ranges keep exact element origins.
+    std::vector<std::vector<int>> emp;
+    emp.push_back(std::vector<int>(1, 1));
+    emp.push_back(std::vector<int>(1, 2));
+    auto it_emp = emp[0].begin();
+    std::reverse(emp.begin(), emp.begin());
+    std::reverse(emp.begin(), emp.begin() + 1);
+    std::rotate(emp.begin(), emp.begin(), emp.end());
+    std::rotate(emp.begin(), emp.end(), emp.end());
+    emp[1].reserve(64);
+    acc += *it_emp;
+
+    std::vector<std::vector<int>> sw_emp1;
+    sw_emp1.push_back(std::vector<int>(1, 1));
+    auto it_sw = sw_emp1[0].begin();
+    {
+        std::vector<std::vector<int>> sw_emp2;
+        sw_emp2.push_back(std::vector<int>(1, 2));
+        (void)std::swap_ranges(sw_emp1.begin(), sw_emp1.begin(), sw_emp2.begin());
+    }
+    acc += *it_sw;
+
+    // Shared_ptr co-ownership survives permutation and p.reset() when owners are untouched.
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    owners.push_back(sp);
+    owners.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it_sp = sp->begin();
+    std::reverse(owners.begin(), owners.end());
+    sp.reset();
+    acc += *it_sp;
+
+    std::vector<std::shared_ptr<std::vector<int>>> owners_isw;
+    auto sp2 = std::make_shared<std::vector<int>>(1, 42);
+    owners_isw.push_back(sp2);
+    owners_isw.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it_sp2 = sp2->begin();
+    std::iter_swap(owners_isw.begin(), owners_isw.begin() + 1);
+    sp2.reset();
+    acc += *it_sp2;
+
+    // std::list::reverse relinks nodes without invalidating std::string SSO or untouched vectors.
+    std::list<std::vector<int>> lv;
+    lv.push_back(std::vector<int>(1, 1));
+    lv.push_back(std::vector<int>(1, 2));
+    auto it_lv = lv.front().begin();
+    lv.reverse();
+    acc += *it_lv;
+
+    std::list<std::string> ls;
+    ls.push_back(std::string("hi"));
+    ls.push_back(std::string("yo"));
+    std::string_view sv_ls = ls.front();
+    ls.reverse();
+    use_sv(sv_ls);
+
+    return acc;
+}
+
+std::function<int()> ok_r51_reverse_safe_callbacks() {
+    int x = 1;
+    std::array<std::function<int()>, 2> cbs{std::function<int()>([x] { return x; }),
+                                            std::function<int()>([] { return 1; })};
+    std::reverse(cbs.begin(), cbs.end());
+    std::iter_swap(cbs.begin(), cbs.begin() + 1);
+    return cbs[1];
 }
 
 }  // namespace lifetime_ext_tests

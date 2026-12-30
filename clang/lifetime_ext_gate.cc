@@ -3155,6 +3155,243 @@ struct CfgState {
         }
     }
 
+    // True iff `prefix` matches the leading steps of `target`, `target` has strictly more
+    // steps, and the step immediately after `prefix` is an element index (`ConstIndex` or
+    // `WildcardElem`). Unlike `is_prefix_of`, this permits the element step itself to be
+    // indirect (e.g. `std::vector<Container*>` elements whose pointers move during permutation).
+    static bool is_element_descendant_of(const ContainerKey& prefix, const ContainerKey& target) {
+        if (prefix.base != target.base) return false;
+        if (target.steps.size() <= prefix.steps.size()) return false;
+        for (size_t i = 0; i < prefix.steps.size(); ++i) {
+            if (!prefix.steps[i].may_match(target.steps[i])) return false;
+        }
+        const ContainerStep::Kind next_kind = target.steps[prefix.steps.size()].kind;
+        return next_kind == ContainerStep::Kind::ConstIndex ||
+               next_kind == ContainerStep::Kind::WildcardElem;
+    }
+
+    // True iff a reference/pointer key at `elem_step_idx` reaches storage inside an element
+    // (either through an indirect pointer element or into a deeper indexed sub-container)
+    // rather than pointing directly at the outer container's inline element slot.
+    static bool has_deeper_elem_or_indirect_after(const ContainerKey& target,
+                                                  size_t elem_step_idx) {
+        if (elem_step_idx >= target.steps.size()) return false;
+        if (target.steps[elem_step_idx].is_indirect) return true;
+        for (size_t i = elem_step_idx + 1; i < target.steps.size(); ++i) {
+            const ContainerStep::Kind k = target.steps[i].kind;
+            if (k == ContainerStep::Kind::ConstIndex || k == ContainerStep::Kind::WildcardElem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void widen_alias_info_permuted(AliasInfo& info, const ContainerKeyList& cks) {
+        if (cks.empty() || info.origins.empty()) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        for (const ContainerKey& existing : info.origins) {
+            ContainerKey cur = existing;
+            bool widened_any = false;
+            for (const ContainerKey& ck : cks) {
+                if (!is_element_descendant_of(ck, cur)) continue;
+                const size_t idx = ck.steps.size();
+                if (cur.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    cur.steps[idx] = ContainerStep::make_wildcard(cur.steps[idx].is_indirect);
+                    widened_any = true;
+                }
+            }
+            if (widened_any) changed = true;
+            add_unique_container_key(updated, cur);
+        }
+        if (changed) {
+            info.origins = std::move(updated);
+        }
+    }
+
+    static void widen_key_set_permuted(TrackedKeySet& ks,
+                                       const ContainerKeyList& cks,
+                                       bool widen_slot_refs) {
+        if (cks.empty() || ks.keys.empty()) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        for (const ContainerKey& existing : ks.keys) {
+            ContainerKey cur = existing;
+            bool widened_any = false;
+            for (const ContainerKey& ck : cks) {
+                if (!is_element_descendant_of(ck, cur)) continue;
+                const size_t idx = ck.steps.size();
+                if (!widen_slot_refs && !has_deeper_elem_or_indirect_after(cur, idx)) continue;
+                if (cur.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    cur.steps[idx] = ContainerStep::make_wildcard(cur.steps[idx].is_indirect);
+                    widened_any = true;
+                }
+            }
+            if (widened_any) changed = true;
+            add_unique_container_key(updated, cur);
+        }
+        if (changed) {
+            ks.keys = std::move(updated);
+        }
+    }
+
+    void widen_permuted_element_origins(const ContainerKeyList& cks,
+                                        bool widen_slot_refs = false) {
+        if (cks.empty()) return;
+        for (auto& entry : aliases) {
+            widen_alias_info_permuted(entry.second, cks);
+        }
+        for (auto& entry : tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                widen_alias_info_permuted(elem.info, cks);
+            }
+        }
+        for (auto& entry : exchange_aliases) {
+            widen_alias_info_permuted(entry.second.info, cks);
+        }
+        for (auto& entry : exchange_tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                widen_alias_info_permuted(elem.info, cks);
+            }
+        }
+        for (auto& entry : container_refs) {
+            widen_key_set_permuted(entry.second, cks, widen_slot_refs);
+        }
+        for (auto& entry : tuple_elem_container_refs) {
+            for (TupleElementContainerRef& elem : entry.second) {
+                widen_key_set_permuted(elem.keys, cks, widen_slot_refs);
+            }
+        }
+        for (auto& entry : ptr_aliases) {
+            widen_key_set_permuted(entry.second, cks, widen_slot_refs);
+        }
+        for (auto& entry : exchange_ptr_aliases) {
+            widen_key_set_permuted(entry.second, cks, widen_slot_refs);
+        }
+    }
+
+    static void widen_alias_info_swapped_ranges(AliasInfo& info,
+                                                const ContainerKeyList& cks1,
+                                                const ContainerKeyList& cks2) {
+        if (info.origins.empty() || (cks1.empty() && cks2.empty())) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        auto match_side = [&](const ContainerKey& existing, const ContainerKeyList& src_cks,
+                              const ContainerKeyList& dst_cks) -> bool {
+            bool matched = false;
+            for (const ContainerKey& src : src_cks) {
+                if (!is_element_descendant_of(src, existing)) continue;
+                matched = true;
+                ContainerKey self_widened = existing;
+                const size_t idx = src.steps.size();
+                if (self_widened.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    self_widened.steps[idx] =
+                        ContainerStep::make_wildcard(self_widened.steps[idx].is_indirect);
+                }
+                add_unique_container_key(updated, self_widened);
+                for (const ContainerKey& dst : dst_cks) {
+                    const ContainerKey reloc = relocate_container_key(
+                        existing, src, dst, /*erase_first_const_index=*/true);
+                    add_unique_container_key(updated, reloc);
+                }
+            }
+            return matched;
+        };
+        for (const ContainerKey& existing : info.origins) {
+            const bool m1 = match_side(existing, cks1, cks2);
+            const bool m2 = match_side(existing, cks2, cks1);
+            if (m1 || m2) {
+                changed = true;
+            } else {
+                add_unique_container_key(updated, existing);
+            }
+        }
+        if (changed) {
+            info.origins = std::move(updated);
+        }
+    }
+
+    static void widen_key_set_swapped_ranges(TrackedKeySet& ks,
+                                             const ContainerKeyList& cks1,
+                                             const ContainerKeyList& cks2) {
+        if (ks.keys.empty() || (cks1.empty() && cks2.empty())) return;
+        ContainerKeyList updated;
+        bool changed = false;
+        auto match_side = [&](const ContainerKey& existing, const ContainerKeyList& src_cks,
+                              const ContainerKeyList& dst_cks) -> bool {
+            bool matched = false;
+            for (const ContainerKey& src : src_cks) {
+                if (!is_element_descendant_of(src, existing)) continue;
+                const size_t idx = src.steps.size();
+                if (!has_deeper_elem_or_indirect_after(existing, idx)) continue;
+                matched = true;
+                ContainerKey self_widened = existing;
+                if (self_widened.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    self_widened.steps[idx] =
+                        ContainerStep::make_wildcard(self_widened.steps[idx].is_indirect);
+                }
+                add_unique_container_key(updated, self_widened);
+                for (const ContainerKey& dst : dst_cks) {
+                    const ContainerKey reloc = relocate_container_key(
+                        existing, src, dst, /*erase_first_const_index=*/true);
+                    add_unique_container_key(updated, reloc);
+                }
+            }
+            return matched;
+        };
+        for (const ContainerKey& existing : ks.keys) {
+            const bool m1 = match_side(existing, cks1, cks2);
+            const bool m2 = match_side(existing, cks2, cks1);
+            if (m1 || m2) {
+                changed = true;
+            } else {
+                add_unique_container_key(updated, existing);
+            }
+        }
+        if (changed) {
+            ks.keys = std::move(updated);
+        }
+    }
+
+    void widen_swapped_range_element_origins(const ContainerKeyList& cks1,
+                                             const ContainerKeyList& cks2) {
+        if (cks1.empty() && cks2.empty()) return;
+        if (is_same_single_exact_container(cks1, cks2)) {
+            widen_permuted_element_origins(cks1, /*widen_slot_refs=*/false);
+            return;
+        }
+        for (auto& entry : aliases) {
+            widen_alias_info_swapped_ranges(entry.second, cks1, cks2);
+        }
+        for (auto& entry : tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                widen_alias_info_swapped_ranges(elem.info, cks1, cks2);
+            }
+        }
+        for (auto& entry : exchange_aliases) {
+            widen_alias_info_swapped_ranges(entry.second.info, cks1, cks2);
+        }
+        for (auto& entry : exchange_tuple_elem_aliases) {
+            for (TupleElementAlias& elem : entry.second) {
+                widen_alias_info_swapped_ranges(elem.info, cks1, cks2);
+            }
+        }
+        for (auto& entry : container_refs) {
+            widen_key_set_swapped_ranges(entry.second, cks1, cks2);
+        }
+        for (auto& entry : tuple_elem_container_refs) {
+            for (TupleElementContainerRef& elem : entry.second) {
+                widen_key_set_swapped_ranges(elem.keys, cks1, cks2);
+            }
+        }
+        for (auto& entry : ptr_aliases) {
+            widen_key_set_swapped_ranges(entry.second, cks1, cks2);
+        }
+        for (auto& entry : exchange_ptr_aliases) {
+            widen_key_set_swapped_ranges(entry.second, cks1, cks2);
+        }
+    }
+
     bool join_from(const CfgState& other) {
         if (!initialized) {
             initialized = true;
@@ -6466,6 +6703,97 @@ private:
         install_sub(sub0, cks0, cks1, exact1);
     }
 
+    static void widen_permuted_weak_ptr_subtrees(const ContainerKeyList& cks, CfgState& st) {
+        if (cks.empty() || st.weak_ptr_pointees.empty()) return;
+        llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> collected;
+        st.weak_ptr_pointees.erase(
+            std::remove_if(st.weak_ptr_pointees.begin(), st.weak_ptr_pointees.end(),
+                           [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                               for (const ContainerKey& ck : cks) {
+                                   if (CfgState::is_element_descendant_of(ck, entry.first)) {
+                                       collected.push_back(entry);
+                                       return true;
+                                   }
+                               }
+                               return false;
+                           }),
+            st.weak_ptr_pointees.end());
+        for (const auto& entry : collected) {
+            ContainerKey wild_ck = entry.first;
+            for (const ContainerKey& ck : cks) {
+                if (!CfgState::is_element_descendant_of(ck, wild_ck)) continue;
+                const size_t idx = ck.steps.size();
+                if (wild_ck.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    wild_ck.steps[idx] =
+                        ContainerStep::make_wildcard(wild_ck.steps[idx].is_indirect);
+                }
+            }
+            weak_join_weak_ptr_pointee(wild_ck, entry.second, st);
+        }
+    }
+
+    static void widen_swapped_weak_ptr_subtrees(const ContainerKeyList& cks0,
+                                                bool may_unknown0,
+                                                const ContainerKeyList& cks1,
+                                                bool may_unknown1,
+                                                CfgState& st) {
+        if ((cks0.empty() && cks1.empty()) || st.weak_ptr_pointees.empty()) return;
+        if (!may_unknown0 && !may_unknown1 && is_same_single_exact_container(cks0, cks1)) {
+            widen_permuted_weak_ptr_subtrees(cks0, st);
+            return;
+        }
+        auto collect_sub = [&](const ContainerKeyList& roots, bool exact_root) {
+            llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> sub;
+            auto matches = [&](const ContainerKey& k) {
+                for (const ContainerKey& rk : roots) {
+                    if (CfgState::is_element_descendant_of(rk, k)) return true;
+                }
+                return false;
+            };
+            if (exact_root) {
+                st.weak_ptr_pointees.erase(
+                    std::remove_if(st.weak_ptr_pointees.begin(), st.weak_ptr_pointees.end(),
+                                   [&](const std::pair<ContainerKey, SmartPtrPointeeState>& e) {
+                                       if (!matches(e.first)) return false;
+                                       sub.push_back(e);
+                                       return true;
+                                   }),
+                    st.weak_ptr_pointees.end());
+            } else {
+                for (const auto& e : st.weak_ptr_pointees) {
+                    if (matches(e.first)) sub.push_back(e);
+                }
+            }
+            return sub;
+        };
+        const bool exact0 = is_exact_single_container_key(cks0) && !may_unknown0;
+        const bool exact1 = is_exact_single_container_key(cks1) && !may_unknown1;
+        auto sub0 = collect_sub(cks0, exact0);
+        auto sub1 = collect_sub(cks1, exact1);
+        auto install_widened = [&](const auto& sub, const ContainerKeyList& from_roots,
+                                   const ContainerKeyList& other_roots) {
+            for (const auto& entry : sub) {
+                for (const ContainerKey& fk : from_roots) {
+                    if (!CfgState::is_element_descendant_of(fk, entry.first)) continue;
+                    ContainerKey self_wild = entry.first;
+                    const size_t idx = fk.steps.size();
+                    if (self_wild.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                        self_wild.steps[idx] =
+                            ContainerStep::make_wildcard(self_wild.steps[idx].is_indirect);
+                    }
+                    weak_join_weak_ptr_pointee(self_wild, entry.second, st);
+                    for (const ContainerKey& ok : other_roots) {
+                        const ContainerKey reloc =
+                            CfgState::relocate_container_key(entry.first, fk, ok, true);
+                        weak_join_weak_ptr_pointee(reloc, entry.second, st);
+                    }
+                }
+            }
+        };
+        install_widened(sub0, cks0, cks1);
+        install_widened(sub1, cks1, cks0);
+    }
+
     void install_weak_ptr_subobjects_from_expr(const ContainerKey& dst_ck,
                                                QualType dst_ty,
                                                const Expr* init,
@@ -8709,6 +9037,132 @@ private:
         };
         install_sub(sub1, cks1, cks0, exact0);
         install_sub(sub0, cks0, cks1, exact1);
+    }
+
+    static void widen_permuted_smart_ptr_subtrees(const ContainerKeyList& cks, CfgState& st) {
+        if (cks.empty() || st.smart_ptr_pointees.empty()) return;
+        llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> collected;
+        st.smart_ptr_pointees.erase(
+            std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
+                           [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                               for (const ContainerKey& ck : cks) {
+                                   if (CfgState::is_element_descendant_of(ck, entry.first)) {
+                                       collected.push_back(entry);
+                                       return true;
+                                   }
+                               }
+                               return false;
+                           }),
+            st.smart_ptr_pointees.end());
+        if (collected.empty()) return;
+
+        for (const auto& entry : collected) {
+            ContainerKey wild_ck = entry.first;
+            bool replaced_const_idx = false;
+            for (const ContainerKey& ck : cks) {
+                if (!CfgState::is_element_descendant_of(ck, wild_ck)) continue;
+                const size_t idx = ck.steps.size();
+                if (wild_ck.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    wild_ck.steps[idx] =
+                        ContainerStep::make_wildcard(wild_ck.steps[idx].is_indirect);
+                    replaced_const_idx = true;
+                }
+            }
+            SmartPtrPointeeState stored = entry.second;
+            if (is_exact_container_key(entry.first) && stored.is_shared && !stored.may_be_empty &&
+                !stored.may_be_unknown && stored.keys.size() == 1) {
+                add_unique_container_key(stored.guaranteed_shared_keys, stored.keys[0]);
+            }
+            if (replaced_const_idx) {
+                stored.all_elems_must_own = false;
+                stored.may_be_empty = true;
+            }
+            if (auto* existing = find_smart_ptr_pointee_mut(wild_ck, st)) {
+                existing->add_container_element(stored, /*exact_container=*/true);
+                for (const ContainerKey& gk : stored.guaranteed_shared_keys) {
+                    add_unique_container_key(existing->guaranteed_shared_keys, gk);
+                }
+            } else {
+                st.smart_ptr_pointees.emplace_back(std::move(wild_ck), std::move(stored));
+            }
+        }
+    }
+
+    static void widen_swapped_smart_ptr_subtrees(const ContainerKeyList& cks0,
+                                                 bool unk0,
+                                                 const ContainerKeyList& cks1,
+                                                 bool unk1,
+                                                 CfgState& st) {
+        if ((cks0.empty() && cks1.empty()) || st.smart_ptr_pointees.empty()) return;
+        if (!unk0 && !unk1 && is_same_single_exact_container(cks0, cks1)) {
+            widen_permuted_smart_ptr_subtrees(cks0, st);
+            return;
+        }
+        auto collect_sub = [&](const ContainerKeyList& roots, bool exact_root,
+                               llvm::SmallVectorImpl<std::pair<ContainerKey, SmartPtrPointeeState>>&
+                                   out) {
+            auto matches = [&](const ContainerKey& k) {
+                for (const ContainerKey& r : roots) {
+                    if (CfgState::is_element_descendant_of(r, k)) return true;
+                }
+                return false;
+            };
+            if (exact_root) {
+                st.smart_ptr_pointees.erase(
+                    std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
+                                   [&](const std::pair<ContainerKey, SmartPtrPointeeState>& e) {
+                                       if (!matches(e.first)) return false;
+                                       out.push_back(e);
+                                       return true;
+                                   }),
+                    st.smart_ptr_pointees.end());
+            } else {
+                for (auto& e : st.smart_ptr_pointees) {
+                    if (!matches(e.first)) continue;
+                    out.push_back(e);
+                    e.second.may_be_empty = true;
+                    e.second.may_be_unknown = true;
+                    e.second.guaranteed_shared_keys.clear();
+                    e.second.all_elems_must_own = false;
+                }
+            }
+        };
+        const bool exact0 = is_exact_single_container_key(cks0) && !unk0;
+        const bool exact1 = is_exact_single_container_key(cks1) && !unk1;
+        llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> sub0;
+        llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> sub1;
+        collect_sub(cks0, exact0, sub0);
+        collect_sub(cks1, exact1, sub1);
+        if (sub0.empty() && sub1.empty()) return;
+
+        auto install_widened =
+            [&](const llvm::SmallVectorImpl<std::pair<ContainerKey, SmartPtrPointeeState>>& items,
+                const ContainerKeyList& from_roots, const ContainerKeyList& other_roots) {
+                for (const auto& entry : items) {
+                    SmartPtrPointeeState downgraded = entry.second;
+                    downgraded.may_be_empty = true;
+                    downgraded.may_be_unknown = true;
+                    downgraded.guaranteed_shared_keys.clear();
+                    downgraded.all_elems_must_own = false;
+                    for (const ContainerKey& fk : from_roots) {
+                        if (!CfgState::is_element_descendant_of(fk, entry.first)) continue;
+                        ContainerKey self_wild = entry.first;
+                        const size_t idx = fk.steps.size();
+                        if (self_wild.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                            self_wild.steps[idx] =
+                                ContainerStep::make_wildcard(self_wild.steps[idx].is_indirect);
+                        }
+                        weak_join_smart_ptr_pointee(self_wild, downgraded, st);
+                        for (const ContainerKey& ok : other_roots) {
+                            const ContainerKey reloc =
+                                CfgState::relocate_container_key(entry.first, fk, ok, true);
+                            weak_join_smart_ptr_pointee(reloc, downgraded, st);
+                        }
+                    }
+                }
+            };
+        install_widened(sub0, cks0, cks1);
+        install_widened(sub1, cks1, cks0);
     }
 
     void swap_temp_smart_ptr_with_owner(const Expr* temp_expr,
@@ -20107,6 +20561,8 @@ private:
         const TupleVarTargets t1 = resolve_tuple_var_targets(p1, st, /*is_arrow=*/true);
         transfer_swap_tuple_elem_aliases(t0, t1, st);
 
+        const CallbackSlotTargetSet pre_cb0 = resolve_callback_ptr_targets(p0, st);
+        const CallbackSlotTargetSet pre_cb1 = resolve_callback_ptr_targets(p1, st);
         transfer_swap_ref_lambdas(p0, p1, /*is_arrow_e0=*/true, /*is_arrow_e1=*/true, st,
                                   emit_diags);
 
@@ -20118,16 +20574,48 @@ private:
         }
         transfer_swap_ptr_slots(ptr_slot0, ptr_slot1, st);
 
+        const AlgoRangeTarget range_t0 =
+            resolve_algo_range_target(p0, /*is_ranges_algo=*/false,
+                                      /*is_single_element_ptr=*/true, st);
+        const AlgoRangeTarget range_t1 =
+            resolve_algo_range_target(p1, /*is_ranges_algo=*/false,
+                                      /*is_single_element_ptr=*/true, st);
+        const bool same_iter_noop = p0 && p1 && is_provably_empty_iter_range(p0, p1, st);
+        const bool both_container_iters =
+            !range_t0.container_cks.empty() && !range_t1.container_cks.empty() &&
+            (!range_t0.exact_single_elem_step || !range_t1.exact_single_elem_step);
+
+        if (!same_iter_noop && both_container_iters) {
+            st.widen_swapped_range_element_origins(range_t0.container_cks, range_t1.container_cks);
+            widen_swapped_smart_ptr_subtrees(range_t0.container_cks,
+                                             range_t0.container_may_be_unknown,
+                                             range_t1.container_cks,
+                                             range_t1.container_may_be_unknown, st);
+            widen_swapped_weak_ptr_subtrees(range_t0.container_cks,
+                                            range_t0.container_may_be_unknown,
+                                            range_t1.container_cks,
+                                            range_t1.container_may_be_unknown, st);
+            if (pre_cb0.targets.empty() || pre_cb1.targets.empty()) {
+                widen_swapped_range_callbacks(
+                    p0 ? p0->getExprLoc() : (p1 ? p1->getExprLoc() : SourceLocation{}),
+                    p0 ? p0->getSourceRange() : (p1 ? p1->getSourceRange() : SourceRange{}),
+                    range_t0, range_t1, st, emit_diags,
+                    /*check_escape_1_to_2=*/pre_cb0.targets.empty(),
+                    /*check_escape_2_to_1=*/pre_cb1.targets.empty());
+            }
+        }
+
         const Expr* args[2] = {p0, p1};
-        if (p0 && p1) {
+        const AlgoRangeTarget* range_ts[2] = {&range_t0, &range_t1};
+        if (p0 && p1 && !both_container_iters) {
             const QualType elem_ty0 = extract_deref_element_type(p0->getType());
             const QualType elem_ty1 = extract_deref_element_type(p1->getType());
             const CXXRecordDecl* rd0 = elem_ty0.isNull() ? nullptr : elem_ty0->getAsCXXRecordDecl();
             const CXXRecordDecl* rd1 = elem_ty1.isNull() ? nullptr : elem_ty1->getAsCXXRecordDecl();
             if ((is_std_owning_smart_ptr_record(rd0) && is_std_owning_smart_ptr_record(rd1)) ||
                 (is_std_weak_ptr_record(rd0) && is_std_weak_ptr_record(rd1))) {
-                auto extract_iter_target_cks = [&](const Expr* ptr, ContainerKeyList& out,
-                                                   bool& may_unk) {
+                auto extract_iter_target_cks = [&](const Expr* ptr, const AlgoRangeTarget& rt,
+                                                   ContainerKeyList& out, bool& may_unk) {
                     const QualType pty = ptr->getType().getNonReferenceType().getCanonicalType();
                     if (pty->isPointerType() && !pty->isFunctionPointerType()) {
                         TrackedKeySet ptr_info;
@@ -20135,6 +20623,11 @@ private:
                         if (!ptr_info.keys.empty()) {
                             out = std::move(ptr_info.keys);
                             may_unk = ptr_info.may_be_unknown;
+                            return;
+                        }
+                        if (!rt.elem_cks.empty()) {
+                            out = rt.elem_cks;
+                            may_unk = true;
                             return;
                         }
                         extract_container_keys(ptr, st, out);
@@ -20153,8 +20646,8 @@ private:
                 ContainerKeyList cks1;
                 bool unk0 = false;
                 bool unk1 = false;
-                extract_iter_target_cks(p0, cks0, unk0);
-                extract_iter_target_cks(p1, cks1, unk1);
+                extract_iter_target_cks(p0, range_t0, cks0, unk0);
+                extract_iter_target_cks(p1, range_t1, cks1, unk1);
                 if (is_std_weak_ptr_record(rd0)) {
                     transfer_swap_weak_ptr_pointees(cks0, unk0, cks1, unk1, st);
                 } else {
@@ -20163,7 +20656,8 @@ private:
                 }
             }
         }
-        for (const Expr* arg : args) {
+        for (unsigned ai = 0; ai < 2; ++ai) {
+            const Expr* arg = args[ai];
             if (!arg) continue;
             const QualType elem_ty = extract_deref_element_type(arg->getType());
             if (elem_ty.isNull() ||
@@ -20179,7 +20673,11 @@ private:
                 } else {
                     ContainerKeyList cks;
                     extract_container_keys(arg, st, cks);
-                    st.invalidate_containers(cks);
+                    if (!cks.empty()) {
+                        st.invalidate_containers(cks);
+                    } else if (!range_ts[ai]->elem_cks.empty()) {
+                        st.invalidate_containers(range_ts[ai]->elem_cks);
+                    }
                 }
             } else {
                 ContainerKeyList origins;
@@ -20195,6 +20693,7 @@ private:
 
     struct StdAlgoMutationTargets {
         llvm::SmallVector<unsigned, 2> overwrite_args;
+        llvm::SmallVector<unsigned, 2> permute_args;
         std::optional<unsigned> moved_src_arg;
         std::optional<unsigned> value_arg;
         llvm::SmallVector<unsigned, 2> src_range_args;
@@ -20204,14 +20703,18 @@ private:
         std::optional<unsigned> src_last_arg;
         std::optional<unsigned> src_count_arg;
         std::optional<unsigned> src2_last_arg;
+        std::optional<unsigned> permute_mid_arg;
+        std::optional<unsigned> permute2_last_arg;
         bool dst_is_whole_range = false;
         bool src_is_whole_range = false;
         bool src2_is_whole_range = false;
+        bool permute2_is_whole_range = false;
         bool is_unconditional_overwrite = false;
         bool is_unconditional_copy = false;
         bool is_forward_order_copy = false;
         bool dst_is_bounded_range = false;
         bool is_single_element_ptr = false;
+        bool is_swap_ranges = false;
     };
 
     static StdAlgoMutationTargets extract_std_algo_mutation_targets(const CallExpr* call,
@@ -20708,6 +21211,90 @@ private:
                 add_overwrite(alg.first_arg + 4);
                 set_if_valid(targets.src_last_arg, alg.first_arg + 1);
                 set_if_valid(targets.src2_last_arg, alg.first_arg + 3);
+            }
+            return targets;
+        }
+
+        // Single-range in-place permutation / reordering algorithms (2-iterator / 1-range).
+        if (name == "reverse" || name == "shuffle" || name == "random_shuffle" ||
+            name == "sort" || name == "stable_sort" || name == "partition" ||
+            name == "stable_partition" || name == "make_heap" || name == "push_heap" ||
+            name == "pop_heap" || name == "sort_heap" || name == "next_permutation" ||
+            name == "prev_permutation") {
+            const bool needs_extra =
+                (name == "shuffle" || name == "partition" || name == "stable_partition");
+            if (!alg.is_ranges) {
+                const bool ok = needs_extra
+                                    ? (alg.num_args == 3)
+                                    : (name == "reverse" ? (alg.num_args == 2)
+                                                         : (alg.num_args == 2 ||
+                                                            alg.num_args == 3));
+                if (ok && alg.first_arg < total_args) {
+                    targets.permute_args.push_back(alg.first_arg);
+                    set_if_valid(targets.dst_last_arg, alg.first_arg + 1);
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= (needs_extra ? 2u : 1u) &&
+                alg.first_arg < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                targets.dst_is_whole_range = true;
+            } else if (!first_is_range && alg.num_args >= (needs_extra ? 3u : 2u) &&
+                       alg.first_arg < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                set_if_valid(targets.dst_last_arg, alg.first_arg + 1);
+            }
+            return targets;
+        }
+
+        // Single-range 3-iterator `(first, mid, last)` / `(range, mid)` permutation algorithms.
+        if (name == "rotate" || name == "partial_sort" || name == "nth_element" ||
+            name == "inplace_merge") {
+            if (!alg.is_ranges) {
+                const bool ok = (name == "rotate") ? (alg.num_args == 3)
+                                                   : (alg.num_args == 3 || alg.num_args == 4);
+                if (ok && alg.first_arg < total_args) {
+                    targets.permute_args.push_back(alg.first_arg);
+                    set_if_valid(targets.permute_mid_arg, alg.first_arg + 1);
+                    set_if_valid(targets.dst_last_arg, alg.first_arg + 2);
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 2 && alg.first_arg < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                targets.dst_is_whole_range = true;
+                set_if_valid(targets.permute_mid_arg, alg.first_arg + 1);
+            } else if (!first_is_range && alg.num_args >= 3 && alg.first_arg < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                set_if_valid(targets.permute_mid_arg, alg.first_arg + 1);
+                set_if_valid(targets.dst_last_arg, alg.first_arg + 2);
+            }
+            return targets;
+        }
+
+        // Cross-range element-swapping algorithm `swap_ranges`.
+        if (name == "swap_ranges") {
+            if (!alg.is_ranges) {
+                if (alg.num_args == 3 && alg.first_arg + 2 < total_args) {
+                    targets.permute_args.push_back(alg.first_arg);
+                    targets.permute_args.push_back(alg.first_arg + 2);
+                    set_if_valid(targets.dst_last_arg, alg.first_arg + 1);
+                    targets.is_swap_ranges = true;
+                }
+                return targets;
+            }
+            if (first_is_range && alg.num_args >= 2 && alg.first_arg + 1 < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                targets.permute_args.push_back(alg.first_arg + 1);
+                targets.dst_is_whole_range = true;
+                targets.permute2_is_whole_range = true;
+                targets.is_swap_ranges = true;
+            } else if (!first_is_range && alg.num_args >= 4 && alg.first_arg + 3 < total_args) {
+                targets.permute_args.push_back(alg.first_arg);
+                targets.permute_args.push_back(alg.first_arg + 2);
+                set_if_valid(targets.dst_last_arg, alg.first_arg + 1);
+                set_if_valid(targets.permute2_last_arg, alg.first_arg + 3);
+                targets.is_swap_ranges = true;
             }
             return targets;
         }
@@ -23330,15 +23917,17 @@ private:
         return name == "vector" || name == "array" || name == "span" || name == "basic_string";
     }
 
-    bool is_provably_empty_whole_range(const Expr* range_expr, const CfgState& st) const {
+    bool is_provably_small_whole_range(const Expr* range_expr,
+                                       unsigned max_len,
+                                       const CfgState& st) const {
         if (!range_expr) return false;
         const QualType ty = range_expr->getType();
         if (const std::optional<unsigned> fixed_sz = extract_fixed_array_size(ty);
-            fixed_sz && *fixed_sz == 0) {
+            fixed_sz && *fixed_sz <= max_len) {
             return true;
         }
         if (const std::optional<unsigned> span_sz = extract_std_span_static_extent(ty);
-            span_sz && *span_sz == 0) {
+            span_sz && *span_sz <= max_len) {
             return true;
         }
         if (!is_non_owning_view_type(ty)) {
@@ -23347,12 +23936,16 @@ private:
             if (is_exact_single_container_key(cks) && !expr_container_may_be_unknown(range_expr, st) &&
                 is_local_storage_container_key(cks[0])) {
                 if (const std::optional<ContainerSizeInfo> sz = st.lookup_container_size(cks[0]);
-                    sz && sz->max_size && *sz->max_size == 0) {
+                    sz && sz->max_size && *sz->max_size <= max_len) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    bool is_provably_empty_whole_range(const Expr* range_expr, const CfgState& st) const {
+        return is_provably_small_whole_range(range_expr, /*max_len=*/0, st);
     }
 
     struct PureIterPosition {
@@ -23369,7 +23962,7 @@ private:
         int64_t offset = 0;
         bool is_syntactic_key = false;
         bool is_reversed = false;
-        bool known_zero_size = false;
+        std::optional<unsigned> known_max_size;
 
         bool operator==(const PureIterPosition& o) const {
             return kind == o.kind && is_syntactic_key == o.is_syntactic_key &&
@@ -23385,24 +23978,22 @@ private:
         if (!base || !is_pure_place_expr(base)) return std::nullopt;
         const QualType ty =
             is_arrow ? extract_deref_element_type(base->getType()) : base->getType();
-        bool known_zero = false;
-        if (const std::optional<unsigned> fixed_sz = extract_fixed_array_size(ty);
-            fixed_sz && *fixed_sz == 0) {
-            known_zero = true;
-        } else if (const std::optional<unsigned> span_sz = extract_std_span_static_extent(ty);
-                   span_sz && *span_sz == 0) {
-            known_zero = true;
+        std::optional<unsigned> max_sz;
+        if (const std::optional<unsigned> fixed_sz = extract_fixed_array_size(ty)) {
+            max_sz = *fixed_sz;
+        } else if (const std::optional<unsigned> span_sz = extract_std_span_static_extent(ty)) {
+            max_sz = *span_sz;
         }
 
         if (!is_non_owning_view_type(ty)) {
             ContainerKeyList cks;
             extract_container_keys(base, st, cks);
             if (is_exact_single_container_key(cks) && !expr_container_may_be_unknown(base, st)) {
-                if (!known_zero && is_local_storage_container_key(cks[0])) {
+                if (!max_sz && is_local_storage_container_key(cks[0])) {
                     if (const std::optional<ContainerSizeInfo> sz =
                             st.lookup_container_size(cks[0]);
-                        sz && sz->max_size && *sz->max_size == 0) {
-                        known_zero = true;
+                        sz && sz->max_size) {
+                        max_sz = *sz->max_size;
                     }
                 }
                 PureIterPosition pos;
@@ -23410,7 +24001,7 @@ private:
                 pos.key = cks[0];
                 pos.offset = offset;
                 pos.is_syntactic_key = false;
-                pos.known_zero_size = known_zero;
+                pos.known_max_size = max_sz;
                 return pos;
             }
         }
@@ -23421,7 +24012,7 @@ private:
             pos.key = std::move(*syn_ck);
             pos.offset = offset;
             pos.is_syntactic_key = true;
-            pos.known_zero_size = known_zero;
+            pos.known_max_size = max_sz;
             return pos;
         }
         return std::nullopt;
@@ -23691,22 +24282,266 @@ private:
         return std::nullopt;
     }
 
-    bool is_provably_empty_iter_range(const Expr* first_arg,
+    bool is_provably_small_iter_range(const Expr* first_arg,
                                       const Expr* last_arg,
+                                      unsigned max_len,
                                       const CfgState& st) const {
         if (!first_arg || !last_arg) return false;
         const std::optional<PureIterPosition> p1 = extract_pure_iter_position(first_arg, st);
         const std::optional<PureIterPosition> p2 = extract_pure_iter_position(last_arg, st);
         if (!p1 || !p2) return false;
         if (*p1 == *p2) return true;
+        if (p1->kind == p2->kind && p1->is_syntactic_key == p2->is_syntactic_key &&
+            p1->is_reversed == p2->is_reversed && p1->key == p2->key) {
+            const __int128 diff =
+                static_cast<__int128>(p2->offset) - static_cast<__int128>(p1->offset);
+            if (diff >= 0 && diff <= static_cast<__int128>(max_len)) return true;
+        }
         if (p1->is_syntactic_key == p2->is_syntactic_key && !p1->is_reversed && !p2->is_reversed &&
-            p1->key == p2->key && p1->offset == 0 && p2->offset == 0 && p1->known_zero_size &&
-            p2->known_zero_size) {
+            p1->key == p2->key && p1->offset == 0 && p2->offset == 0 && p1->known_max_size &&
+            p2->known_max_size && *p1->known_max_size <= max_len &&
+            *p2->known_max_size <= max_len) {
             const bool fwd_pair = p1->kind == PureIterPosition::Kind::ContainerBegin &&
                                   p2->kind == PureIterPosition::Kind::ContainerEnd;
             const bool rev_pair = p1->kind == PureIterPosition::Kind::ContainerRBegin &&
                                   p2->kind == PureIterPosition::Kind::ContainerREnd;
             if (fwd_pair || rev_pair) return true;
+        }
+        return false;
+    }
+
+    bool is_provably_empty_iter_range(const Expr* first_arg,
+                                      const Expr* last_arg,
+                                      const CfgState& st) const {
+        return is_provably_small_iter_range(first_arg, last_arg, /*max_len=*/0, st);
+    }
+
+    static void collect_sso_swap_invalidating_subpaths(
+        QualType ty,
+        llvm::SmallVectorImpl<ContainerStep>& cur_path,
+        llvm::SmallVectorImpl<llvm::SmallVector<ContainerStep, 4>>& out,
+        unsigned depth = 0) {
+        if (depth > 6 || ty.isNull() || cur_path.size() >= kMaxContainerPathDepth) return;
+        const QualType canon = ty.getNonReferenceType().getCanonicalType();
+        if (canon.isNull() || canon->isPointerType() || canon->isReferenceType()) return;
+        if (const auto* cat = dyn_cast<ConstantArrayType>(canon.getTypePtr())) {
+            cur_path.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+            collect_sso_swap_invalidating_subpaths(cat->getElementType(), cur_path, out, depth + 1);
+            cur_path.pop_back();
+            return;
+        }
+        const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
+        if (!rd) return;
+        if (rd->isInStdNamespace() && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "basic_string" || name == "string" || name == "wstring" ||
+                name == "u8string" || name == "u16string" || name == "u32string") {
+                out.emplace_back(cur_path.begin(), cur_path.end());
+                return;
+            }
+            if (name == "array") {
+                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                    const TemplateArgumentList& targs = cts->getTemplateArgs();
+                    if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                        cur_path.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                        collect_sso_swap_invalidating_subpaths(targs[0].getAsType(), cur_path, out,
+                                                               depth + 1);
+                        cur_path.pop_back();
+                    }
+                }
+                return;
+            }
+            if (name == "pair" || name == "tuple" || name == "tuple_pair") {
+                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                    const TemplateArgumentList& targs = cts->getTemplateArgs();
+                    int64_t idx = 0;
+                    for (unsigned i = 0; i < targs.size(); ++i) {
+                        if (targs[i].getKind() == TemplateArgument::Type) {
+                            cur_path.push_back(ContainerStep::make_index(idx++, /*indirect=*/false));
+                            collect_sso_swap_invalidating_subpaths(targs[i].getAsType(), cur_path,
+                                                                   out, depth + 1);
+                            cur_path.pop_back();
+                        } else if (targs[i].getKind() == TemplateArgument::Pack) {
+                            for (const TemplateArgument& pa : targs[i].pack_elements()) {
+                                if (pa.getKind() == TemplateArgument::Type) {
+                                    cur_path.push_back(
+                                        ContainerStep::make_index(idx++, /*indirect=*/false));
+                                    collect_sso_swap_invalidating_subpaths(pa.getAsType(), cur_path,
+                                                                           out, depth + 1);
+                                    cur_path.pop_back();
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            // Other std:: containers/smart pointers/views/wrappers do not invalidate inner
+            // buffers via SSO when swapped.
+            return;
+        }
+        if (!rd->hasDefinition() || rd->isUnion()) return;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            if (base.isVirtual()) continue;
+            collect_sso_swap_invalidating_subpaths(base.getType(), cur_path, out, depth + 1);
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (!fd) continue;
+            const QualType fty = fd->getType();
+            if (fty.isNull() || fty->isPointerType() || fty->isReferenceType()) continue;
+            cur_path.push_back(make_member_container_step(fd));
+            collect_sso_swap_invalidating_subpaths(fty, cur_path, out, depth + 1);
+            cur_path.pop_back();
+        }
+    }
+
+    static void invalidate_sso_swap_subobjects(const ContainerKeyList& cks,
+                                               QualType elem_ty,
+                                               CfgState& st) {
+        if (cks.empty() || elem_ty.isNull()) return;
+        llvm::SmallVector<ContainerStep, 4> cur;
+        llvm::SmallVector<llvm::SmallVector<ContainerStep, 4>, 4> subpaths;
+        collect_sso_swap_invalidating_subpaths(elem_ty, cur, subpaths);
+        if (subpaths.empty()) return;
+        for (const ContainerKey& ck : cks) {
+            for (const auto& sp : subpaths) {
+                if (ck.steps.size() + 1 + sp.size() > kMaxContainerPathDepth) continue;
+                ContainerKey inv = ck;
+                inv.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                inv.steps.append(sp.begin(), sp.end());
+                st.invalidate_container(inv, InvalidationKind::All);
+            }
+        }
+    }
+
+    void widen_permuted_callbacks(const AlgoRangeTarget& target, CfgState& st) const {
+        if (target.is_insert_iterator) return;
+        CaptureStateTree tree;
+        CallbackLocalLifetime lt;
+        extract_algo_source_capture_state(target, st, tree, lt);
+        if (tree.empty() && lt.empty()) return;
+        const CallbackSlotTargetSet cb = resolve_algo_range_callback_targets(target, st);
+        for (const CallbackSlotTarget& slot : cb.targets) {
+            weak_join_slot_capture_tree(slot, tree, st);
+            weak_join_slot_callback_lifetime(slot, lt, st);
+        }
+    }
+
+    void widen_swapped_range_callbacks(SourceLocation diag_loc,
+                                       SourceRange diag_range,
+                                       const AlgoRangeTarget& t1,
+                                       const AlgoRangeTarget& t2,
+                                       CfgState& st,
+                                       bool emit_diags,
+                                       bool check_escape_1_to_2 = true,
+                                       bool check_escape_2_to_1 = true) {
+        if (t1.is_insert_iterator || t2.is_insert_iterator) return;
+        if (is_same_single_exact_container(t1.container_cks, t2.container_cks)) {
+            widen_permuted_callbacks(t1, st);
+            return;
+        }
+        CaptureStateTree tree1;
+        CallbackLocalLifetime lt1;
+        extract_algo_source_capture_state(t1, st, tree1, lt1);
+        CaptureStateTree tree2;
+        CallbackLocalLifetime lt2;
+        extract_algo_source_capture_state(t2, st, tree2, lt2);
+        if (tree1.empty() && lt1.empty() && tree2.empty() && lt2.empty()) return;
+
+        const CallbackSlotTargetSet cb1 = resolve_algo_range_callback_targets(t1, st);
+        const CallbackSlotTargetSet cb2 = resolve_algo_range_callback_targets(t2, st);
+
+        if (emit_diags) {
+            if (check_escape_1_to_2 && cb2.may_escape && tree1.any_ref_lambda()) {
+                emit_diag(diag_loc, DiagKind::EscapingLambda,
+                          "escaping lambda captures local variable or this by reference",
+                          diag_range);
+            }
+            if (check_escape_2_to_1 && cb1.may_escape && tree2.any_ref_lambda()) {
+                emit_diag(diag_loc, DiagKind::EscapingLambda,
+                          "escaping lambda captures local variable or this by reference",
+                          diag_range);
+            }
+        }
+
+        CaptureStateTree combined_tree = tree1;
+        combined_tree.join_from(tree2);
+        CallbackLocalLifetime combined_lt = lt1;
+        combined_lt.join_from(lt2);
+        for (const CallbackSlotTarget& slot : cb1.targets) {
+            weak_join_slot_capture_tree(slot, combined_tree, st);
+            weak_join_slot_callback_lifetime(slot, combined_lt, st);
+        }
+        for (const CallbackSlotTarget& slot : cb2.targets) {
+            weak_join_slot_capture_tree(slot, combined_tree, st);
+            weak_join_slot_callback_lifetime(slot, combined_lt, st);
+        }
+    }
+
+    bool is_std_algo_provably_noop_permutation(const CallExpr* call,
+                                               const StdAlgorithmCall& alg,
+                                               const StdAlgoMutationTargets& targets,
+                                               const CfgState& st) const {
+        if (!call || targets.permute_args.empty()) return false;
+        const Expr* first1 = call->getArg(targets.permute_args[0]);
+        if (targets.is_swap_ranges) {
+            if (targets.dst_is_whole_range && is_provably_empty_whole_range(first1, st)) {
+                return true;
+            }
+            if (targets.dst_last_arg &&
+                is_provably_empty_iter_range(first1, call->getArg(*targets.dst_last_arg), st)) {
+                return true;
+            }
+            if (targets.permute_args.size() >= 2) {
+                const Expr* first2 = call->getArg(targets.permute_args[1]);
+                if (targets.permute2_is_whole_range && is_provably_empty_whole_range(first2, st)) {
+                    return true;
+                }
+                if (targets.permute2_last_arg &&
+                    is_provably_empty_iter_range(first2, call->getArg(*targets.permute2_last_arg),
+                                                 st)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Single-range permutation is a no-op when the range has <= 1 element.
+        if (targets.dst_is_whole_range &&
+            is_provably_small_whole_range(first1, /*max_len=*/1, st)) {
+            return true;
+        }
+        if (targets.dst_last_arg &&
+            is_provably_small_iter_range(first1, call->getArg(*targets.dst_last_arg),
+                                         /*max_len=*/1, st)) {
+            return true;
+        }
+        if (targets.permute_mid_arg) {
+            const Expr* mid = call->getArg(*targets.permute_mid_arg);
+            const bool is_rot_or_merge =
+                (alg.name == "rotate" || alg.name == "inplace_merge");
+            const bool is_partial_sort = (alg.name == "partial_sort");
+            if (is_rot_or_merge || is_partial_sort) {
+                if (!targets.dst_is_whole_range && targets.dst_last_arg) {
+                    if (is_provably_empty_iter_range(first1, mid, st)) return true;
+                    if (is_rot_or_merge &&
+                        is_provably_empty_iter_range(mid, call->getArg(*targets.dst_last_arg),
+                                                     st)) {
+                        return true;
+                    }
+                } else if (targets.dst_is_whole_range) {
+                    const std::optional<PureIterPosition> p_mid =
+                        extract_pure_iter_position(mid, st);
+                    const std::optional<PureIterPosition> p_begin = make_container_pure_iter_pos(
+                        first1, PureIterPosition::Kind::ContainerBegin, 0, st);
+                    if (p_mid && p_begin && *p_mid == *p_begin) return true;
+                    if (is_rot_or_merge) {
+                        const std::optional<PureIterPosition> p_end = make_container_pure_iter_pos(
+                            first1, PureIterPosition::Kind::ContainerEnd, 0, st);
+                        if (p_mid && p_end && *p_mid == *p_end) return true;
+                    }
+                }
+            }
         }
         return false;
     }
@@ -23781,14 +24616,20 @@ private:
     static bool is_std_algo_handled_data_arg(const StdAlgoMutationTargets& targets,
                                              const StdAlgorithmCall& alg,
                                              unsigned arg_idx) {
-        if (targets.overwrite_args.empty() && !targets.moved_src_arg) return false;
+        if (targets.overwrite_args.empty() && targets.permute_args.empty() &&
+            !targets.moved_src_arg) {
+            return false;
+        }
         if (llvm::is_contained(targets.overwrite_args, arg_idx)) return true;
+        if (llvm::is_contained(targets.permute_args, arg_idx)) return true;
         if (llvm::is_contained(targets.src_range_args, arg_idx)) return true;
         if (targets.moved_src_arg && *targets.moved_src_arg == arg_idx) return true;
         if (targets.value_arg && *targets.value_arg == arg_idx) return true;
         if (targets.dst_last_arg && *targets.dst_last_arg == arg_idx) return true;
         if (targets.src_last_arg && *targets.src_last_arg == arg_idx) return true;
         if (targets.src2_last_arg && *targets.src2_last_arg == arg_idx) return true;
+        if (targets.permute_mid_arg && *targets.permute_mid_arg == arg_idx) return true;
+        if (targets.permute2_last_arg && *targets.permute2_last_arg == arg_idx) return true;
         if (alg.name == "rotate_copy" && arg_idx == alg.first_arg + 1) return true;
         return false;
     }
@@ -23799,6 +24640,36 @@ private:
                                               bool emit_diags) {
         if (!call) return;
         const StdAlgoMutationTargets targets = extract_std_algo_mutation_targets(call, alg);
+        if (!targets.permute_args.empty()) {
+            if (is_std_algo_provably_noop_permutation(call, alg, targets, st)) return;
+            if (targets.is_swap_ranges && targets.permute_args.size() == 2) {
+                const AlgoRangeTarget t1 = resolve_algo_range_target(
+                    call->getArg(targets.permute_args[0]), alg.is_ranges,
+                    /*is_single_element_ptr=*/false, st);
+                const AlgoRangeTarget t2 = resolve_algo_range_target(
+                    call->getArg(targets.permute_args[1]), alg.is_ranges,
+                    /*is_single_element_ptr=*/false, st);
+                invalidate_sso_swap_subobjects(t1.container_cks, t1.elem_ty, st);
+                invalidate_sso_swap_subobjects(t2.container_cks, t2.elem_ty, st);
+                st.widen_swapped_range_element_origins(t1.container_cks, t2.container_cks);
+                widen_swapped_smart_ptr_subtrees(t1.container_cks, t1.container_may_be_unknown,
+                                                 t2.container_cks, t2.container_may_be_unknown, st);
+                widen_swapped_weak_ptr_subtrees(t1.container_cks, t1.container_may_be_unknown,
+                                                t2.container_cks, t2.container_may_be_unknown, st);
+                widen_swapped_range_callbacks(call->getExprLoc(), call->getSourceRange(), t1, t2,
+                                              st, emit_diags);
+            } else {
+                const AlgoRangeTarget t = resolve_algo_range_target(
+                    call->getArg(targets.permute_args[0]), alg.is_ranges,
+                    /*is_single_element_ptr=*/false, st);
+                invalidate_sso_swap_subobjects(t.container_cks, t.elem_ty, st);
+                st.widen_permuted_element_origins(t.container_cks, /*widen_slot_refs=*/false);
+                widen_permuted_smart_ptr_subtrees(t.container_cks, st);
+                widen_permuted_weak_ptr_subtrees(t.container_cks, st);
+                widen_permuted_callbacks(t, st);
+            }
+            return;
+        }
         if (targets.overwrite_args.empty() && !targets.moved_src_arg) return;
 
         // Provably empty iterator ranges, zero-sized ranges, and zero-count operations perform
@@ -26963,6 +27834,27 @@ private:
                                 st.clear_container_size(arg_cks);
                                 st.widen_container_max_size(obj_cks);
                             }
+                        }
+                    } else if ((mname == "reverse" || mname == "sort") &&
+                               classify_container_family(md->getParent()) ==
+                                   ContainerFamily::NodeList) {
+                        if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
+                        const bool exact_list =
+                            is_exact_single_container_key(obj_cks) &&
+                            !expr_container_may_be_unknown(obj, st);
+                        const bool noop_list =
+                            exact_list && is_local_storage_container_key(obj_cks[0]) &&
+                            st.lookup_container_size(obj_cks[0]) &&
+                            st.lookup_container_size(obj_cks[0])->max_size &&
+                            *st.lookup_container_size(obj_cks[0])->max_size <= 1;
+                        if (!noop_list && !obj_cks.empty()) {
+                            st.widen_permuted_element_origins(obj_cks, /*widen_slot_refs=*/true);
+                            widen_permuted_smart_ptr_subtrees(obj_cks, st);
+                            widen_permuted_weak_ptr_subtrees(obj_cks, st);
+                            AlgoRangeTarget list_target;
+                            list_target.container_cks = obj_cks;
+                            list_target.container_may_be_unknown = !exact_list;
+                            widen_permuted_callbacks(list_target, st);
                         }
                     }
                 }

@@ -8645,6 +8645,409 @@ int run_cases(std::vector<int>& outer,
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_stdlib_permutation_algorithms(self):
+        src = self.root / 'lifetime_ext_permutations.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <functional>
+#include <list>
+#include <memory>
+#include <random>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct Box {
+    std::vector<int> inner;
+    std::vector<int> other;
+};
+
+struct StrAndVec {
+    std::vector<int> vec;
+    std::string str;
+};
+
+void sink_sv(std::string_view);
+
+#ifdef TEST_CODEX_REVERSE_REPRO_BAD
+int bad_codex_reverse_repro() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::reverse(v.begin(), v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SORT_BAD
+int bad_sort() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::sort(v.begin(), v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_STABLE_SORT_BAD
+int bad_stable_sort() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::stable_sort(v.begin(), v.end());
+    v[1].clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ROTATE_BAD
+int bad_rotate() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::rotate(v.begin(), v.begin() + 1, v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_PARTIAL_SORT_BAD
+int bad_partial_sort() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::partial_sort(v.begin(), v.begin() + 1, v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_NTH_ELEMENT_BAD
+int bad_nth_element() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::nth_element(v.begin(), v.begin() + 1, v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_PARTITION_BAD
+int bad_partition() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::partition(v.begin(), v.end(), [](const auto& x) { return x[0] < 10; });
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_NEXT_PERM_BAD
+int bad_next_perm() {
+    std::vector<std::vector<int>> v{{7}, {42}};
+    auto it = v[0].begin();
+    std::next_permutation(v.begin(), v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_HEAP_BAD
+int bad_heap() {
+    std::vector<std::vector<int>> v{{7}, {42}};
+    auto it = v[0].begin();
+    std::make_heap(v.begin(), v.end());
+    std::pop_heap(v.begin(), v.end());
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SHUFFLE_BAD
+int bad_shuffle() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::mt19937 rng(1);
+    std::shuffle(v.begin(), v.end(), rng);
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_RANGES_REVERSE_BAD
+int bad_ranges_reverse() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::ranges::reverse(v);
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_RANGES_SORT_BAD
+int bad_ranges_sort() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::ranges::sort(v);
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_RANGES_ROTATE_BAD
+int bad_ranges_rotate() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::ranges::rotate(v, v.begin() + 1);
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SWAP_RANGES_SAME_BAD
+int bad_swap_ranges_same() {
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    std::swap_ranges(v.begin(), v.begin() + 1, v.begin() + 1);
+    v[1].reserve(v[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SWAP_RANGES_DISTINCT_BAD
+int bad_swap_ranges_distinct() {
+    std::vector<std::vector<int>> v1{{42}};
+    std::vector<std::vector<int>> v2{{7}};
+    auto it = v1[0].begin();
+    std::swap_ranges(v1.begin(), v1.end(), v2.begin());
+    v2[0].reserve(v2[0].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SWAP_RANGES_SCOPE_EXIT_BAD
+int bad_swap_ranges_scope_exit() {
+    std::vector<std::vector<int>> v1{{42}};
+    auto it = v1[0].begin();
+    {
+        std::vector<std::vector<int>> v2{{7}};
+        std::ranges::swap_ranges(v1, v2);
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_NESTED_BOX_BAD
+int bad_nested_box() {
+    std::vector<Box> v{{{42}, {1}}, {{7}, {2}}};
+    auto it = v[0].inner.begin();
+    std::reverse(v.begin(), v.end());
+    v[1].inner.reserve(v[1].inner.capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_ARRAY_BAD
+int bad_std_array() {
+    std::array<std::vector<int>, 2> a{{{42}, {7}}};
+    auto it = a[0].begin();
+    std::reverse(a.begin(), a.end());
+    a[1].reserve(a[1].capacity() + 1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_STRING_SSO_BAD
+void bad_string_sso() {
+    std::vector<std::string> v{"hi", "yo"};
+    std::string_view sv = v[0];
+    std::reverse(v.begin(), v.end());
+    sink_sv(sv);
+}
+#endif
+
+#ifdef TEST_SHARED_PTR_REVERSE_RESET_BAD
+int bad_shared_ptr_reverse_reset() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    owners.push_back(p);
+    owners.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it = p->begin();
+    p.reset();
+    std::reverse(owners.begin(), owners.end());
+    owners[1].reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SHARED_PTR_ITER_SWAP_RESET_BAD
+int bad_shared_ptr_iter_swap_reset() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners1;
+    std::vector<std::shared_ptr<std::vector<int>>> owners2;
+    owners1.push_back(p);
+    owners2.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it = p->begin();
+    p.reset();
+    std::iter_swap(owners1.begin(), owners2.begin());
+    owners2[0].reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_CALLBACK_ARRAY_REVERSE_BAD
+std::function<int()> bad_callback_array_reverse() {
+    int x = 42;
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [&x] { return x; };
+    cbs[1] = [] { return 1; };
+    std::reverse(cbs.begin(), cbs.end());
+    return cbs[1];
+}
+#endif
+
+#ifdef TEST_CALLBACK_ARRAY_ITER_SWAP_BAD
+std::function<int()> bad_callback_array_iter_swap() {
+    int x = 42;
+    std::array<std::function<int()>, 2> cbs;
+    cbs[0] = [&x] { return x; };
+    cbs[1] = [] { return 1; };
+    std::ranges::iter_swap(cbs.begin(), cbs.begin() + 1);
+    return cbs[1];
+}
+#endif
+
+#ifdef TEST_LIST_REVERSE_BAD
+int bad_list_reverse() {
+    std::list<std::vector<int>> l;
+    l.push_back({42});
+    l.push_back({7});
+    auto it = l.front().begin();
+    l.reverse();
+    l.back().reserve(l.back().capacity() + 1);
+    return *it;
+}
+#endif
+
+int ok_permutations_all() {
+    int acc = 0;
+
+    std::vector<std::vector<int>> v{{42}, {7}};
+    auto it = v[0].begin();
+    auto outer = v.begin();
+    std::reverse(v.begin(), v.end());
+    std::sort(v.begin(), v.end());
+    std::rotate(v.begin(), v.begin() + 1, v.end());
+    std::ranges::reverse(v);
+    std::ranges::sort(v);
+    acc += *it + static_cast<int>(outer->size());
+
+    std::vector<int> prim{2, 1};
+    auto pit = prim.begin();
+    std::sort(prim.begin(), prim.end());
+    std::ranges::reverse(prim);
+    acc += *pit;
+
+    std::vector<std::vector<int>> emp{{42}, {7}};
+    auto it_emp = emp[0].begin();
+    std::reverse(emp.begin(), emp.begin());
+    std::reverse(emp.begin(), emp.begin() + 1);
+    std::rotate(emp.begin(), emp.begin(), emp.end());
+    emp[1].reserve(emp[1].capacity() + 1);
+    acc += *it_emp;
+
+    std::vector<Box> boxes{{{42}, {1}}, {{7}, {2}}};
+    auto it_box = boxes[0].inner.begin();
+    std::reverse(boxes.begin(), boxes.end());
+    boxes[1].other.reserve(boxes[1].other.capacity() + 1);
+    acc += *it_box;
+
+    std::vector<StrAndVec> mixed{{{42}, "hi"}, {{7}, "yo"}};
+    auto it_mvec = mixed[0].vec.begin();
+    std::reverse(mixed.begin(), mixed.end());
+    acc += *it_mvec;
+
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    owners.push_back(p);
+    owners.push_back(std::make_shared<std::vector<int>>(1, 7));
+    auto it_sp = p->begin();
+    std::reverse(owners.begin(), owners.end());
+    p.reset();
+    acc += *it_sp;
+
+    std::vector<std::vector<int>> s1{{42}};
+    auto& slot_ref = s1[0];
+    {
+        std::vector<std::vector<int>> s2{{7}};
+        std::ranges::swap_ranges(s1, s2);
+    }
+    acc += slot_ref[0];
+
+    std::list<std::string> ls;
+    ls.push_back("hi");
+    ls.push_back("yo");
+    std::string_view sv_ls = ls.front();
+    ls.reverse();
+    sink_sv(sv_ls);
+
+    int x = 1;
+    std::array<std::function<int()>, 2> cbs = {[x] { return x; }, [] { return 2; }};
+    std::reverse(cbs.begin(), cbs.end());
+    acc += cbs[1]();
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <ranges>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        cases = [
+            ('-DTEST_CODEX_REVERSE_REPRO_BAD', inv_msg),
+            ('-DTEST_SORT_BAD', inv_msg),
+            ('-DTEST_STABLE_SORT_BAD', inv_msg),
+            ('-DTEST_ROTATE_BAD', inv_msg),
+            ('-DTEST_PARTIAL_SORT_BAD', inv_msg),
+            ('-DTEST_NTH_ELEMENT_BAD', inv_msg),
+            ('-DTEST_PARTITION_BAD', inv_msg),
+            ('-DTEST_NEXT_PERM_BAD', inv_msg),
+            ('-DTEST_HEAP_BAD', inv_msg),
+            ('-DTEST_SHUFFLE_BAD', inv_msg),
+            ('-DTEST_RANGES_REVERSE_BAD', inv_msg),
+            ('-DTEST_RANGES_SORT_BAD', inv_msg),
+            ('-DTEST_RANGES_ROTATE_BAD', inv_msg),
+            ('-DTEST_SWAP_RANGES_SAME_BAD', inv_msg),
+            ('-DTEST_SWAP_RANGES_DISTINCT_BAD', inv_msg),
+            ('-DTEST_SWAP_RANGES_SCOPE_EXIT_BAD', inv_msg),
+            ('-DTEST_NESTED_BOX_BAD', inv_msg),
+            ('-DTEST_STD_ARRAY_BAD', inv_msg),
+            ('-DTEST_STRING_SSO_BAD', inv_msg),
+            ('-DTEST_SHARED_PTR_REVERSE_RESET_BAD', inv_msg),
+            ('-DTEST_SHARED_PTR_ITER_SWAP_RESET_BAD', inv_msg),
+            ('-DTEST_CALLBACK_ARRAY_REVERSE_BAD', esc_msg),
+            ('-DTEST_CALLBACK_ARRAY_ITER_SWAP_BAD', esc_msg),
+            ('-DTEST_LIST_REVERSE_BAD', inv_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

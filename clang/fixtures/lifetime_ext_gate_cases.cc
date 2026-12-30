@@ -1894,6 +1894,14 @@ template <typename Policy, typename It1, typename It2>
 pair<It1, It2> mismatch(Policy&&, It1 first1, It1, It2 first2) {
     return {first1, first2};
 }
+template <typename InIt, typename Size, typename FwdIt>
+pair<InIt, FwdIt> uninitialized_move_n(InIt first, Size, FwdIt d_first) {
+    return {first, d_first};
+}
+template <typename Policy, typename FwdIt1, typename Size, typename FwdIt2>
+pair<FwdIt1, FwdIt2> uninitialized_move_n(Policy&&, FwdIt1 first, Size, FwdIt2 d_first) {
+    return {first, d_first};
+}
 
 namespace ranges {
 
@@ -15381,6 +15389,135 @@ auto ok_r34_iter_move_safe_callbacks() {
     auto b2_moved = std::ranges::iter_move(&b2);
     use_int(b2_moved.bad());
     return b2_moved.safe;
+}
+
+// ============================================================================
+// Round 35: non-ranges std::uninitialized_move_n pair result iterator tracking
+// ============================================================================
+
+int bad_r35_uninitialized_move_n_second_member() {
+    std::vector<int> src;
+    std::vector<int> dst;
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = res.second;
+    --it;
+    dst.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r35_uninitialized_move_n_first_member() {
+    std::vector<int> src;
+    std::vector<int> dst;
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = res.first;
+    --it;
+    src.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r35_uninitialized_move_n_direct_member_and_get(std::vector<int>& src,
+                                                        std::vector<int>& dst) {
+    auto it_in_direct = std::uninitialized_move_n(src.begin(), 1, dst.begin()).first;
+    auto it_out_direct = std::uninitialized_move_n(src.begin(), 1, dst.begin()).second;
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it_in_get = std::get<0>(res);
+    auto it_out_get = std::get<1>(res);
+    auto it_in_call_get = std::get<0>(std::uninitialized_move_n(src.begin(), 1, dst.begin()));
+    auto it_out_call_get = std::get<1>(std::uninitialized_move_n(src.begin(), 1, dst.begin()));
+
+    src.clear();
+    use_int(*it_in_direct); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_in_get); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_in_call_get); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_out_direct);
+    use_int(*it_out_get);
+    use_int(*it_out_call_get);
+
+    dst.clear();
+    use_int(*it_out_direct); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_out_get); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it_out_call_get); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r35_uninitialized_move_n_structured_binding(std::vector<int>& src,
+                                                     std::vector<int>& dst) {
+    auto [in_it, out_it] = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    --in_it;
+    --out_it;
+
+    src.clear();
+    use_int(*in_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*out_it);
+
+    dst.clear();
+    use_int(*out_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r35_uninitialized_move_n_exec_policy(std::vector<int>& src,
+                                              std::vector<int>& dst) {
+    auto res = std::uninitialized_move_n(std::execution::par, src.begin(), 1, dst.begin());
+    auto [in_it, out_it] =
+        std::uninitialized_move_n(std::execution::par, src.begin(), 1, dst.begin());
+
+    src.clear();
+    use_int(*res.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*in_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*res.second);
+    use_int(*out_it);
+
+    dst.clear();
+    use_int(*res.second); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*out_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r35_uninitialized_move_n_tie_assign(std::vector<int>& src,
+                                             std::vector<int>& dst) {
+    auto in_it = src.begin();
+    auto out_it = dst.begin();
+    std::tie(in_it, out_it) = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+
+    src.clear();
+    use_int(*in_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*out_it);
+
+    dst.clear();
+    use_int(*out_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r35_uninitialized_move_n_raw_pointers(std::vector<int>& src,
+                                               std::vector<int>& dst) {
+    auto res = std::uninitialized_move_n(src.data(), 1, dst.data());
+    auto* p_in = res.first;
+    auto* p_out = res.second;
+    --p_in;
+    --p_out;
+
+    dst.clear();
+    use_int(*p_in);
+    use_int(*p_out); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    src.clear();
+    use_int(*p_in); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r35_uninitialized_move_n_disjoint_origins() {
+    std::vector<int> src1;
+    std::vector<int> dst1;
+    auto res1 = std::uninitialized_move_n(src1.begin(), 1, dst1.begin());
+    auto [in1, out1] = std::uninitialized_move_n(src1.begin(), 1, dst1.begin());
+    auto res1_par = std::uninitialized_move_n(std::execution::par, src1.begin(), 1, dst1.begin());
+    src1.clear();
+    int acc = *res1.second + *std::get<1>(res1) + *out1 + *res1_par.second;
+
+    std::vector<int> src2;
+    std::vector<int> dst2;
+    auto res2 = std::uninitialized_move_n(src2.begin(), 1, dst2.begin());
+    auto [in2, out2] = std::uninitialized_move_n(src2.begin(), 1, dst2.begin());
+    auto res2_par = std::uninitialized_move_n(std::execution::par, src2.begin(), 1, dst2.begin());
+    dst2.clear();
+    acc += *res2.first + *std::get<0>(res2) + *in2 + *res2_par.first;
+
+    return acc;
 }
 
 }  // namespace lifetime_ext_tests

@@ -1737,6 +1737,235 @@ int ok_im_unconsumed_and_safe() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_uninitialized_move_n(self):
+        src = self.root / 'lifetime_ext_uninitialized_move_n.cc'
+        src.write_text('''#include <deque>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+#include <version>
+#if defined(__cpp_lib_execution)
+#include <execution>
+#endif
+
+#ifdef TEST_UMN_SECOND_BAD
+int bad_umn_second() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = res.second;
+    --it;
+    dst.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMN_FIRST_BAD
+int bad_umn_first() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = res.first;
+    --it;
+    src.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMN_SB_FIRST_BAD
+int bad_umn_sb_first() {
+    std::vector<int> src{1}, dst(1);
+    auto [in_it, out_it] = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    --in_it;
+    (void)out_it;
+    src.clear();
+    return *in_it;
+}
+#endif
+
+#ifdef TEST_UMN_SB_SECOND_BAD
+int bad_umn_sb_second() {
+    std::vector<int> src{1}, dst(1);
+    auto [in_it, out_it] = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    --out_it;
+    (void)in_it;
+    dst.clear();
+    return *out_it;
+}
+#endif
+
+#ifdef TEST_UMN_GET_0_BAD
+int bad_umn_get_0() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = std::get<0>(res);
+    --it;
+    src.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMN_GET_1_BAD
+int bad_umn_get_1() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = std::get<1>(res);
+    --it;
+    dst.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMN_GET_TYPE_BAD
+int bad_umn_get_type() {
+    std::vector<int> src{1};
+    std::deque<int> dst(1);
+    auto res = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    auto it = std::get<std::deque<int>::iterator>(res);
+    --it;
+    dst.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMN_TIE_BAD
+int bad_umn_tie() {
+    std::vector<int> src{1}, dst(1);
+    auto in_it = src.begin();
+    auto out_it = dst.begin();
+    std::tie(in_it, out_it) = std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    --out_it;
+    (void)in_it;
+    dst.clear();
+    return *out_it;
+}
+#endif
+
+#if defined(TEST_UMN_EXEC_SECOND_BAD) && defined(__cpp_lib_execution)
+int bad_umn_exec_second() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(std::execution::seq, src.begin(), 1, dst.begin());
+#ifdef TEST_UMN_EXEC_RETURNS_PAIR
+    auto it = res.second;
+#else
+    auto it = res;
+#endif
+    --it;
+    dst.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_UMN_EXEC_FIRST_BAD) && defined(__cpp_lib_execution) && defined(TEST_UMN_EXEC_RETURNS_PAIR)
+int bad_umn_exec_first() {
+    std::vector<int> src{1}, dst(1);
+    auto res = std::uninitialized_move_n(std::execution::seq, src.begin(), 1, dst.begin());
+    auto it = res.first;
+    --it;
+    src.clear();
+    return *it;
+}
+#endif
+
+int ok_umn_disjoint_and_valid() {
+    std::vector<int> src1{10}, dst1(1);
+    auto res1 = std::uninitialized_move_n(src1.begin(), 1, dst1.begin());
+    auto [in1, out1] = std::uninitialized_move_n(src1.begin(), 1, dst1.begin());
+    (void)in1;
+    --res1.second;
+    --out1;
+    src1.clear();
+    int acc = *res1.second + *std::get<1>(res1) + *out1;
+
+    std::vector<int> src2{20}, dst2(1);
+    auto res2 = std::uninitialized_move_n(src2.begin(), 1, dst2.begin());
+    auto [in2, out2] = std::uninitialized_move_n(src2.begin(), 1, dst2.begin());
+    (void)out2;
+    --res2.first;
+    --in2;
+    dst2.clear();
+    acc += *res2.first + *std::get<0>(res2) + *in2;
+
+#if defined(__cpp_lib_execution)
+    std::vector<int> src3{30}, dst3(1);
+    auto res3 = std::uninitialized_move_n(std::execution::seq, src3.begin(), 1, dst3.begin());
+#ifdef TEST_UMN_EXEC_RETURNS_PAIR
+    --res3.second;
+    src3.clear();
+    acc += *res3.second;
+
+    std::vector<int> src4{40}, dst4(1);
+    auto res4 = std::uninitialized_move_n(std::execution::seq, src4.begin(), 1, dst4.begin());
+    --res4.first;
+    dst4.clear();
+    acc += *res4.first;
+#else
+    --res3;
+    src3.clear();
+    acc += *res3;
+#endif
+#endif
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++20', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        common_cases = [
+            '-DTEST_UMN_SECOND_BAD',
+            '-DTEST_UMN_FIRST_BAD',
+            '-DTEST_UMN_SB_FIRST_BAD',
+            '-DTEST_UMN_SB_SECOND_BAD',
+            '-DTEST_UMN_GET_0_BAD',
+            '-DTEST_UMN_GET_1_BAD',
+            '-DTEST_UMN_GET_TYPE_BAD',
+            '-DTEST_UMN_TIE_BAD',
+        ]
+
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            exec_probe = subprocess.run(
+                ['clang++', '-std=c++20', *stdlib_flags, '-fsyntax-only', '-x', 'c++', '-'],
+                input='#include <version>\n#if !defined(__cpp_lib_execution)\n#error no exec\n#endif\n',
+                text=True,
+                capture_output=True,
+            )
+            extra_flags = list(stdlib_flags)
+            cases = list(common_cases)
+            if exec_probe.returncode == 0:
+                cases.append('-DTEST_UMN_EXEC_SECOND_BAD')
+                exec_pair_probe = subprocess.run(
+                    ['clang++', '-std=c++20', *stdlib_flags, '-fsyntax-only', '-x', 'c++', '-'],
+                    input=(
+                        '#include <execution>\n#include <memory>\n#include <vector>\n'
+                        'void f() { std::vector<int> a{1}, b(1); '
+                        'auto r = std::uninitialized_move_n(std::execution::seq, a.begin(), 1, b.begin()); '
+                        '(void)r.first; }\n'
+                    ),
+                    text=True,
+                    capture_output=True,
+                )
+                if exec_pair_probe.returncode == 0:
+                    extra_flags.append('-DTEST_UMN_EXEC_RETURNS_PAIR')
+                    cases.append('-DTEST_UMN_EXEC_FIRST_BAD')
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *extra_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *extra_flags, define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

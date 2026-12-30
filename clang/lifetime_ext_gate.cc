@@ -383,7 +383,15 @@ bool is_in_std_execution_namespace(const Decl* d) {
             continue;
         }
         if (ns->getIdentifier() && ns->getName() == "execution") {
-            return is_std_namespace_ctx(ns->getParent());
+            const DeclContext* parent = ns->getParent();
+            if (is_std_namespace_ctx(parent)) return true;
+            if (const auto* pns = dyn_cast_or_null<NamespaceDecl>(
+                    parent ? parent->getRedeclContext() : nullptr)) {
+                return pns->getIdentifier() && pns->getName() == "__pstl" &&
+                       pns->getParent() &&
+                       pns->getParent()->getRedeclContext()->isTranslationUnit();
+            }
+            return false;
         }
         return false;
     }
@@ -5370,6 +5378,12 @@ private:
                 if (!alg->is_ranges && name == "partition_copy" && alg->num_args >= 5) {
                     add_iter_elem(0u, alg->first_arg + 2);
                     add_iter_elem(1u, alg->first_arg + 3);
+                    return;
+                }
+                if (!alg->is_ranges && name == "uninitialized_move_n" &&
+                    is_tuple_or_pair_type(call->getType()) && alg->num_args >= 3) {
+                    add_iter_elem(0u, alg->first_arg);
+                    add_iter_elem(1u, alg->first_arg + 2);
                     return;
                 }
                 if (alg->is_ranges && is_std_ranges_result_type(call->getType())) {

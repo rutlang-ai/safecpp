@@ -147,18 +147,12 @@ bool is_std_record_named(const CXXRecordDecl* rd, llvm::StringRef name) {
     return rd->getName() == name && is_in_std_namespace(rd->getDeclContext());
 }
 
-bool is_exclusive_lock_guard_record(const CXXRecordDecl* rd) {
+bool is_std_lock_guard_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
     if (!is_in_std_namespace(rd->getDeclContext())) return false;
     const llvm::StringRef name = rd->getName();
-    return name == "lock_guard" || name == "unique_lock" || name == "scoped_lock";
-}
-
-bool is_std_lock_guard_record(const CXXRecordDecl* rd) {
-    if (is_exclusive_lock_guard_record(rd)) return true;
-    if (!rd || !rd->getIdentifier()) return false;
-    if (!is_in_std_namespace(rd->getDeclContext())) return false;
-    return rd->getName() == "shared_lock";
+    return name == "lock_guard" || name == "unique_lock" || name == "scoped_lock" ||
+           name == "shared_lock";
 }
 
 bool is_std_mutex_record(const CXXRecordDecl* rd, bool& is_recursive) {
@@ -2746,39 +2740,47 @@ MutexKey extract_mutex_key(const Expr* expr,
 struct LockVal {
     static constexpr uint8_t MaxExactDepth = 62;
     static constexpr uint64_t Bit0 = 1ULL << 0;            // depth 0 (unlocked)
-    static constexpr uint64_t Bit1 = 1ULL << 1;            // depth 1 (locked)
+    static constexpr uint64_t Bit1 = 1ULL << 1;            // depth 1 (exclusive locked)
+    static constexpr uint64_t BitShared = 1ULL << 2;       // shared locked (non-recursive)
     static constexpr uint64_t BitDeep = 1ULL << 63;        // depth >= 63 (recursive, saturated)
-    static constexpr uint64_t BitLockedMask = ~Bit0;       // depths >= 1
+    static constexpr uint64_t BitLockedMask = ~Bit0;       // depths >= 1 (or shared)
     static constexpr uint64_t BitShiftableMask = ~BitDeep; // depths 0..62
 
     uint64_t bits = Bit0;
     bool is_recursive = false;
 
     static LockVal unlocked(bool rec) { return LockVal{Bit0, rec}; }
-    static LockVal locked(bool rec) { return LockVal{Bit1, rec}; }
+    static LockVal locked(bool rec, bool is_shared = false) {
+        return LockVal{(!rec && is_shared) ? BitShared : Bit1, rec};
+    }
 
     bool may_be_locked() const { return (bits & BitLockedMask) != 0; }
 
-    LockVal on_lock() const {
+    LockVal on_lock(bool is_shared = false) const {
         if (!is_recursive) {
-            return LockVal{Bit1, false};
+            return LockVal{is_shared ? BitShared : Bit1, false};
         }
         const uint64_t next = ((bits & BitShiftableMask) << 1) | (bits & BitDeep);
         return LockVal{next ? next : Bit1, true};
     }
 
-    LockVal on_unlock() const {
+    LockVal on_unlock(bool is_shared = false) const {
         if (!is_recursive) {
-            return LockVal{Bit0, false};
+            const uint64_t cleared_bit = is_shared ? BitShared : Bit1;
+            uint64_t next = bits & ~cleared_bit;
+            if ((bits & cleared_bit) != 0) {
+                next |= Bit0;
+            }
+            return LockVal{next ? next : Bit0, false};
         }
         const uint64_t next =
             (bits & Bit0) | ((bits & BitLockedMask) >> 1) | (bits & BitDeep);
         return LockVal{next ? next : Bit0, true};
     }
 
-    LockVal on_try_lock() const {
+    LockVal on_try_lock(bool is_shared = false) const {
         LockVal res = *this;
-        res.join_from(on_lock());
+        res.join_from(on_lock(is_shared));
         return res;
     }
 
@@ -2830,6 +2832,7 @@ struct AdoptedMutex {
 
 struct AdoptedTarget {
     bool is_recursive = false;
+    bool is_shared = false;
     uint8_t bits = 0;
     uint8_t own_count = 1;
     bool has_branch_vals = false;
@@ -2838,8 +2841,8 @@ struct AdoptedTarget {
     LockVal on_not_owns;
 
     bool operator==(const AdoptedTarget& o) const {
-        return is_recursive == o.is_recursive && bits == o.bits && own_count == o.own_count &&
-               has_branch_vals == o.has_branch_vals &&
+        return is_recursive == o.is_recursive && is_shared == o.is_shared && bits == o.bits &&
+               own_count == o.own_count && has_branch_vals == o.has_branch_vals &&
                may_be_disassociated == o.may_be_disassociated &&
                (!has_branch_vals || (on_owns == o.on_owns && on_not_owns == o.on_not_owns));
     }
@@ -2900,7 +2903,7 @@ struct MutexCfgState {
             if (plit != present_locks.end()) {
                 LockVal after_own_unlock = plit->second;
                 for (uint8_t i = 0; i < present.own_count; ++i) {
-                    after_own_unlock = after_own_unlock.on_unlock();
+                    after_own_unlock = after_own_unlock.on_unlock(present.is_shared);
                 }
                 if ((mlit->second.bits & ~after_own_unlock.bits) == 0) {
                     return AdoptedGuard::UnlockedByGuard;
@@ -2929,6 +2932,7 @@ struct MutexCfgState {
                 AdoptedTarget& dt = tit->second;
                 uint8_t merged_bits = dt.bits | ot.bits;
                 const bool merged_rec = dt.is_recursive || ot.is_recursive;
+                const bool merged_shared = dt.is_shared || ot.is_shared;
                 const bool merged_disassoc =
                     dt.may_be_disassociated || ot.may_be_disassociated;
                 uint8_t merged_count = dt.own_count;
@@ -2937,10 +2941,11 @@ struct MutexCfgState {
                     merged_bits |= AdoptedGuard::Released;
                 }
                 if (merged_bits != dt.bits || merged_rec != dt.is_recursive ||
-                    merged_count != dt.own_count ||
+                    merged_shared != dt.is_shared || merged_count != dt.own_count ||
                     merged_disassoc != dt.may_be_disassociated) {
                     dt.bits = merged_bits;
                     dt.is_recursive = merged_rec;
+                    dt.is_shared = merged_shared;
                     dt.own_count = merged_count;
                     dt.may_be_disassociated = merged_disassoc;
                     changed = true;
@@ -3432,11 +3437,14 @@ GuardCtorKind classify_lock_guard_ctor(
     const MutexCfgState& state,
     const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
-    llvm::SmallVectorImpl<AdoptedMutex>& out) {
+    llvm::SmallVectorImpl<AdoptedMutex>& out,
+    bool& is_shared) {
+    is_shared = false;
     if (!ctor) return GuardCtorKind::None;
     const CXXConstructorDecl* cd = ctor->getConstructor();
-    if (!cd || !is_exclusive_lock_guard_record(cd->getParent())) return GuardCtorKind::None;
+    if (!cd || !is_std_lock_guard_record(cd->getParent())) return GuardCtorKind::None;
     if (cd->isCopyOrMoveConstructor() || ctor->getNumArgs() == 0) return GuardCtorKind::None;
+    is_shared = is_std_record_named(cd->getParent(), "shared_lock");
 
     bool has_adopt = false;
     bool has_defer = false;
@@ -3475,8 +3483,8 @@ GuardCtorKind classify_lock_guard_ctor(
     if (has_try) return GuardCtorKind::TryToLock;
     if (has_adopt) return GuardCtorKind::Adopt;
     if (has_defer) return GuardCtorKind::Defer;
-    // unique_lock(mutex, timeout_duration / timeout_time) is a timed try-lock.
-    if (is_std_record_named(cd->getParent(), "unique_lock") && ctor->getNumArgs() != 1) {
+    // unique_lock / shared_lock(mutex, timeout_duration / timeout_time) is a timed try-lock.
+    if (is_unique_or_shared_lock_record(cd->getParent()) && ctor->getNumArgs() != 1) {
         return GuardCtorKind::TryToLock;
     }
     return GuardCtorKind::Acquire;
@@ -3570,7 +3578,7 @@ const CXXConstructExpr* unwrap_lock_guard_init_ctor(
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
             const CXXConstructorDecl* cd = ctor->getConstructor();
-            if (!cd || !is_exclusive_lock_guard_record(cd->getParent())) return nullptr;
+            if (!cd || !is_std_lock_guard_record(cd->getParent())) return nullptr;
             if (record_ctors) record_ctors->insert(ctor);
             if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
                 const Expr* inner = strip_wrappers(ctor->getArg(0));
@@ -3771,7 +3779,7 @@ public:
         if (!ctor) return true;
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (cd) {
-            if (is_exclusive_lock_guard_record(cd->getParent()) &&
+            if (is_std_lock_guard_record(cd->getParent()) &&
                 !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
                 found = true;
             }
@@ -3791,7 +3799,8 @@ public:
         if (!md || !md->getIdentifier()) return true;
         const llvm::StringRef name = md->getName();
         if (name != "lock" && name != "try_lock" && name != "try_lock_for" &&
-            name != "try_lock_until") {
+            name != "try_lock_until" && name != "lock_shared" && name != "try_lock_shared" &&
+            name != "try_lock_shared_for" && name != "try_lock_shared_until") {
             return true;
         }
         bool is_rec = false;
@@ -3819,7 +3828,9 @@ bool is_mutex_member_call(
     if (!is_std_mutex_record(md->getParent(), is_recursive)) return false;
     const llvm::StringRef name = md->getName();
     if (name != "lock" && name != "unlock" && name != "try_lock" &&
-        name != "try_lock_for" && name != "try_lock_until") {
+        name != "try_lock_for" && name != "try_lock_until" && name != "lock_shared" &&
+        name != "unlock_shared" && name != "try_lock_shared" &&
+        name != "try_lock_shared_for" && name != "try_lock_shared_until") {
         return false;
     }
     AdoptedMutex resolved;
@@ -5304,7 +5315,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (it->second.bits & AdoptedGuard::Owns) {
                     val.is_recursive = val.is_recursive || it->second.is_recursive;
                     for (uint8_t i = 0; i < it->second.own_count; ++i) {
-                        val = val.on_lock();
+                        val = val.on_lock(it->second.is_shared);
                     }
                 }
             }
@@ -5398,13 +5409,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
-    static AdoptedGuard make_adopted_guard(llvm::ArrayRef<AdoptedMutex> mutexes, uint8_t bits) {
+    static AdoptedGuard make_adopted_guard(llvm::ArrayRef<AdoptedMutex> mutexes,
+                                           uint8_t bits,
+                                           bool is_shared) {
         AdoptedGuard g;
         for (const AdoptedMutex& am : mutexes) {
             auto [it, inserted] = g.targets.try_emplace(
-                am.key, AdoptedTarget{am.is_recursive, bits, /*own_count=*/1});
+                am.key, AdoptedTarget{am.is_recursive, is_shared, bits, /*own_count=*/1});
             if (!inserted) {
                 it->second.is_recursive |= am.is_recursive;
+                it->second.is_shared |= is_shared;
                 if (it->second.own_count <= LockVal::MaxExactDepth) ++it->second.own_count;
             }
         }
@@ -5412,7 +5426,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     static AdoptedGuard make_deferred_guard(const MutexCfgState& state,
-                                            llvm::ArrayRef<AdoptedMutex> mutexes) {
+                                            llvm::ArrayRef<AdoptedMutex> mutexes,
+                                            bool is_shared) {
         AdoptedGuard g;
         for (const AdoptedMutex& am : mutexes) {
             const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -5420,9 +5435,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                      ? AdoptedGuard::Released
                                      : AdoptedGuard::UnlockedByGuard;
             auto [it, inserted] = g.targets.try_emplace(
-                am.key, AdoptedTarget{am.is_recursive, bits, /*own_count=*/1});
+                am.key, AdoptedTarget{am.is_recursive, is_shared, bits, /*own_count=*/1});
             if (!inserted) {
                 it->second.is_recursive |= am.is_recursive;
+                it->second.is_shared |= is_shared;
                 it->second.bits |= bits;
             }
         }
@@ -5543,7 +5559,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             invalidate_guards_for_mutex(state, expr_guards, key);
             LockVal unlocked = prev;
             for (uint8_t i = 0; i < target.own_count; ++i) {
-                unlocked = unlocked.on_unlock();
+                unlocked = unlocked.on_unlock(target.is_shared);
             }
             if ((target.bits & AdoptedGuard::Released) == 0) {
                 state.locks[key] = unlocked;
@@ -5579,7 +5595,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         MutexCfgState& state,
         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
         const VarDecl* guard_var,
-        llvm::SmallVector<AdoptedMutex, 2> mutexes) {
+        llvm::SmallVector<AdoptedMutex, 2> mutexes,
+        bool is_shared) {
         AdoptedGuard g;
         for (const AdoptedMutex& am : mutexes) {
             const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -5588,15 +5605,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!am.is_recursive && prev.may_be_locked()) {
                 bits = static_cast<uint8_t>(AdoptedGuard::Owns | AdoptedGuard::Released);
             }
-            AdoptedTarget target{am.is_recursive, bits, /*own_count=*/1};
+            AdoptedTarget target{am.is_recursive, is_shared, bits, /*own_count=*/1};
             if (mutexes.size() == 1) {
                 target.has_branch_vals = true;
-                target.on_owns = prev.on_lock();
+                target.on_owns = prev.on_lock(is_shared);
                 target.on_not_owns = prev;
             }
             mark_unlocked_guards_released(state, am.key);
             invalidate_guards_for_mutex(state, expr_guards, am.key);
-            state.locks[am.key] = prev.on_try_lock();
+            state.locks[am.key] = prev.on_try_lock(is_shared);
             g.targets[am.key] = std::move(target);
         }
         state.adopted_guards[guard_var] = std::move(g);
@@ -5781,7 +5798,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(inner)) {
                             const CXXConstructorDecl* cd = ctor->getConstructor();
-                            if (cd && is_exclusive_lock_guard_record(cd->getParent()) &&
+                            if (cd && is_std_lock_guard_record(cd->getParent()) &&
                                 !var_init_ctors.count(ctor) && !elided.count(ctor) &&
                                 !existing.count(ctor)) {
                                 out.push_back({ctor, bte});
@@ -5916,16 +5933,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (is_local_auto_guard(vd)) {
                     if (const CXXConstructExpr* ctor = unwrap_lock_guard_init_ctor(init)) {
                         llvm::SmallVector<AdoptedMutex, 2> mutexes;
+                        bool is_shared = false;
                         const GuardCtorKind kind = classify_lock_guard_ctor(
-                            ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
+                            ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes, is_shared);
                         if (kind == GuardCtorKind::Adopt) {
                             state.adopted_guards[canon] =
-                                make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                                make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                         } else if (kind == GuardCtorKind::Defer) {
-                            state.adopted_guards[canon] = make_deferred_guard(state, mutexes);
+                            state.adopted_guards[canon] =
+                                make_deferred_guard(state, mutexes, is_shared);
                         } else if (kind == GuardCtorKind::TryToLock) {
                             apply_try_to_lock_guard_ctor(state, expr_guards, canon,
-                                                         std::move(mutexes));
+                                                         std::move(mutexes), is_shared);
                         } else if (kind == GuardCtorKind::Acquire) {
                             for (const AdoptedMutex& am : mutexes) {
                                 const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -5936,10 +5955,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 }
                                 mark_unlocked_guards_released(state, am.key);
                                 invalidate_guards_for_mutex(state, expr_guards, am.key);
-                                state.locks[am.key] = prev.on_lock();
+                                state.locks[am.key] = prev.on_lock(is_shared);
                             }
                             state.adopted_guards[canon] =
-                                make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                                make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                         } else if (const CXXConstructorDecl* cd = ctor->getConstructor();
                                    cd && cd->isMoveConstructor() &&
                                    is_unique_or_shared_lock_record(cd->getParent()) &&
@@ -6049,12 +6068,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle move-assignment of std::unique_lock (`ul2 = std::move(ul1);` or temporary).
+        // Handle move-assignment of std::unique_lock / std::shared_lock (`ul2 = std::move(ul1);` or temporary).
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
             op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
             const CXXRecordDecl* lhs_rd =
                 op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
-            if (is_std_record_named(lhs_rd, "unique_lock")) {
+            if (is_unique_or_shared_lock_record(lhs_rd)) {
                 eval_child(op->getArg(1));
                 eval_child(op->getArg(0));
                 const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
@@ -6080,16 +6099,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else if (const CXXConstructExpr* rhs_ctor =
                                    unwrap_lock_guard_init_ctor(op->getArg(1))) {
                         llvm::SmallVector<AdoptedMutex, 2> mutexes;
+                        bool is_shared = false;
                         const GuardCtorKind kind = classify_lock_guard_ctor(
-                            rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
+                            rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes, is_shared);
                         if (kind == GuardCtorKind::Adopt) {
                             state.adopted_guards[lhs] =
-                                make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                                make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                         } else if (kind == GuardCtorKind::Defer) {
-                            state.adopted_guards[lhs] = make_deferred_guard(state, mutexes);
+                            state.adopted_guards[lhs] =
+                                make_deferred_guard(state, mutexes, is_shared);
                         } else if (kind == GuardCtorKind::TryToLock) {
                             apply_try_to_lock_guard_ctor(state, expr_guards, lhs,
-                                                         std::move(mutexes));
+                                                         std::move(mutexes), is_shared);
                         } else if (kind == GuardCtorKind::Acquire) {
                             for (const AdoptedMutex& am : mutexes) {
                                 const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
@@ -6101,10 +6122,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 }
                                 mark_unlocked_guards_released(state, am.key);
                                 invalidate_guards_for_mutex(state, expr_guards, am.key);
-                                state.locks[am.key] = prev.on_lock();
+                                state.locks[am.key] = prev.on_lock(is_shared);
                             }
                             state.adopted_guards[lhs] =
-                                make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                                make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                         }
                     }
                 } else if (src) {
@@ -6149,19 +6170,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (var_init_ctors.count(ctor)) return;
             const CXXBindTemporaryExpr* temp_bte = ctor_to_temp_bte.lookup(ctor);
             llvm::SmallVector<AdoptedMutex, 2> mutexes;
-            const GuardCtorKind kind =
-                classify_lock_guard_ctor(ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes);
+            bool is_shared = false;
+            const GuardCtorKind kind = classify_lock_guard_ctor(
+                ctor, state, expr_mutex_ptrs, &mutated_ptrs, mutexes, is_shared);
             if (kind == GuardCtorKind::Adopt) {
                 if (temp_bte) {
                     TempGuard tg;
                     tg.is_adopt = true;
-                    tg.guard = make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                    tg.guard = make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                     state.temp_guards[temp_bte] = std::move(tg);
                 } else {
                     for (const AdoptedMutex& am : mutexes) {
                         const LockVal prev = get_lock_val(state, am.key, am.is_recursive);
                         invalidate_guards_for_mutex(state, expr_guards, am.key);
-                        state.locks[am.key] = prev.on_unlock();
+                        state.locks[am.key] = prev.on_unlock(is_shared);
                     }
                 }
             } else if (kind == GuardCtorKind::Acquire) {
@@ -6176,10 +6198,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             report_double_lock(ctor->getBeginLoc(), ctor->getSourceRange());
                         }
                         auto [it, inserted] = tg.guard.targets.try_emplace(
-                            am.key, AdoptedTarget{am.is_recursive, AdoptedGuard::Owns,
+                            am.key, AdoptedTarget{am.is_recursive, is_shared, AdoptedGuard::Owns,
                                                   /*own_count=*/1});
                         if (!inserted) {
                             it->second.is_recursive |= am.is_recursive;
+                            it->second.is_shared |= is_shared;
                             if (it->second.own_count <= LockVal::MaxExactDepth) {
                                 ++it->second.own_count;
                             }
@@ -6197,13 +6220,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (!am.is_recursive && prev.may_be_locked()) {
                             report_double_lock(ctor->getBeginLoc(), ctor->getSourceRange());
                         }
-                        temp_locks[am.key] = prev.on_lock();
+                        temp_locks[am.key] = prev.on_lock(is_shared);
                     }
                 }
             } else if (kind == GuardCtorKind::TryToLock && temp_bte) {
                 TempGuard tg;
                 tg.is_adopt = false;
-                tg.guard = make_adopted_guard(mutexes, AdoptedGuard::Owns);
+                tg.guard = make_adopted_guard(mutexes, AdoptedGuard::Owns, is_shared);
                 state.temp_guards[temp_bte] = std::move(tg);
             } else if (const CXXConstructorDecl* cd = ctor->getConstructor();
                        cd && cd->isMoveConstructor() &&
@@ -6233,7 +6256,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle `m.lock()` / `m.unlock()` / `m.try_lock()` and tracked unique_lock methods.
+        // Handle `m.lock()` / `m.unlock()` / `m.try_lock*()` / shared equivalents and tracked guard methods.
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
             eval_child(mce->getImplicitObjectArgument());
             for (const Expr* a : mce->arguments()) {
@@ -6245,17 +6268,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (is_mutex_member_call(mce, state, expr_mutex_ptrs, &mutated_ptrs, mname, key,
                                      is_rec)) {
                 const LockVal prev = get_lock_val(state, key, is_rec);
-                if (mname == "lock") {
+                if (mname == "lock" || mname == "lock_shared") {
+                    const bool is_shared = (mname == "lock_shared");
                     const LockVal eff = get_effective_lock_val(state, key, is_rec);
                     if (diagnose && !is_rec && eff.may_be_locked()) {
                         report_double_lock(mce->getExprLoc(), mce->getSourceRange());
                     }
                     mark_unlocked_guards_released(state, key);
                     invalidate_guards_for_mutex(state, expr_guards, key);
-                    state.locks[key] = prev.on_lock();
-                } else if (mname == "unlock") {
+                    state.locks[key] = prev.on_lock(is_shared);
+                } else if (mname == "unlock" || mname == "unlock_shared") {
+                    const bool is_shared = (mname == "unlock_shared");
                     invalidate_guards_for_mutex(state, expr_guards, key);
-                    const LockVal next = prev.on_unlock();
+                    const LockVal next = prev.on_unlock(is_shared);
                     state.locks[key] = next;
                     if (!next.may_be_locked()) {
                         for (auto& [vd, g] : state.adopted_guards) {
@@ -6268,12 +6293,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 } else if (mname == "try_lock" || mname == "try_lock_for" ||
-                           mname == "try_lock_until") {
-                    const LockVal on_success = prev.on_lock();
+                           mname == "try_lock_until" || mname == "try_lock_shared" ||
+                           mname == "try_lock_shared_for" || mname == "try_lock_shared_until") {
+                    const bool is_shared =
+                        (mname == "try_lock_shared" || mname == "try_lock_shared_for" ||
+                         mname == "try_lock_shared_until");
+                    const LockVal on_success = prev.on_lock(is_shared);
                     const LockVal on_failure = prev;
                     mark_unlocked_guards_released(state, key);
                     invalidate_guards_for_mutex(state, expr_guards, key);
-                    state.locks[key] = prev.on_try_lock();
+                    state.locks[key] = prev.on_try_lock(is_shared);
                     expr_guards[mce] = TryLockGuard{std::move(key), is_rec,
                                                     /*true_means_locked=*/true, on_success,
                                                     on_failure};
@@ -6318,8 +6347,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     } else if (!target.is_recursive &&
                                                bits == (AdoptedGuard::Owns |
                                                         AdoptedGuard::UnlockedByGuard)) {
-                                        on_success = LockVal::locked(false);
+                                        on_success = LockVal::locked(false, target.is_shared);
                                         on_failure = LockVal::unlocked(false);
+                                    } else if (!target.is_recursive &&
+                                               (cur.bits & (target.is_shared
+                                                                ? LockVal::BitShared
+                                                                : LockVal::Bit1)) != 0) {
+                                        on_success.bits =
+                                            target.is_shared ? LockVal::BitShared : LockVal::Bit1;
                                     } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
                                         on_success.bits = cur.bits & LockVal::BitLockedMask;
                                     }
@@ -6369,7 +6404,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     report_double_lock(mce->getExprLoc(), mce->getSourceRange());
                                 }
                                 invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = multi ? prev.on_try_lock() : prev.on_lock();
+                                state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                         : prev.on_lock(target.is_shared);
                                 target.bits = multi
                                                   ? static_cast<uint8_t>(
                                                         AdoptedGuard::Owns |
@@ -6384,7 +6420,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 auto& [key, target] = *it->second.targets.begin();
                                 const LockVal prev =
                                     get_lock_val(state, key, target.is_recursive);
-                                const LockVal on_success = prev.on_lock();
+                                const LockVal on_success = prev.on_lock(target.is_shared);
                                 const LockVal on_failure = prev;
                                 const bool already_released =
                                     (target.bits & AdoptedGuard::Released) != 0 ||
@@ -6393,7 +6429,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                                  ? AdoptedGuard::Released
                                                                  : AdoptedGuard::UnlockedByGuard;
                                 invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = prev.on_try_lock();
+                                state.locks[key] = prev.on_try_lock(target.is_shared);
                                 expr_guards[mce] = TryLockGuard{
                                     key, target.is_recursive, /*true_means_locked=*/true,
                                     on_success, on_failure, vd, AdoptedGuard::Owns, not_own_bits};
@@ -6413,7 +6449,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         already_released ? AdoptedGuard::Released
                                                          : AdoptedGuard::UnlockedByGuard;
                                     invalidate_guards_for_mutex(state, expr_guards, key);
-                                    state.locks[key] = prev.on_try_lock();
+                                    state.locks[key] = prev.on_try_lock(target.is_shared);
                                     target.bits =
                                         static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
                                     target.has_branch_vals = false;
@@ -6449,7 +6485,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     if (!(target.bits & AdoptedGuard::Owns)) continue;
                                     LockVal lv = get_lock_val(state, key, target.is_recursive);
                                     for (uint8_t i = 0; i < target.own_count; ++i) {
-                                        lv = lv.on_lock();
+                                        lv = lv.on_lock(target.is_shared);
                                     }
                                     invalidate_guards_for_mutex(state, expr_guards, key);
                                     state.locks[key] = lv;
@@ -6467,7 +6503,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     report_double_lock(mce->getExprLoc(), mce->getSourceRange());
                                 }
                                 invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = multi ? prev.on_try_lock() : prev.on_lock();
+                                state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                         : prev.on_lock(target.is_shared);
                                 target.bits = multi
                                                   ? static_cast<uint8_t>(
                                                         AdoptedGuard::Owns |
@@ -6810,7 +6847,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
                         const CXXRecordDecl* lhs_rd =
                             op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                        if (is_std_record_named(lhs_rd, "unique_lock")) {
+                        if (is_unique_or_shared_lock_record(lhs_rd)) {
                             unwrap_lock_guard_init_ctor(op->getArg(1), &var_init_ctors);
                         }
                     }

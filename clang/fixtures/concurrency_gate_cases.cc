@@ -448,6 +448,24 @@ struct shared_mutex {
     bool try_lock() { return true; }
     void unlock() {}
     void lock_shared() {}
+    bool try_lock_shared() { return true; }
+    void unlock_shared() {}
+};
+
+struct shared_timed_mutex {
+    void lock() {}
+    bool try_lock() { return true; }
+    template <typename D>
+    bool try_lock_for(const D&) { return true; }
+    template <typename TP>
+    bool try_lock_until(const TP&) { return true; }
+    void unlock() {}
+    void lock_shared() {}
+    bool try_lock_shared() { return true; }
+    template <typename D>
+    bool try_lock_shared_for(const D&) { return true; }
+    template <typename TP>
+    bool try_lock_shared_until(const TP&) { return true; }
     void unlock_shared() {}
 };
 
@@ -543,13 +561,77 @@ scoped_lock(Mutexes&...) -> scoped_lock<Mutexes...>;
 template <typename Mutex>
 struct shared_lock {
     Mutex* m = nullptr;
-    explicit shared_lock(Mutex& mtx) : m(&mtx) { m->lock_shared(); }
+    bool owns = false;
+    shared_lock() noexcept = default;
+    explicit shared_lock(Mutex& mtx) : m(&mtx), owns(true) { m->lock_shared(); }
+    shared_lock(Mutex& mtx, defer_lock_t) noexcept : m(&mtx), owns(false) {}
+    shared_lock(Mutex& mtx, adopt_lock_t) noexcept : m(&mtx), owns(true) {}
+    shared_lock(Mutex& mtx, try_to_lock_t) : m(&mtx), owns(m->try_lock_shared()) {}
+    template <typename Timeout>
+    shared_lock(Mutex& mtx, const Timeout& t) : m(&mtx), owns(m->try_lock_shared_for(t)) {}
+    shared_lock(shared_lock&& o) noexcept : m(o.m), owns(o.owns) {
+        o.m = nullptr;
+        o.owns = false;
+    }
+    shared_lock& operator=(shared_lock&& o) noexcept {
+        if (this != &o) {
+            if (m && owns) m->unlock_shared();
+            m = o.m;
+            owns = o.owns;
+            o.m = nullptr;
+            o.owns = false;
+        }
+        return *this;
+    }
+    void lock() {
+        m->lock_shared();
+        owns = true;
+    }
+    bool try_lock() {
+        owns = m->try_lock_shared();
+        return owns;
+    }
+    template <typename D>
+    bool try_lock_for(const D& d) {
+        owns = m->try_lock_shared_for(d);
+        return owns;
+    }
+    template <typename TP>
+    bool try_lock_until(const TP& tp) {
+        owns = m->try_lock_shared_until(tp);
+        return owns;
+    }
+    void unlock() {
+        m->unlock_shared();
+        owns = false;
+    }
+    void swap(shared_lock& o) noexcept {
+        Mutex* tm = m;
+        bool to = owns;
+        m = o.m;
+        owns = o.owns;
+        o.m = tm;
+        o.owns = to;
+    }
+    Mutex* release() noexcept {
+        Mutex* ret = m;
+        m = nullptr;
+        owns = false;
+        return ret;
+    }
+    Mutex* mutex() const noexcept { return m; }
+    bool owns_lock() const noexcept { return owns; }
+    explicit operator bool() const noexcept { return owns; }
     ~shared_lock() {
-        if (m) m->unlock_shared();
+        if (m && owns) m->unlock_shared();
     }
 };
 template <typename Mutex>
 shared_lock(Mutex&) -> shared_lock<Mutex>;
+template <typename Mutex>
+void swap(shared_lock<Mutex>& a, shared_lock<Mutex>& b) noexcept {
+    a.swap(b);
+}
 
 }  // namespace std
 
@@ -6668,6 +6750,266 @@ void test_r20_ptr_guard_rebind_double_lock_bad(std::mutex& m, std::mutex& other)
     p = &other;
     m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
     m.unlock();
+}
+
+// =========================================================================
+// Round 21 regression tests:
+//   Shared-mutex operations (lock_shared / try_lock_shared* / unlock_shared)
+//   and std::shared_lock ownership/release/mode tracking in the mutex CFG.
+// =========================================================================
+
+std::shared_lock<std::shared_mutex> test_r21_return_adopted_shared_lock_ok(
+    std::shared_mutex& m) {
+    m.lock_shared();
+    return std::shared_lock<std::shared_mutex>(m, std::adopt_lock);
+}
+
+void test_r21_shared_unlock_without_local_lock_ok(std::shared_mutex& m) {
+    m.unlock_shared();
+}
+
+void test_r21_shared_mutex_and_lock_ok(std::shared_mutex& m,
+                                       std::shared_mutex& other,
+                                       std::shared_timed_mutex& stm,
+                                       bool cond) {
+    // PRRT_kwDOWaTJHM7KRSCT: manual unlock_shared() after shared_lock::release().
+    {
+        std::shared_lock<std::shared_mutex> g(m);
+        auto* p = g.release();
+        p->unlock_shared();
+    }
+
+    // Chained release()->unlock_shared() on named and temporary shared_lock.
+    {
+        std::shared_lock<std::shared_mutex> g(m);
+        g.release()->unlock_shared();
+    }
+    {
+        std::shared_lock<std::shared_mutex>(m).release()->unlock_shared();
+    }
+
+    // Lifetime-extended shared_lock released and manually unlocked.
+    {
+        auto&& g = std::shared_lock<std::shared_mutex>(m);
+        auto* p = g.release();
+        p->unlock_shared();
+    }
+
+    // Manual lock_shared() / unlock_shared().
+    {
+        m.lock_shared();
+        do_work();
+        m.unlock_shared();
+    }
+
+    // Unlocking shared lock then acquiring exclusive lock cleanly.
+    {
+        std::shared_lock<std::shared_mutex> g(m);
+        g.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Adopt shared ownership into std::shared_lock.
+    {
+        m.lock_shared();
+        std::shared_lock<std::shared_mutex> g(m, std::adopt_lock);
+        (void)g;
+    }
+    {
+        m.lock_shared();
+        std::shared_lock<std::shared_mutex> g(m, std::adopt_lock);
+        auto* p = g.release();
+        p->unlock_shared();
+    }
+
+    // Deferred shared_lock, manual shared lock/unlock, then guard lock.
+    {
+        std::shared_lock<std::shared_mutex> g(m, std::defer_lock);
+        m.lock_shared();
+        m.unlock_shared();
+        g.lock();
+    }
+
+    // try_to_lock and timed shared_lock constructors with owns_lock() / bool refinement.
+    {
+        std::shared_lock<std::shared_mutex> g(m, std::try_to_lock);
+        if (g.owns_lock()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::shared_lock<std::shared_mutex> g(m, std::try_to_lock);
+        if (g) {
+            auto* p = g.release();
+            p->unlock_shared();
+        }
+    }
+    {
+        std::shared_lock<std::shared_timed_mutex> g(stm, 10);
+        if (g.owns_lock()) {
+            auto* p = g.release();
+            p->unlock_shared();
+        }
+    }
+
+    // Conditional guard lock + owns_lock() branch refinement.
+    {
+        std::shared_lock<std::shared_mutex> g(m, std::defer_lock);
+        if (cond) {
+            g.lock();
+        }
+        if (g.owns_lock()) {
+            auto* p = g.release();
+            p->unlock_shared();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+
+    // Manual try_lock_shared / try_lock_shared_for / try_lock_shared_until branches.
+    if (m.try_lock_shared()) {
+        do_work();
+        m.unlock_shared();
+    }
+    if (stm.try_lock_shared_for(10)) {
+        do_work();
+        stm.unlock_shared();
+    }
+    if (stm.try_lock_shared_until(10)) {
+        do_work();
+        stm.unlock_shared();
+    }
+    if (!m.try_lock_shared()) {
+        return;
+    }
+    m.unlock_shared();
+
+    // Move construction, move assignment, temporary move, and swap on std::shared_lock.
+    {
+        std::shared_lock<std::shared_mutex> g1(m);
+        std::shared_lock<std::shared_mutex> g2(std::move(g1));
+        auto* p = g2.release();
+        p->unlock_shared();
+    }
+    {
+        std::shared_lock<std::shared_mutex> g1(m);
+        std::shared_lock<std::shared_mutex> g2(other);
+        g2 = std::move(g1);
+        other.lock();
+        other.unlock();
+    }
+    {
+        std::shared_lock<std::shared_mutex> g(m);
+        g = std::shared_lock<std::shared_mutex>(other);
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::shared_lock<std::shared_mutex> g(m);
+        std::shared_lock<std::shared_mutex>(std::move(g)).release()->unlock_shared();
+    }
+    {
+        std::shared_lock<std::shared_mutex> g1(m);
+        std::shared_lock<std::shared_mutex> g2(other);
+        std::swap(g1, g2);
+        g1.unlock();
+        other.lock();
+        other.unlock();
+    }
+}
+
+void test_r21_manual_lock_shared_leak_bad(std::shared_mutex& m) {
+    m.lock_shared();
+    do_work();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_shared_lock_release_leak_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> g(m);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_try_lock_shared_leak_bad(std::shared_mutex& m) {
+    if (m.try_lock_shared()) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_try_lock_shared_for_leak_bad(std::shared_timed_mutex& stm) {
+    if (stm.try_lock_shared_for(10)) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_try_lock_shared_until_leak_bad(std::shared_timed_mutex& stm) {
+    if (stm.try_lock_shared_until(10)) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_lock_shared_wrong_unlock_bad(std::shared_mutex& m) {
+    m.lock_shared();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_lock_exclusive_wrong_unlock_shared_bad(std::shared_mutex& m) {
+    m.lock();
+    m.unlock_shared();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_shared_lock_release_wrong_unlock_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> g(m);
+    auto* p = g.release();
+    p->unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_adopt_shared_with_lock_guard_bad(std::shared_mutex& m) {
+    m.lock_shared();
+    std::lock_guard<std::shared_mutex> g(m, std::adopt_lock);
+    (void)g;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_adopt_exclusive_with_shared_lock_bad(std::shared_mutex& m) {
+    m.lock();
+    std::shared_lock<std::shared_mutex> g(m, std::adopt_lock);
+    (void)g;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r21_shared_lock_then_exclusive_lock_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> g(m);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r21_exclusive_lock_then_shared_lock_bad(std::shared_mutex& m) {
+    m.lock();
+    std::shared_lock<std::shared_mutex> g(m); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)g;
+}
+
+void test_r21_double_lock_shared_bad(std::shared_mutex& m) {
+    m.lock_shared();
+    m.lock_shared(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock_shared();
+}
+
+void test_r21_double_shared_lock_guard_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> g1(m);
+    std::shared_lock<std::shared_mutex> g2(m); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)g1;
+    (void)g2;
+}
+
+void test_r21_try_shared_lock_then_exclusive_lock_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> g(m, std::try_to_lock);
+    if (g.owns_lock()) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
 }
 
 #pragma clang diagnostic pop

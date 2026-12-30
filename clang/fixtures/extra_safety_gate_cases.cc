@@ -16633,6 +16633,347 @@ void good_r44_virtual_base_value_bytes(const R44D& d,
 }
 #endif
 
+// ============================================================================
+// Round 45: user-specialized std::default_delete / std::allocator side effects
+// ============================================================================
+
+std::optional<int> g_r45_opt;
+
+struct R45PlainUser {
+    int x = 0;
+};
+
+struct R45CtorDel {
+    int x = 0;
+};
+
+struct R45ArrDel {
+    int x = 0;
+};
+
+template <class T>
+struct R45Wrap {
+    T x{};
+};
+
+struct R45MoveDel {
+    int x = 0;
+};
+
+struct R45DmiDel {
+    int x = 0;
+};
+
+struct R45DtorDel {
+    int x = 0;
+};
+
+struct R45SwapDel {
+    int x = 0;
+};
+
+struct R45CallDel {
+    int x = 0;
+};
+
+struct R45CtorAlloc {
+    int x = 0;
+};
+
+struct R45DtorAlloc {
+    int x = 0;
+};
+
+struct R45SwapAlloc {
+    int x = 0;
+};
+
+namespace std {
+template <>
+struct default_delete<R45CtorDel> {
+    default_delete() { g_r45_opt.reset(); }
+    void operator()(R45CtorDel* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45ArrDel[]> {
+    default_delete() { g_r45_opt.reset(); }
+    void operator()(R45ArrDel* p) const { delete[] p; }
+};
+
+template <class T>
+struct default_delete<R45Wrap<T>> {
+    default_delete() { g_r45_opt.reset(); }
+    void operator()(R45Wrap<T>* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45MoveDel> {
+    default_delete() = default;
+    default_delete(const default_delete&) = default;
+    default_delete(default_delete&&) { g_r45_opt.reset(); }
+    default_delete& operator=(const default_delete&) = default;
+    default_delete& operator=(default_delete&&) = default;
+    void operator()(R45MoveDel* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45DmiDel> {
+    int side = (g_r45_opt.reset(), 0);
+    void operator()(R45DmiDel* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45DtorDel> {
+    default_delete() = default;
+    ~default_delete() { g_r45_opt.reset(); }
+    void operator()(R45DtorDel* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45SwapDel> {
+    friend void swap(default_delete&, default_delete&) noexcept { g_r45_opt.reset(); }
+    void operator()(R45SwapDel* p) const { delete p; }
+};
+
+template <>
+struct default_delete<R45CallDel> {
+    void operator()(R45CallDel* p) const {
+        g_r45_opt.reset();
+        delete p;
+    }
+};
+
+template <>
+struct allocator<R45CtorAlloc> {
+    using value_type = R45CtorAlloc;
+    allocator() { g_r45_opt.reset(); }
+    allocator(const allocator&) = default;
+    R45CtorAlloc* allocate(std::size_t n) {
+        return static_cast<R45CtorAlloc*>(::operator new(n * sizeof(R45CtorAlloc)));
+    }
+    void deallocate(R45CtorAlloc* p, std::size_t) noexcept { ::operator delete(p); }
+    bool operator==(const allocator&) const noexcept { return true; }
+};
+
+template <>
+struct allocator<R45DtorAlloc> {
+    using value_type = R45DtorAlloc;
+    allocator() = default;
+    ~allocator() { g_r45_opt.reset(); }
+    R45DtorAlloc* allocate(std::size_t n) {
+        return static_cast<R45DtorAlloc*>(::operator new(n * sizeof(R45DtorAlloc)));
+    }
+    void deallocate(R45DtorAlloc* p, std::size_t) noexcept { ::operator delete(p); }
+    bool operator==(const allocator&) const noexcept { return true; }
+};
+
+template <>
+struct allocator<R45SwapAlloc> {
+    using value_type = R45SwapAlloc;
+    friend void swap(allocator&, allocator&) noexcept { g_r45_opt.reset(); }
+    R45SwapAlloc* allocate(std::size_t n) {
+        return static_cast<R45SwapAlloc*>(::operator new(n * sizeof(R45SwapAlloc)));
+    }
+    void deallocate(R45SwapAlloc* p, std::size_t) noexcept { ::operator delete(p); }
+    bool operator==(const allocator&) const noexcept { return true; }
+};
+}  // namespace std
+
+struct R45UniquePtrHolder {
+    std::unique_ptr<R45CtorDel> p;
+};
+
+// Positive cases (MUST warn on unchecked *g_r45_opt)
+
+int bad_r45_unique_ptr_specialized_default_delete_ctor() {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45CtorDel> p;
+    (void)p;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_nullptr_ctor() {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45CtorDel> p(nullptr);
+    (void)p;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_ctor() {
+    g_r45_opt.emplace(1);
+    std::default_delete<R45CtorDel> d;
+    (void)d;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_array_ctor() {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45ArrDel[]> p;
+    (void)p;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_array_ctor() {
+    g_r45_opt.emplace(1);
+    std::default_delete<R45ArrDel[]> d;
+    (void)d;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_partial_specialized_default_delete_ctor() {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45Wrap<int>> p;
+    (void)p;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_partial_specialized_default_delete_ctor() {
+    g_r45_opt.emplace(1);
+    std::default_delete<R45Wrap<int>> d;
+    (void)d;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_move_ctor(std::unique_ptr<R45MoveDel> p) {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45MoveDel> q(std::move(p));
+    (void)q;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_dmi_ctor() {
+    g_r45_opt.emplace(1);
+    std::unique_ptr<R45DmiDel> p;
+    (void)p;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_dmi_ctor() {
+    g_r45_opt.emplace(1);
+    std::default_delete<R45DmiDel> d;
+    (void)d;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_dtor() {
+    g_r45_opt.emplace(1);
+    {
+        std::default_delete<R45DtorDel> d;
+        (void)d;
+    }
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_dtor() {
+    g_r45_opt.emplace(1);
+    {
+        std::unique_ptr<R45DtorDel> p;
+        (void)p;
+    }
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_unique_ptr_specialized_default_delete_reset(std::unique_ptr<R45CallDel>& p) {
+    g_r45_opt.emplace(1);
+    p.reset();
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_call() {
+    std::default_delete<R45CallDel> d;
+    g_r45_opt.emplace(1);
+    d(nullptr);
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_default_delete_swap() {
+    std::default_delete<R45SwapDel> a;
+    std::default_delete<R45SwapDel> b;
+    g_r45_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_holder_unique_ptr_specialized_default_delete() {
+    g_r45_opt.emplace(1);
+    R45UniquePtrHolder h;
+    (void)h;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_allocator_ctor() {
+    g_r45_opt.emplace(1);
+    std::allocator<R45CtorAlloc> a;
+    (void)a;
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_allocator_dtor() {
+    g_r45_opt.emplace(1);
+    {
+        std::allocator<R45DtorAlloc> a;
+        (void)a;
+    }
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_optional_specialized_allocator_emplace() {
+    std::optional<std::allocator<R45CtorAlloc>> o;
+    g_r45_opt.emplace(1);
+    o.emplace();
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r45_standalone_specialized_allocator_swap() {
+    std::allocator<R45SwapAlloc> a;
+    std::allocator<R45SwapAlloc> b;
+    g_r45_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r45_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn): standard non-user-specialized default_delete / allocator
+
+int good_r45_standard_unique_ptr_and_default_delete_pure() {
+    g_r45_opt.emplace(42);
+    std::unique_ptr<int> pi;
+    std::unique_ptr<int> pi_null(nullptr);
+    std::unique_ptr<int[]> pia;
+    std::unique_ptr<R45PlainUser> pu;
+    std::unique_ptr<R45PlainUser> pu2(std::move(pu));
+    std::unique_ptr<R45PlainUser[]> pua;
+    std::default_delete<int> di;
+    std::default_delete<R45PlainUser> du;
+    std::default_delete<R45PlainUser[]> dua;
+    std::allocator<R45PlainUser> au;
+    (void)pi;
+    (void)pi_null;
+    (void)pia;
+    (void)pu2;
+    (void)pua;
+    (void)di;
+    (void)du;
+    (void)dua;
+    (void)au;
+    return *g_r45_opt;
+}
+
+int good_r45_standard_default_delete_and_allocator_dtors_pure() {
+    g_r45_opt.emplace(42);
+    {
+        std::default_delete<int> di;
+        std::default_delete<R45PlainUser> du;
+        std::default_delete<R45PlainUser[]> dua;
+        std::allocator<R45PlainUser> au;
+        (void)di;
+        (void)du;
+        (void)dua;
+        (void)au;
+    }
+    return *g_r45_opt;
+}
+
 
 
 

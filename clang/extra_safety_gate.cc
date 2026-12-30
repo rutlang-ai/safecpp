@@ -1663,13 +1663,6 @@ struct OptCfgState {
     }
 };
 
-bool is_nullopt_type(QualType qt) {
-    qt = qt.getNonReferenceType();
-    const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
-    if (!rd || !rd->getIdentifier()) return false;
-    return rd->getName().contains_insensitive("nullopt");
-}
-
 bool is_std_nullopt_type(QualType qt) {
     if (qt.isNull()) return false;
     qt = qt.getNonReferenceType();
@@ -1680,13 +1673,6 @@ bool is_std_nullopt_type(QualType qt) {
     return def->isInStdNamespace() && def->getName() == "nullopt_t";
 }
 
-bool is_unexpected_type(QualType qt) {
-    qt = qt.getNonReferenceType();
-    const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
-    if (!rd || !rd->getIdentifier()) return false;
-    return rd->getName().contains_insensitive("unexpect");
-}
-
 bool is_std_unexpect_tag_type(QualType qt) {
     qt = qt.getNonReferenceType();
     const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
@@ -1694,10 +1680,6 @@ bool is_std_unexpect_tag_type(QualType qt) {
     const CXXRecordDecl* def = rd->getDefinition();
     if (!def) def = rd;
     return def->isInStdNamespace() && def->getName() == "unexpect_t";
-}
-
-bool is_nullopt_or_unexpected_type(QualType qt) {
-    return is_nullopt_type(qt) || is_unexpected_type(qt);
 }
 
 bool is_std_expected_type(QualType qt) {
@@ -5084,6 +5066,100 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return is_std_nullopt_tag_type(arg_ty);
     }
 
+    bool is_trusted_std_comparison_callee(const FunctionDecl* callee,
+                                          bool allow_std_detail = false) const {
+        if (!callee) return false;
+        const bool in_std =
+            callee->isInStdNamespace() ||
+            is_in_std_subnamespace(callee, "experimental") ||
+            (allow_std_detail && is_in_std_subnamespace(callee, "__detail")) ||
+            (isa<CXXMethodDecl>(callee) &&
+             (cast<CXXMethodDecl>(callee)->getParent()->isInStdNamespace() ||
+              is_in_std_subnamespace(cast<CXXMethodDecl>(callee)->getParent(), "experimental")));
+        if (!in_std) return false;
+        if (!is_system_header_loc(callee->getLocation())) return false;
+        if (const FunctionTemplateDecl* ftd = callee->getPrimaryTemplate()) {
+            if (!is_system_header_loc(ftd->getLocation())) return false;
+        }
+        const FunctionDecl* def_fn = nullptr;
+        if (callee->hasBody(def_fn) && def_fn && !is_system_header_loc(def_fn->getLocation())) {
+            return false;
+        }
+        return true;
+    }
+
+    enum class TrustedOptEmptyCmpKind {
+        None,
+        StdNullopt,
+        StdUnexpected,
+    };
+
+    TrustedOptEmptyCmpKind classify_trusted_std_opt_empty_cmp(const CXXOperatorCallExpr* ocall,
+                                                              const Expr*& opt_arg_out) const {
+        opt_arg_out = nullptr;
+        if (!ocall || ocall->getNumArgs() != 2) return TrustedOptEmptyCmpKind::None;
+        const OverloadedOperatorKind ook = ocall->getOperator();
+        if (ook != OO_EqualEqual && ook != OO_ExclaimEqual) return TrustedOptEmptyCmpKind::None;
+
+        const FunctionDecl* callee = ocall->getDirectCallee();
+        if (!is_trusted_std_comparison_callee(callee)) return TrustedOptEmptyCmpKind::None;
+
+        const Expr* a0 = ocall->getArg(0);
+        const Expr* a1 = ocall->getArg(1);
+        if (!a0 || !a1) return TrustedOptEmptyCmpKind::None;
+
+        const QualType raw_t0 = unwrap_derived_to_base_type(a0);
+        const QualType raw_t1 = unwrap_derived_to_base_type(a1);
+        const QualType t0 = !raw_t0.isNull() ? raw_t0 : a0->getType().getNonReferenceType();
+        const QualType t1 = !raw_t1.isNull() ? raw_t1 : a1->getType().getNonReferenceType();
+
+        auto has_user_defined_conversion = [](const Expr* arg) -> bool {
+            const Expr* cur = strip_transparent(arg);
+            if (!cur) return false;
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(cur)) {
+                if (ice->getCastKind() == CK_UserDefinedConversion) return true;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(cur)) {
+                if (ctor->getNumArgs() == 1) {
+                    const Expr* sub = strip_transparent(ctor->getArg(0));
+                    if (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(sub);
+                        ice && ice->getCastKind() == CK_UserDefinedConversion) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto match_pair = [&](const Expr* opt_arg, QualType opt_ty, const Expr* cmp_arg,
+                              QualType cmp_ty) -> TrustedOptEmptyCmpKind {
+            if (!is_std_optional_or_expected_type(opt_ty)) return TrustedOptEmptyCmpKind::None;
+            if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+                if (!is_std_optional_method_on_receiver(opt_ty, md)) {
+                    return TrustedOptEmptyCmpKind::None;
+                }
+            }
+            if (has_user_defined_conversion(opt_arg) || has_user_defined_conversion(cmp_arg)) {
+                return TrustedOptEmptyCmpKind::None;
+            }
+            if (!is_std_expected_type(opt_ty) && is_std_nullopt_tag_type(cmp_ty)) {
+                opt_arg_out = opt_arg;
+                return TrustedOptEmptyCmpKind::StdNullopt;
+            }
+            if (is_std_expected_type(opt_ty) && is_std_unexpect_or_unexpected_type(cmp_ty) &&
+                !is_std_unexpect_tag_type(cmp_ty)) {
+                opt_arg_out = opt_arg;
+                return TrustedOptEmptyCmpKind::StdUnexpected;
+            }
+            return TrustedOptEmptyCmpKind::None;
+        };
+
+        if (const auto k = match_pair(a0, t0, a1, t1); k != TrustedOptEmptyCmpKind::None) {
+            return k;
+        }
+        return match_pair(a1, t1, a0, t0);
+    }
+
     bool record_has_call_operator(const CXXRecordDecl* def, unsigned depth = 0) {
         if (!def || depth > 4) return false;
         if (def->isLambda()) return true;
@@ -5764,19 +5840,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 const QualType eff_a0_ty = !a0_ty.isNull() ? a0_ty : ocall->getArg(0)->getType();
                 if (is_optional_like_type(a0_ty) ||
                     is_optional_like_type(ocall->getArg(0)->getType())) {
-                    if (const FunctionDecl* callee = ocall->getDirectCallee()) {
-                        if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
-                            if (!is_std_optional_method_on_receiver(eff_a0_ty, md) &&
-                                classify_custom_opt_observer_mutation(md, eff_a0_ty) ==
-                                    CustomOptObserverMutation::FullReceiver) {
-                                return std::nullopt;
-                            }
-                        } else if (callee->getNumParams() >= 1) {
-                            const QualType p0 = callee->getParamDecl(0)->getType();
-                            if (p0->isReferenceType() && !p0.getNonReferenceType().isConstQualified()) {
-                                return std::nullopt;
-                            }
-                        }
+                    const auto* md = dyn_cast_or_null<CXXMethodDecl>(ocall->getDirectCallee());
+                    if (!md || is_std_optional_or_expected_type(eff_a0_ty)) {
+                        return std::nullopt;
+                    }
+                    if (!is_std_optional_method_on_receiver(eff_a0_ty, md) &&
+                        classify_custom_opt_observer_mutation(md, eff_a0_ty) ==
+                            CustomOptObserverMutation::FullReceiver) {
+                        return std::nullopt;
                     }
                     if (auto pk = extract_opt_place(ocall->getArg(0), true, st)) {
                         return OptBoolPredicate{*pk, EngageState::Empty, EngageState::Engaged};
@@ -5784,22 +5855,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 }
             } else if ((ook == OO_EqualEqual || ook == OO_ExclaimEqual) &&
                        ocall->getNumArgs() == 2) {
-                const Expr* a0 = ocall->getArg(0);
-                const Expr* a1 = ocall->getArg(1);
                 const Expr* opt_arg = nullptr;
-                const Expr* cmp_arg = nullptr;
-                if (is_optional_like_type(a0->getType()) &&
-                    is_nullopt_or_unexpected_type(a1->getType())) {
-                    opt_arg = a0;
-                    cmp_arg = a1;
-                } else if (is_optional_like_type(a1->getType()) &&
-                           is_nullopt_or_unexpected_type(a0->getType())) {
-                    opt_arg = a1;
-                    cmp_arg = a0;
-                }
-                if (opt_arg && cmp_arg) {
+                const TrustedOptEmptyCmpKind cmp_kind =
+                    classify_trusted_std_opt_empty_cmp(ocall, opt_arg);
+                if (cmp_kind != TrustedOptEmptyCmpKind::None && opt_arg) {
                     if (auto pk = extract_opt_place(opt_arg, true, st)) {
-                        if (is_nullopt_type(cmp_arg->getType())) {
+                        if (cmp_kind == TrustedOptEmptyCmpKind::StdNullopt) {
                             if (ook == OO_EqualEqual) {
                                 return OptBoolPredicate{*pk, EngageState::Empty,
                                                         EngageState::Engaged};
@@ -5907,43 +5968,30 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (ook == OO_Exclaim && ocall->getNumArgs() == 1) {
                 const QualType a0_ty = unwrap_call_receiver_type(ocall->getArg(0));
                 const QualType eff_a0_ty = !a0_ty.isNull() ? a0_ty : ocall->getArg(0)->getType();
-                if (is_optional_like_type(eff_a0_ty)) {
-                    if (const FunctionDecl* callee = ocall->getDirectCallee()) {
-                        if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
-                            if (!is_std_optional_method_on_receiver(eff_a0_ty, md) &&
-                                classify_custom_opt_observer_mutation(md, eff_a0_ty) ==
-                                    CustomOptObserverMutation::FullReceiver) {
-                                return true;
-                            }
-                        } else if (callee->getNumParams() >= 1) {
-                            const QualType p0 = callee->getParamDecl(0)->getType();
-                            if (p0->isReferenceType() && !p0.getNonReferenceType().isConstQualified()) {
-                                return true;
-                            }
-                        }
+                if (is_optional_like_type(eff_a0_ty) ||
+                    is_optional_like_type(ocall->getArg(0)->getType())) {
+                    const auto* md = dyn_cast_or_null<CXXMethodDecl>(ocall->getDirectCallee());
+                    if (!md || is_std_optional_or_expected_type(eff_a0_ty)) {
+                        return true;
                     }
+                    if (!is_std_optional_method_on_receiver(eff_a0_ty, md) &&
+                        classify_custom_opt_observer_mutation(md, eff_a0_ty) ==
+                            CustomOptObserverMutation::FullReceiver) {
+                        return true;
+                    }
+                    return refine_opt_condition(ocall->getArg(0), !truth, st, cfg_stmts,
+                                                at_cfg_terminator);
                 }
-                return refine_opt_condition(ocall->getArg(0), !truth, st, cfg_stmts,
-                                            at_cfg_terminator);
+                return true;
             }
             if ((ook == OO_EqualEqual || ook == OO_ExclaimEqual) && ocall->getNumArgs() == 2) {
                 const bool eq_holds = (ook == OO_EqualEqual) ? truth : !truth;
-                const Expr* a0 = ocall->getArg(0);
-                const Expr* a1 = ocall->getArg(1);
                 const Expr* opt_arg = nullptr;
-                const Expr* cmp_arg = nullptr;
-                if (is_optional_like_type(a0->getType()) &&
-                    is_nullopt_or_unexpected_type(a1->getType())) {
-                    opt_arg = a0;
-                    cmp_arg = a1;
-                } else if (is_optional_like_type(a1->getType()) &&
-                           is_nullopt_or_unexpected_type(a0->getType())) {
-                    opt_arg = a1;
-                    cmp_arg = a0;
-                }
-                if (opt_arg && cmp_arg) {
+                const TrustedOptEmptyCmpKind cmp_kind =
+                    classify_trusted_std_opt_empty_cmp(ocall, opt_arg);
+                if (cmp_kind != TrustedOptEmptyCmpKind::None && opt_arg) {
                     if (auto pk = extract_opt_place(opt_arg, true, st)) {
-                        if (is_nullopt_type(cmp_arg->getType())) {
+                        if (cmp_kind == TrustedOptEmptyCmpKind::StdNullopt) {
                             return constrain_opt_place(
                                 *pk, eq_holds ? EngageState::Empty : EngageState::Engaged, st);
                         }
@@ -8847,27 +8895,43 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true;
     }
 
-    bool record_non_member_comparison_may_have_side_effects(const CXXRecordDecl* def,
-                                                            bool is_ordering) {
-        if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
+    bool record_pair_non_member_comparison_may_have_side_effects(const CXXRecordDecl* def_a,
+                                                                 const CXXRecordDecl* def_b,
+                                                                 bool is_ordering) {
+        if (!def_a || !def_a->isCompleteDefinition() || def_a->isInvalidDecl()) return true;
+        if (!def_b || !def_b->isCompleteDefinition() || def_b->isInvalidDecl()) return true;
 
         scan_tu_user_comparison_ops();
 
         llvm::SmallVector<const CXXRecordDecl*, 8> assoc_classes;
         llvm::SmallVector<const DeclContext*, 8> assoc_nss;
         llvm::DenseSet<const Decl*> visited_entities;
-        collect_record_associated_entities(def, assoc_classes, assoc_nss, visited_entities);
+        collect_record_associated_entities(def_a, assoc_classes, assoc_nss, visited_entities);
+        if (def_b->getCanonicalDecl() != def_a->getCanonicalDecl()) {
+            collect_record_associated_entities(def_b, assoc_classes, assoc_nss, visited_entities);
+        }
 
         auto is_assoc_class = [&](const CXXRecordDecl* cls) -> bool {
             if (!cls) return false;
             return llvm::is_contained(assoc_classes, cls->getCanonicalDecl());
         };
 
+        const bool same_def = (def_a->getCanonicalDecl() == def_b->getCanonicalDecl());
+
         auto concrete_fn_matches = [&](const FunctionDecl* fn) -> bool {
             if (!fn || fn->isInvalidDecl() || is_deleted_or_defaulted_cmp(fn)) return false;
             if (fn->getNumParams() != 2) return false;
-            return record_concrete_param_can_accept(fn->getParamDecl(0)->getType(), def) &&
-                   record_concrete_param_can_accept(fn->getParamDecl(1)->getType(), def);
+            const QualType p0 = fn->getParamDecl(0)->getType();
+            const QualType p1 = fn->getParamDecl(1)->getType();
+            if (record_concrete_param_can_accept(p0, def_a) &&
+                record_concrete_param_can_accept(p1, def_b)) {
+                return true;
+            }
+            if (!same_def && record_concrete_param_can_accept(p0, def_b) &&
+                record_concrete_param_can_accept(p1, def_a)) {
+                return true;
+            }
+            return false;
         };
 
         auto check_op = [&](const UserComparisonOp& op) -> bool {
@@ -8884,8 +8948,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (!tfn || tfn->isDeleted() || tfn->getNumParams() != 2) return false;
                 const QualType p0 = tfn->getParamDecl(0)->getType();
                 const QualType p1 = tfn->getParamDecl(1)->getType();
-                if (!record_template_param_can_accept(p0, def) ||
-                    !record_template_param_can_accept(p1, def)) {
+                const bool fwd_ok = record_template_param_can_accept(p0, def_a) &&
+                                    record_template_param_can_accept(p1, def_b);
+                const bool rev_ok = !same_def && record_template_param_can_accept(p0, def_b) &&
+                                    record_template_param_can_accept(p1, def_a);
+                if (!fwd_ok && !rev_ok) {
                     return false;
                 }
                 const QualType p0_nr = p0.getNonReferenceType();
@@ -8937,6 +9004,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
         return false;
+    }
+
+    bool record_non_member_comparison_may_have_side_effects(const CXXRecordDecl* def,
+                                                            bool is_ordering) {
+        return record_pair_non_member_comparison_may_have_side_effects(def, def, is_ordering);
     }
 
     bool enum_pair_comparison_may_have_side_effects(QualType lhs,
@@ -9567,8 +9639,15 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const auto* lhs_opt = get_std_non_user_spec(lhs, "optional");
         const auto* rhs_opt = get_std_non_user_spec(rhs, "optional");
         if (lhs_opt || rhs_opt) {
-            if ((lhs_opt && is_std_nullopt_type(rhs)) || (rhs_opt && is_std_nullopt_type(lhs))) {
-                return false;
+            if ((lhs_opt && is_std_nullopt_tag_type(rhs)) ||
+                (rhs_opt && is_std_nullopt_tag_type(lhs))) {
+                const CXXRecordDecl* opt_def = lhs_opt ? lhs_opt : rhs_opt;
+                const CXXRecordDecl* nullopt_rd = (lhs_opt ? rhs : lhs)->getAsCXXRecordDecl();
+                if (!nullopt_rd) return true;
+                const CXXRecordDecl* nullopt_def = nullopt_rd->getDefinition();
+                if (!nullopt_def) nullopt_def = nullopt_rd;
+                return record_pair_non_member_comparison_may_have_side_effects(
+                    opt_def, nullopt_def, is_ordering);
             }
             const QualType next_lhs = lhs_opt ? get_targ_type(lhs_opt, 0) : lhs;
             const QualType next_rhs = rhs_opt ? get_targ_type(rhs_opt, 0) : rhs;
@@ -9684,10 +9763,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 }
 
                 const bool in_std_ns =
-                    callee->isInStdNamespace() ||
-                    is_in_std_subnamespace(callee, "__detail") ||
-                    (isa<CXXMethodDecl>(callee) &&
-                     cast<CXXMethodDecl>(callee)->getParent()->isInStdNamespace());
+                    is_trusted_std_comparison_callee(callee, /*allow_std_detail=*/true);
                 if (in_std_ns) {
                     if (ocall->getNumArgs() != 2) return false;
                     const QualType raw_t0 = unwrap_derived_to_base_type(ocall->getArg(0));
@@ -9697,8 +9773,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     const QualType t1 =
                         !raw_t1.isNull() ? raw_t1 : ocall->getArg(1)->getType().getNonReferenceType();
                     // Comparing std::optional with std::nullopt_t only inspects engagement.
-                    if ((is_std_nullopt_type(t0) && is_std_optional_or_expected_type(t1)) ||
-                        (is_std_nullopt_type(t1) && is_std_optional_or_expected_type(t0))) {
+                    if ((is_std_nullopt_tag_type(t0) && is_std_optional_or_expected_type(t1) &&
+                         !is_std_expected_type(t1)) ||
+                        (is_std_nullopt_tag_type(t1) && is_std_optional_or_expected_type(t0) &&
+                         !is_std_expected_type(t0))) {
                         return true;
                     }
                     // Comparing std smart pointers / function wrappers against nullptr is pure

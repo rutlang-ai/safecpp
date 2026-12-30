@@ -1005,7 +1005,7 @@ int good_opt_checks(TestOptional<int> opt,
     if (opt) {
         sum += *opt;
     }
-    if (opt != kNullopt) {
+    if (opt != kNullopt && opt.has_value()) {
         sum += *opt;
     }
     if (opt && *opt > 0) {
@@ -17339,6 +17339,349 @@ void good_r47_out_param_static_init_plus_unconditional_write(SAFECPP_OUT_PARAM i
     static int counter = 0;
     ++counter;
     *out = counter;
+}
+
+// ============================================================================
+// Round 48: Restrict nullopt/unexpected refinement to trusted std comparison
+// operators (reject ADL user-defined == / != / ! and custom nullopt overloads)
+// ============================================================================
+
+namespace r48_adl {
+
+struct NeTag {
+    int value = 0;
+};
+
+std::optional<NeTag> g_ne;
+std::optional<int> g_other;
+
+bool operator!=(const std::optional<NeTag>& o, std::nullopt_t) {
+    bool had_val = o.has_value();
+    g_ne.reset();
+    g_other.reset();
+    return had_val;
+}
+
+struct EqTag {
+    int value = 0;
+};
+
+std::optional<EqTag> g_eq;
+
+bool operator==(const std::optional<EqTag>& o, std::nullopt_t) {
+    bool was_empty = !o.has_value();
+    g_eq.reset();
+    return was_empty;
+}
+
+struct LyingEqTag {
+    int value = 0;
+};
+
+std::optional<LyingEqTag> g_lying_eq;
+
+bool operator==(const std::optional<LyingEqTag>&, std::nullopt_t) {
+    g_lying_eq.reset();
+    return true;
+}
+
+struct LyingNeTag {
+    int value = 0;
+};
+
+bool operator!=(const std::optional<LyingNeTag>&, std::nullopt_t) {
+    return true;
+}
+
+struct NotTag {
+    int value = 0;
+};
+
+std::optional<NotTag> g_not;
+
+bool operator!(const std::optional<NotTag>&) {
+    g_not.reset();
+    return false;
+}
+
+struct ExpTag {
+    int value = 0;
+};
+
+std::expected<ExpTag, int> g_exp;
+
+bool operator==(const std::expected<ExpTag, int>&, const std::unexpected<int>&) {
+    g_exp = std::unexpected(1);
+    return true;
+}
+
+struct PlainTag {
+    int value = 0;
+};
+
+std::optional<int> g_conv_target;
+
+struct EvilNulloptConv {
+    operator std::nullopt_t() const { return std::nullopt; }
+    ~EvilNulloptConv() { g_conv_target.reset(); }
+};
+
+struct SpecTag {
+    int value = 0;
+};
+
+std::optional<SpecTag> g_spec;
+
+}  // namespace r48_adl
+
+namespace std {
+template <>
+bool operator==<r48_adl::SpecTag>(const optional<r48_adl::SpecTag>& o, nullopt_t) noexcept {
+    bool was_empty = !o.has_value();
+    r48_adl::g_spec.reset();
+    return was_empty;
+}
+}  // namespace std
+
+// Positive cases (must warn)
+
+int bad_r48_adl_ne_resets_global() {
+    r48_adl::g_ne.emplace(r48_adl::NeTag{7});
+    if (r48_adl::g_ne != std::nullopt) {
+        return r48_adl::g_ne->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_ne_cached_predicate() {
+    r48_adl::g_ne.emplace(r48_adl::NeTag{7});
+    bool ok = (r48_adl::g_ne != std::nullopt);
+    if (ok) {
+        return r48_adl::g_ne->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_ne_assigned_cached_predicate() {
+    r48_adl::g_ne.emplace(r48_adl::NeTag{7});
+    bool ok = false;
+    ok = (r48_adl::g_ne != std::nullopt);
+    if (ok) {
+        return r48_adl::g_ne->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_ne_ternary() {
+    r48_adl::g_ne.emplace(r48_adl::NeTag{7});
+    return r48_adl::g_ne != std::nullopt ? r48_adl::g_ne->value : 0;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+bool bad_r48_adl_ne_logical_and() {
+    r48_adl::g_ne.emplace(r48_adl::NeTag{7});
+    return r48_adl::g_ne != std::nullopt && r48_adl::g_ne->value > 0;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r48_adl_ne_invalidates_other_global(const std::optional<r48_adl::NeTag>& o) {
+    r48_adl::g_other.emplace(42);
+    (void)(o != std::nullopt);
+    return *r48_adl::g_other;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r48_adl_eq_direct_not() {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{3});
+    if (!(r48_adl::g_eq == std::nullopt)) {
+        return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_eq_rewritten_ne() {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{3});
+    if (r48_adl::g_eq != std::nullopt) {
+        return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_eq_rewritten_reversed_ne() {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{3});
+    if (std::nullopt != r48_adl::g_eq) {
+        return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_eq_cached_rewritten_ne() {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{3});
+    bool ok = (r48_adl::g_eq != std::nullopt);
+    if (ok) {
+        return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_eq_cached_negated() {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{3});
+    bool empty = (r48_adl::g_eq == std::nullopt);
+    if (!empty) {
+        return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_lying_eq_does_not_prune() {
+    r48_adl::g_lying_eq.emplace(r48_adl::LyingEqTag{5});
+    if (r48_adl::g_lying_eq == std::nullopt) {
+        return r48_adl::g_lying_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_lying_ne_local() {
+    std::optional<r48_adl::LyingNeTag> o;
+    if (o != std::nullopt) {
+        return o->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_lying_ne_local_cached() {
+    std::optional<r48_adl::LyingNeTag> o;
+    bool ok = (o != std::nullopt);
+    if (ok) {
+        return o->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_not_local() {
+    std::optional<r48_adl::NotTag> o;
+    if (!o) {
+        return 0;
+    }
+    return o->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r48_adl_not_local_cached() {
+    std::optional<r48_adl::NotTag> o;
+    bool empty = !o;
+    if (!empty) {
+        return o->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_not_global() {
+    r48_adl::g_not.emplace(r48_adl::NotTag{9});
+    if (!r48_adl::g_not) {
+        return 0;
+    }
+    return r48_adl::g_not->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r48_custom_opt_nullopt_cmp(TestOptional<int> opt) {
+    if (opt != kNullopt) {
+        return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_user_conv_to_nullopt_dtor() {
+    r48_adl::g_conv_target.emplace(11);
+    if (r48_adl::g_conv_target != r48_adl::EvilNulloptConv{}) {
+        return *r48_adl::g_conv_target;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_adl_expected_eq_unexpected_does_not_prune() {
+    r48_adl::g_exp.emplace(r48_adl::ExpTag{4});
+    if (r48_adl::g_exp == std::unexpected(1)) {
+        return r48_adl::g_exp->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_explicit_spec_std_eq() {
+    r48_adl::g_spec.emplace(r48_adl::SpecTag{8});
+    if (r48_adl::g_spec != std::nullopt) {
+        return r48_adl::g_spec->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r48_pair_adl_opt_nullopt_cmp(const std::pair<std::optional<r48_adl::EqTag>, int>& p1,
+                                     const std::pair<std::nullopt_t, int>& p2) {
+    r48_adl::g_eq.emplace(r48_adl::EqTag{6});
+    (void)(p1 == p2);
+    return r48_adl::g_eq->value;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+
+int good_r48_std_optional_nullopt_checks(std::optional<int> oi,
+                                         std::optional<r48_adl::PlainTag> op) {
+    int sum = 0;
+    r48_adl::g_other.emplace(10);
+
+    if (oi != std::nullopt) {
+        sum += *oi;
+    }
+    if (std::nullopt != oi) {
+        sum += *oi;
+    }
+    if (!(oi == std::nullopt)) {
+        sum += *oi;
+    }
+    if (std::nullopt == oi) {
+        sum += 0;
+    } else {
+        sum += *oi;
+    }
+    bool oi_ok = (oi != std::nullopt);
+    if (oi_ok) {
+        sum += *oi;
+    }
+    bool oi_rev_ok = (std::nullopt != oi);
+    if (oi_rev_ok) {
+        sum += *oi;
+    }
+    bool oi_empty = (oi == std::nullopt);
+    if (!oi_empty) {
+        sum += *oi;
+    }
+    sum += (oi != std::nullopt) ? *oi : 0;
+    if (oi != std::nullopt && *oi > 0) {
+        sum += *oi;
+    }
+
+    if (op != std::nullopt) {
+        sum += op->value;
+    }
+    if (std::nullopt != op) {
+        sum += op->value;
+    }
+    if (!(op == std::nullopt)) {
+        sum += op->value;
+    }
+    bool op_ok = (op != std::nullopt);
+    if (op_ok) {
+        sum += op->value;
+    }
+    if (!op) {
+        return sum + *r48_adl::g_other;
+    }
+    sum += op->value;
+    return sum + *r48_adl::g_other;
+}
+
+int good_r48_std_expected_unexpected_prunes_unreachable() {
+    std::expected<int, int> def;
+    if (def == std::unexpected(1)) {
+        return *def;
+    }
+    return *def;
 }
 
 

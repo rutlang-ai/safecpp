@@ -1148,49 +1148,270 @@ struct StackProvState {
     }
 };
 
-bool expr_is_rooted_at_this(const Expr* e, unsigned depth = 0) {
+struct ConversionBorrowInfo {
+    bool ref_borrows_this = false;
+    bool ref_forwards_member = false;
+    bool val_borrows_this = false;
+    bool val_forwards_member = false;
+};
+
+const Expr* get_std_array_elem_accessor_receiver(const Expr* e);
+const Expr* get_tracked_view_elem_accessor_receiver(const Expr* e);
+bool is_std_array_or_view_ptr_accessor_name(llvm::StringRef name);
+
+bool expr_is_rooted_at_this_storage(const Expr* e, unsigned depth = 0);
+bool expr_lval_forwards_member_borrow(const Expr* e, unsigned depth = 0);
+bool expr_borrows_this(const Expr* e, unsigned depth = 0);
+bool expr_forwards_member_borrow(const Expr* e, unsigned depth = 0);
+ConversionBorrowInfo analyze_method_borrow(const CXXMethodDecl* md, unsigned depth = 0);
+ConversionBorrowInfo analyze_conversion_op_borrow(const CXXConversionDecl* conv,
+                                                  unsigned depth = 0);
+
+// Returns true iff glvalue `e` refers directly to storage residing within `*this`
+// (excluding indirect storage reached through reference/pointer/view/ref_wrapper
+// members or static data members).
+bool expr_is_rooted_at_this_storage(const Expr* e, unsigned depth) {
     if (!e || depth > 12) return false;
     e = strip_wrappers(e);
     if (!e) return false;
     if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
         if (ece->isGLValue()) {
-            return expr_is_rooted_at_this(ece->getSubExpr(), depth + 1);
+            return expr_is_rooted_at_this_storage(ece->getSubExpr(), depth + 1);
         }
         return false;
     }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_Deref) {
-            return isa_and_nonnull<CXXThisExpr>(strip_wrappers(uo->getSubExpr()));
+            const Expr* sub = strip_wrappers(uo->getSubExpr());
+            if (isa_and_nonnull<CXXThisExpr>(sub)) return true;
+            return expr_borrows_this(uo->getSubExpr(), depth + 1);
         }
         return false;
     }
     if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+        if (!fd || fd->getType()->isReferenceType()) return false;
         if (me->isArrow()) {
-            return isa_and_nonnull<CXXThisExpr>(strip_wrappers(me->getBase()));
+            if (isa_and_nonnull<CXXThisExpr>(strip_wrappers(me->getBase()))) return true;
+            return expr_borrows_this(me->getBase(), depth + 1);
         }
-        return expr_is_rooted_at_this(me->getBase(), depth + 1);
+        return expr_is_rooted_at_this_storage(me->getBase(), depth + 1);
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
         const Expr* base = strip_wrappers(ase->getBase());
-        if (base && base->getType()->isArrayType()) {
-            return expr_is_rooted_at_this(base, depth + 1);
+        if (!base) return false;
+        if (base->getType()->isArrayType()) {
+            return expr_is_rooted_at_this_storage(base, depth + 1);
+        }
+        if (base->getType()->isPointerType()) {
+            return expr_borrows_this(base, depth + 1);
+        }
+        return false;
+    }
+    if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(e)) {
+        const Expr* raw = strip_wrappers(arr_recv);
+        if (raw && raw->getType()->isPointerType()) {
+            return expr_borrows_this(arr_recv, depth + 1);
+        }
+        return expr_is_rooted_at_this_storage(arr_recv, depth + 1);
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper")) {
+            return false;
+        }
+        if (md && md->getReturnType()->isReferenceType() &&
+            (isa<CXXConversionDecl>(md) ||
+             (mce->getNumArgs() == 0 && !is_in_std_namespace(md->getDeclContext())))) {
+            const ConversionBorrowInfo sub = analyze_method_borrow(md, depth + 1);
+            if (sub.ref_borrows_this) {
+                const Expr* obj = mce->getImplicitObjectArgument();
+                const Expr* raw = strip_wrappers(obj);
+                if (raw && raw->getType()->isPointerType()) {
+                    return expr_borrows_this(obj, depth + 1);
+                }
+                return expr_is_rooted_at_this_storage(obj, depth + 1);
+            }
+        }
+        return false;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() &&
+            (fn->getName() == "move" || fn->getName() == "forward" ||
+             fn->getName() == "as_const") &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            return expr_is_rooted_at_this_storage(call->getArg(0), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return expr_is_rooted_at_this_storage(bo->getRHS(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        return expr_is_rooted_at_this_storage(co->getTrueExpr(), depth + 1) ||
+               expr_is_rooted_at_this_storage(co->getFalseExpr(), depth + 1);
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->hasLocalStorage() &&
+            vd->getType()->isReferenceType() && vd->hasInit()) {
+            return expr_is_rooted_at_this_storage(vd->getInit(), depth + 1);
         }
         return false;
     }
     return false;
 }
 
-bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
+// Returns true iff glvalue `e` refers to storage reached indirectly through a
+// pointer, reference, std::reference_wrapper, or tracked-view member of `*this`.
+bool expr_lval_forwards_member_borrow(const Expr* e, unsigned depth) {
+    if (!e || depth > 12) return false;
+    e = strip_wrappers(e);
+    if (!e) return false;
+    auto recv_is_this_or_forwarded = [&](const Expr* obj) -> bool {
+        const Expr* raw = strip_wrappers(obj);
+        if (!raw) return false;
+        if (raw->getType()->isPointerType()) {
+            return expr_borrows_this(obj, depth + 1) ||
+                   expr_forwards_member_borrow(obj, depth + 1);
+        }
+        return expr_is_rooted_at_this_storage(obj, depth + 1) ||
+               expr_lval_forwards_member_borrow(obj, depth + 1);
+    };
+    auto recv_is_forwarded = [&](const Expr* obj) -> bool {
+        const Expr* raw = strip_wrappers(obj);
+        if (!raw) return false;
+        if (raw->getType()->isPointerType()) {
+            return expr_forwards_member_borrow(obj, depth + 1);
+        }
+        return expr_lval_forwards_member_borrow(obj, depth + 1);
+    };
+
+    if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+        if (ece->isGLValue()) {
+            return expr_lval_forwards_member_borrow(ece->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_Deref) {
+            return expr_forwards_member_borrow(uo->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+        if (!fd) return false;
+        if (fd->getType()->isReferenceType()) {
+            if (me->isArrow()) {
+                if (isa_and_nonnull<CXXThisExpr>(strip_wrappers(me->getBase()))) return true;
+                return expr_borrows_this(me->getBase(), depth + 1) ||
+                       expr_forwards_member_borrow(me->getBase(), depth + 1);
+            }
+            return expr_is_rooted_at_this_storage(me->getBase(), depth + 1) ||
+                   expr_lval_forwards_member_borrow(me->getBase(), depth + 1);
+        }
+        if (me->isArrow()) {
+            if (isa_and_nonnull<CXXThisExpr>(strip_wrappers(me->getBase()))) return false;
+            return expr_forwards_member_borrow(me->getBase(), depth + 1);
+        }
+        return expr_lval_forwards_member_borrow(me->getBase(), depth + 1);
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        const Expr* base = strip_wrappers(ase->getBase());
+        if (!base) return false;
+        if (base->getType()->isArrayType()) {
+            return expr_lval_forwards_member_borrow(base, depth + 1);
+        }
+        if (base->getType()->isPointerType()) {
+            return expr_forwards_member_borrow(base, depth + 1);
+        }
+        return false;
+    }
+    if (const Expr* view_recv = get_tracked_view_elem_accessor_receiver(e)) {
+        return recv_is_this_or_forwarded(view_recv);
+    }
+    if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(e)) {
+        return recv_is_forwarded(arr_recv);
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper")) {
+            if ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md)) {
+                return recv_is_this_or_forwarded(mce->getImplicitObjectArgument());
+            }
+        }
+        if (md && md->getReturnType()->isReferenceType() &&
+            (isa<CXXConversionDecl>(md) ||
+             (mce->getNumArgs() == 0 && !is_in_std_namespace(md->getDeclContext())))) {
+            const ConversionBorrowInfo sub = analyze_method_borrow(md, depth + 1);
+            if (sub.ref_forwards_member &&
+                recv_is_this_or_forwarded(mce->getImplicitObjectArgument())) {
+                return true;
+            }
+            if (sub.ref_borrows_this && recv_is_forwarded(mce->getImplicitObjectArgument())) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() &&
+            (fn->getName() == "move" || fn->getName() == "forward" ||
+             fn->getName() == "as_const") &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            return expr_lval_forwards_member_borrow(call->getArg(0), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return expr_lval_forwards_member_borrow(bo->getRHS(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        return expr_lval_forwards_member_borrow(co->getTrueExpr(), depth + 1) ||
+               expr_lval_forwards_member_borrow(co->getFalseExpr(), depth + 1);
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->hasLocalStorage() &&
+            vd->getType()->isReferenceType() && vd->hasInit()) {
+            return expr_lval_forwards_member_borrow(vd->getInit(), depth + 1);
+        }
+        return false;
+    }
+    return false;
+}
+
+bool expr_borrows_this(const Expr* e, unsigned depth) {
     if (!e || depth > 12) return false;
     e = strip_void_ptr_casts(e);
     if (!e) return false;
     if (isa<CXXThisExpr>(e)) return true;
-    if (e->getType()->isArrayType() && expr_is_rooted_at_this(e, depth + 1)) {
+    if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+        if (ece->getType()->isPointerType()) {
+            return expr_borrows_this(ece->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (e->getType()->isArrayType() && expr_is_rooted_at_this_storage(e, depth + 1)) {
         return true;
     }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf) {
-            return expr_is_rooted_at_this(uo->getSubExpr(), depth + 1);
+            return expr_is_rooted_at_this_storage(uo->getSubExpr(), depth + 1);
+        }
+        if ((uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PreDec ||
+             uo->getOpcode() == UO_PostInc || uo->getOpcode() == UO_PostDec) &&
+            e->getType()->isPointerType()) {
+            return expr_borrows_this(uo->getSubExpr(), depth + 1);
         }
         return false;
     }
@@ -1219,12 +1440,30 @@ bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
                expr_borrows_this(co->getFalseExpr(), depth + 1);
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
-        if (const CXXMethodDecl* md = mce->getMethodDecl(); md && md->getIdentifier()) {
-            const llvm::StringRef mname = md->getName();
-            if ((mname == "data" || mname == "c_str") &&
-                !is_tracked_view_type(mce->getImplicitObjectArgument()->getType()) &&
-                expr_is_rooted_at_this(mce->getImplicitObjectArgument(), depth + 1)) {
-                return true;
+        if (const CXXMethodDecl* md = mce->getMethodDecl()) {
+            if (md->getIdentifier()) {
+                const llvm::StringRef mname = md->getName();
+                if ((mname == "data" || mname == "c_str" ||
+                     (is_std_array_or_view_ptr_accessor_name(mname) &&
+                      is_std_array_record(md->getParent()))) &&
+                    !is_tracked_view_type(mce->getImplicitObjectArgument()->getType()) &&
+                    expr_is_rooted_at_this_storage(mce->getImplicitObjectArgument(), depth + 1)) {
+                    return true;
+                }
+            }
+            if (isa<CXXConversionDecl>(md) ||
+                (mce->getNumArgs() == 0 && !is_in_std_namespace(md->getDeclContext()))) {
+                const ConversionBorrowInfo sub = analyze_method_borrow(md, depth + 1);
+                if (sub.val_borrows_this) {
+                    const Expr* obj = mce->getImplicitObjectArgument();
+                    const Expr* raw = strip_wrappers(obj);
+                    if (raw && raw->getType()->isPointerType()) {
+                        return expr_borrows_this(obj, depth + 1);
+                    }
+                    if (expr_is_rooted_at_this_storage(obj, depth + 1)) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -1233,8 +1472,15 @@ bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
             fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
             call->getNumArgs() == 1) {
             const llvm::StringRef name = fn->getName();
-            if (name == "addressof") {
-                return expr_is_rooted_at_this(call->getArg(0), depth + 1);
+            if (name == "addressof" || name == "ref" || name == "cref") {
+                return expr_is_rooted_at_this_storage(call->getArg(0), depth + 1);
+            }
+            if (is_std_array_or_view_ptr_accessor_name(name)) {
+                const Expr* a0 = strip_wrappers(call->getArg(0));
+                if (a0 && !is_tracked_view_type(a0->getType()) &&
+                    expr_is_rooted_at_this_storage(call->getArg(0), depth + 1)) {
+                    return true;
+                }
             }
             if (name == "move" || name == "forward") {
                 return expr_borrows_this(call->getArg(0), depth + 1);
@@ -1249,7 +1495,7 @@ bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
             if (!a) continue;
             if (expr_borrows_this(a, depth + 1)) return true;
             if (cd && i < cd->getNumParams() && cd->getParamDecl(i)->getType()->isReferenceType() &&
-                expr_is_rooted_at_this(a, depth + 1)) {
+                expr_is_rooted_at_this_storage(a, depth + 1)) {
                 const QualType cty = ctor->getType().getNonReferenceType();
                 if (is_tracked_view_type(cty) || is_tracked_rw_type(cty)) {
                     return true;
@@ -1282,7 +1528,8 @@ bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
                 if (idx >= sem->getNumInits()) break;
                 const Expr* init = sem->getInit(idx++);
                 if (expr_borrows_this(init, depth + 1)) return true;
-                if (fd->getType()->isReferenceType() && expr_is_rooted_at_this(init, depth + 1)) {
+                if (fd->getType()->isReferenceType() &&
+                    expr_is_rooted_at_this_storage(init, depth + 1)) {
                     return true;
                 }
             }
@@ -1293,22 +1540,56 @@ bool expr_borrows_this(const Expr* e, unsigned depth = 0) {
         }
         return false;
     }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->hasLocalStorage() && vd->hasInit() &&
+            (vd->getType()->isPointerType() || vd->getType()->isReferenceType())) {
+            return expr_borrows_this(vd->getInit(), depth + 1);
+        }
+        return false;
+    }
     return false;
 }
 
-bool expr_forwards_member_borrow(const Expr* e, unsigned depth = 0) {
+bool expr_forwards_member_borrow(const Expr* e, unsigned depth) {
     if (!e || depth > 12) return false;
     e = strip_void_ptr_casts(e);
     if (!e) return false;
+    if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+        if (ece->getType()->isPointerType()) {
+            return expr_forwards_member_borrow(ece->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
     if (const auto* me = dyn_cast<MemberExpr>(e)) {
-        if (!e->getType()->isArrayType() && expr_is_rooted_at_this(me, depth + 1)) {
+        const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+        if (!fd) return false;
+        if (!e->getType()->isArrayType() &&
+            (expr_is_rooted_at_this_storage(me, depth + 1) ||
+             expr_lval_forwards_member_borrow(me, depth + 1))) {
             return true;
+        }
+        return false;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            return expr_lval_forwards_member_borrow(uo->getSubExpr(), depth + 1);
+        }
+        if (uo->getOpcode() == UO_Deref) {
+            return expr_forwards_member_borrow(uo->getSubExpr(), depth + 1);
+        }
+        if ((uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PreDec ||
+             uo->getOpcode() == UO_PostInc || uo->getOpcode() == UO_PostDec) &&
+            e->getType()->isPointerType()) {
+            return expr_forwards_member_borrow(uo->getSubExpr(), depth + 1);
         }
         return false;
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
         const Expr* base = strip_wrappers(ase->getBase());
-        if (base && expr_is_rooted_at_this(base, depth + 1)) {
+        if (base && (expr_is_rooted_at_this_storage(base, depth + 1) ||
+                     expr_lval_forwards_member_borrow(base, depth + 1) ||
+                     expr_forwards_member_borrow(base, depth + 1))) {
             return true;
         }
         return false;
@@ -1337,52 +1618,115 @@ bool expr_forwards_member_borrow(const Expr* e, unsigned depth = 0) {
                expr_forwards_member_borrow(co->getFalseExpr(), depth + 1);
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
-        if (const CXXMethodDecl* md = mce->getMethodDecl(); md && md->getIdentifier()) {
-            const llvm::StringRef mname = md->getName();
-            if ((mname == "data" || mname == "get") &&
-                expr_is_rooted_at_this(mce->getImplicitObjectArgument(), depth + 1)) {
-                return true;
+        if (const CXXMethodDecl* md = mce->getMethodDecl()) {
+            const Expr* obj = mce->getImplicitObjectArgument();
+            if (md->getIdentifier()) {
+                const llvm::StringRef mname = md->getName();
+                if ((mname == "data" || mname == "get" ||
+                     is_std_array_or_view_ptr_accessor_name(mname)) &&
+                    (expr_is_rooted_at_this_storage(obj, depth + 1) ||
+                     expr_lval_forwards_member_borrow(obj, depth + 1))) {
+                    return true;
+                }
+            }
+            if (isa<CXXConversionDecl>(md) ||
+                (mce->getNumArgs() == 0 && !is_in_std_namespace(md->getDeclContext()))) {
+                const ConversionBorrowInfo sub = analyze_method_borrow(md, depth + 1);
+                const Expr* raw = strip_wrappers(obj);
+                const bool obj_is_ptr = raw && raw->getType()->isPointerType();
+                const bool obj_this_or_fwd =
+                    obj_is_ptr
+                        ? (expr_borrows_this(obj, depth + 1) ||
+                           expr_forwards_member_borrow(obj, depth + 1))
+                        : (expr_is_rooted_at_this_storage(obj, depth + 1) ||
+                           expr_lval_forwards_member_borrow(obj, depth + 1));
+                const bool obj_fwd = obj_is_ptr ? expr_forwards_member_borrow(obj, depth + 1)
+                                                : expr_lval_forwards_member_borrow(obj, depth + 1);
+                if ((sub.val_forwards_member && obj_this_or_fwd) ||
+                    (sub.val_borrows_this && obj_fwd)) {
+                    return true;
+                }
             }
         }
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         if (const FunctionDecl* fn = call->getDirectCallee();
             fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
-            call->getNumArgs() == 1 && (fn->getName() == "move" || fn->getName() == "forward")) {
-            return expr_forwards_member_borrow(call->getArg(0), depth + 1);
+            call->getNumArgs() == 1) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "addressof" || name == "ref" || name == "cref") {
+                return expr_lval_forwards_member_borrow(call->getArg(0), depth + 1);
+            }
+            if (is_std_array_or_view_ptr_accessor_name(name)) {
+                const Expr* a0 = strip_wrappers(call->getArg(0));
+                if (a0 && (is_tracked_view_type(a0->getType())
+                               ? (expr_is_rooted_at_this_storage(a0, depth + 1) ||
+                                  expr_lval_forwards_member_borrow(a0, depth + 1))
+                               : expr_lval_forwards_member_borrow(a0, depth + 1))) {
+                    return true;
+                }
+            }
+            if (name == "move" || name == "forward") {
+                return expr_forwards_member_borrow(call->getArg(0), depth + 1);
+            }
         }
+        return false;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+            vd && !isa<ParmVarDecl>(vd) && vd->hasLocalStorage() && vd->hasInit() &&
+            (vd->getType()->isPointerType() || vd->getType()->isReferenceType())) {
+            return expr_forwards_member_borrow(vd->getInit(), depth + 1);
+        }
+        return false;
     }
     return false;
 }
 
-void conversion_op_borrow_info(const CXXConversionDecl* conv,
-                               bool& borrows_this,
-                               bool& forwards_member) {
-    borrows_this = false;
-    forwards_member = false;
-    if (!conv) return;
-    const FunctionDecl* def = conv->getDefinition();
-    if (!def || !def->hasBody()) return;
+ConversionBorrowInfo analyze_method_borrow(const CXXMethodDecl* md, unsigned depth) {
+    ConversionBorrowInfo info;
+    if (!md || depth > 4) return info;
+    const FunctionDecl* def = md->getDefinition();
+    if (!def || !def->hasBody()) return info;
 
+    const bool returns_ref = md->getReturnType()->isReferenceType();
     struct ReturnScanner : public RecursiveASTVisitor<ReturnScanner> {
-        bool borrows_this = false;
-        bool forwards_member = false;
+        bool returns_ref = false;
+        unsigned depth = 0;
+        ConversionBorrowInfo info;
         bool TraverseLambdaExpr(LambdaExpr*) { return true; }
         bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
         bool VisitReturnStmt(const ReturnStmt* rs) {
             if (!rs) return true;
             if (const Expr* rv = rs->getRetValue()) {
-                if (expr_borrows_this(rv)) borrows_this = true;
-                if (expr_forwards_member_borrow(rv)) forwards_member = true;
+                if (returns_ref) {
+                    if (expr_is_rooted_at_this_storage(rv, depth + 1)) {
+                        info.ref_borrows_this = true;
+                    }
+                    if (expr_lval_forwards_member_borrow(rv, depth + 1)) {
+                        info.ref_forwards_member = true;
+                    }
+                }
+                if (expr_borrows_this(rv, depth + 1)) {
+                    info.val_borrows_this = true;
+                }
+                if (expr_forwards_member_borrow(rv, depth + 1)) {
+                    info.val_forwards_member = true;
+                }
             }
             return true;
         }
     };
 
     ReturnScanner scanner;
+    scanner.returns_ref = returns_ref;
+    scanner.depth = depth;
     scanner.TraverseStmt(def->getBody());
-    borrows_this = scanner.borrows_this;
-    forwards_member = scanner.forwards_member;
+    return scanner.info;
+}
+
+ConversionBorrowInfo analyze_conversion_op_borrow(const CXXConversionDecl* conv, unsigned depth) {
+    return analyze_method_borrow(conv, depth);
 }
 
 bool expr_is_rooted_at_param(const Expr* e, const ParmVarDecl* param, unsigned depth = 0) {
@@ -1854,6 +2198,20 @@ bool expr_is_local_stack_lvalue(const Expr* e,
                                                             depth + 1, prov);
             }
         }
+        if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(md);
+            conv && conv->getConversionType()->isReferenceType()) {
+            const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+            if (info.ref_borrows_this &&
+                receiver_is_local_stack_storage(mce->getImplicitObjectArgument(), ctx, depth + 1,
+                                                prov)) {
+                return true;
+            }
+            if (info.ref_forwards_member &&
+                agg_receiver_carries_local_stack(mce->getImplicitObjectArgument(), ctx, depth + 1,
+                                                 prov)) {
+                return true;
+            }
+        }
         return false;
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -2006,16 +2364,15 @@ bool expr_points_to_local_stack(const Expr* e,
         }
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
             if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
-                bool borrows_this = false;
-                bool forwards_member = false;
-                conversion_op_borrow_info(conv, borrows_this, forwards_member);
-                if (borrows_this && receiver_is_local_stack_storage(
-                                        mce->getImplicitObjectArgument(), ctx, depth + 1, prov)) {
+                const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+                if (info.val_borrows_this &&
+                    receiver_is_local_stack_storage(mce->getImplicitObjectArgument(), ctx,
+                                                    depth + 1, prov)) {
                     return true;
                 }
-                if (forwards_member && agg_receiver_carries_local_stack(
-                                           mce->getImplicitObjectArgument(), ctx, depth + 1,
-                                           prov)) {
+                if (info.val_forwards_member &&
+                    agg_receiver_carries_local_stack(mce->getImplicitObjectArgument(), ctx,
+                                                     depth + 1, prov)) {
                     return true;
                 }
             }
@@ -2235,6 +2592,21 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
         if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(call)) {
             return agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov);
         }
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+            if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
+                const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+                if (info.val_borrows_this &&
+                    receiver_is_local_stack_storage(mce->getImplicitObjectArgument(), ctx,
+                                                    depth + 1, prov)) {
+                    return true;
+                }
+                if ((info.val_forwards_member || info.ref_forwards_member) &&
+                    agg_receiver_carries_local_stack(mce->getImplicitObjectArgument(), ctx,
+                                                     depth + 1, prov)) {
+                    return true;
+                }
+            }
+        }
         if (const FunctionDecl* fn = call->getDirectCallee();
             fn && fn->getIdentifier() &&
             (fn->getName() == "move" || fn->getName() == "forward") &&
@@ -2437,6 +2809,22 @@ AggTaintSet eval_agg_taint(const Expr* e,
                 return collect_trackable_leaf_paths(ctx, ty);
             }
             return result;
+        }
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+            if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
+                const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+                if ((info.val_borrows_this &&
+                     receiver_is_local_stack_storage(mce->getImplicitObjectArgument(), ctx,
+                                                     depth + 1, prov)) ||
+                    ((info.val_forwards_member || info.ref_forwards_member) &&
+                     agg_receiver_carries_local_stack(mce->getImplicitObjectArgument(), ctx,
+                                                      depth + 1, prov))) {
+                    return collect_trackable_leaf_paths(ctx, ty);
+                }
+                if (conv->getConversionType()->isReferenceType()) {
+                    return result;
+                }
+            }
         }
         if (is_tracked_view_type(ty)) {
             if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
@@ -5094,27 +5482,114 @@ bool types_are_reference_compatible(const ASTContext& ctx,
     return false;
 }
 
-// Returns true if `src_ty` is a class with a non-deleted conversion operator
-// returning a reference whose pointee is reference-compatible with
-// `target_pointee` (so binding does not materialize a temporary).
-bool has_ref_compatible_conversion_op(const ASTContext& ctx,
-                                      QualType target_pointee,
-                                      QualType src_ty,
-                                      bool target_is_rval_ref) {
-    if (src_ty.isNull() || src_ty->isDependentType()) return false;
-    const CXXRecordDecl* rd = src_ty.getNonReferenceType()->getAsCXXRecordDecl();
-    if (!rd || !rd->hasDefinition()) return false;
+// Invoke `fn(const CXXConversionDecl*)` for every visible non-deleted,
+// non-explicit conversion operator on `rd`, including inherited operators
+// and instantiated specializations of conversion operator templates.
+template <typename Fn>
+void for_each_implicit_conversion_op(const CXXRecordDecl* rd, Fn&& fn) {
+    if (!rd || !rd->hasDefinition()) return;
     for (const NamedDecl* nd : rd->getVisibleConversionFunctions()) {
-        const auto* conv = dyn_cast_or_null<CXXConversionDecl>(nd->getUnderlyingDecl());
-        if (!conv || conv->isDeleted()) continue;
-        const QualType ret = conv->getConversionType();
-        if (!ret->isReferenceType()) continue;
-        if (target_is_rval_ref && !ret->isRValueReferenceType()) continue;
-        if (types_are_reference_compatible(ctx, target_pointee, ret)) {
-            return true;
+        const NamedDecl* und = nd->getUnderlyingDecl();
+        if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(und)) {
+            if (!conv->isDeleted() && !conv->isExplicit()) fn(conv);
+        } else if (const auto* ftd = dyn_cast_or_null<FunctionTemplateDecl>(und)) {
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(spec)) {
+                    if (!conv->isDeleted() && !conv->isExplicit()) fn(conv);
+                }
+            }
         }
     }
-    return false;
+}
+
+struct RefConvMatch {
+    bool found = false;
+    bool ref_borrows_this = false;
+    bool ref_forwards_member = false;
+    bool val_borrows_this = false;
+    bool val_forwards_member = false;
+    bool ret_shares_not_sync = false;
+    bool ret_pointee_not_sync = false;
+    llvm::SmallVector<QualType, 2> ret_sp_inners;
+    llvm::SmallVector<const CXXRecordDecl*, 2> ret_lambdas;
+};
+
+// Analyze non-deleted, non-explicit reference-returning conversion operators on
+// `src_ty` whose returned reference can bind directly to `target_ty` (with
+// rvalue-ref kind `target_is_rval_ref`) without materializing a temporary.
+RefConvMatch match_ref_compatible_conversion_ops(const ASTContext& ctx,
+                                                 QualType target_ty,
+                                                 bool target_is_rval_ref,
+                                                 QualType src_ty,
+                                                 bool src_is_lvalue) {
+    RefConvMatch match;
+    if (src_ty.isNull() || src_ty->isDependentType() || target_ty.isNull() ||
+        target_ty->isDependentType()) {
+        return match;
+    }
+    const QualType src_nonref = src_ty.getNonReferenceType();
+    const CXXRecordDecl* rd = src_nonref->getAsCXXRecordDecl();
+    if (!rd || !rd->hasDefinition()) return match;
+
+    const bool src_is_const = src_nonref.isConstQualified();
+    const bool target_is_const = target_ty.isConstQualified();
+    llvm::SmallVector<const CXXConversionDecl*, 4> viable;
+    bool has_rval_qual = false;
+
+    for_each_implicit_conversion_op(rd, [&](const CXXConversionDecl* conv) {
+        if (src_is_const && !conv->isConst()) return;
+        const RefQualifierKind rq = conv->getRefQualifier();
+        if (src_is_lvalue && rq == RQ_RValue) return;
+        if (!src_is_lvalue && rq == RQ_LValue && !conv->isConst()) return;
+
+        const QualType ret = conv->getConversionType();
+        if (!ret->isReferenceType()) return;
+        if (target_is_rval_ref) {
+            if (!ret->isRValueReferenceType()) return;
+        } else if (!target_is_const) {
+            if (!ret->isLValueReferenceType()) return;
+            if (ret.getNonReferenceType().isConstQualified()) return;
+        }
+        if (!types_are_reference_compatible(ctx, target_ty, ret)) return;
+
+        if (rq == RQ_RValue) has_rval_qual = true;
+        viable.push_back(conv);
+    });
+
+    for (const CXXConversionDecl* conv : viable) {
+        if (!src_is_lvalue && has_rval_qual && conv->getRefQualifier() == RQ_LValue) {
+            continue;
+        }
+        match.found = true;
+        const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+        match.ref_borrows_this |= info.ref_borrows_this;
+        match.ref_forwards_member |= info.ref_forwards_member;
+        match.val_borrows_this |= info.val_borrows_this;
+        match.val_forwards_member |= info.val_forwards_member;
+
+        const QualType ret_ty = conv->getConversionType().getNonReferenceType();
+        if (type_shares_not_sync(ctx, ret_ty)) {
+            match.ret_shares_not_sync = true;
+        }
+        if (ret_ty->isPointerType() || ret_ty->isArrayType()) {
+            const QualType pointee = ret_ty->isPointerType() ? ret_ty->getPointeeType()
+                                                             : unwrap_array_type(ctx, ret_ty);
+            if (type_shares_not_sync(ctx, pointee)) {
+                match.ret_pointee_not_sync = true;
+            }
+        }
+        if (auto sp = get_std_template_first_type_arg(ret_ty, "shared_ptr")) {
+            match.ret_sp_inners.push_back(*sp);
+        } else if (auto rw = get_std_template_first_type_arg(ret_ty, "reference_wrapper")) {
+            if (type_shares_not_sync(ctx, *rw)) {
+                match.ret_shares_not_sync = true;
+            }
+        }
+        if (const CXXRecordDecl* rrd = ret_ty->getAsCXXRecordDecl(); rrd && rrd->isLambda()) {
+            match.ret_lambdas.push_back(rrd);
+        }
+    }
+    return match;
 }
 
 bool record_conversion_to_type_borrows_this(const ASTContext& ctx,
@@ -5127,20 +5602,18 @@ bool record_conversion_to_type_borrows_this(const ASTContext& ctx,
     const CXXRecordDecl* rd = src_ty.getNonReferenceType()->getAsCXXRecordDecl();
     if (!rd || !rd->hasDefinition()) return false;
     const QualType target_unqual = target_ty.getNonReferenceType();
-    for (const NamedDecl* nd : rd->getVisibleConversionFunctions()) {
-        const auto* conv = dyn_cast_or_null<CXXConversionDecl>(nd->getUnderlyingDecl());
-        if (!conv || conv->isDeleted()) continue;
+    bool borrows = false;
+    for_each_implicit_conversion_op(rd, [&](const CXXConversionDecl* conv) {
+        if (borrows) return;
         const QualType ret = conv->getConversionType().getNonReferenceType();
         const bool compatible_target =
             types_are_reference_compatible(ctx, target_unqual, ret) ||
             (target_unqual->isPointerType() && ret->isPointerType());
-        if (!compatible_target) continue;
-        bool borrows_this = false;
-        bool forwards_member = false;
-        conversion_op_borrow_info(conv, borrows_this, forwards_member);
-        if (borrows_this) return true;
-    }
-    return false;
+        if (!compatible_target) return;
+        const ConversionBorrowInfo info = analyze_conversion_op_borrow(conv);
+        if (info.val_borrows_this) borrows = true;
+    });
+    return borrows;
 }
 
 bool converting_ctor_borrows_param(const ASTContext& ctx, QualType target_ty, QualType src_ty) {
@@ -11970,24 +12443,172 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (param_ref) {
             const bool target_is_rval_ref = param_ty->isRValueReferenceType();
 
+            // Check Sync/Send and stack provenance on the converted referent of a
+            // reference-returning conversion operator instead of on the local proxy.
+            auto check_converted_ref_target = [&](const RefConvMatch& match, bool src_lval_local,
+                                                  bool src_agg_local) {
+                if (type_shares_not_sync(context, target_ty) || match.ret_shares_not_sync) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (target_ty->isPointerType() || target_ty->isArrayType()) {
+                    const QualType pointee = target_ty->isPointerType()
+                                                 ? target_ty->getPointeeType()
+                                                 : unwrap_array_type(context, target_ty);
+                    if (type_shares_not_sync(context, pointee) || match.ret_pointee_not_sync) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                } else if (match.ret_pointee_not_sync) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (auto sp_inner = get_std_template_first_type_arg(target_ty, "shared_ptr")) {
+                    if (type_shares_not_sync(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(*sp_inner, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                }
+                for (QualType sp_inner : match.ret_sp_inners) {
+                    if (type_shares_not_sync(context, sp_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, sp_inner)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(sp_inner, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                }
+                if (auto rw_inner =
+                        get_std_template_first_type_arg(target_ty, "reference_wrapper")) {
+                    if (type_shares_not_sync(context, *rw_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                }
+                if (const CXXRecordDecl* trd = target_ty->getAsCXXRecordDecl();
+                    trd && trd->isLambda()) {
+                    check_lambda_closure(trd, loc, range, /*is_inline_lambda=*/false, check_stack);
+                }
+                for (const CXXRecordDecl* lrd : match.ret_lambdas) {
+                    check_lambda_closure(lrd, loc, range, /*is_inline_lambda=*/false, check_stack);
+                }
+                if (check_stack) {
+                    bool escapes = (match.ref_borrows_this && src_lval_local) ||
+                                   (match.ref_forwards_member && src_agg_local);
+                    if (!escapes && (target_ty->isPointerType() || target_ty->isArrayType() ||
+                                     is_tracked_rw_type(target_ty) ||
+                                     type_can_hold_stack_prov(context, target_ty))) {
+                        escapes = (match.val_borrows_this && src_lval_local) ||
+                                  (match.val_forwards_member && src_agg_local);
+                    }
+                    if (escapes) {
+                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                    }
+                }
+            };
+
+            // Check a reference binding that materializes a temporary of `target_ty`
+            // (because `src_ty` is not reference-compatible and has no ref-compatible
+            // conversion operator).
+            auto check_materialized_ref_target = [&](QualType src_ty, bool is_inline_lambda) {
+                if (check_stack) {
+                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                }
+                if (type_shares_not_sync(context, target_ty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (target_ty->isPointerType() || target_ty->isArrayType()) {
+                    const QualType pointee = target_ty->isPointerType()
+                                                 ? target_ty->getPointeeType()
+                                                 : unwrap_array_type(context, target_ty);
+                    if (type_shares_not_sync(context, pointee)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (src_ty->isPointerType() || src_ty->isArrayType()) {
+                        const QualType src_pointee = src_ty->isPointerType()
+                                                         ? src_ty->getPointeeType()
+                                                         : unwrap_array_type(context, src_ty);
+                        if (type_shares_not_sync(context, src_pointee)) {
+                            report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                        }
+                    }
+                }
+                if (auto sp_inner = get_std_template_first_type_arg(target_ty, "shared_ptr")) {
+                    if (type_shares_not_sync(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(*sp_inner, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                    auto src_managed = get_std_template_first_type_arg(src_ty, "shared_ptr");
+                    if (!src_managed) {
+                        src_managed = get_std_template_first_type_arg(src_ty, "unique_ptr");
+                    }
+                    if (src_managed) {
+                        if (type_shares_not_sync(context, *src_managed)) {
+                            report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                        }
+                        if (type_is_not_send(context, *src_managed)) {
+                            report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                        }
+                        check_record_lambda_fields(*src_managed, loc, range, check_stack,
+                                                   visited_lambdas, visited_records);
+                    }
+                }
+                if (const CXXRecordDecl* src_rd = src_ty->getAsCXXRecordDecl();
+                    src_rd && src_rd->isLambda()) {
+                    check_lambda_closure(src_rd, loc, range, is_inline_lambda, check_stack);
+                }
+            };
+
             // Subcase A1: Argument is a std::reference_wrapper<U> converting via operator U&()
             // to bind a reference parameter that is not itself a reference to reference_wrapper.
             if (arg_rw_inner && !types_are_reference_compatible(context, target_ty, arg_ty)) {
                 const QualType unwrapped_ty = arg_rw_inner->getNonReferenceType();
                 const bool ref_compat =
                     types_are_reference_compatible(context, target_ty, unwrapped_ty);
-                const bool materializes_temp =
-                    target_is_rval_ref
-                        ? !has_ref_compatible_conversion_op(context, target_ty, unwrapped_ty,
-                                                            /*target_is_rval_ref=*/true)
-                        : (!ref_compat &&
-                           !has_ref_compatible_conversion_op(context, target_ty, unwrapped_ty,
-                                                             /*target_is_rval_ref=*/false));
-                if (materializes_temp && check_stack) {
-                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
-                }
-                if (!ref_compat && type_shares_not_sync(context, target_ty)) {
-                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                const bool needs_udc = !ref_compat || target_is_rval_ref;
+                if (needs_udc) {
+                    const RefConvMatch match = match_ref_compatible_conversion_ops(
+                        context, target_ty, target_is_rval_ref, unwrapped_ty,
+                        /*src_is_lvalue=*/true);
+                    if (match.found) {
+                        bool src_lval_local = false;
+                        bool src_agg_local = false;
+                        if (const Expr* inner_expr = unwrap_inline_ref_wrapper(arg)) {
+                            const auto inner_cfg = cfg_arg_prov.find(inner_expr);
+                            const bool inner_has_cfg = inner_cfg != cfg_arg_prov.end();
+                            src_lval_local =
+                                inner_has_cfg ? inner_cfg->second.lval_local
+                                              : expr_is_local_stack_lvalue(inner_expr, context);
+                            const Expr* inner_stripped = strip_wrappers(inner_expr);
+                            src_agg_local =
+                                inner_has_cfg
+                                    ? inner_cfg->second.agg_local
+                                    : expr_agg_carries_local_stack(inner_stripped, context);
+                        } else {
+                            const Expr* ref_inner = nullptr;
+                            const Expr* rw_expr =
+                                is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
+                            src_lval_local =
+                                has_cfg_prov
+                                    ? cfg_it->second.rw_local
+                                    : expr_ref_wrapper_targets_local_stack(rw_expr, context);
+                        }
+                        check_converted_ref_target(match, src_lval_local, src_agg_local);
+                        return;
+                    }
+                    check_materialized_ref_target(unwrapped_ty, /*is_inline_lambda=*/false);
+                    return;
                 }
                 if (const Expr* inner_expr = unwrap_inline_ref_wrapper(arg)) {
                     check_thread_arg(inner_expr, loc, range, check_stack,
@@ -12027,23 +12648,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return;
             }
 
-            // Subcase A2: Direct reference binding to `arg` (or to reference_wrapper itself).
+            // Subcase A2: Direct reference binding to `arg` (or to reference_wrapper itself),
+            // or user-defined conversion to a reference / materialized temporary.
             const bool ref_compat = types_are_reference_compatible(context, target_ty, arg_ty);
-            bool materializes_temp = false;
-            if (!ref_compat) {
-                materializes_temp = !has_ref_compatible_conversion_op(context, target_ty, arg_ty,
-                                                                      target_is_rval_ref);
-            } else if (target_is_rval_ref && arg->isLValue()) {
-                materializes_temp = !has_ref_compatible_conversion_op(context, target_ty, arg_ty,
-                                                                      /*target_is_rval_ref=*/true);
-            } else if (!arg->isGLValue()) {
-                materializes_temp = true;
+            const bool src_is_lvalue = arg->isLValue();
+            const bool needs_udc = !ref_compat || (target_is_rval_ref && src_is_lvalue);
+            if (needs_udc) {
+                const RefConvMatch match = match_ref_compatible_conversion_ops(
+                    context, target_ty, target_is_rval_ref, arg_ty, src_is_lvalue);
+                if (match.found) {
+                    const bool src_lval_local =
+                        !arg->isGLValue() ||
+                        (has_cfg_prov ? cfg_it->second.lval_local
+                                      : expr_is_local_stack_lvalue(arg, context));
+                    const bool src_agg_local =
+                        has_cfg_prov ? cfg_it->second.agg_local
+                                     : expr_agg_carries_local_stack(stripped, context);
+                    check_converted_ref_target(match, src_lval_local, src_agg_local);
+                    return;
+                }
+                check_materialized_ref_target(arg_ty, isa<LambdaExpr>(stripped));
+                return;
             }
-            if (materializes_temp && check_stack) {
+            if (!arg->isGLValue() && check_stack) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
-            }
-            if (!ref_compat && type_shares_not_sync(context, target_ty)) {
-                report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             check_thread_arg(arg, spawn_loc, spawn_range, check_stack, /*is_pthread_arg=*/false,
                              /*param_is_lval_ref=*/true);

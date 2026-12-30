@@ -15398,4 +15398,512 @@ SAFECPP_SIGNAL_HANDLER void test_r42_signal_async_safe_ok(int sig) {
     }
 }
 
+// ===========================================================================
+// Round 43 regressions:
+//   (1) Preserve local-stack provenance (both direct `this` storage and
+//       indirect pointer/reference/view/reference_wrapper member taint)
+//       through reference-returning conversion operators in direct calls,
+//       CFG reference/pointer provenance, and std::invoke / std::invoke_r.
+//   (2) Check Sync/Send and stack provenance on the converted referent of a
+//       reference-returning conversion operator rather than on the local proxy
+//       itself in std::invoke / std::invoke_r.
+// ===========================================================================
+
+static int g_r43_int = 42;
+static int g_r43_arr[2] = {1, 2};
+
+struct R43Base {
+    int x = 0;
+};
+
+struct SAFECPP_NOT_SYNC R43NotSyncTarget {
+    int x = 0;
+};
+static R43NotSyncTarget g_r43_ns_target{};
+
+struct R43Holder {
+    int value = 0;
+    operator int&() { return value; }
+};
+
+struct R43DerivedHolder : R43Holder {};
+
+template <class T>
+struct R43GenHolder {
+    T value{};
+    operator T&() { return value; }
+};
+
+struct R43TemplConvHolder {
+    int value = 0;
+    template <class T>
+    operator T&() {
+        return value;
+    }
+};
+
+struct R43TemplConvProxy {
+    template <class T>
+    operator T&() const {
+        return g_r43_int;
+    }
+};
+
+struct R43SubHolder {
+    R43Base base{};
+    operator R43Base&() { return (*this).base; }
+};
+
+struct R43ArrHolder {
+    int arr[2]{};
+    operator int&() { return arr[0]; }
+};
+
+struct R43StdArrHolder {
+    std::array<int, 2> arr{};
+    operator int&() { return arr[0]; }
+};
+
+struct R43RvalHolder {
+    int value = 0;
+    operator int&&() { return std::move(value); }
+};
+
+struct R43RvalProxy {
+    operator int&&() const { return std::move(g_r43_int); }
+};
+
+struct R43PtrHolder {
+    int* ptr = nullptr;
+    operator int&() const { return *ptr; }
+};
+
+struct R43RefHolder {
+    int& ref;
+    operator int&() const { return ref; }
+};
+
+struct R43RwHolder {
+    std::reference_wrapper<int> rw;
+    operator int&() const { return rw.get(); }
+};
+
+struct R43SpanHolder {
+    std::span<int> s;
+    operator int&() const { return s[0]; }
+};
+
+struct R43PtrRefHolder {
+    int* p = nullptr;
+    operator int*&() { return p; }
+};
+
+struct R43GlobalProxy {
+    operator int&() const { return g_r43_int; }
+};
+
+struct SAFECPP_NOT_SYNC R43NotSyncProxy {
+    operator int&() const { return g_r43_int; }
+};
+
+struct SAFECPP_NOT_SEND R43NotSendProxy {
+    operator int&() const { return g_r43_int; }
+};
+
+struct R43ProxyToNotSync {
+    operator R43NotSyncTarget&() const { return g_r43_ns_target; }
+};
+
+struct R43OpaqueProxy {
+    operator int&() const;
+};
+
+struct R43ConstMismatchProxy {
+    int value = 0;
+    operator int&() { return value; }
+    operator int() const { return g_r43_int; }
+};
+
+struct R43ValProxy {
+    operator int() const { return g_r43_int; }
+};
+
+struct SAFECPP_NOT_SYNC R43NotSyncValProxy {
+    operator int() const { return g_r43_int; }
+};
+
+struct SAFECPP_NOT_SYNC R43NotSyncHolder {
+    int value = 0;
+    operator int&() { return value; }
+};
+
+struct SAFECPP_NOT_SYNC R43DerivedNotSync : R43Base {};
+static R43DerivedNotSync g_r43_derived_ns{};
+struct R43ProxyToDerivedNotSync {
+    operator R43DerivedNotSync&() const { return g_r43_derived_ns; }
+};
+
+static std::shared_ptr<R43NotSyncTarget> g_r43_sp_ns{};
+struct R43ProxyToSpNotSync {
+    operator std::shared_ptr<R43NotSyncTarget>&() const { return g_r43_sp_ns; }
+};
+
+struct R43Inner {
+    int x = 0;
+};
+static R43Inner g_r43_inner{};
+struct R43IndirectMemberPtrHolder {
+    R43Inner* p = nullptr;
+    operator int&() const { return p->x; }
+};
+struct R43IndirectMemberRefHolder {
+    R43Inner& r;
+    operator int&() const { return r.x; }
+};
+struct R43LocalAliasHolder {
+    int value = 0;
+    operator int&() {
+        int& r = value;
+        return r;
+    }
+};
+struct R43LocalPtrDerefHolder {
+    int value = 0;
+    operator int&() {
+        int* p = &value;
+        return *p;
+    }
+};
+struct R43RefQualProxy {
+    int value = 0;
+    operator const int&() const& { return value; }
+    operator const int&() && { return g_r43_int; }
+};
+
+template <class Derived>
+struct R43CrtpBase {
+    operator int&() { return static_cast<Derived*>(this)->value; }
+};
+struct R43CrtpHolder : R43CrtpBase<R43CrtpHolder> {
+    int value = 0;
+};
+
+struct R43GetterHolder {
+    int value = 0;
+    int& get() { return value; }
+    operator int&() { return get(); }
+};
+
+struct R43GetterProxy {
+    int& get() const { return g_r43_int; }
+    operator int&() const { return get(); }
+};
+
+struct R43DataDerefHolder {
+    int value = 0;
+    int* data() { return &value; }
+    operator int&() { return *data(); }
+};
+
+struct R43HolderWithUnusedPtr {
+    int* p = nullptr;
+    int value = 0;
+    operator int&() { return value; }
+};
+static R43HolderWithUnusedPtr g_r43_hwp{};
+
+SAFECPP_SPAWN_THREAD void r43_spawn_int_ref(int&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_const_int_ref(const int&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_rval_int_ref(int&&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_int_ptr(int*) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_ptr_ref(int*&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_base_ref(R43Base&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_ns_ref(R43NotSyncTarget&) {}
+SAFECPP_SPAWN_THREAD void r43_spawn_sp_ns_ref(std::shared_ptr<R43NotSyncTarget>&) {}
+
+static R43Holder g_r43_holder{};
+static R43DerivedHolder g_r43_dholder{};
+static R43GenHolder<int> g_r43_gholder{};
+static R43TemplConvHolder g_r43_tholder{};
+static R43SubHolder g_r43_sub_holder{};
+static R43ArrHolder g_r43_arr_holder{};
+static R43StdArrHolder g_r43_std_arr_holder{};
+static R43RvalHolder g_r43_rval_holder{};
+static R43PtrRefHolder g_r43_ptr_ref_holder{&g_r43_int};
+static R43NotSyncValProxy g_r43_ns_val_proxy{};
+static R43NotSyncHolder g_r43_ns_holder{};
+
+void test_r43_ref_conversion_ok() {
+    int local = 0;
+
+    // Global holders borrowing `this` storage are safe directly, via CFG alias, and via std::invoke.
+    r43_spawn_int_ref(g_r43_holder);
+    std::invoke(&r43_spawn_int_ref, g_r43_holder);
+    std::invoke_r<void>(&r43_spawn_int_ref, g_r43_holder);
+    r43_spawn_const_int_ref(g_r43_holder);
+    std::invoke(&r43_spawn_const_int_ref, g_r43_holder);
+    int& gr = g_r43_holder;
+    r43_spawn_int_ref(gr);
+    int* gp = &static_cast<int&>(g_r43_holder);
+    r43_spawn_int_ptr(gp);
+    r43_spawn_int_ref(g_r43_dholder);
+    std::invoke(&r43_spawn_int_ref, g_r43_dholder);
+    r43_spawn_int_ref(g_r43_gholder);
+    std::invoke(&r43_spawn_int_ref, g_r43_gholder);
+    r43_spawn_int_ref(g_r43_tholder);
+    std::invoke(&r43_spawn_int_ref, g_r43_tholder);
+    r43_spawn_base_ref(g_r43_sub_holder);
+    std::invoke(&r43_spawn_base_ref, g_r43_sub_holder);
+    r43_spawn_int_ref(g_r43_arr_holder);
+    std::invoke(&r43_spawn_int_ref, g_r43_arr_holder);
+    r43_spawn_int_ref(g_r43_std_arr_holder);
+    std::invoke(&r43_spawn_int_ref, g_r43_std_arr_holder);
+    r43_spawn_rval_int_ref(g_r43_rval_holder);
+    std::invoke(&r43_spawn_rval_int_ref, g_r43_rval_holder);
+    r43_spawn_int_ref(g_r43_ns_holder);
+    std::invoke(&r43_spawn_int_ref, g_r43_ns_holder);
+
+    // Local proxies returning global storage (including NotSync/NotSend proxies, temporaries,
+    // template conversion ops, rvalue-ref proxies, and opaque declarations).
+    R43GlobalProxy p{};
+    r43_spawn_int_ref(p);
+    std::invoke(&r43_spawn_int_ref, p);
+    std::invoke_r<void>(&r43_spawn_int_ref, p);
+    r43_spawn_const_int_ref(p);
+    std::invoke(&r43_spawn_const_int_ref, p);
+    r43_spawn_int_ref(R43GlobalProxy{});
+    std::invoke(&r43_spawn_int_ref, R43GlobalProxy{});
+
+    R43NotSyncProxy nsp{};
+    r43_spawn_int_ref(nsp);
+    std::invoke(&r43_spawn_int_ref, nsp);
+    r43_spawn_const_int_ref(nsp);
+    std::invoke(&r43_spawn_const_int_ref, nsp);
+
+    R43NotSendProxy nsendp{};
+    r43_spawn_int_ref(nsendp);
+    std::invoke(&r43_spawn_int_ref, nsendp);
+
+    R43TemplConvProxy tp{};
+    r43_spawn_int_ref(tp);
+    std::invoke(&r43_spawn_int_ref, tp);
+
+    R43RvalProxy rp{};
+    r43_spawn_rval_int_ref(rp);
+    std::invoke(&r43_spawn_rval_int_ref, rp);
+    r43_spawn_const_int_ref(rp);
+    std::invoke(&r43_spawn_const_int_ref, rp);
+
+    R43OpaqueProxy op{};
+    r43_spawn_int_ref(op);
+    std::invoke(&r43_spawn_int_ref, op);
+
+    // Local pointer/ref/reference_wrapper/span holders pointing to global storage.
+    R43PtrHolder ph_ok{&g_r43_int};
+    r43_spawn_int_ref(ph_ok);
+    std::invoke(&r43_spawn_int_ref, ph_ok);
+    int& phr = ph_ok;
+    r43_spawn_int_ref(phr);
+    r43_spawn_int_ref(R43PtrHolder{&g_r43_int});
+    std::invoke(&r43_spawn_int_ref, R43PtrHolder{&g_r43_int});
+
+    R43PtrHolder ph_flow{&local};
+    ph_flow.ptr = &g_r43_int;
+    r43_spawn_int_ref(ph_flow);
+    std::invoke(&r43_spawn_int_ref, ph_flow);
+    int& phfr = ph_flow;
+    r43_spawn_int_ref(phfr);
+
+    R43RefHolder rh_ok{g_r43_int};
+    r43_spawn_int_ref(rh_ok);
+    std::invoke(&r43_spawn_int_ref, rh_ok);
+
+    R43RwHolder rwh_ok{std::ref(g_r43_int)};
+    r43_spawn_int_ref(rwh_ok);
+    std::invoke(&r43_spawn_int_ref, rwh_ok);
+
+    R43SpanHolder sh_ok{std::span<int>{g_r43_arr, 2}};
+    r43_spawn_int_ref(sh_ok);
+    std::invoke(&r43_spawn_int_ref, sh_ok);
+
+    R43IndirectMemberPtrHolder imph_ok{&g_r43_inner};
+    r43_spawn_int_ref(imph_ok);
+    std::invoke(&r43_spawn_int_ref, imph_ok);
+
+    R43IndirectMemberRefHolder imrh_ok{g_r43_inner};
+    r43_spawn_int_ref(imrh_ok);
+    std::invoke(&r43_spawn_int_ref, imrh_ok);
+
+    r43_spawn_const_int_ref(R43RefQualProxy{});
+    std::invoke(&r43_spawn_const_int_ref, R43RefQualProxy{});
+
+    R43GetterProxy gp_helper{};
+    r43_spawn_int_ref(gp_helper);
+    std::invoke(&r43_spawn_int_ref, gp_helper);
+
+    // Global holder with unrelated local-tainted pointer field: operator int&() returns value,
+    // not *p, so no false positive.
+    g_r43_hwp.p = &local;
+    r43_spawn_int_ref(g_r43_hwp);
+    std::invoke(&r43_spawn_int_ref, g_r43_hwp);
+    g_r43_hwp.p = &g_r43_int;
+
+    // Global PtrRefHolder pointing to global storage.
+    g_r43_ptr_ref_holder.p = &g_r43_int;
+    r43_spawn_ptr_ref(g_r43_ptr_ref_holder);
+    std::invoke(&r43_spawn_ptr_ref, g_r43_ptr_ref_holder);
+}
+
+void test_r43_ref_conversion_bad() {
+    int local = 0;
+    int local_arr[2] = {3, 4};
+
+    // Local Holder borrowing `this->value` escapes across direct calls, CFG refs/ptrs/rw,
+    // temporaries, and std::invoke / std::invoke_r.
+    R43Holder h{};
+    r43_spawn_int_ref(h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke_r<void>(&r43_spawn_int_ref, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r43_spawn_const_int_ref(h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int& hr = h;
+    r43_spawn_int_ref(hr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int* hp = &static_cast<int&>(h);
+    r43_spawn_int_ptr(hp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto hrw = std::ref(static_cast<int&>(h));
+    r43_spawn_int_ref(hrw); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r43_spawn_int_ref(R43Holder{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, R43Holder{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Inherited, template, base-subobject, array, std::array, and rvalue-ref holders.
+    R43DerivedHolder dh{};
+    r43_spawn_int_ref(dh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, dh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43GenHolder<int> gh{};
+    r43_spawn_int_ref(gh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, gh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43TemplConvHolder th{};
+    r43_spawn_int_ref(th); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, th); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43SubHolder subh{};
+    r43_spawn_base_ref(subh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_base_ref, subh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43ArrHolder arrh{};
+    r43_spawn_int_ref(arrh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, arrh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43StdArrHolder sarrh{};
+    r43_spawn_int_ref(sarrh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, sarrh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43RvalHolder rvh{};
+    r43_spawn_rval_int_ref(rvh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_rval_int_ref, rvh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r43_spawn_const_int_ref(rvh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, rvh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Indirect pointer/ref/reference_wrapper/span holders carrying local stack taint.
+    R43PtrHolder ph_bad{&local};
+    r43_spawn_int_ref(ph_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, ph_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int& phbr = ph_bad;
+    r43_spawn_int_ref(phbr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r43_spawn_int_ref(R43PtrHolder{&local}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, R43PtrHolder{&local}); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43PtrHolder ph_flow_bad{&g_r43_int};
+    ph_flow_bad.ptr = &local;
+    r43_spawn_int_ref(ph_flow_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, ph_flow_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43RefHolder rh_bad{local};
+    r43_spawn_int_ref(rh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, rh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43RwHolder rwh_bad{std::ref(local)};
+    r43_spawn_int_ref(rwh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, rwh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43SpanHolder sh_bad{std::span<int>{local_arr, 2}};
+    r43_spawn_int_ref(sh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, sh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43Inner local_inner{};
+    R43IndirectMemberPtrHolder imph_bad{&local_inner};
+    r43_spawn_int_ref(imph_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, imph_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43IndirectMemberRefHolder imrh_bad{local_inner};
+    r43_spawn_int_ref(imrh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, imrh_bad); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43LocalAliasHolder lah{};
+    r43_spawn_int_ref(lah); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, lah); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43LocalPtrDerefHolder lpdh{};
+    r43_spawn_int_ref(lpdh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, lpdh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43RefQualProxy rqp{};
+    r43_spawn_const_int_ref(rqp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, rqp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43CrtpHolder crtp_h{};
+    r43_spawn_int_ref(crtp_h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, crtp_h); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43GetterHolder gh_helper{};
+    r43_spawn_int_ref(gh_helper); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, gh_helper); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R43DataDerefHolder ddh{};
+    r43_spawn_int_ref(ddh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, ddh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // PtrRefHolder: local holder borrows stack storage of `p`; global holder with local pointee
+    // still escapes local stack via the pointer referent.
+    R43PtrRefHolder prh_local{&g_r43_int};
+    r43_spawn_ptr_ref(prh_local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_ptr_ref, prh_local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    g_r43_ptr_ref_holder.p = &local;
+    r43_spawn_ptr_ref(g_r43_ptr_ref_holder); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_ptr_ref, g_r43_ptr_ref_holder); // expected-warning {{stack address or local reference passed across thread boundary}}
+    g_r43_ptr_ref_holder.p = &g_r43_int;
+
+    // Plain proxy returning NotSyncTarget& to global: warns ONLY NotSync (no false StackAddr).
+    R43ProxyToNotSync pns{};
+    r43_spawn_ns_ref(pns); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&r43_spawn_ns_ref, pns); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R43ProxyToDerivedNotSync pdns{};
+    r43_spawn_base_ref(pdns); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&r43_spawn_base_ref, pdns); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R43ProxyToSpNotSync pspns{};
+    r43_spawn_sp_ns_ref(pspns); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&r43_spawn_sp_ns_ref, pspns); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // NotSyncHolder returning int& to its own local field: warns ONLY StackAddr (no false NotSync).
+    R43NotSyncHolder nsh{};
+    r43_spawn_int_ref(nsh); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_int_ref, nsh); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Value-returning conversion op (or const-mismatched ref op) materializes temporary -> StackAddr only.
+    R43ValProxy vp{};
+    r43_spawn_const_int_ref(vp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, vp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const R43ConstMismatchProxy cm{};
+    r43_spawn_const_int_ref(cm); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, cm); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    r43_spawn_const_int_ref(g_r43_ns_val_proxy); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r43_spawn_const_int_ref, g_r43_ns_val_proxy); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
 #pragma clang diagnostic pop

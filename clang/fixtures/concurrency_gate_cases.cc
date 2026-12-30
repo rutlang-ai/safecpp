@@ -13887,4 +13887,602 @@ void test_r39_consuming_sinks_and_transfers_clean_ok(std::mutex& m, bool cond) {
     }
 }
 
+// ============================================================================
+// Round 40: Reference-capturing (const) lambda guard-effect propagation
+// ============================================================================
+
+struct R40Holder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R40PairHolder {
+    std::unique_lock<std::mutex> g1;
+    std::unique_lock<std::mutex> g2;
+};
+
+// --- Positive (must warn on mutex leak / double lock) ---
+
+void test_r40_ref_capture_explicit_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_implicit_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&] { g.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_init_capture_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&r = g] { r.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_immediate_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    [&g] { g.release(); }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_shared_lock_release_bad(std::shared_mutex& sm) {
+    std::shared_lock<std::shared_mutex> g(sm);
+    auto drop = [&g] { g.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_copied_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    auto drop2 = drop;
+    drop2();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_moved_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    auto drop2 = std::move(drop);
+    drop2();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_invoke_var_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    std::invoke(drop);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_invoke_ref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    std::invoke(std::ref(drop));
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_invoke_cref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    std::invoke(std::cref(drop));
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_invoke_pmf_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    std::invoke(&decltype(drop)::operator(), drop);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_invoke_immediate_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    std::invoke([&g] { g.release(); });
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_ptr_init_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [p = &g] { p->release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_ptr_local_deref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto* p = &g;
+    auto drop = [p] { (*p).release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_refwrap_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [rw = std::ref(g)] { rw.get().release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_generic_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g](auto) { g.release(); };
+    drop(0);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_aggregate_ref_release_bad(std::mutex& m) {
+    R40Holder h{std::unique_lock<std::mutex>(m)};
+    auto drop = [&h] { h.g.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_aggregate_ptr_release_bad(std::mutex& m) {
+    R40Holder h{std::unique_lock<std::mutex>(m)};
+    auto drop = [p = &h] { p->g.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_member_init_release_bad(std::mutex& m) {
+    R40Holder h{std::unique_lock<std::mutex>(m)};
+    auto drop = [&r = h.g] { r.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_array_release_bad(std::mutex& m) {
+    std::array<std::unique_lock<std::mutex>, 1> arr{std::unique_lock<std::mutex>(m)};
+    auto drop = [&arr] { arr[0].release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    {
+        std::unique_lock<std::mutex> g1(m1);
+        auto relock = [&g1] { g1.lock(); };
+        relock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+    {
+        std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+        auto acq = [&g2] { g2.lock(); };
+        acq();
+        m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m2.unlock();
+    }
+}
+
+void test_r40_ref_capture_move_out_and_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto steal = [&g] {
+        auto u = std::move(g);
+        u.release();
+    };
+    steal();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_conditional_release_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> g(m);
+    auto maybe_drop = [&g, cond] {
+        if (cond) g.release();
+    };
+    maybe_drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_conditional_init_release_bad(std::mutex& m1,
+                                                       std::mutex& m2,
+                                                       bool cond) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto drop = [&r = (cond ? g1 : g2)] { r.release(); };
+    drop();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_mixed_byval_and_byref_const_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto fn = [a = std::move(g1), &g2]() {
+        (void)a.owns_lock();
+        g2.release();
+    };
+    fn();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_nested_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto outer = [&g] {
+        auto inner = [&g] { g.release(); };
+        inner();
+    };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_wrapper_lambda_byval_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    auto outer = [drop] { drop(); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_wrapper_lambda_byref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [&g] { g.release(); };
+    auto outer = [&drop] { drop(); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+template <typename F>
+void r40_consume_and_invoke(F&& f) {
+    auto local = std::move(f);
+    local();
+}
+
+void test_r40_rvalue_param_const_ref_capture_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto fn = [a = std::move(g1), &g2]() { g2.release(); };
+    r40_consume_and_invoke(std::move(fn));
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void test_r40_reassigned_refwrap_enclosing_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto rw = std::ref(g1);
+    rw = std::ref(g2);
+    auto unl = [rw] { rw.get().unlock(); };
+    unl();
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void test_r40_reassigned_refwrap_mutable_lambda_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto unl = [rw = std::ref(g1), &g2]() mutable {
+        rw = std::ref(g2);
+        rw.get().unlock();
+    };
+    unl();
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void test_r40_reassigned_refwrap_mutable_lambda_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto rel = [rw = std::ref(g1), &g2]() mutable {
+        rw = std::ref(g2);
+        rw.get().release();
+    };
+    rel();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_outer_ref_capture_of_mutable_owning_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [a = std::move(g)]() mutable { a.release(); };
+    auto outer = [&drop] { drop(); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_outer_ptr_capture_of_mutable_owning_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [a = std::move(g)]() mutable { a.release(); };
+    auto outer = [p = &drop] { (*p)(); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_outer_invoke_of_mutable_owning_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [a = std::move(g)]() mutable { a.release(); };
+    auto outer = [&drop] { std::invoke(drop); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_outer_byval_mutable_of_mutable_owning_lambda_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto drop = [a = std::move(g)]() mutable { a.release(); };
+    auto outer = [d = std::move(drop)]() mutable { d(); };
+    outer();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_swap_then_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+    [&g1, &g2] {
+        g1.swap(g2);
+        g2.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_std_swap_then_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+    [&g1, &g2] {
+        std::swap(g1, g2);
+        g2.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r40_ref_capture_move_assign_then_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+    [&g1, &g2] {
+        g2 = std::move(g1);
+        g2.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- Negative (must remain warning-free) ---
+
+void test_r40_ref_capture_unlock_and_relock_clean_ok(std::mutex& m,
+                                                     std::shared_mutex& sm,
+                                                     bool cond) {
+    // Explicit [&g] unlock avoids false double-lock on subsequent m.lock().
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&g] { g.unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+
+    // Implicit [&], init-capture [&r = g], pointer [p = &g], immediate, copied, std::invoke.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&] { g.unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&r = g] { r.unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [p = &g] { p->unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        [&g] { g.unlock(); }();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&g] { g.unlock(); };
+        auto unl2 = unl;
+        unl2();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&g] { g.unlock(); };
+        std::invoke(unl);
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&g] { g.unlock(); };
+        std::invoke(std::cref(unl));
+        m.lock();
+        m.unlock();
+    }
+
+    // std::shared_lock unlock via reference capture.
+    {
+        std::shared_lock<std::shared_mutex> g(sm);
+        auto unl = [&g] { g.unlock(); };
+        unl();
+        sm.lock();
+        sm.unlock();
+    }
+
+    // Aggregate & array member unlock via reference capture (leaving sibling guard intact).
+    {
+        std::mutex m2;
+        R40PairHolder h{std::unique_lock<std::mutex>(m), std::unique_lock<std::mutex>(m2)};
+        auto unl = [&h] { h.g1.unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::array<std::unique_lock<std::mutex>, 1> arr{std::unique_lock<std::mutex>(m)};
+        auto unl = [&arr] { arr[0].unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+
+    // Explicit manual unlock after release avoids leak.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto rel = [&g] { g.release(); };
+        rel();
+        m.unlock();
+    }
+
+    // Lambda that would release, but is never invoked -> g still owns and unlocks cleanly.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto rel_unused = [&g] { g.release(); };
+        (void)rel_unused;
+    }
+
+    // Read-only const inspection does not drop ownership.
+    {
+        std::unique_lock<std::mutex> g(m);
+        [&g] {
+            (void)g.owns_lock();
+            (void)static_cast<bool>(g);
+        }();
+    }
+
+    // Move-out without release, move-assign empty, and swap with empty local unlock cleanly.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto take = [&g] {
+            auto u = std::move(g);
+            (void)u;
+        };
+        take();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto clear = [&g] { g = {}; };
+        clear();
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto swp = [&g] {
+            std::unique_lock<std::mutex> tmp;
+            g.swap(tmp);
+        };
+        swp();
+        m.lock();
+        m.unlock();
+    }
+
+    // Conditional unlock inside lambda keeps path-sensitive ownership sound.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto maybe_unl = [&g, cond] {
+            if (cond) g.unlock();
+        };
+        maybe_unl();
+        if (!g.owns_lock()) {
+            m.lock();
+            m.unlock();
+        }
+    }
+
+    // Bool-returning try_lock through reference capture refines both branches.
+    {
+        std::unique_lock<std::mutex> g(m, std::defer_lock);
+        auto try_acq = [&g] { return g.try_lock(); };
+        if (try_acq()) {
+            g.unlock();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+
+    // Guard moved away before lambda invocation -> lambda sees empty guard, g2 unlocks cleanly.
+    {
+        std::unique_lock<std::mutex> g1(m);
+        auto drop = [&g1] { g1.release(); };
+        auto g2 = std::move(g1);
+        drop();
+        (void)g2;
+    }
+
+    // Const lambda with mixed by-value + by-ref preserves by-value ownership while unlocking ref.
+    {
+        std::mutex m2;
+        std::unique_lock<std::mutex> g1(m);
+        std::unique_lock<std::mutex> g2(m2);
+        auto fn = [a = std::move(g1), &g2]() {
+            (void)a.owns_lock();
+            g2.unlock();
+        };
+        fn();
+        m2.lock();
+        m2.unlock();
+    }
+
+    // Unlock then re-lock inside reference-capturing lambda is clean.
+    {
+        std::unique_lock<std::mutex> g(m);
+        [&g] {
+            g.unlock();
+            g.lock();
+        }();
+    }
+
+    // Wrapper lambda that captures a releasing lambda but never invokes it is clean.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto drop = [&g] { g.release(); };
+        auto outer = [drop] { (void)drop; };
+        outer();
+    }
+
+    // Wrapper lambda invoking an unlocking lambda unlocks cleanly before subsequent m.lock().
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [&g] { g.unlock(); };
+        auto outer = [unl] { unl(); };
+        outer();
+        m.lock();
+        m.unlock();
+    }
+
+    // Mixed by-value + by-ref const lambda releasing ref only leaks m2; unlocking m2 is clean.
+    {
+        std::mutex m2;
+        std::unique_lock<std::mutex> g1(m);
+        std::unique_lock<std::mutex> g2(m2);
+        auto fn = [a = std::move(g1), &g2]() {
+            (void)a.owns_lock();
+            g2.release();
+        };
+        fn();
+        m2.unlock();
+    }
+
+    // try_to_lock guard conditionally unlocked inside reference-capturing lambda is clean.
+    {
+        std::unique_lock<std::mutex> g(m, std::try_to_lock);
+        [&g] {
+            if (g.owns_lock()) g.unlock();
+        }();
+        m.lock();
+        m.unlock();
+    }
+
+    // Unmutated local std::reference_wrapper captured by value unlocks cleanly.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto rw = std::ref(g);
+        auto unl = [rw] { rw.get().unlock(); };
+        unl();
+        m.lock();
+        m.unlock();
+    }
+
+    // Outer lambda capturing a mutable by-value-owning lambda by ref and unlocking it is clean.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto unl = [a = std::move(g)]() mutable { a.unlock(); };
+        auto outer = [&unl] { unl(); };
+        outer();
+        m.lock();
+        m.unlock();
+    }
+
+    // Outer lambda capturing a mutable by-value-owning lambda by ref without invoking it is clean.
+    {
+        std::unique_lock<std::mutex> g(m);
+        auto drop = [a = std::move(g)]() mutable { a.release(); };
+        auto outer = [&drop] { (void)drop; };
+        outer();
+    }
+
+    // Swap or move-assign between two captured guards without release is clean.
+    {
+        std::mutex m2;
+        std::unique_lock<std::mutex> g1(m);
+        std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+        [&g1, &g2] { g1.swap(g2); }();
+    }
+    {
+        std::mutex m2;
+        std::unique_lock<std::mutex> g1(m);
+        std::unique_lock<std::mutex> g2(m2, std::defer_lock);
+        [&g1, &g2] { g2 = std::move(g1); }();
+    }
+}
+
 #pragma clang diagnostic pop

@@ -6834,6 +6834,13 @@ const CXXBindTemporaryExpr* extract_temp_guard_bte(const Expr* e) {
     return nullptr;
 }
 
+bool is_ptr_or_ref_wrapper_type(QualType ty) {
+    if (ty.isNull()) return false;
+    ty = ty.getNonReferenceType();
+    return ty->isPointerType() ||
+           get_std_template_first_type_arg(ty, "reference_wrapper").has_value();
+}
+
 class MutexOpDetector : public RecursiveASTVisitor<MutexOpDetector> {
     const ASTContext& ctx;
     bool found = false;
@@ -6846,7 +6853,7 @@ class MutexOpDetector : public RecursiveASTVisitor<MutexOpDetector> {
         if (!e) return;
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-                vd && vd->getType()->isPointerType()) {
+                vd && is_ptr_or_ref_wrapper_type(vd->getType())) {
                 mutated_ptrs.insert(vd->getCanonicalDecl());
             }
         }
@@ -6856,11 +6863,12 @@ public:
     explicit MutexOpDetector(const ASTContext& ctx) : ctx(ctx) {}
     bool TraverseLambdaExpr(LambdaExpr* le) {
         if (!le) return true;
-        // A pointer variable captured by reference in a nested lambda may be mutated.
+        // A pointer or reference_wrapper variable captured by reference in a
+        // nested lambda may be mutated.
         for (const LambdaCapture& cap : le->captures()) {
             if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
                 if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
-                    if (vd->getType()->isPointerType()) {
+                    if (is_ptr_or_ref_wrapper_type(vd->getType())) {
                         mutated_ptrs.insert(vd->getCanonicalDecl());
                     } else if (vd->getType()->isLValueReferenceType() &&
                                !vd->getType().getNonReferenceType().isConstQualified() &&
@@ -6983,6 +6991,10 @@ public:
 
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            mark_if_ptr_var(op->getArg(0));
+        }
         const FunctionDecl* callee = call->getDirectCallee();
         if (callee && callee->getIdentifier() &&
             is_in_std_namespace(callee->getDeclContext())) {
@@ -7068,7 +7080,11 @@ public:
 
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
         const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, call);
-        if (!md || !md->getIdentifier()) return true;
+        if (!md) return true;
+        if (!md->isConst() && is_std_record_named(md->getParent(), "reference_wrapper")) {
+            mark_if_ptr_var(get_member_call_receiver(call));
+        }
+        if (!md->getIdentifier()) return true;
         if (!is_std_mutex_acquire_method_name(md->getName())) {
             return true;
         }
@@ -7609,6 +7625,20 @@ void swap_thread_keys(ThreadCfgState& state, const ThreadSlotKey& k1, const Thre
     }
 }
 
+struct LambdaCaptureSlot {
+    const FieldDecl* cap_field = nullptr;
+    GuardSubobjectPath sub_path;
+
+    bool operator==(const LambdaCaptureSlot& o) const {
+        return cap_field == o.cap_field && sub_path == o.sub_path;
+    }
+    bool operator!=(const LambdaCaptureSlot& o) const { return !(*this == o); }
+    bool operator<(const LambdaCaptureSlot& o) const {
+        if (cap_field != o.cap_field) return cap_field < o.cap_field;
+        return sub_path < o.sub_path;
+    }
+};
+
 struct LambdaCallOpSummary {
     static constexpr uint8_t MayOwn = 1u << 0;
     static constexpr uint8_t MayUnlocked = 1u << 1;
@@ -7628,11 +7658,85 @@ struct LambdaCallOpSummary {
         EntryEffect from_not_owns;
     };
 
-    llvm::DenseMap<const FieldDecl*, FieldEffect> field_effects;
+    std::map<LambdaCaptureSlot, FieldEffect> slot_effects;
+    std::set<LambdaCaptureSlot> lock_slots;
     llvm::SmallVector<const FieldDecl*, 4> lock_capture_fields;
+    llvm::DenseSet<const FieldDecl*> ref_capture_fields;
     bool exit_reachable = false;
     bool has_bool_return = false;
 };
+
+bool lambda_call_op_is_const_self(const CXXMethodDecl* md) {
+    if (!md) return true;
+    if (md->isConst()) return true;
+    if (md->isExplicitObjectMemberFunction() && md->getNumParams() > 0) {
+        return md->getParamDecl(0)->getType().getNonReferenceType().isConstQualified();
+    }
+    return false;
+}
+
+QualType get_lambda_capture_target_type(const FieldDecl* fd, bool& is_indirect_mutable) {
+    is_indirect_mutable = false;
+    if (!fd) return {};
+    const QualType ty = fd->getType();
+    if (ty->isLValueReferenceType()) {
+        const QualType inner = ty.getNonReferenceType();
+        if (!inner.isConstQualified()) {
+            is_indirect_mutable = true;
+            if (inner->isPointerType() && !inner->getPointeeType().isConstQualified()) {
+                return inner->getPointeeType();
+            }
+            if (auto rw_inner = get_std_template_first_type_arg(inner, "reference_wrapper");
+                rw_inner && !rw_inner->isConstQualified()) {
+                return *rw_inner;
+            }
+            return inner;
+        }
+        if (inner->isPointerType() && !inner->getPointeeType().isConstQualified()) {
+            is_indirect_mutable = true;
+            return inner->getPointeeType();
+        }
+        if (auto rw_inner = get_std_template_first_type_arg(inner, "reference_wrapper");
+            rw_inner && !rw_inner->isConstQualified()) {
+            is_indirect_mutable = true;
+            return *rw_inner;
+        }
+        return inner;
+    }
+    if (ty->isPointerType()) {
+        if (!ty->getPointeeType().isConstQualified()) {
+            is_indirect_mutable = true;
+        }
+        return ty->getPointeeType();
+    }
+    if (auto rw_inner = get_std_template_first_type_arg(ty, "reference_wrapper")) {
+        if (!rw_inner->isConstQualified()) {
+            is_indirect_mutable = true;
+        }
+        return *rw_inner;
+    }
+    return ty;
+}
+
+bool lambda_record_may_hold_indirect_capture(const CXXRecordDecl* lrd, unsigned depth = 0) {
+    if (!lrd || !lrd->isLambda() || depth > 4) return false;
+    llvm::DenseMap<const ValueDecl*, FieldDecl*> raw_captures;
+    FieldDecl* this_field = nullptr;
+    lrd->getCaptureFields(raw_captures, this_field);
+    if (this_field) return true;
+    for (const auto& [val_decl, field_decl] : raw_captures) {
+        if (!field_decl) continue;
+        bool is_ind = false;
+        QualType target_ty = get_lambda_capture_target_type(field_decl, is_ind);
+        if (is_ind) return true;
+        if (const CXXRecordDecl* cap_rd = target_ty.getNonReferenceType()->getAsCXXRecordDecl();
+            cap_rd && cap_rd->isLambda() &&
+            lambda_record_may_hold_indirect_capture(cap_rd, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 enum class RValueParamEffect : uint8_t {
     None,
@@ -7646,20 +7750,23 @@ RValueParamEffect analyze_rvalue_param_effect(
     unsigned param_idx,
     llvm::DenseMap<std::pair<const FunctionDecl*, unsigned>, RValueParamEffect>* cache = nullptr);
 
-// Path-sensitive per-capture summary of how a mutable lambda's call operator
-// affects its captured mutex guards for both incoming ownership states
-// (`from_owns` when the captured guard owns its mutex on entry, and
-// `from_not_owns` when the captured guard starts deferred or unlocked).
+// Path-sensitive per-capture summary of how a lambda's call operator affects
+// its mutable captured mutex guards (by-value captures when non-const, and
+// non-const reference/pointer/reference_wrapper captures even when const) for
+// both incoming ownership states (`from_owns` when the guard owns its mutex on
+// entry, and `from_not_owns` when the guard starts deferred or unlocked).
 LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
-                                                         const CXXMethodDecl* call_op) {
+                                                         const CXXMethodDecl* call_op,
+                                                         unsigned depth = 0) {
     LambdaCallOpSummary summary;
-    if (!call_op || call_op->isConst()) return summary;
+    if (!call_op || depth > 4) return summary;
     const CXXRecordDecl* lambda_rd = call_op->getParent();
     if (!lambda_rd || !lambda_rd->isLambda()) return summary;
     const FunctionDecl* def = call_op->getDefinition();
     if (!def || !def->hasBody()) return summary;
     Stmt* body = def->getBody();
     if (!body) return summary;
+    const bool const_self = lambda_call_op_is_const_self(call_op);
     const bool returns_bool =
         call_op->getReturnType().getNonReferenceType()->isBooleanType();
 
@@ -7667,37 +7774,73 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     FieldDecl* this_field = nullptr;
     lambda_rd->getCaptureFields(raw_captures, this_field);
     llvm::DenseMap<const Decl*, const FieldDecl*> var_to_field;
-    llvm::DenseMap<const FieldDecl*, unsigned> field_to_idx;
-    llvm::SmallVector<const FieldDecl*, 4> all_fields;
-    llvm::DenseSet<const FieldDecl*> lock_fields;
+    llvm::DenseSet<const FieldDecl*> mutable_fields;
+    std::map<LambdaCaptureSlot, unsigned> slot_to_idx;
+    llvm::SmallVector<LambdaCaptureSlot, 4> all_slots;
+    std::set<LambdaCaptureSlot> lock_slots;
+
+    auto ensure_slot = [&](const LambdaCaptureSlot& slot, bool is_lock) -> unsigned {
+        auto [it, inserted] =
+            slot_to_idx.try_emplace(slot, static_cast<unsigned>(all_slots.size()));
+        if (inserted) {
+            all_slots.push_back(slot);
+        }
+        if (is_lock) {
+            lock_slots.insert(slot);
+        }
+        return it->second;
+    };
+
+    bool has_wrapper_lambda_capture = false;
     for (const auto& [val_decl, field_decl] : raw_captures) {
         if (!val_decl || !field_decl) continue;
         const FieldDecl* canon_fd = field_decl->getCanonicalDecl();
         var_to_field[val_decl->getCanonicalDecl()] = canon_fd;
-        if (field_to_idx.try_emplace(canon_fd, static_cast<unsigned>(all_fields.size())).second) {
-            all_fields.push_back(canon_fd);
-            if (!canon_fd->getType()->isReferenceType() &&
-                is_unique_or_shared_lock_type(canon_fd->getType())) {
-                lock_fields.insert(canon_fd);
+        bool is_indirect_mutable = false;
+        const QualType target_ty = get_lambda_capture_target_type(canon_fd, is_indirect_mutable);
+        if (const CXXRecordDecl* cap_rd = target_ty.getNonReferenceType()->getAsCXXRecordDecl();
+            cap_rd && cap_rd->isLambda() && lambda_record_may_hold_indirect_capture(cap_rd)) {
+            has_wrapper_lambda_capture = true;
+        }
+        const bool is_by_val_mutable =
+            !const_self && !is_indirect_mutable && !canon_fd->getType()->isReferenceType() &&
+            !canon_fd->getType()->isPointerType() && !canon_fd->getType().isConstQualified() &&
+            !get_std_template_first_type_arg(canon_fd->getType(), "reference_wrapper").has_value();
+        if (!is_indirect_mutable && !is_by_val_mutable) continue;
+        if (mutable_fields.insert(canon_fd).second) {
+            if (is_indirect_mutable) {
+                summary.ref_capture_fields.insert(canon_fd);
+            }
+            const bool is_direct_lock = is_unique_or_shared_lock_type(target_ty);
+            ensure_slot(LambdaCaptureSlot{canon_fd, GuardSubobjectPath{}}, is_direct_lock);
+            if (is_by_val_mutable && is_direct_lock) {
                 summary.lock_capture_fields.push_back(canon_fd);
             }
         }
     }
-    if (all_fields.empty()) return summary;
+    if (all_slots.empty() && !has_wrapper_lambda_capture) return summary;
 
     // Pre-scan the call operator body (skipping nested lambda bodies and
     // unevaluated operands) to detect mutated local pointers, escaped local
-    // bool/int vars, any guard op, and any `.release()` calls.
+    // bool/int vars, any guard op, candidate subobject slots, nested lambda
+    // invocations, and any `.release()` calls.
     struct PreScan : public RecursiveASTVisitor<PreScan> {
+        struct NestedLambdaCall {
+            const CXXMethodDecl* md = nullptr;
+            const Expr* recv = nullptr;
+        };
+
         const ASTContext& ctx;
         const llvm::DenseMap<const Decl*, const FieldDecl*>& var_to_field;
         bool returns_bool;
         llvm::DenseSet<const VarDecl*> mutated_ptrs;
         llvm::DenseSet<const VarDecl*> escaped_bool_vars;
         llvm::DenseSet<const FieldDecl*> addr_taken_fields;
+        llvm::SmallVector<std::pair<const Expr*, bool>, 8> candidate_slot_exprs;
+        llvm::SmallVector<const Expr*, 4> release_receivers;
+        llvm::SmallVector<NestedLambdaCall, 4> nested_lambda_calls;
         bool has_guard_op = false;
         bool has_any_release = false;
-        bool has_non_capture_release = false;
 
         PreScan(const ASTContext& c,
                 const llvm::DenseMap<const Decl*, const FieldDecl*>& v2f,
@@ -7730,49 +7873,81 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             if (!e) return;
             if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-                    vd && vd->getType()->isPointerType()) {
+                    vd && is_ptr_or_ref_wrapper_type(vd->getType())) {
                     mutated_ptrs.insert(vd->getCanonicalDecl());
                 }
             }
         }
 
-        void inspect_lock_method(const CXXMethodDecl* md, const Expr* recv) {
+        void note_lock_expr(const Expr* e, bool unwrap_move) {
+            if (e) candidate_slot_exprs.push_back({e, unwrap_move});
+        }
+
+        void inspect_lock_method(const CXXMethodDecl* md, const Expr* recv, const Expr* swap_arg) {
             if (!md || !is_unique_or_shared_lock_record(md->getParent())) return;
             const auto* conv = dyn_cast<CXXConversionDecl>(md);
             const bool is_bool_conv =
                 conv && conv->getConversionType().getCanonicalType()->isBooleanType();
             if (is_bool_conv) {
-                if (returns_bool) has_guard_op = true;
+                if (returns_bool) {
+                    has_guard_op = true;
+                    note_lock_expr(recv, false);
+                }
                 return;
             }
             if (md->getOverloadedOperator() == OO_Equal) {
                 has_guard_op = true;
+                note_lock_expr(recv, false);
+                note_lock_expr(swap_arg, true);
                 return;
             }
             if (!md->getIdentifier()) return;
             const llvm::StringRef name = md->getName();
             if (name == "owns_lock") {
-                if (returns_bool) has_guard_op = true;
+                if (returns_bool) {
+                    has_guard_op = true;
+                    note_lock_expr(recv, false);
+                }
                 return;
             }
             if (!md->isConst()) {
                 if (name == "unlock" || name == "release" || name == "swap" || name == "lock" ||
                     name == "try_lock" || name == "try_lock_for" || name == "try_lock_until") {
                     has_guard_op = true;
+                    note_lock_expr(recv, false);
+                    if (name == "swap") note_lock_expr(swap_arg, false);
                 }
                 if (name == "release") {
                     has_any_release = true;
-                    const Expr* obj = strip_wrappers(recv);
-                    const auto* dre = dyn_cast_or_null<DeclRefExpr>(obj);
-                    if (!dre || !var_to_field.count(dre->getDecl()->getCanonicalDecl())) {
-                        has_non_capture_release = true;
-                    }
+                    release_receivers.push_back(recv);
                 }
             }
         }
 
+        void note_nested_lambda_call(const CXXMethodDecl* md, const Expr* recv) {
+            if (!md || !md->getParent() || !md->getParent()->isLambda() ||
+                md->getOverloadedOperator() != OO_Call) {
+                return;
+            }
+            nested_lambda_calls.push_back(NestedLambdaCall{md, recv});
+            has_guard_op = true;
+        }
+
         bool TraverseLambdaExpr(LambdaExpr* le) {
             if (!le) return true;
+            for (const LambdaCapture& cap : le->captures()) {
+                if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        if (is_ptr_or_ref_wrapper_type(vd->getType())) {
+                            mutated_ptrs.insert(vd->getCanonicalDecl());
+                        } else if (vd->getType()->isLValueReferenceType() &&
+                                   !vd->getType().getNonReferenceType().isConstQualified() &&
+                                   vd->hasInit()) {
+                            mark_ptr(vd->getInit());
+                        }
+                    }
+                }
+            }
             for (Expr* init : le->capture_inits()) {
                 if (init && !TraverseStmt(init)) return false;
             }
@@ -7815,6 +7990,7 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             if (!vd || !vd->hasInit()) return true;
             if (vd->getType()->isLValueReferenceType() &&
                 !vd->getType().getNonReferenceType().isConstQualified()) {
+                mark_ptr(vd->getInit());
                 record_addr_taken(vd->getInit());
             }
             return true;
@@ -7834,21 +8010,45 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         }
         bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* mce) {
             const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
-            inspect_lock_method(md, get_member_call_receiver(mce));
+            const Expr* recv = get_member_call_receiver(mce);
+            if (md && !md->isConst() && is_std_record_named(md->getParent(), "reference_wrapper")) {
+                mark_ptr(recv);
+            }
+            const Expr* swap_arg = mce->getNumArgs() == 1 ? mce->getArg(0) : nullptr;
+            inspect_lock_method(md, recv, swap_arg);
+            note_nested_lambda_call(md, recv);
             return true;
         }
         bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* op) {
+            if (op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+                mark_ptr(op->getArg(0));
+            }
             if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
                 is_unique_or_shared_lock_type(op->getArg(0)->getType())) {
                 has_guard_op = true;
+                note_lock_expr(op->getArg(0), false);
+                note_lock_expr(op->getArg(1), true);
+            } else if (op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
+                note_nested_lambda_call(dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee()),
+                                        op->getArg(0));
             }
             return true;
         }
         bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
             const CXXConstructorDecl* cd = ctor->getConstructor();
-            if (cd && cd->isMoveConstructor() &&
-                is_unique_or_shared_lock_record(cd->getParent())) {
-                has_guard_op = true;
+            if (cd) {
+                if (cd->isMoveConstructor() &&
+                    is_unique_or_shared_lock_record(cd->getParent())) {
+                    has_guard_op = true;
+                    if (ctor->getNumArgs() == 1) note_lock_expr(ctor->getArg(0), true);
+                }
+                for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
+                    const QualType pty = cd->getParamDecl(i)->getType();
+                    if (pty->isLValueReferenceType() &&
+                        !pty.getNonReferenceType().isConstQualified()) {
+                        mark_ptr(ctor->getArg(i));
+                    }
+                }
             }
             return true;
         }
@@ -7861,21 +8061,54 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                      is_unique_or_shared_lock_type(call->getArg(0)->getType())) ||
                     name == "lock" || name == "try_lock") {
                     has_guard_op = true;
+                    for (const Expr* a : call->arguments()) note_lock_expr(a, false);
                     return true;
                 }
-                if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 2) {
-                    if (const CXXMethodDecl* md =
-                            resolve_definite_const_method(ctx, call->getArg(0))) {
-                        inspect_lock_method(md, call->getArg(1));
+                if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 1) {
+                    if (call->getNumArgs() >= 2) {
+                        if (const CXXMethodDecl* md =
+                                resolve_definite_const_method(ctx, call->getArg(0))) {
+                            if (!md->isConst() &&
+                                is_std_record_named(md->getParent(), "reference_wrapper")) {
+                                mark_ptr(call->getArg(1));
+                            }
+                            const Expr* swap_arg =
+                                call->getNumArgs() >= 3 ? call->getArg(2) : nullptr;
+                            inspect_lock_method(md, call->getArg(1), swap_arg);
+                            note_nested_lambda_call(md, call->getArg(1));
+                            return true;
+                        }
+                    }
+                    const Expr* fn_arg = strip_wrappers(call->getArg(0));
+                    const Expr* ref_inner = nullptr;
+                    if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
+                        fn_arg = strip_wrappers(ref_inner);
+                    }
+                    if (fn_arg) {
+                        QualType fty = fn_arg->getType().getNonReferenceType();
+                        if (auto rw_inner =
+                                get_std_template_first_type_arg(fty, "reference_wrapper")) {
+                            fty = rw_inner->getNonReferenceType();
+                        }
+                        if (const CXXRecordDecl* rd = fty->getAsCXXRecordDecl();
+                            rd && rd->isLambda()) {
+                            note_nested_lambda_call(resolve_invoked_record_call_op(ctx, call, rd),
+                                                    call->getArg(0));
+                        }
                     }
                     return true;
                 }
                 if (name == "addressof" && call->getNumArgs() == 1) {
+                    mark_ptr(call->getArg(0));
                     record_addr_taken(call->getArg(0));
                     return true;
                 }
-                if (name == "move" || name == "forward" || name == "as_const" ||
-                    name == "ref" || name == "cref") {
+                if (name == "ref" && call->getNumArgs() == 1) {
+                    mark_ptr(call->getArg(0));
+                    record_addr_taken(call->getArg(0));
+                    return true;
+                }
+                if (name == "move" || name == "forward" || name == "as_const" || name == "cref") {
                     return true;
                 }
             }
@@ -7887,7 +8120,9 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
                     if (is_unique_or_shared_lock_type(pty)) {
                         has_guard_op = true;
+                        note_lock_expr(call->getArg(i), true);
                     } else if (pty->isLValueReferenceType()) {
+                        mark_ptr(call->getArg(i));
                         record_addr_taken(call->getArg(i));
                     }
                 }
@@ -7900,26 +8135,46 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     pre.TraverseStmt(body);
     if (!pre.has_guard_op) {
         summary.exit_reachable = true;
-        for (const FieldDecl* fd : all_fields) {
+        summary.lock_slots = lock_slots;
+        for (const LambdaCaptureSlot& slot : all_slots) {
             LambdaCallOpSummary::FieldEffect fe;
             fe.from_owns.exit_bits = LambdaCallOpSummary::MayOwn;
             fe.from_not_owns.exit_bits = LambdaCallOpSummary::MayUnlocked;
-            summary.field_effects[fd] = fe;
+            summary.slot_effects[slot] = fe;
         }
         return summary;
     }
 
-    auto resolve_capture_field = [&](auto& self, const Expr* e, bool unwrap_move,
-                                     bool& is_submember, unsigned depth) -> const FieldDecl* {
-        if (!e || depth > 8) return nullptr;
+    struct ResolvedCaptureSlot {
+        const FieldDecl* cap_field = nullptr;
+        GuardSubobjectPath sub_path;
+        bool is_opaque = false;
+
+        bool valid() const { return cap_field != nullptr; }
+    };
+
+    auto resolve_capture_slot = [&](auto& self, const Expr* e, bool unwrap_move,
+                                    unsigned rdepth) -> ResolvedCaptureSlot {
+        if (!e || rdepth > 12) return {};
         while (e) {
             e = strip_wrappers(e);
-            if (!e) return nullptr;
+            if (!e) return {};
             if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
                 assign.call && assign.lhs && assign.call->isLValue() &&
                 is_unique_or_shared_lock_record(assign.lhs_record)) {
                 e = assign.lhs;
                 continue;
+            }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+                const CXXMethodDecl* m = mce->getMethodDecl();
+                if (m && is_std_record_named(m->getParent(), "reference_wrapper")) {
+                    const bool is_get = m->getIdentifier() && m->getName() == "get";
+                    const bool is_conv = isa<CXXConversionDecl>(m);
+                    if ((is_get || is_conv) && mce->getNumArgs() == 0) {
+                        e = get_member_call_receiver(mce);
+                        continue;
+                    }
+                }
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
@@ -7941,103 +8196,370 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             }
             break;
         }
-        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(e)) {
-            const ValueDecl* d = dre->getDecl();
-            if (!d) return nullptr;
-            if (auto it = var_to_field.find(d->getCanonicalDecl()); it != var_to_field.end()) {
-                return it->second;
+        auto resolve_ptr_expr = [&](const Expr* pe) -> ResolvedCaptureSlot {
+            pe = strip_wrappers(pe);
+            if (!pe) return {};
+            if (const auto* addr = dyn_cast<UnaryOperator>(pe);
+                addr && addr->getOpcode() == UO_AddrOf) {
+                return self(self, addr->getSubExpr(), false, rdepth + 1);
             }
-            if (const auto* vd = dyn_cast<VarDecl>(d);
-                vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() &&
-                vd->hasInit()) {
-                return self(self, vd->getInit(), unwrap_move, is_submember, depth + 1);
-            }
-            if (const auto* p_vd = dyn_cast<VarDecl>(d);
-                p_vd && !isa<ParmVarDecl>(p_vd) && p_vd->getType()->isPointerType() &&
-                p_vd->hasInit() && !pre.mutated_ptrs.count(p_vd->getCanonicalDecl())) {
-                const Expr* pinit = strip_wrappers(p_vd->getInit());
-                if (const auto* addr = dyn_cast_or_null<UnaryOperator>(pinit);
-                    addr && addr->getOpcode() == UO_AddrOf) {
-                    return self(self, addr->getSubExpr(), false, is_submember, depth + 1);
+            if (const auto* call = dyn_cast<CallExpr>(pe)) {
+                if (const FunctionDecl* fn = call->getDirectCallee();
+                    fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                    is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                    return self(self, call->getArg(0), false, rdepth + 1);
                 }
-                if (const auto* call = dyn_cast_or_null<CallExpr>(pinit)) {
-                    if (const FunctionDecl* fn = call->getDirectCallee();
-                        fn && fn->getIdentifier() && fn->getName() == "addressof" &&
-                        is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-                        return self(self, call->getArg(0), false, is_submember, depth + 1);
+            }
+            if (const auto* p_dre = dyn_cast<DeclRefExpr>(pe)) {
+                const ValueDecl* d = p_dre->getDecl();
+                if (!d) return {};
+                const Decl* canon = d->getCanonicalDecl();
+                if (auto it = var_to_field.find(canon); it != var_to_field.end()) {
+                    const auto* vd = dyn_cast<VarDecl>(d);
+                    if (vd && pre.mutated_ptrs.count(vd->getCanonicalDecl())) return {};
+                    return ResolvedCaptureSlot{it->second, GuardSubobjectPath{}, false};
+                }
+                if (const auto* p_vd = dyn_cast<VarDecl>(d);
+                    p_vd && !isa<ParmVarDecl>(p_vd) && p_vd->hasInit()) {
+                    if (p_vd->getType()->isReferenceType()) {
+                        return self(self, p_vd->getInit(), false, rdepth + 1);
+                    }
+                    if (p_vd->getType()->isPointerType() &&
+                        !pre.mutated_ptrs.count(p_vd->getCanonicalDecl())) {
+                        return self(self, p_vd->getInit(), false, rdepth + 1);
                     }
                 }
             }
-            return nullptr;
+            return {};
+        };
+
+        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(e)) {
+            const ValueDecl* d = dre->getDecl();
+            if (!d) return {};
+            const Decl* canon = d->getCanonicalDecl();
+            if (auto it = var_to_field.find(canon); it != var_to_field.end()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (vd && is_ptr_or_ref_wrapper_type(vd->getType()) &&
+                    pre.mutated_ptrs.count(vd->getCanonicalDecl())) {
+                    return {};
+                }
+                return ResolvedCaptureSlot{it->second, GuardSubobjectPath{}, false};
+            }
+            if (const auto* vd = dyn_cast<VarDecl>(d);
+                vd && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+                if (vd->getType()->isReferenceType()) {
+                    return self(self, vd->getInit(), unwrap_move, rdepth + 1);
+                }
+                if (vd->getType()->isPointerType() &&
+                    !pre.mutated_ptrs.count(vd->getCanonicalDecl())) {
+                    return resolve_ptr_expr(vd->getInit());
+                }
+                if (get_std_template_first_type_arg(vd->getType(), "reference_wrapper") &&
+                    !pre.mutated_ptrs.count(vd->getCanonicalDecl())) {
+                    return self(self, vd->getInit(), false, rdepth + 1);
+                }
+            }
+            return {};
         }
         if (const auto* uo = dyn_cast_or_null<UnaryOperator>(e);
             uo && uo->getOpcode() == UO_AddrOf) {
-            return self(self, uo->getSubExpr(), false, is_submember, depth + 1);
+            return self(self, uo->getSubExpr(), false, rdepth + 1);
         }
         if (const auto* uo = dyn_cast_or_null<UnaryOperator>(e);
             uo && uo->getOpcode() == UO_Deref) {
-            const Expr* pe = strip_wrappers(uo->getSubExpr());
-            if (const auto* addr = dyn_cast_or_null<UnaryOperator>(pe);
-                addr && addr->getOpcode() == UO_AddrOf) {
-                return self(self, addr->getSubExpr(), false, is_submember, depth + 1);
-            }
-            if (const auto* p_dre = dyn_cast_or_null<DeclRefExpr>(pe)) {
-                if (const auto* p_vd = dyn_cast<VarDecl>(p_dre->getDecl());
-                    p_vd && !isa<ParmVarDecl>(p_vd) && p_vd->getType()->isPointerType() &&
-                    p_vd->hasInit() && !pre.mutated_ptrs.count(p_vd->getCanonicalDecl())) {
-                    const Expr* pinit = strip_wrappers(p_vd->getInit());
-                    if (const auto* addr = dyn_cast_or_null<UnaryOperator>(pinit);
-                        addr && addr->getOpcode() == UO_AddrOf) {
-                        return self(self, addr->getSubExpr(), false, is_submember, depth + 1);
-                    }
-                    if (const auto* call = dyn_cast_or_null<CallExpr>(pinit)) {
-                        if (const FunctionDecl* fn = call->getDirectCallee();
-                            fn && fn->getIdentifier() && fn->getName() == "addressof" &&
-                            is_in_std_namespace(fn->getDeclContext()) &&
-                            call->getNumArgs() == 1) {
-                            return self(self, call->getArg(0), false, is_submember, depth + 1);
-                        }
-                    }
-                }
-            }
-            return nullptr;
+            return resolve_ptr_expr(uo->getSubExpr());
         }
         if (const auto* me = dyn_cast_or_null<MemberExpr>(e)) {
-            bool sub = false;
-            const Expr* base = me->getBase();
-            if (me->isArrow()) {
-                const Expr* pe = strip_wrappers(base);
-                if (const auto* addr = dyn_cast_or_null<UnaryOperator>(pe);
-                    addr && addr->getOpcode() == UO_AddrOf) {
-                    if (const FieldDecl* fd =
-                            self(self, addr->getSubExpr(), false, sub, depth + 1)) {
-                        is_submember = true;
-                        return fd;
+            ResolvedCaptureSlot base_slot =
+                me->isArrow() ? resolve_ptr_expr(me->getBase())
+                              : self(self, me->getBase(), false, rdepth + 1);
+            if (!base_slot.valid()) return {};
+            const auto* mfd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+            if (!mfd) {
+                base_slot.is_opaque = true;
+                base_slot.sub_path.clear();
+                return base_slot;
+            }
+            if (!is_std_array_record(dyn_cast<CXXRecordDecl>(mfd->getParent()))) {
+                if (!mfd->getType()->isReferenceType() && !base_slot.is_opaque) {
+                    base_slot.sub_path = base_slot.sub_path.with_field(mfd->getCanonicalDecl());
+                } else {
+                    base_slot.is_opaque = true;
+                    base_slot.sub_path.clear();
+                }
+            }
+            return base_slot;
+        }
+        if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(e)) {
+            const Expr* base_stripped = strip_wrappers(ase->getBase());
+            const QualType base_ty =
+                base_stripped ? base_stripped->getType().getNonReferenceType() : QualType();
+            int64_t idx = 0;
+            const bool has_const_idx = extract_constant_index(ctx, ase->getIdx(), idx);
+            if (!base_ty.isNull() && base_ty->isPointerType()) {
+                ResolvedCaptureSlot base_slot = resolve_ptr_expr(ase->getBase());
+                if (!base_slot.valid()) return {};
+                if (!has_const_idx || idx != 0) {
+                    base_slot.is_opaque = true;
+                    base_slot.sub_path.clear();
+                }
+                return base_slot;
+            }
+            ResolvedCaptureSlot base_slot = self(self, ase->getBase(), false, rdepth + 1);
+            if (!base_slot.valid()) return {};
+            if (has_const_idx && !base_slot.is_opaque) {
+                base_slot.sub_path = base_slot.sub_path.with_index(idx);
+            } else {
+                base_slot.is_opaque = true;
+                base_slot.sub_path.clear();
+            }
+            return base_slot;
+        }
+        if (const auto* op = dyn_cast_or_null<CXXOperatorCallExpr>(e);
+            op && op->getOperator() == OO_Subscript && op->getNumArgs() == 2) {
+            const CXXRecordDecl* rd =
+                op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (is_std_array_record(rd)) {
+                ResolvedCaptureSlot base_slot = self(self, op->getArg(0), false, rdepth + 1);
+                if (!base_slot.valid()) return {};
+                int64_t idx = 0;
+                if (extract_constant_index(ctx, op->getArg(1), idx) && !base_slot.is_opaque) {
+                    base_slot.sub_path = base_slot.sub_path.with_index(idx);
+                } else {
+                    base_slot.is_opaque = true;
+                    base_slot.sub_path.clear();
+                }
+                return base_slot;
+            }
+        }
+        if (const auto* mce = dyn_cast_or_null<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mce->getMethodDecl();
+            if (md && is_std_array_record(md->getParent())) {
+                const Expr* obj = get_member_call_receiver(mce);
+                ResolvedCaptureSlot base_slot = self(self, obj, false, rdepth + 1);
+                if (!base_slot.valid()) return {};
+                if ((md->getOverloadedOperator() == OO_Subscript ||
+                     (md->getIdentifier() && md->getName() == "at")) &&
+                    mce->getNumArgs() == 1) {
+                    int64_t idx = 0;
+                    if (extract_constant_index(ctx, mce->getArg(0), idx) &&
+                        !base_slot.is_opaque) {
+                        base_slot.sub_path = base_slot.sub_path.with_index(idx);
+                    } else {
+                        base_slot.is_opaque = true;
+                        base_slot.sub_path.clear();
                     }
-                } else if (const auto* p_dre = dyn_cast_or_null<DeclRefExpr>(pe)) {
-                    if (const auto* p_vd = dyn_cast<VarDecl>(p_dre->getDecl());
-                        p_vd && !isa<ParmVarDecl>(p_vd) && p_vd->getType()->isPointerType() &&
-                        p_vd->hasInit() && !pre.mutated_ptrs.count(p_vd->getCanonicalDecl())) {
-                        const Expr* pinit = strip_wrappers(p_vd->getInit());
-                        if (const auto* addr = dyn_cast_or_null<UnaryOperator>(pinit);
-                            addr && addr->getOpcode() == UO_AddrOf) {
-                            if (const FieldDecl* fd =
-                                    self(self, addr->getSubExpr(), false, sub, depth + 1)) {
-                                is_submember = true;
-                                return fd;
+                    return base_slot;
+                }
+                if (md->getIdentifier() && md->getName() == "front" && mce->getNumArgs() == 0) {
+                    if (!base_slot.is_opaque) {
+                        base_slot.sub_path = base_slot.sub_path.with_index(0);
+                    }
+                    return base_slot;
+                }
+                if (md->getIdentifier() && md->getName() == "back" && mce->getNumArgs() == 0) {
+                    int64_t extent = 0;
+                    if (obj && get_std_array_extent(obj->getType(), extent) && extent > 0 &&
+                        !base_slot.is_opaque) {
+                        base_slot.sub_path = base_slot.sub_path.with_index(extent - 1);
+                    } else {
+                        base_slot.is_opaque = true;
+                        base_slot.sub_path.clear();
+                    }
+                    return base_slot;
+                }
+            }
+        }
+        if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && fn->getName() == "get" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                const CXXRecordDecl* rd =
+                    call->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (is_std_array_record(rd)) {
+                    ResolvedCaptureSlot base_slot =
+                        self(self, call->getArg(0), false, rdepth + 1);
+                    if (!base_slot.valid()) return {};
+                    const TemplateArgumentList* targs = fn->getTemplateSpecializationArgs();
+                    if (targs && targs->size() >= 1 &&
+                        (*targs)[0].getKind() == TemplateArgument::Integral &&
+                        !base_slot.is_opaque) {
+                        const llvm::APSInt val = (*targs)[0].getAsIntegral();
+                        int64_t idx = 0;
+                        bool ok = false;
+                        if (val.isSigned() && val.isSignedIntN(64)) {
+                            idx = val.getExtValue();
+                            ok = true;
+                        } else if (!val.isSigned() && val.isIntN(63)) {
+                            idx = static_cast<int64_t>(val.getZExtValue());
+                            ok = true;
+                        }
+                        if (ok) {
+                            base_slot.sub_path = base_slot.sub_path.with_index(idx);
+                            return base_slot;
+                        }
+                    }
+                    base_slot.is_opaque = true;
+                    base_slot.sub_path.clear();
+                    return base_slot;
+                }
+            }
+        }
+        return {};
+    };
+
+    auto resolve_nested_capture_in_outer = [&](const LambdaCapture& icap) -> ResolvedCaptureSlot {
+        if (!icap.capturesVariable()) return {};
+        const ValueDecl* cap_val = icap.getCapturedVar();
+        if (!cap_val) return {};
+        const auto* cap_vd = dyn_cast<VarDecl>(cap_val);
+        if (cap_vd && cap_vd->isInitCapture()) {
+            return resolve_capture_slot(resolve_capture_slot, cap_vd->getInit(), false, 0);
+        }
+        if (auto it = var_to_field.find(cap_val->getCanonicalDecl()); it != var_to_field.end()) {
+            if (cap_vd && is_ptr_or_ref_wrapper_type(cap_vd->getType()) &&
+                pre.mutated_ptrs.count(cap_vd->getCanonicalDecl())) {
+                return {};
+            }
+            return ResolvedCaptureSlot{it->second, GuardSubobjectPath{}, false};
+        }
+        if (cap_vd && !isa<ParmVarDecl>(cap_vd) && cap_vd->hasInit()) {
+            if (cap_vd->getType()->isReferenceType() ||
+                (is_ptr_or_ref_wrapper_type(cap_vd->getType()) &&
+                 !pre.mutated_ptrs.count(cap_vd->getCanonicalDecl()))) {
+                return resolve_capture_slot(resolve_capture_slot, cap_vd->getInit(), false, 0);
+            }
+        }
+        return {};
+    };
+
+    // Register exact lock subobject slots discovered during PreScan.
+    for (const auto& [cand_expr, unwrap_move] : pre.candidate_slot_exprs) {
+        const ResolvedCaptureSlot rslot =
+            resolve_capture_slot(resolve_capture_slot, cand_expr, unwrap_move, 0);
+        if (rslot.valid() && !rslot.is_opaque && !rslot.sub_path.empty() &&
+            mutable_fields.count(rslot.cap_field)) {
+            const QualType ety = cand_expr->getType().getNonReferenceType();
+            const QualType eff_ty = ety->isPointerType() ? ety->getPointeeType() : ety;
+            if (is_unique_or_shared_lock_type(eff_ty)) {
+                ensure_slot(LambdaCaptureSlot{rslot.cap_field, rslot.sub_path}, /*is_lock=*/true);
+            }
+        }
+    }
+
+    // Compute summaries for any nested lambda invocations and register mapped slots
+    // (both external ref-captures and owned by-value slots on mutable nested lambdas
+    // reached through a mutable capture of `outer`).
+    llvm::DenseMap<const CXXMethodDecl*, LambdaCallOpSummary> nested_summaries;
+    bool has_any_release = pre.has_any_release;
+    if (depth < 4) {
+        for (const PreScan::NestedLambdaCall& nc : pre.nested_lambda_calls) {
+            const CXXMethodDecl* inner_md = nc.md;
+            if (!inner_md) continue;
+            const CXXMethodDecl* key_md = cast<CXXMethodDecl>(inner_md->getCanonicalDecl());
+            auto [nit, inserted] = nested_summaries.try_emplace(key_md);
+            if (inserted) {
+                nit->second = analyze_lambda_call_op_guard_effects(ctx, inner_md, depth + 1);
+            }
+            const LambdaCallOpSummary& inner_sum = nit->second;
+            if (!inner_sum.exit_reachable || inner_sum.slot_effects.empty()) continue;
+
+            for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                if ((ife.from_owns.exit_bits | ife.from_not_owns.exit_bits) &
+                    LambdaCallOpSummary::MayReleased) {
+                    has_any_release = true;
+                    break;
+                }
+            }
+
+            if (inserted && !inner_sum.ref_capture_fields.empty()) {
+                llvm::SmallVector<const CXXRecordDecl*, 2> inner_owner_rds;
+                auto add_inner_owner = [&](const CXXRecordDecl* rd) {
+                    if (!rd || !rd->isLambda()) return;
+                    const CXXRecordDecl* canon_rd = rd->getCanonicalDecl();
+                    if (std::find(inner_owner_rds.begin(), inner_owner_rds.end(), canon_rd) ==
+                        inner_owner_rds.end()) {
+                        inner_owner_rds.push_back(canon_rd);
+                    }
+                };
+                add_inner_owner(inner_md->getParent());
+                for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                    if (inner_sum.ref_capture_fields.count(islot.cap_field)) {
+                        add_inner_owner(
+                            dyn_cast_or_null<CXXRecordDecl>(islot.cap_field->getParent()));
+                    }
+                }
+
+                for (const CXXRecordDecl* ird : inner_owner_rds) {
+                    llvm::DenseMap<const ValueDecl*, FieldDecl*> inner_raw;
+                    FieldDecl* inner_this = nullptr;
+                    ird->getCaptureFields(inner_raw, inner_this);
+                    for (const LambdaCapture& icap : ird->captures()) {
+                        if (!icap.capturesVariable()) continue;
+                        const FieldDecl* ifd = inner_raw.lookup(icap.getCapturedVar());
+                        if (!ifd) continue;
+                        const FieldDecl* canon_ifd = ifd->getCanonicalDecl();
+                        if (!inner_sum.ref_capture_fields.count(canon_ifd)) continue;
+                        const ResolvedCaptureSlot outer_base = resolve_nested_capture_in_outer(icap);
+                        if (outer_base.valid()) {
+                            if (outer_base.is_opaque ||
+                                !mutable_fields.count(outer_base.cap_field)) {
+                                continue;
+                            }
+                            for (const LambdaCaptureSlot& islot : inner_sum.lock_slots) {
+                                if (islot.cap_field != canon_ifd) continue;
+                                const GuardSubobjectPath combined =
+                                    islot.sub_path.prepend(outer_base.sub_path);
+                                ensure_slot(LambdaCaptureSlot{outer_base.cap_field, combined},
+                                            /*is_lock=*/true);
+                            }
+                        } else {
+                            // Transitive external ref-capture (e.g. `auto outer = [drop] { drop(); };`
+                            // where `drop` captured enclosing `g` by reference).
+                            mutable_fields.insert(canon_ifd);
+                            summary.ref_capture_fields.insert(canon_ifd);
+                            for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                                if (islot.cap_field != canon_ifd) continue;
+                                ensure_slot(islot, inner_sum.lock_slots.count(islot) > 0);
                             }
                         }
                     }
                 }
-                return nullptr;
             }
-            if (const FieldDecl* fd = self(self, base, false, sub, depth + 1)) {
-                is_submember = true;
-                return fd;
+
+            // Owned by-value captures of a mutable nested lambda invoked through a mutable
+            // capture of `outer` (e.g., `auto outer = [&drop] { drop(); };` where `drop` owns
+            // `[a = std::move(g)]() mutable { a.release(); }`).
+            if (!lambda_call_op_is_const_self(inner_md) && nc.recv) {
+                const ResolvedCaptureSlot recv_slot =
+                    resolve_capture_slot(resolve_capture_slot, nc.recv, false, 0);
+                if (recv_slot.valid() && !recv_slot.is_opaque &&
+                    mutable_fields.count(recv_slot.cap_field)) {
+                    for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                        if (inner_sum.ref_capture_fields.count(islot.cap_field)) continue;
+                        if (!inner_sum.lock_slots.count(islot)) continue;
+                        const GuardSubobjectPath inner_member_path =
+                            GuardSubobjectPath{}.with_field(islot.cap_field);
+                        const GuardSubobjectPath full_sub =
+                            islot.sub_path.prepend(inner_member_path).prepend(recv_slot.sub_path);
+                        ensure_slot(LambdaCaptureSlot{recv_slot.cap_field, full_sub},
+                                    /*is_lock=*/true);
+                    }
+                }
             }
         }
-        return nullptr;
-    };
+    }
+    if (all_slots.empty()) return summary;
+
+    bool has_non_capture_release = false;
+    for (const Expr* rel_recv : pre.release_receivers) {
+        const ResolvedCaptureSlot rslot =
+            resolve_capture_slot(resolve_capture_slot, rel_recv, false, 0);
+        if (!rslot.valid() || !mutable_fields.count(rslot.cap_field)) {
+            has_non_capture_release = true;
+            break;
+        }
+    }
 
     CFG::BuildOptions opts;
     opts.AddImplicitDtors = false;
@@ -8048,16 +8570,17 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     const std::unique_ptr<CFG> cfg = CFG::buildCFG(def, body, &ctx, opts);
     if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) {
         summary.exit_reachable = true;
+        summary.lock_slots = lock_slots;
         const uint8_t owns_fallback =
             pre.has_any_release
                 ? static_cast<uint8_t>(LambdaCallOpSummary::MayOwn |
                                        LambdaCallOpSummary::MayReleased)
                 : LambdaCallOpSummary::MayOwn;
-        for (const FieldDecl* fd : all_fields) {
+        for (const LambdaCaptureSlot& slot : all_slots) {
             LambdaCallOpSummary::FieldEffect fe;
             fe.from_owns.exit_bits = owns_fallback;
             fe.from_not_owns.exit_bits = LambdaCallOpSummary::MayUnlocked;
-            summary.field_effects[fd] = fe;
+            summary.slot_effects[slot] = fe;
         }
         return summary;
     }
@@ -8101,7 +8624,7 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     collect_unevaluated_stmts(body, unevaluated_stmts);
 
     using FieldVec = llvm::SmallVector<uint8_t, 4>;
-    const unsigned n_fields = static_cast<unsigned>(all_fields.size());
+    const unsigned n_fields = static_cast<unsigned>(all_slots.size());
 
     struct LambdaBoolGuard {
         llvm::SmallVector<unsigned, 2> field_indices;
@@ -8248,11 +8771,24 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         res.may_blocking_lock.assign(n_fields, false);
         res.internal_double_lock.assign(n_fields, false);
 
+        auto lookup_exact_lock_idx = [&](const ResolvedCaptureSlot& rslot,
+                                         unsigned& out_idx) -> bool {
+            if (!rslot.valid() || rslot.is_opaque || !mutable_fields.count(rslot.cap_field)) {
+                return false;
+            }
+            const LambdaCaptureSlot key{rslot.cap_field, rslot.sub_path};
+            if (!lock_slots.count(key)) return false;
+            auto it = slot_to_idx.find(key);
+            if (it == slot_to_idx.end()) return false;
+            out_idx = it->second;
+            return true;
+        };
+
         auto transition_unlock = [&](LambdaBlockState& st,
                                      llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
-                                     const FieldDecl* fd, bool may_also_release) {
-            if (!fd || !lock_fields.count(fd)) return;
-            const unsigned idx = field_to_idx.lookup(fd);
+                                     const ResolvedCaptureSlot& rslot, bool may_also_release) {
+            unsigned idx = 0;
+            if (!lookup_exact_lock_idx(rslot, idx)) return;
             invalidate_field_guards(st, expr_guards, idx);
             if (st.fields[idx] & LambdaCallOpSummary::MayOwn) {
                 st.fields[idx] &= static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn);
@@ -8264,11 +8800,11 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         };
         auto transition_release = [&](LambdaBlockState& st,
                                       llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
-                                      const FieldDecl* fd, bool is_submember) {
-            if (!fd) return;
-            const unsigned idx = field_to_idx.lookup(fd);
-            invalidate_field_guards(st, expr_guards, idx);
-            if (lock_fields.count(fd) && !is_submember) {
+                                      const ResolvedCaptureSlot& rslot) {
+            if (!rslot.valid() || !mutable_fields.count(rslot.cap_field)) return;
+            unsigned idx = 0;
+            if (lookup_exact_lock_idx(rslot, idx)) {
+                invalidate_field_guards(st, expr_guards, idx);
                 uint8_t next = st.fields[idx];
                 if (next & LambdaCallOpSummary::MayOwn) {
                     next = static_cast<uint8_t>((next & ~LambdaCallOpSummary::MayOwn) |
@@ -8279,15 +8815,20 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                                                 LambdaCallOpSummary::MayDisassoc);
                 }
                 st.fields[idx] = next;
-            } else {
-                st.fields[idx] |= LambdaCallOpSummary::MayReleased;
+                return;
+            }
+            const LambdaCaptureSlot root_key{rslot.cap_field, GuardSubobjectPath{}};
+            if (auto it = slot_to_idx.find(root_key); it != slot_to_idx.end()) {
+                invalidate_field_guards(st, expr_guards, it->second);
+                st.fields[it->second] |= LambdaCallOpSummary::MayReleased;
             }
         };
         auto transition_lock = [&](LambdaBlockState& st,
                                    llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
-                                   const FieldDecl* fd, bool is_try, bool record_diag) {
-            if (!fd || !lock_fields.count(fd)) return;
-            const unsigned idx = field_to_idx.lookup(fd);
+                                   const ResolvedCaptureSlot& rslot, bool is_try,
+                                   bool record_diag) {
+            unsigned idx = 0;
+            if (!lookup_exact_lock_idx(rslot, idx)) return;
             invalidate_field_guards(st, expr_guards, idx);
             if (!is_try && record_diag) {
                 if (st.fields[idx] & LambdaCallOpSummary::MayOwn) {
@@ -8305,6 +8846,168 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             }
         };
 
+        auto apply_nested_lambda_call =
+            [&](const CXXMethodDecl* inner_md, const Expr* inner_recv, LambdaBlockState& st,
+                llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards, bool record_diag) {
+                if (!inner_md) return;
+                const CXXMethodDecl* key_md = cast<CXXMethodDecl>(inner_md->getCanonicalDecl());
+                auto nit = nested_summaries.find(key_md);
+                if (nit == nested_summaries.end()) return;
+                const LambdaCallOpSummary& inner_sum = nit->second;
+                if (!inner_sum.exit_reachable || inner_sum.slot_effects.empty()) return;
+
+                auto compose_slot_effect = [&](unsigned idx,
+                                               const LambdaCallOpSummary::FieldEffect& ife) {
+                    const uint8_t cur = st.fields[idx];
+                    uint8_t next = static_cast<uint8_t>(
+                        cur & (LambdaCallOpSummary::MayReleased |
+                               LambdaCallOpSummary::MayDisassoc));
+                    if (cur & LambdaCallOpSummary::MayOwn) {
+                        next |= ife.from_owns.exit_bits;
+                        if (record_diag && ife.from_owns.internal_double_lock) {
+                            res.internal_double_lock[idx] = true;
+                        }
+                    }
+                    if (cur & LambdaCallOpSummary::MayUnlocked) {
+                        next |= ife.from_not_owns.exit_bits;
+                        if (record_diag && ife.from_not_owns.internal_double_lock) {
+                            res.internal_double_lock[idx] = true;
+                        }
+                        if (record_diag && ife.from_not_owns.may_blocking_lock) {
+                            res.may_blocking_lock[idx] = true;
+                        }
+                    }
+                    invalidate_field_guards(st, expr_guards, idx);
+                    st.fields[idx] = next;
+                };
+
+                if (!inner_sum.ref_capture_fields.empty()) {
+                    llvm::SmallVector<const CXXRecordDecl*, 2> inner_owner_rds;
+                    auto add_inner_owner = [&](const CXXRecordDecl* rd) {
+                        if (!rd || !rd->isLambda()) return;
+                        const CXXRecordDecl* canon_rd = rd->getCanonicalDecl();
+                        if (std::find(inner_owner_rds.begin(), inner_owner_rds.end(), canon_rd) ==
+                            inner_owner_rds.end()) {
+                            inner_owner_rds.push_back(canon_rd);
+                        }
+                    };
+                    add_inner_owner(inner_md->getParent());
+                    for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                        if (inner_sum.ref_capture_fields.count(islot.cap_field)) {
+                            add_inner_owner(
+                                dyn_cast_or_null<CXXRecordDecl>(islot.cap_field->getParent()));
+                        }
+                    }
+
+                    for (const CXXRecordDecl* ird : inner_owner_rds) {
+                        llvm::DenseMap<const ValueDecl*, FieldDecl*> inner_raw;
+                        FieldDecl* inner_this = nullptr;
+                        ird->getCaptureFields(inner_raw, inner_this);
+                        for (const LambdaCapture& icap : ird->captures()) {
+                            if (!icap.capturesVariable()) continue;
+                            const FieldDecl* ifd = inner_raw.lookup(icap.getCapturedVar());
+                            if (!ifd) continue;
+                            const FieldDecl* canon_ifd = ifd->getCanonicalDecl();
+                            if (!inner_sum.ref_capture_fields.count(canon_ifd)) continue;
+                            const ResolvedCaptureSlot outer_base =
+                                resolve_nested_capture_in_outer(icap);
+                            for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                                if (islot.cap_field != canon_ifd) continue;
+                                if (ife.from_owns.exit_bits == LambdaCallOpSummary::MayOwn &&
+                                    ife.from_not_owns.exit_bits ==
+                                        LambdaCallOpSummary::MayUnlocked &&
+                                    !ife.from_owns.internal_double_lock &&
+                                    !ife.from_not_owns.internal_double_lock &&
+                                    !ife.from_not_owns.may_blocking_lock) {
+                                    continue;
+                                }
+                                if (outer_base.valid()) {
+                                    if (!mutable_fields.count(outer_base.cap_field)) continue;
+                                    if (!outer_base.is_opaque &&
+                                        inner_sum.lock_slots.count(islot)) {
+                                        const LambdaCaptureSlot target_key{
+                                            outer_base.cap_field,
+                                            islot.sub_path.prepend(outer_base.sub_path)};
+                                        auto sit = slot_to_idx.find(target_key);
+                                        if (sit != slot_to_idx.end() &&
+                                            lock_slots.count(target_key)) {
+                                            compose_slot_effect(sit->second, ife);
+                                            continue;
+                                        }
+                                    }
+                                    if ((ife.from_owns.exit_bits | ife.from_not_owns.exit_bits) &
+                                        LambdaCallOpSummary::MayReleased) {
+                                        const LambdaCaptureSlot root_key{outer_base.cap_field,
+                                                                         GuardSubobjectPath{}};
+                                        if (auto sit = slot_to_idx.find(root_key);
+                                            sit != slot_to_idx.end()) {
+                                            invalidate_field_guards(st, expr_guards, sit->second);
+                                            st.fields[sit->second] |=
+                                                LambdaCallOpSummary::MayReleased;
+                                        }
+                                    }
+                                } else if (summary.ref_capture_fields.count(canon_ifd)) {
+                                    auto sit = slot_to_idx.find(islot);
+                                    if (sit != slot_to_idx.end()) {
+                                        if (lock_slots.count(islot)) {
+                                            compose_slot_effect(sit->second, ife);
+                                        } else if ((ife.from_owns.exit_bits |
+                                                    ife.from_not_owns.exit_bits) &
+                                                   LambdaCallOpSummary::MayReleased) {
+                                            invalidate_field_guards(st, expr_guards, sit->second);
+                                            st.fields[sit->second] |=
+                                                LambdaCallOpSummary::MayReleased;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Propagate owned by-value capture effects of a mutable nested lambda
+                // invoked through a mutable capture of `outer` (e.g. `[&drop] { drop(); }`).
+                if (!lambda_call_op_is_const_self(inner_md) && inner_recv) {
+                    const ResolvedCaptureSlot recv_slot =
+                        resolve_capture_slot(resolve_capture_slot, inner_recv, false, 0);
+                    if (recv_slot.valid() && mutable_fields.count(recv_slot.cap_field)) {
+                        for (const auto& [islot, ife] : inner_sum.slot_effects) {
+                            if (inner_sum.ref_capture_fields.count(islot.cap_field)) continue;
+                            if (ife.from_owns.exit_bits == LambdaCallOpSummary::MayOwn &&
+                                ife.from_not_owns.exit_bits == LambdaCallOpSummary::MayUnlocked &&
+                                !ife.from_owns.internal_double_lock &&
+                                !ife.from_not_owns.internal_double_lock &&
+                                !ife.from_not_owns.may_blocking_lock) {
+                                continue;
+                            }
+                            if (!recv_slot.is_opaque && inner_sum.lock_slots.count(islot)) {
+                                const GuardSubobjectPath inner_member_path =
+                                    GuardSubobjectPath{}.with_field(islot.cap_field);
+                                const LambdaCaptureSlot target_key{
+                                    recv_slot.cap_field,
+                                    islot.sub_path.prepend(inner_member_path)
+                                        .prepend(recv_slot.sub_path)};
+                                auto sit = slot_to_idx.find(target_key);
+                                if (sit != slot_to_idx.end() && lock_slots.count(target_key)) {
+                                    compose_slot_effect(sit->second, ife);
+                                    continue;
+                                }
+                            }
+                            if ((ife.from_owns.exit_bits | ife.from_not_owns.exit_bits) &
+                                LambdaCallOpSummary::MayReleased) {
+                                const LambdaCaptureSlot root_key{recv_slot.cap_field,
+                                                                 GuardSubobjectPath{}};
+                                if (auto sit = slot_to_idx.find(root_key);
+                                    sit != slot_to_idx.end()) {
+                                    invalidate_field_guards(st, expr_guards, sit->second);
+                                    st.fields[sit->second] |= LambdaCallOpSummary::MayReleased;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
         auto apply_lock_method_call = [&](const CallExpr* call_node,
                                           const CXXMethodDecl* md,
                                           const Expr* recv,
@@ -8318,60 +9021,85 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 conv && conv->getConversionType().getCanonicalType()->isBooleanType();
             const llvm::StringRef name =
                 (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
-            bool sub = false;
-            const FieldDecl* fd =
-                resolve_capture_field(resolve_capture_field, recv, false, sub, 0);
+            const ResolvedCaptureSlot rslot =
+                resolve_capture_slot(resolve_capture_slot, recv, false, 0);
             if (is_bool_conv || name == "owns_lock") {
-                if (fd && !sub && lock_fields.count(fd) &&
-                    call_node->getType()->isBooleanType()) {
+                unsigned idx = 0;
+                if (lookup_exact_lock_idx(rslot, idx) && call_node->getType()->isBooleanType()) {
                     expr_guards[call_node] =
-                        LambdaBoolGuard{{field_to_idx.lookup(fd)}, /*true_means_owns=*/true,
-                                        /*is_int_result=*/false};
+                        LambdaBoolGuard{{idx}, /*true_means_owns=*/true, /*is_int_result=*/false};
                 }
                 return true;
             }
             if (md->getOverloadedOperator() == OO_Equal && swap_arg) {
-                bool sub_rhs = false;
-                const FieldDecl* fd_rhs =
-                    resolve_capture_field(resolve_capture_field, swap_arg, true, sub_rhs, 0);
-                if (fd && !sub && fd != fd_rhs) {
-                    transition_unlock(st, expr_guards, fd, /*may_also_release=*/false);
+                const ResolvedCaptureSlot rslot_rhs =
+                    resolve_capture_slot(resolve_capture_slot, swap_arg, true, 0);
+                unsigned lhs_idx = 0;
+                unsigned rhs_idx = 0;
+                const bool has_lhs = lookup_exact_lock_idx(rslot, lhs_idx);
+                const bool has_rhs = lookup_exact_lock_idx(rslot_rhs, rhs_idx);
+                if (has_lhs && (!has_rhs || lhs_idx != rhs_idx)) {
+                    transition_unlock(st, expr_guards, rslot, /*may_also_release=*/false);
                 }
-                if (!fd && fd_rhs && !sub_rhs) {
-                    transition_unlock(st, expr_guards, fd_rhs, pre.has_non_capture_release);
+                if (!has_lhs && has_rhs) {
+                    transition_unlock(st, expr_guards, rslot_rhs, has_non_capture_release);
+                } else if (has_lhs && has_rhs && lhs_idx != rhs_idx && has_any_release) {
+                    invalidate_field_guards(st, expr_guards, rhs_idx);
+                    if (st.fields[rhs_idx] & LambdaCallOpSummary::MayOwn) {
+                        st.fields[rhs_idx] |= LambdaCallOpSummary::MayReleased;
+                    }
                 }
                 return true;
             }
             if (md->isConst() || name.empty()) return true;
             if (name == "unlock") {
-                if (!sub) transition_unlock(st, expr_guards, fd, /*may_also_release=*/false);
+                transition_unlock(st, expr_guards, rslot, /*may_also_release=*/false);
             } else if (name == "release") {
-                if (fd) {
-                    transition_release(st, expr_guards, fd, sub);
+                if (rslot.valid()) {
+                    transition_release(st, expr_guards, rslot);
                 } else {
                     for (const FieldDecl* afd : pre.addr_taken_fields) {
-                        transition_release(st, expr_guards, afd, /*is_submember=*/true);
+                        if (!mutable_fields.count(afd)) continue;
+                        for (unsigned i = 0; i < n_fields; ++i) {
+                            if (all_slots[i].cap_field == afd) {
+                                invalidate_field_guards(st, expr_guards, i);
+                                st.fields[i] |= LambdaCallOpSummary::MayReleased;
+                            }
+                        }
                     }
                 }
             } else if (name == "lock") {
-                if (!sub) transition_lock(st, expr_guards, fd, /*is_try=*/false, record_diag);
+                transition_lock(st, expr_guards, rslot, /*is_try=*/false, record_diag);
             } else if (name == "try_lock" || name == "try_lock_for" ||
                        name == "try_lock_until") {
-                if (!sub && fd && lock_fields.count(fd)) {
-                    transition_lock(st, expr_guards, fd, /*is_try=*/true, record_diag);
+                unsigned idx = 0;
+                if (lookup_exact_lock_idx(rslot, idx)) {
+                    transition_lock(st, expr_guards, rslot, /*is_try=*/true, record_diag);
                     if (call_node->getType()->isBooleanType()) {
                         expr_guards[call_node] =
-                            LambdaBoolGuard{{field_to_idx.lookup(fd)}, /*true_means_owns=*/true,
+                            LambdaBoolGuard{{idx}, /*true_means_owns=*/true,
                                             /*is_int_result=*/false};
                     }
                 }
             } else if (name == "swap" && swap_arg) {
-                bool sub2 = false;
-                const FieldDecl* fd2 =
-                    resolve_capture_field(resolve_capture_field, swap_arg, false, sub2, 0);
-                if (!(fd && fd2)) {
-                    if (!sub) transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
-                    if (!sub2) transition_unlock(st, expr_guards, fd2, pre.has_non_capture_release);
+                const ResolvedCaptureSlot rslot2 =
+                    resolve_capture_slot(resolve_capture_slot, swap_arg, false, 0);
+                unsigned idx1 = 0;
+                unsigned idx2 = 0;
+                const bool has1 = lookup_exact_lock_idx(rslot, idx1);
+                const bool has2 = lookup_exact_lock_idx(rslot2, idx2);
+                if (!(has1 && has2)) {
+                    if (has1) transition_unlock(st, expr_guards, rslot, has_non_capture_release);
+                    if (has2) transition_unlock(st, expr_guards, rslot2, has_non_capture_release);
+                } else if (idx1 != idx2 && has_any_release) {
+                    invalidate_field_guards(st, expr_guards, idx1);
+                    invalidate_field_guards(st, expr_guards, idx2);
+                    if (st.fields[idx1] & LambdaCallOpSummary::MayOwn) {
+                        st.fields[idx1] |= LambdaCallOpSummary::MayReleased;
+                    }
+                    if (st.fields[idx2] & LambdaCallOpSummary::MayOwn) {
+                        st.fields[idx2] |= LambdaCallOpSummary::MayReleased;
+                    }
                 }
             }
             return true;
@@ -8524,6 +9252,7 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                     return;
                 }
                 if (md) {
+                    apply_nested_lambda_call(md, recv, st, expr_guards, record_diag);
                     const unsigned arg_offset = call_expr_param_arg_offset(mce, md);
                     const bool explicit_obj_mce = md->isExplicitObjectMemberFunction();
                     for (unsigned i = arg_offset; i < mce->getNumArgs(); ++i) {
@@ -8544,12 +9273,9 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                                     continue;
                                 }
                             }
-                            bool sub = false;
-                            const FieldDecl* fd = resolve_capture_field(
-                                resolve_capture_field, mce->getArg(i), true, sub, 0);
-                            if (!sub) {
-                                transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
-                            }
+                            const ResolvedCaptureSlot rslot = resolve_capture_slot(
+                                resolve_capture_slot, mce->getArg(i), true, 0);
+                            transition_unlock(st, expr_guards, rslot, has_non_capture_release);
                         }
                     }
                 }
@@ -8561,17 +9287,24 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 is_unique_or_shared_lock_type(op->getArg(0)->getType())) {
                 self(self, op->getArg(1), st, expr_guards, false, record_diag, default_depth);
                 self(self, op->getArg(0), st, expr_guards, false, record_diag, default_depth);
-                bool sub_lhs = false;
-                bool sub_rhs = false;
-                const FieldDecl* fd_lhs = resolve_capture_field(resolve_capture_field,
-                                                                op->getArg(0), false, sub_lhs, 0);
-                const FieldDecl* fd_rhs = resolve_capture_field(resolve_capture_field,
-                                                                op->getArg(1), true, sub_rhs, 0);
-                if (fd_lhs && !sub_lhs && fd_lhs != fd_rhs) {
-                    transition_unlock(st, expr_guards, fd_lhs, /*may_also_release=*/false);
+                const ResolvedCaptureSlot rslot_lhs =
+                    resolve_capture_slot(resolve_capture_slot, op->getArg(0), false, 0);
+                const ResolvedCaptureSlot rslot_rhs =
+                    resolve_capture_slot(resolve_capture_slot, op->getArg(1), true, 0);
+                unsigned lhs_idx = 0;
+                unsigned rhs_idx = 0;
+                const bool has_lhs = lookup_exact_lock_idx(rslot_lhs, lhs_idx);
+                const bool has_rhs = lookup_exact_lock_idx(rslot_rhs, rhs_idx);
+                if (has_lhs && (!has_rhs || lhs_idx != rhs_idx)) {
+                    transition_unlock(st, expr_guards, rslot_lhs, /*may_also_release=*/false);
                 }
-                if (!fd_lhs && fd_rhs && !sub_rhs) {
-                    transition_unlock(st, expr_guards, fd_rhs, pre.has_non_capture_release);
+                if (!has_lhs && has_rhs) {
+                    transition_unlock(st, expr_guards, rslot_rhs, has_non_capture_release);
+                } else if (has_lhs && has_rhs && lhs_idx != rhs_idx && has_any_release) {
+                    invalidate_field_guards(st, expr_guards, rhs_idx);
+                    if (st.fields[rhs_idx] & LambdaCallOpSummary::MayOwn) {
+                        st.fields[rhs_idx] |= LambdaCallOpSummary::MayReleased;
+                    }
                 }
                 return;
             }
@@ -8583,12 +9316,9 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 const CXXConstructorDecl* cd = ctor->getConstructor();
                 if (cd && cd->isMoveConstructor() &&
                     is_unique_or_shared_lock_record(cd->getParent()) && ctor->getNumArgs() == 1) {
-                    bool sub = false;
-                    const FieldDecl* fd = resolve_capture_field(resolve_capture_field,
-                                                                ctor->getArg(0), true, sub, 0);
-                    if (!sub) {
-                        transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
-                    }
+                    const ResolvedCaptureSlot rslot =
+                        resolve_capture_slot(resolve_capture_slot, ctor->getArg(0), true, 0);
+                    transition_unlock(st, expr_guards, rslot, has_non_capture_release);
                 }
                 return;
             }
@@ -8606,33 +9336,69 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                         name == "addressof" || name == "ref" || name == "cref") {
                         return;
                     }
-                    if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 2) {
-                        if (const CXXMethodDecl* md =
-                                resolve_definite_const_method(ctx, call->getArg(0))) {
-                            const Expr* swap_arg =
-                                call->getNumArgs() >= 3 ? call->getArg(2) : nullptr;
-                            if (apply_lock_method_call(call, md, call->getArg(1), swap_arg, st,
-                                                       expr_guards, record_diag)) {
+                    if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 1) {
+                        if (call->getNumArgs() >= 2) {
+                            if (const CXXMethodDecl* md =
+                                    resolve_definite_const_method(ctx, call->getArg(0))) {
+                                const Expr* swap_arg =
+                                    call->getNumArgs() >= 3 ? call->getArg(2) : nullptr;
+                                if (apply_lock_method_call(call, md, call->getArg(1), swap_arg, st,
+                                                           expr_guards, record_diag)) {
+                                    return;
+                                }
+                                if (md->getParent() && md->getParent()->isLambda() &&
+                                    md->getOverloadedOperator() == OO_Call) {
+                                    apply_nested_lambda_call(md, call->getArg(1), st, expr_guards,
+                                                             record_diag);
+                                    return;
+                                }
+                            }
+                        }
+                        const Expr* fn_arg = strip_wrappers(call->getArg(0));
+                        const Expr* ref_inner = nullptr;
+                        if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
+                            fn_arg = strip_wrappers(ref_inner);
+                        }
+                        if (fn_arg) {
+                            QualType fty = fn_arg->getType().getNonReferenceType();
+                            if (auto rw_inner =
+                                    get_std_template_first_type_arg(fty, "reference_wrapper")) {
+                                fty = rw_inner->getNonReferenceType();
+                            }
+                            if (const CXXRecordDecl* rd = fty->getAsCXXRecordDecl();
+                                rd && rd->isLambda()) {
+                                apply_nested_lambda_call(
+                                    resolve_invoked_record_call_op(ctx, call, rd),
+                                    call->getArg(0), st, expr_guards, record_diag);
                                 return;
                             }
                         }
                     }
                     if (name == "swap" && call->getNumArgs() == 2 &&
                         is_unique_or_shared_lock_type(call->getArg(0)->getType())) {
-                        bool sub1 = false;
-                        bool sub2 = false;
-                        const FieldDecl* fd1 = resolve_capture_field(
-                            resolve_capture_field, call->getArg(0), false, sub1, 0);
-                        const FieldDecl* fd2 = resolve_capture_field(
-                            resolve_capture_field, call->getArg(1), false, sub2, 0);
-                        if (!(fd1 && fd2)) {
-                            if (!sub1) {
-                                transition_unlock(st, expr_guards, fd1,
-                                                  pre.has_non_capture_release);
+                        const ResolvedCaptureSlot rslot1 =
+                            resolve_capture_slot(resolve_capture_slot, call->getArg(0), false, 0);
+                        const ResolvedCaptureSlot rslot2 =
+                            resolve_capture_slot(resolve_capture_slot, call->getArg(1), false, 0);
+                        unsigned idx1 = 0;
+                        unsigned idx2 = 0;
+                        const bool has1 = lookup_exact_lock_idx(rslot1, idx1);
+                        const bool has2 = lookup_exact_lock_idx(rslot2, idx2);
+                        if (!(has1 && has2)) {
+                            if (has1) {
+                                transition_unlock(st, expr_guards, rslot1, has_non_capture_release);
                             }
-                            if (!sub2) {
-                                transition_unlock(st, expr_guards, fd2,
-                                                  pre.has_non_capture_release);
+                            if (has2) {
+                                transition_unlock(st, expr_guards, rslot2, has_non_capture_release);
+                            }
+                        } else if (idx1 != idx2 && has_any_release) {
+                            invalidate_field_guards(st, expr_guards, idx1);
+                            invalidate_field_guards(st, expr_guards, idx2);
+                            if (st.fields[idx1] & LambdaCallOpSummary::MayOwn) {
+                                st.fields[idx1] |= LambdaCallOpSummary::MayReleased;
+                            }
+                            if (st.fields[idx2] & LambdaCallOpSummary::MayOwn) {
+                                st.fields[idx2] |= LambdaCallOpSummary::MayReleased;
                             }
                         }
                         return;
@@ -8642,12 +9408,11 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                         llvm::SmallVector<unsigned, 2> try_indices;
                         bool all_lock_captures = is_try && call->getNumArgs() >= 2;
                         for (const Expr* a : call->arguments()) {
-                            bool sub = false;
-                            const FieldDecl* fd =
-                                resolve_capture_field(resolve_capture_field, a, false, sub, 0);
-                            if (!sub && fd && lock_fields.count(fd)) {
-                                transition_lock(st, expr_guards, fd, is_try, record_diag);
-                                const unsigned idx = field_to_idx.lookup(fd);
+                            const ResolvedCaptureSlot rslot =
+                                resolve_capture_slot(resolve_capture_slot, a, false, 0);
+                            unsigned idx = 0;
+                            if (lookup_exact_lock_idx(rslot, idx)) {
+                                transition_lock(st, expr_guards, rslot, is_try, record_diag);
                                 if (std::find(try_indices.begin(), try_indices.end(), idx) ==
                                     try_indices.end()) {
                                     try_indices.push_back(idx);
@@ -8664,6 +9429,13 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                                                                 /*is_int_result=*/true};
                         }
                         return;
+                    }
+                }
+                if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                    op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
+                    if (const auto* inner_md = dyn_cast<CXXMethodDecl>(callee)) {
+                        apply_nested_lambda_call(inner_md, op->getArg(0), st, expr_guards,
+                                                 record_diag);
                     }
                 }
                 const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
@@ -8683,12 +9455,9 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                                 continue;
                             }
                         }
-                        bool sub = false;
-                        const FieldDecl* fd = resolve_capture_field(
-                            resolve_capture_field, call->getArg(i), true, sub, 0);
-                        if (!sub) {
-                            transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
-                        }
+                        const ResolvedCaptureSlot rslot =
+                            resolve_capture_slot(resolve_capture_slot, call->getArg(i), true, 0);
+                        transition_unlock(st, expr_guards, rslot, has_non_capture_release);
                     }
                 }
                 return;
@@ -8705,7 +9474,7 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         const unsigned entry_id = cfg->getEntry().getBlockID();
         for (unsigned i = 0; i < n_fields; ++i) {
             in_states[entry_id].fields[i] =
-                lock_fields.count(all_fields[i]) ? init_lock_bits : LambdaCallOpSummary::MayOwn;
+                lock_slots.count(all_slots[i]) ? init_lock_bits : LambdaCallOpSummary::MayOwn;
         }
         in_init.set(entry_id);
 
@@ -8886,6 +9655,7 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     if (owns_res.exit_reachable || not_owns_res.exit_reachable) {
         summary.exit_reachable = true;
         summary.has_bool_return = returns_bool;
+        summary.lock_slots = lock_slots;
         for (unsigned i = 0; i < n_fields; ++i) {
             LambdaCallOpSummary::FieldEffect fe;
             fe.from_owns.exit_bits = owns_res.exit_bits[i];
@@ -8900,21 +9670,29 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             fe.from_not_owns.may_blocking_lock = not_owns_res.may_blocking_lock[i];
             fe.from_not_owns.internal_double_lock = not_owns_res.internal_double_lock[i];
 
-            summary.field_effects[all_fields[i]] = fe;
+            summary.slot_effects[all_slots[i]] = fe;
         }
     }
     return summary;
 }
 
-// Conservative AST check for whether invoking a non-const lambda call operator
-// may call `.release()` on a lock guard or escape a lock capture by non-const
+// Conservative AST check for whether invoking a lambda call operator may call
+// `.release()` on a lock guard or escape a lock capture by non-const
 // reference/pointer (avoiding mutual recursion with CFG summaries).
-bool lambda_call_op_may_release_lock(const CXXMethodDecl* md) {
-    if (!md || md->isConst()) return false;
+bool lambda_call_op_may_release_lock(const CXXMethodDecl* md, unsigned depth = 0) {
+    if (!md || depth > 4) return false;
+    const CXXRecordDecl* lrd = md->getParent();
+    if (!lrd || !lrd->isLambda()) return false;
+    if (lambda_call_op_is_const_self(md) && !lambda_record_may_hold_indirect_capture(lrd)) {
+        return false;
+    }
     const FunctionDecl* def = md->getDefinition();
     if (!def || !def->hasBody() || !def->getBody()) return true;
     struct ReleaseScan : public RecursiveASTVisitor<ReleaseScan> {
+        unsigned depth;
         bool may_release = false;
+
+        explicit ReleaseScan(unsigned d) : depth(d) {}
 
         bool TraverseLambdaExpr(LambdaExpr* le) {
             for (Expr* init : le->capture_inits()) {
@@ -8934,6 +9712,10 @@ bool lambda_call_op_may_release_lock(const CXXMethodDecl* md) {
             if (m && is_unique_or_shared_lock_record(m->getParent()) && m->getIdentifier() &&
                 m->getName() == "release") {
                 may_release = true;
+            } else if (m && m->getParent() && m->getParent()->isLambda() &&
+                       m->getOverloadedOperator() == OO_Call &&
+                       lambda_call_op_may_release_lock(m, depth + 1)) {
+                may_release = true;
             }
             return !may_release;
         }
@@ -8942,6 +9724,15 @@ bool lambda_call_op_may_release_lock(const CXXMethodDecl* md) {
             if (!fn) {
                 may_release = true;
                 return false;
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getOperator() == OO_Call) {
+                if (const auto* m = dyn_cast<CXXMethodDecl>(fn);
+                    m && m->getParent() && m->getParent()->isLambda() &&
+                    lambda_call_op_may_release_lock(m, depth + 1)) {
+                    may_release = true;
+                    return false;
+                }
             }
             if (fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
                 const llvm::StringRef name = fn->getName();
@@ -8978,7 +9769,7 @@ bool lambda_call_op_may_release_lock(const CXXMethodDecl* md) {
             return !may_release;
         }
     };
-    ReleaseScan scan;
+    ReleaseScan scan(depth);
     scan.TraverseStmt(def->getBody());
     return scan.may_release;
 }
@@ -9310,17 +10101,18 @@ RValueParamEffect analyze_rvalue_param_effect_impl(
                 md->getName() == "release") {
                 has_any_release = true;
             }
+            if (md->getParent() && md->getParent()->isLambda() &&
+                md->getOverloadedOperator() == OO_Call) {
+                if (lambda_call_op_may_release_lock(md)) {
+                    has_any_release = true;
+                    mark_expr_base_unsafe(get_member_call_receiver(mce));
+                }
+                return true;
+            }
             if (!md->isConst()) {
                 const bool is_lock_unlock = is_unique_or_shared_lock_record(md->getParent()) &&
                                             md->getIdentifier() && md->getName() == "unlock";
-                const bool is_safe_lambda_call =
-                    md->getParent() && md->getParent()->isLambda() &&
-                    md->getOverloadedOperator() == OO_Call && !lambda_call_op_may_release_lock(md);
-                if (!is_lock_unlock && !is_safe_lambda_call) {
-                    if (md->getParent() && md->getParent()->isLambda() &&
-                        md->getOverloadedOperator() == OO_Call) {
-                        has_any_release = true;
-                    }
+                if (!is_lock_unlock) {
                     mark_expr_base_unsafe(get_member_call_receiver(mce));
                 }
             }
@@ -9346,16 +10138,15 @@ RValueParamEffect analyze_rvalue_param_effect_impl(
             const FunctionDecl* fn = call->getDirectCallee();
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
                 op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
-                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn); md && !md->isConst()) {
-                    const bool is_safe_lambda_call =
-                        md->getParent() && md->getParent()->isLambda() &&
-                        !lambda_call_op_may_release_lock(md);
-                    if (!is_safe_lambda_call) {
-                        if (md->getParent() && md->getParent()->isLambda()) {
-                            has_any_release = true;
-                        }
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+                    md && md->getParent() && md->getParent()->isLambda()) {
+                    if (lambda_call_op_may_release_lock(md)) {
+                        has_any_release = true;
                         mark_expr_base_unsafe(op->getArg(0));
                     }
+                } else if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+                           md && !md->isConst()) {
+                    mark_expr_base_unsafe(op->getArg(0));
                 }
             }
             if (!fn) {
@@ -12298,7 +13089,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         bool diagnose,
         SourceLocation diag_loc,
         SourceRange diag_range) {
-        if (!md || md->isConst() || !md->getParent() || !md->getParent()->isLambda()) return;
+        if (!md || !md->getParent() || !md->getParent()->isLambda()) return;
         if (md->getOverloadedOperator() != OO_Call) return;
         if (!receiver) return;
         const Expr* raw_receiver = receiver;
@@ -12323,14 +13114,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             break;
         }
         const LambdaCallOpSummary& summary = get_lambda_call_op_summary(md);
-        if (!summary.exit_reachable || summary.field_effects.empty()) return;
+        if (!summary.exit_reachable || summary.slot_effects.empty()) return;
 
         auto aggregate_lock_field_effect = [&]() -> std::optional<LambdaCallOpSummary::FieldEffect> {
             if (summary.lock_capture_fields.empty()) return std::nullopt;
             LambdaCallOpSummary::FieldEffect agg;
             for (const FieldDecl* lf : summary.lock_capture_fields) {
-                auto fit = summary.field_effects.find(lf);
-                if (fit != summary.field_effects.end()) {
+                auto fit = summary.slot_effects.find(LambdaCaptureSlot{lf, GuardSubobjectPath{}});
+                if (fit != summary.slot_effects.end()) {
                     const auto& fe = fit->second;
                     agg.from_owns.exit_bits |= fe.from_owns.exit_bits;
                     agg.from_owns.exit_on_true |= fe.from_owns.exit_on_true;
@@ -12358,20 +13149,283 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         pending_try_guard.true_means_locked = true;
         pending_try_guard.is_int_result = false;
 
+        auto is_identity_effect = [&](const LambdaCallOpSummary::FieldEffect& fe) -> bool {
+            if (fe.from_owns.exit_bits != LambdaCallOpSummary::MayOwn ||
+                fe.from_not_owns.exit_bits != LambdaCallOpSummary::MayUnlocked ||
+                fe.from_owns.may_blocking_lock || fe.from_owns.internal_double_lock ||
+                fe.from_not_owns.may_blocking_lock || fe.from_not_owns.internal_double_lock) {
+                return false;
+            }
+            if (can_emit_try_guard) {
+                if (fe.from_owns.exit_on_true != fe.from_owns.exit_on_false ||
+                    fe.from_not_owns.exit_on_true != fe.from_not_owns.exit_on_false) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Apply a single FieldEffect to one target entry in `guard.targets`.
+        // Returns true if the target was erased from `guard.targets`.
+        auto apply_effect_to_target = [&](AdoptedGuard& guard,
+                                          std::map<MutexKey, AdoptedTarget>::iterator& tit,
+                                          const VarDecl* guard_owner_var,
+                                          const LambdaCallOpSummary::FieldEffect& fe,
+                                          bool is_multi_target,
+                                          bool allow_try_entries) {
+            const MutexKey key = tit->first;
+            AdoptedTarget& target = tit->second;
+
+            const bool in_may_own = (target.bits & AdoptedGuard::Owns) != 0;
+            const bool in_may_not_own = (target.bits & ~AdoptedGuard::Owns) != 0;
+            const bool in_may_released = (target.bits & AdoptedGuard::Released) != 0;
+            if (!in_may_own && !in_may_not_own) {
+                ++tit;
+                return;
+            }
+
+            const LockVal prev = get_lock_val(state, key, target.is_recursive);
+            const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
+
+            LockVal prev_when_owns = prev;
+            LockVal prev_when_not_owns = prev;
+            LockVal eff_not_owns = eff;
+            if (target.has_branch_vals) {
+                prev_when_owns = target.on_owns;
+                prev_when_not_owns = target.on_not_owns;
+                eff_not_owns = target.on_not_owns;
+            } else if (in_may_own && in_may_not_own && !in_may_released && !target.is_recursive) {
+                const uint64_t own_bit =
+                    target.is_shared ? LockVal::BitShared : LockVal::Bit1;
+                if ((prev.bits & own_bit) != 0) {
+                    prev_when_owns = LockVal::locked(false, target.is_shared);
+                }
+                prev_when_not_owns = LockVal::unlocked(false);
+                eff_not_owns = LockVal::unlocked(false);
+            }
+
+            if (diagnose && !target.is_recursive) {
+                const bool dl_from_owns = in_may_own && fe.from_owns.internal_double_lock;
+                const bool dl_from_not_owns =
+                    in_may_not_own &&
+                    (fe.from_not_owns.internal_double_lock ||
+                     (fe.from_not_owns.may_blocking_lock && eff_not_owns.may_be_locked()));
+                if (dl_from_owns || dl_from_not_owns) {
+                    report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                }
+            }
+
+            LockVal unlocked_from_owns = prev_when_owns;
+            for (uint8_t i = 0; i < target.own_count; ++i) {
+                unlocked_from_owns = unlocked_from_owns.on_unlock(target.is_shared);
+            }
+
+            struct Outcome {
+                bool reachable = false;
+                LockVal lock;
+                uint8_t guard_bits = 0;
+                bool detached_only = false;
+                bool acquired_any = false;
+                bool unlocked_any = false;
+                bool released_any = false;
+                bool has_owns_lock = false;
+                LockVal owns_lock;
+                bool has_not_owns_lock = false;
+                LockVal not_owns_lock;
+            };
+
+            auto add_lock = [](LockVal& dst, bool& has, const LockVal& v) {
+                if (!has) {
+                    dst = v;
+                    has = true;
+                } else {
+                    dst.join_from(v);
+                }
+            };
+
+            auto compute_outcome = [&](uint8_t o_bits, uint8_t no_bits) -> Outcome {
+                Outcome out;
+                const uint8_t eff_o = in_may_own ? o_bits : 0;
+                const uint8_t eff_no = in_may_not_own ? no_bits : 0;
+                if (eff_o & LambdaCallOpSummary::MayOwn) {
+                    add_lock(out.lock, out.reachable, prev_when_owns);
+                    add_lock(out.owns_lock, out.has_owns_lock, prev_when_owns);
+                    out.guard_bits |= AdoptedGuard::Owns;
+                }
+                if (eff_o & LambdaCallOpSummary::MayUnlocked) {
+                    add_lock(out.lock, out.reachable, unlocked_from_owns);
+                    add_lock(out.not_owns_lock, out.has_not_owns_lock, unlocked_from_owns);
+                    out.guard_bits |=
+                        in_may_released ? AdoptedGuard::Released
+                                        : AdoptedGuard::UnlockedByGuard;
+                    out.unlocked_any = true;
+                }
+                if (eff_o & LambdaCallOpSummary::MayReleased) {
+                    add_lock(out.lock, out.reachable, prev_when_owns);
+                    add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_owns);
+                    out.guard_bits |= AdoptedGuard::Released;
+                    out.released_any = true;
+                }
+
+                if (eff_no & LambdaCallOpSummary::MayOwn) {
+                    const LockVal acq =
+                        is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
+                                        : prev_when_not_owns.on_lock(target.is_shared);
+                    add_lock(out.lock, out.reachable, acq);
+                    add_lock(out.owns_lock, out.has_owns_lock, acq);
+                    out.guard_bits |=
+                        is_multi_target
+                            ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                   AdoptedGuard::UnlockedByGuard)
+                            : AdoptedGuard::Owns;
+                    out.acquired_any = true;
+                }
+                if (eff_no & LambdaCallOpSummary::MayUnlocked) {
+                    add_lock(out.lock, out.reachable, prev_when_not_owns);
+                    add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
+                    const uint8_t not_own_bit =
+                        (in_may_released ||
+                         (!target.is_recursive && prev_when_not_owns.may_be_locked()))
+                            ? AdoptedGuard::Released
+                            : AdoptedGuard::UnlockedByGuard;
+                    out.guard_bits |= not_own_bit;
+                }
+                if (eff_no & LambdaCallOpSummary::MayReleased) {
+                    const LockVal acq =
+                        is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
+                                        : prev_when_not_owns.on_lock(target.is_shared);
+                    add_lock(out.lock, out.reachable, acq);
+                    add_lock(out.not_owns_lock, out.has_not_owns_lock, acq);
+                    out.guard_bits |= AdoptedGuard::Released;
+                    out.acquired_any = true;
+                    out.released_any = true;
+                }
+                if (eff_no & LambdaCallOpSummary::MayDisassoc) {
+                    add_lock(out.lock, out.reachable, prev_when_not_owns);
+                    add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
+                    out.guard_bits |=
+                        in_may_released ? AdoptedGuard::Released
+                                        : AdoptedGuard::UnlockedByGuard;
+                }
+                const bool any_attached =
+                    ((eff_o | eff_no) &
+                     (LambdaCallOpSummary::MayOwn | LambdaCallOpSummary::MayUnlocked)) != 0;
+                if (out.reachable && !any_attached) {
+                    out.detached_only = true;
+                    out.guard_bits = 0;
+                }
+                return out;
+            };
+
+            const Outcome overall =
+                compute_outcome(fe.from_owns.exit_bits, fe.from_not_owns.exit_bits);
+            if (!overall.reachable) {
+                ++tit;
+                return;
+            }
+
+            const bool state_changed = (overall.lock != prev) || overall.acquired_any ||
+                                       overall.unlocked_any || overall.detached_only ||
+                                       overall.guard_bits != target.bits;
+            if (state_changed) {
+                if (guard_owner_var) {
+                    invalidate_temp_moved_from(state, guard_owner_var);
+                }
+                if (overall.acquired_any) {
+                    mark_unlocked_guards_released(state, key);
+                }
+                if (overall.lock != prev || overall.acquired_any || overall.unlocked_any) {
+                    invalidate_guards_for_mutex(state, expr_guards, key);
+                    state.locks[key] = overall.lock;
+                }
+                if (!target.wrapped_guards.empty()) {
+                    if (overall.acquired_any && (overall.guard_bits & AdoptedGuard::Owns)) {
+                        if ((overall.guard_bits & ~AdoptedGuard::Owns) != 0) {
+                            mark_wrapped_guards_try_acquired(
+                                state, key, target.wrapped_guards, target.is_recursive,
+                                target.is_shared, prev_when_not_owns,
+                                /*allow_branch_vals=*/!is_multi_target);
+                        } else {
+                            mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
+                                                         is_multi_target);
+                        }
+                    } else if (overall.unlocked_any) {
+                        mark_wrapped_guards_unlocked(
+                            state, key, target.wrapped_guards,
+                            overall.released_any || in_may_released);
+                    }
+                }
+            }
+
+            if (allow_try_entries && !is_multi_target) {
+                const Outcome on_true = compute_outcome(fe.from_owns.exit_on_true,
+                                                        fe.from_not_owns.exit_on_true);
+                const Outcome on_false = compute_outcome(fe.from_owns.exit_on_false,
+                                                         fe.from_not_owns.exit_on_false);
+                if (on_true.reachable && on_false.reachable &&
+                    (on_true.lock != on_false.lock ||
+                     on_true.guard_bits != on_false.guard_bits)) {
+                    pending_try_guard.entries.push_back(TryLockEntry{
+                        key, target.is_recursive, on_true.lock, on_false.lock,
+                        guard_owner_var,
+                        guard_owner_var ? target.owner_path : GuardSubobjectPath{},
+                        on_true.guard_bits, on_false.guard_bits});
+                }
+            }
+
+            if (overall.detached_only) {
+                if (guard_owner_var) {
+                    detach_guard_slot_from_try_guards(state, expr_guards, guard_owner_var,
+                                                      target.owner_path);
+                }
+                tit = guard.targets.erase(tit);
+            } else {
+                target.bits = overall.guard_bits;
+                if (!is_multi_target && (overall.guard_bits & AdoptedGuard::Owns) &&
+                    (overall.guard_bits & ~AdoptedGuard::Owns) && overall.has_owns_lock &&
+                    overall.has_not_owns_lock) {
+                    target.has_branch_vals = true;
+                    target.on_owns = overall.owns_lock;
+                    target.on_not_owns = overall.not_owns_lock;
+                } else {
+                    target.has_branch_vals = false;
+                }
+                ++tit;
+            }
+        };
+
+        auto resolve_owned_slot_for_target =
+            [&](const GuardSubobjectPath& owner_path,
+                const GuardSubobjectPath& filter_owner_path) -> std::optional<LambdaCaptureSlot> {
+            const GuardSubobjectPath rel = owner_path.strip_prefix(filter_owner_path);
+            if (rel.empty() || !rel.steps.front().field) return std::nullopt;
+            const FieldDecl* cap_field = rel.steps.front().field;
+            if (summary.ref_capture_fields.count(cap_field)) return std::nullopt;
+            GuardSubobjectPath sub;
+            sub.steps.append(rel.steps.begin() + 1, rel.steps.end());
+            LambdaCaptureSlot exact{cap_field, sub};
+            if (summary.slot_effects.count(exact)) return exact;
+            if (!sub.empty()) {
+                LambdaCaptureSlot root{cap_field, GuardSubobjectPath{}};
+                if (summary.slot_effects.count(root)) return root;
+            }
+            return std::nullopt;
+        };
+
         auto apply_to_adopted_guard = [&](AdoptedGuard& guard,
                                           const VarDecl* guard_owner_var,
                                           const GuardSubobjectPath& filter_owner_path,
                                           bool use_aggregate_bits) {
-            llvm::DenseMap<const FieldDecl*, unsigned> cap_field_counts;
+            std::map<LambdaCaptureSlot, unsigned> slot_counts;
             if (!use_aggregate_bits) {
                 for (const auto& [key, target] : guard.targets) {
                     if (!filter_owner_path.empty() &&
                         !target.owner_path.starts_with(filter_owner_path)) {
                         continue;
                     }
-                    if (target.owner_path.steps.size() == filter_owner_path.steps.size() + 1 &&
-                        target.owner_path.steps.back().field) {
-                        ++cap_field_counts[target.owner_path.steps.back().field];
+                    if (auto slot =
+                            resolve_owned_slot_for_target(target.owner_path, filter_owner_path)) {
+                        ++slot_counts[*slot];
                     }
                 }
             }
@@ -12381,335 +13435,365 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 (!use_aggregate_bits || summary.lock_capture_fields.size() == 1);
 
             for (auto tit = guard.targets.begin(); tit != guard.targets.end();) {
-                const MutexKey key = tit->first;
-                AdoptedTarget& target = tit->second;
+                const AdoptedTarget& target = tit->second;
                 if (!filter_owner_path.empty() &&
                     !target.owner_path.starts_with(filter_owner_path)) {
                     ++tit;
                     continue;
                 }
 
-                const FieldDecl* cap_field = nullptr;
-                if (!use_aggregate_bits &&
-                    target.owner_path.steps.size() == filter_owner_path.steps.size() + 1) {
-                    cap_field = target.owner_path.steps.back().field;
-                }
                 LambdaCallOpSummary::FieldEffect fe;
-                if (cap_field) {
-                    auto fit = summary.field_effects.find(cap_field);
-                    if (fit == summary.field_effects.end()) {
+                bool is_multi_target = false;
+                if (!use_aggregate_bits) {
+                    if (auto slot = resolve_owned_slot_for_target(target.owner_path,
+                                                                  filter_owner_path)) {
+                        auto fit = summary.slot_effects.find(*slot);
+                        if (fit == summary.slot_effects.end() ||
+                            is_identity_effect(fit->second)) {
+                            ++tit;
+                            continue;
+                        }
+                        fe = fit->second;
+                        is_multi_target = slot_counts[*slot] > 1;
+                    } else if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
+                                   aggregate_lock_field_effect()) {
+                        if (is_identity_effect(*agg)) {
+                            ++tit;
+                            continue;
+                        }
+                        fe = *agg;
+                        is_multi_target = guard.targets.size() > 1;
+                    } else {
                         ++tit;
                         continue;
                     }
-                    fe = fit->second;
                 } else if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
                                aggregate_lock_field_effect()) {
+                    if (is_identity_effect(*agg)) {
+                        ++tit;
+                        continue;
+                    }
                     fe = *agg;
+                    is_multi_target = guard.targets.size() > 1;
                 } else {
                     ++tit;
                     continue;
                 }
 
-                const bool is_multi_target =
-                    cap_field ? (cap_field_counts.lookup(cap_field) > 1)
-                              : (guard.targets.size() > 1);
-                const bool in_may_own = (target.bits & AdoptedGuard::Owns) != 0;
-                const bool in_may_not_own = (target.bits & ~AdoptedGuard::Owns) != 0;
-                const bool in_may_released = (target.bits & AdoptedGuard::Released) != 0;
-                if (!in_may_own && !in_may_not_own) {
-                    ++tit;
-                    continue;
-                }
-
-                const LockVal prev = get_lock_val(state, key, target.is_recursive);
-                const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
-
-                LockVal prev_when_owns = prev;
-                LockVal prev_when_not_owns = prev;
-                LockVal eff_not_owns = eff;
-                if (target.has_branch_vals) {
-                    prev_when_owns = target.on_owns;
-                    prev_when_not_owns = target.on_not_owns;
-                    eff_not_owns = target.on_not_owns;
-                } else if (in_may_own && in_may_not_own && !in_may_released &&
-                           !target.is_recursive) {
-                    const uint64_t own_bit =
-                        target.is_shared ? LockVal::BitShared : LockVal::Bit1;
-                    if ((prev.bits & own_bit) != 0) {
-                        prev_when_owns = LockVal::locked(false, target.is_shared);
-                    }
-                    prev_when_not_owns = LockVal::unlocked(false);
-                    eff_not_owns = LockVal::unlocked(false);
-                }
-
-                if (diagnose && !target.is_recursive) {
-                    const bool dl_from_owns = in_may_own && fe.from_owns.internal_double_lock;
-                    const bool dl_from_not_owns =
-                        in_may_not_own &&
-                        (fe.from_not_owns.internal_double_lock ||
-                         (fe.from_not_owns.may_blocking_lock && eff_not_owns.may_be_locked()));
-                    if (dl_from_owns || dl_from_not_owns) {
-                        report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
-                    }
-                }
-
-                LockVal unlocked_from_owns = prev_when_owns;
-                for (uint8_t i = 0; i < target.own_count; ++i) {
-                    unlocked_from_owns = unlocked_from_owns.on_unlock(target.is_shared);
-                }
-
-                struct Outcome {
-                    bool reachable = false;
-                    LockVal lock;
-                    uint8_t guard_bits = 0;
-                    bool detached_only = false;
-                    bool acquired_any = false;
-                    bool unlocked_any = false;
-                    bool released_any = false;
-                    bool has_owns_lock = false;
-                    LockVal owns_lock;
-                    bool has_not_owns_lock = false;
-                    LockVal not_owns_lock;
-                };
-
-                auto add_lock = [](LockVal& dst, bool& has, const LockVal& v) {
-                    if (!has) {
-                        dst = v;
-                        has = true;
-                    } else {
-                        dst.join_from(v);
-                    }
-                };
-
-                auto compute_outcome = [&](uint8_t o_bits, uint8_t no_bits) -> Outcome {
-                    Outcome out;
-                    const uint8_t eff_o = in_may_own ? o_bits : 0;
-                    const uint8_t eff_no = in_may_not_own ? no_bits : 0;
-                    if (eff_o & LambdaCallOpSummary::MayOwn) {
-                        add_lock(out.lock, out.reachable, prev_when_owns);
-                        add_lock(out.owns_lock, out.has_owns_lock, prev_when_owns);
-                        out.guard_bits |= AdoptedGuard::Owns;
-                    }
-                    if (eff_o & LambdaCallOpSummary::MayUnlocked) {
-                        add_lock(out.lock, out.reachable, unlocked_from_owns);
-                        add_lock(out.not_owns_lock, out.has_not_owns_lock, unlocked_from_owns);
-                        out.guard_bits |=
-                            in_may_released ? AdoptedGuard::Released
-                                            : AdoptedGuard::UnlockedByGuard;
-                        out.unlocked_any = true;
-                    }
-                    if (eff_o & LambdaCallOpSummary::MayReleased) {
-                        add_lock(out.lock, out.reachable, prev_when_owns);
-                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_owns);
-                        out.guard_bits |= AdoptedGuard::Released;
-                        out.released_any = true;
-                    }
-
-                    if (eff_no & LambdaCallOpSummary::MayOwn) {
-                        const LockVal acq =
-                            is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
-                                            : prev_when_not_owns.on_lock(target.is_shared);
-                        add_lock(out.lock, out.reachable, acq);
-                        add_lock(out.owns_lock, out.has_owns_lock, acq);
-                        out.guard_bits |=
-                            is_multi_target
-                                ? static_cast<uint8_t>(AdoptedGuard::Owns |
-                                                       AdoptedGuard::UnlockedByGuard)
-                                : AdoptedGuard::Owns;
-                        out.acquired_any = true;
-                    }
-                    if (eff_no & LambdaCallOpSummary::MayUnlocked) {
-                        add_lock(out.lock, out.reachable, prev_when_not_owns);
-                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
-                        const uint8_t not_own_bit =
-                            (in_may_released ||
-                             (!target.is_recursive && prev_when_not_owns.may_be_locked()))
-                                ? AdoptedGuard::Released
-                                : AdoptedGuard::UnlockedByGuard;
-                        out.guard_bits |= not_own_bit;
-                    }
-                    if (eff_no & LambdaCallOpSummary::MayReleased) {
-                        const LockVal acq =
-                            is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
-                                            : prev_when_not_owns.on_lock(target.is_shared);
-                        add_lock(out.lock, out.reachable, acq);
-                        add_lock(out.not_owns_lock, out.has_not_owns_lock, acq);
-                        out.guard_bits |= AdoptedGuard::Released;
-                        out.acquired_any = true;
-                        out.released_any = true;
-                    }
-                    if (eff_no & LambdaCallOpSummary::MayDisassoc) {
-                        add_lock(out.lock, out.reachable, prev_when_not_owns);
-                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
-                        out.guard_bits |=
-                            in_may_released ? AdoptedGuard::Released
-                                            : AdoptedGuard::UnlockedByGuard;
-                    }
-                    const bool any_attached =
-                        ((eff_o | eff_no) &
-                         (LambdaCallOpSummary::MayOwn | LambdaCallOpSummary::MayUnlocked)) != 0;
-                    if (out.reachable && !any_attached) {
-                        out.detached_only = true;
-                        out.guard_bits = 0;
-                    }
-                    return out;
-                };
-
-                const Outcome overall =
-                    compute_outcome(fe.from_owns.exit_bits, fe.from_not_owns.exit_bits);
-                if (!overall.reachable) {
-                    ++tit;
-                    continue;
-                }
-
-                const bool state_changed = (overall.lock != prev) || overall.acquired_any ||
-                                           overall.unlocked_any || overall.detached_only ||
-                                           overall.guard_bits != target.bits;
-                if (state_changed) {
-                    if (guard_owner_var) {
-                        invalidate_temp_moved_from(state, guard_owner_var);
-                    }
-                    if (overall.acquired_any) {
-                        mark_unlocked_guards_released(state, key);
-                    }
-                    if (overall.lock != prev || overall.acquired_any || overall.unlocked_any) {
-                        invalidate_guards_for_mutex(state, expr_guards, key);
-                        state.locks[key] = overall.lock;
-                    }
-                    if (!target.wrapped_guards.empty()) {
-                        if (overall.acquired_any && (overall.guard_bits & AdoptedGuard::Owns)) {
-                            if ((overall.guard_bits & ~AdoptedGuard::Owns) != 0) {
-                                mark_wrapped_guards_try_acquired(
-                                    state, key, target.wrapped_guards, target.is_recursive,
-                                    target.is_shared, prev_when_not_owns,
-                                    /*allow_branch_vals=*/!is_multi_target);
-                            } else {
-                                mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
-                                                             is_multi_target);
-                            }
-                        } else if (overall.unlocked_any) {
-                            mark_wrapped_guards_unlocked(
-                                state, key, target.wrapped_guards,
-                                overall.released_any || in_may_released);
-                        }
-                    }
-                }
-
-                if (allow_try_entries && !is_multi_target) {
-                    const Outcome on_true = compute_outcome(fe.from_owns.exit_on_true,
-                                                            fe.from_not_owns.exit_on_true);
-                    const Outcome on_false = compute_outcome(fe.from_owns.exit_on_false,
-                                                             fe.from_not_owns.exit_on_false);
-                    if (on_true.reachable && on_false.reachable &&
-                        (on_true.lock != on_false.lock ||
-                         on_true.guard_bits != on_false.guard_bits)) {
-                        pending_try_guard.entries.push_back(TryLockEntry{
-                            key, target.is_recursive, on_true.lock, on_false.lock,
-                            guard_owner_var,
-                            guard_owner_var ? target.owner_path : GuardSubobjectPath{},
-                            on_true.guard_bits, on_false.guard_bits});
-                    }
-                }
-
-                if (overall.detached_only) {
-                    if (guard_owner_var) {
-                        detach_guard_slot_from_try_guards(state, expr_guards, guard_owner_var,
-                                                          target.owner_path);
-                    }
-                    tit = guard.targets.erase(tit);
-                } else {
-                    target.bits = overall.guard_bits;
-                    if (!is_multi_target && (overall.guard_bits & AdoptedGuard::Owns) &&
-                        (overall.guard_bits & ~AdoptedGuard::Owns) && overall.has_owns_lock &&
-                        overall.has_not_owns_lock) {
-                        target.has_branch_vals = true;
-                        target.on_owns = overall.owns_lock;
-                        target.on_not_owns = overall.not_owns_lock;
-                    } else {
-                        target.has_branch_vals = false;
-                    }
-                    ++tit;
-                }
+                apply_effect_to_target(guard, tit, guard_owner_var, fe, is_multi_target,
+                                       allow_try_entries);
             }
         };
 
-        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
-            if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, vd, GuardSubobjectPath{},
-                                       /*use_aggregate_bits=*/false);
-                if (it->second.targets.empty()) {
-                    state.adopted_guards.erase(it);
-                }
-            }
-            if (!pending_try_guard.entries.empty()) {
-                expr_guards[call_expr] = std::move(pending_try_guard);
-            }
-            return;
-        }
-        if (const MemberGuardRef mref = extract_member_guard(context, receiver, &mutated_ptrs);
-            mref.is_exact()) {
-            if (auto it = state.adopted_guards.find(mref.owner_var);
-                it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, mref.owner_var, mref.path,
-                                       /*use_aggregate_bits=*/false);
-                if (it->second.targets.empty()) {
-                    state.adopted_guards.erase(it);
-                }
-            }
-            if (!pending_try_guard.entries.empty()) {
-                expr_guards[call_expr] = std::move(pending_try_guard);
-            }
-            return;
-        }
-        if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
-            if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
-                apply_to_adopted_guard(it->second.adopted_guard, nullptr, GuardSubobjectPath{},
-                                       /*use_aggregate_bits=*/true);
-                if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
-                        aggregate_lock_field_effect()) {
-                    const uint8_t exit_bits = agg->from_owns.exit_bits;
-                    const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
-                    const bool may_unlocked = (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
-                    const bool may_released = (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
-                    if (diagnose && agg->from_owns.internal_double_lock) {
-                        for (const auto& [key, target] : it->second.acquired_guard.targets) {
-                            if ((target.bits & AdoptedGuard::Owns) && !target.is_recursive) {
-                                report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
-                                break;
-                            }
-                        }
+        // 1. Owned by-value captures on the closure object (only mutable when the
+        //    call operator's implicit/explicit object parameter is non-const).
+        if (!lambda_call_op_is_const_self(md)) {
+            if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
+                if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
+                    apply_to_adopted_guard(it->second, vd, GuardSubobjectPath{},
+                                           /*use_aggregate_bits=*/false);
+                    if (it->second.targets.empty()) {
+                        state.adopted_guards.erase(it);
                     }
-                    if (may_released) {
-                        for (const auto& [key, target] : it->second.acquired_guard.targets) {
-                            if (!(target.bits & AdoptedGuard::Owns)) continue;
-                            LockVal lv = get_lock_val(state, key, target.is_recursive);
-                            for (uint8_t i = 0; i < target.own_count; ++i) {
-                                lv = lv.on_lock(target.is_shared);
-                            }
-                            mark_unlocked_guards_released(state, key);
-                            invalidate_guards_for_mutex(state, expr_guards, key);
-                            state.locks[key] = lv;
-                            if (!target.wrapped_guards.empty()) {
-                                mark_wrapped_guards_acquired(
-                                    state, key, target.wrapped_guards,
-                                    (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
+                }
+            } else if (const MemberGuardRef mref =
+                           extract_member_guard(context, receiver, &mutated_ptrs);
+                       mref.is_exact()) {
+                if (auto it = state.adopted_guards.find(mref.owner_var);
+                    it != state.adopted_guards.end()) {
+                    apply_to_adopted_guard(it->second, mref.owner_var, mref.path,
+                                           /*use_aggregate_bits=*/false);
+                    if (it->second.targets.empty()) {
+                        state.adopted_guards.erase(it);
+                    }
+                }
+            } else if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
+                if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
+                    apply_to_adopted_guard(it->second.adopted_guard, nullptr, GuardSubobjectPath{},
+                                           /*use_aggregate_bits=*/true);
+                    if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
+                            aggregate_lock_field_effect()) {
+                        const uint8_t exit_bits = agg->from_owns.exit_bits;
+                        const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
+                        const bool may_unlocked =
+                            (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
+                        const bool may_released =
+                            (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
+                        if (diagnose && agg->from_owns.internal_double_lock) {
+                            for (const auto& [key, target] : it->second.acquired_guard.targets) {
+                                if ((target.bits & AdoptedGuard::Owns) && !target.is_recursive) {
+                                    report(diag_loc, diag_range, DiagKind::DoubleLock,
+                                           kDiagDoubleLock);
+                                    break;
+                                }
                             }
                         }
-                        if (!may_own) {
+                        if (may_released) {
+                            for (const auto& [key, target] : it->second.acquired_guard.targets) {
+                                if (!(target.bits & AdoptedGuard::Owns)) continue;
+                                LockVal lv = get_lock_val(state, key, target.is_recursive);
+                                for (uint8_t i = 0; i < target.own_count; ++i) {
+                                    lv = lv.on_lock(target.is_shared);
+                                }
+                                mark_unlocked_guards_released(state, key);
+                                invalidate_guards_for_mutex(state, expr_guards, key);
+                                state.locks[key] = lv;
+                                if (!target.wrapped_guards.empty()) {
+                                    mark_wrapped_guards_acquired(
+                                        state, key, target.wrapped_guards,
+                                        (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
+                                }
+                            }
+                            if (!may_own) {
+                                it->second.acquired_guard.targets.clear();
+                            }
+                        } else if (!may_own && may_unlocked) {
                             it->second.acquired_guard.targets.clear();
                         }
-                    } else if (!may_own && may_unlocked) {
-                        it->second.acquired_guard.targets.clear();
+                    }
+                    if (it->second.adopted_guard.targets.empty() &&
+                        it->second.acquired_guard.targets.empty()) {
+                        state.temp_guards.erase(it);
                     }
                 }
-                if (it->second.adopted_guard.targets.empty() &&
-                    it->second.acquired_guard.targets.empty()) {
-                    state.temp_guards.erase(it);
+            }
+        }
+
+        // 2. External reference / pointer / std::reference_wrapper captures.
+        //    These can mutate enclosing tracked guards even when `operator()` is const,
+        //    including across copies/moves of the closure and immediate invocations.
+        if (!summary.ref_capture_fields.empty()) {
+            struct EnclosingGuardBase {
+                const VarDecl* owner_var = nullptr;
+                GuardSubobjectPath base_path;
+                bool has_dynamic = false;
+            };
+
+            auto collect_enclosing_bases = [&](auto& self, const Expr* e,
+                                               llvm::SmallVectorImpl<EnclosingGuardBase>& out,
+                                               bool& is_ambiguous, unsigned depth) -> void {
+                if (!e || depth > 12) return;
+                while (e) {
+                    e = strip_wrappers(e);
+                    if (!e) return;
+                    const Expr* ref_inner = nullptr;
+                    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+                        e = ref_inner;
+                        continue;
+                    }
+                    if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                        uo && (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref)) {
+                        e = uo->getSubExpr();
+                        continue;
+                    }
+                    if (const auto* call = dyn_cast<CallExpr>(e)) {
+                        if (const FunctionDecl* fn = call->getDirectCallee();
+                            fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                            is_in_std_namespace(fn->getDeclContext()) &&
+                            call->getNumArgs() == 1) {
+                            e = call->getArg(0);
+                            continue;
+                        }
+                    }
+                    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+                        const CXXMethodDecl* m = mce->getMethodDecl();
+                        if (m && is_std_record_named(m->getParent(), "reference_wrapper") &&
+                            mce->getNumArgs() == 0 &&
+                            ((m->getIdentifier() && m->getName() == "get") ||
+                             isa<CXXConversionDecl>(m))) {
+                            e = get_member_call_receiver(mce);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if (!e) return;
+                if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+                    is_ambiguous = true;
+                    self(self, co->getTrueExpr(), out, is_ambiguous, depth + 1);
+                    self(self, co->getFalseExpr(), out, is_ambiguous, depth + 1);
+                    return;
+                }
+                if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+                    is_ambiguous = true;
+                    self(self, bco->getCommon(), out, is_ambiguous, depth + 1);
+                    self(self, bco->getFalseExpr(), out, is_ambiguous, depth + 1);
+                    return;
+                }
+                if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                        vd && !isa<ParmVarDecl>(vd) && vd->hasLocalStorage() &&
+                        !mutated_ptrs.count(vd->getCanonicalDecl()) && vd->getAnyInitializer() &&
+                        get_std_template_first_type_arg(vd->getType(), "reference_wrapper")) {
+                        self(self, vd->getAnyInitializer(), out, is_ambiguous, depth + 1);
+                        return;
+                    }
+                }
+                if (const VarDecl* vd = extract_guard_var(e, &mutated_ptrs, 0, &context)) {
+                    out.push_back(EnclosingGuardBase{vd, GuardSubobjectPath{}, false});
+                    return;
+                }
+                if (const MemberGuardRef mref = extract_member_guard(context, e, &mutated_ptrs);
+                    mref.owner_var) {
+                    out.push_back(EnclosingGuardBase{mref.owner_var, mref.path,
+                                                     mref.has_dynamic_index});
+                }
+            };
+
+            llvm::SmallVector<const CXXRecordDecl*, 2> ref_owner_records;
+            auto add_ref_owner = [&](const CXXRecordDecl* rd) {
+                if (!rd || !rd->isLambda()) return;
+                const CXXRecordDecl* canon_rd = rd->getCanonicalDecl();
+                if (std::find(ref_owner_records.begin(), ref_owner_records.end(), canon_rd) ==
+                    ref_owner_records.end()) {
+                    ref_owner_records.push_back(canon_rd);
+                }
+            };
+            add_ref_owner(md->getParent());
+            for (const auto& [slot, fe] : summary.slot_effects) {
+                if (summary.ref_capture_fields.count(slot.cap_field)) {
+                    add_ref_owner(dyn_cast_or_null<CXXRecordDecl>(slot.cap_field->getParent()));
                 }
             }
-            if (!pending_try_guard.entries.empty()) {
-                expr_guards[call_expr] = std::move(pending_try_guard);
+
+            for (const CXXRecordDecl* cap_rd : ref_owner_records) {
+                llvm::DenseMap<const ValueDecl*, FieldDecl*> raw_captures;
+                FieldDecl* this_field = nullptr;
+                cap_rd->getCaptureFields(raw_captures, this_field);
+
+                for (const LambdaCapture& cap : cap_rd->captures()) {
+                if (!cap.capturesVariable()) continue;
+                const ValueDecl* cap_val = cap.getCapturedVar();
+                if (!cap_val) continue;
+                const FieldDecl* raw_fd = raw_captures.lookup(cap_val);
+                if (!raw_fd) continue;
+                const FieldDecl* canon_fd = raw_fd->getCanonicalDecl();
+                if (!summary.ref_capture_fields.count(canon_fd)) continue;
+
+                llvm::SmallVector<EnclosingGuardBase, 2> bases;
+                bool is_ambiguous = false;
+                if (const auto* bd = dyn_cast<BindingDecl>(cap_val)) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        collect_enclosing_bases(collect_enclosing_bases, binding, bases,
+                                                is_ambiguous, 0);
+                    }
+                } else if (const auto* cap_vd = dyn_cast<VarDecl>(cap_val)) {
+                    const VarDecl* canon_vd = cap_vd->getCanonicalDecl();
+                    if (cap_vd->isInitCapture()) {
+                        collect_enclosing_bases(collect_enclosing_bases, cap_vd->getInit(), bases,
+                                                is_ambiguous, 0);
+                    } else if (cap_vd->getType()->isReferenceType() &&
+                               !is_lifetime_extended_local_ref(cap_vd)) {
+                        if (const Expr* init = cap_vd->getAnyInitializer()) {
+                            collect_enclosing_bases(collect_enclosing_bases, init, bases,
+                                                    is_ambiguous, 0);
+                        }
+                    } else if (cap_vd->getType()->isPointerType()) {
+                        if (cap_vd->hasLocalStorage() && !isa<ParmVarDecl>(cap_vd) &&
+                            !mutated_ptrs.count(canon_vd)) {
+                            if (const Expr* init = cap_vd->getAnyInitializer()) {
+                                collect_enclosing_bases(collect_enclosing_bases, init, bases,
+                                                        is_ambiguous, 0);
+                            }
+                        }
+                    } else if (get_std_template_first_type_arg(cap_vd->getType(),
+                                                               "reference_wrapper")) {
+                        if (cap_vd->hasLocalStorage() && !isa<ParmVarDecl>(cap_vd) &&
+                            !mutated_ptrs.count(canon_vd)) {
+                            if (const Expr* init = cap_vd->getAnyInitializer()) {
+                                collect_enclosing_bases(collect_enclosing_bases, init, bases,
+                                                        is_ambiguous, 0);
+                            }
+                        }
+                    } else {
+                        bases.push_back(EnclosingGuardBase{canon_vd, GuardSubobjectPath{}, false});
+                    }
+                }
+                if (bases.empty()) continue;
+
+                // Collect exact lock slots and optional coarse aggregate fallback for `canon_fd`.
+                llvm::SmallVector<std::pair<GuardSubobjectPath, LambdaCallOpSummary::FieldEffect>,
+                                  2>
+                    exact_slots;
+                std::optional<LambdaCallOpSummary::FieldEffect> coarse_effect;
+                for (const auto& [slot, fe] : summary.slot_effects) {
+                    if (slot.cap_field != canon_fd) continue;
+                    if (is_identity_effect(fe)) continue;
+                    if (summary.lock_slots.count(slot)) {
+                        exact_slots.push_back({slot.sub_path, fe});
+                    } else if (slot.sub_path.empty()) {
+                        coarse_effect = fe;
+                    }
+                }
+
+                const bool weaken_effect = is_ambiguous || bases.size() > 1;
+                for (const EnclosingGuardBase& base : bases) {
+                    auto it = state.adopted_guards.find(base.owner_var);
+                    if (it == state.adopted_guards.end()) continue;
+
+                    std::set<GuardSubobjectPath> handled_exact_paths;
+                    for (const auto& [sub_path, raw_fe] : exact_slots) {
+                        LambdaCallOpSummary::FieldEffect fe = raw_fe;
+                        const bool coarse_base = base.has_dynamic;
+                        if (weaken_effect || coarse_base) {
+                            fe.from_owns.exit_bits |= LambdaCallOpSummary::MayOwn;
+                            fe.from_not_owns.exit_bits |= LambdaCallOpSummary::MayUnlocked;
+                        }
+                        const GuardSubobjectPath full_path = sub_path.prepend(base.base_path);
+                        if (!coarse_base) {
+                            handled_exact_paths.insert(full_path);
+                        }
+                        unsigned matched_count = 0;
+                        for (const auto& [key, target] : it->second.targets) {
+                            const bool matches =
+                                coarse_base ? target.owner_path.starts_with(base.base_path)
+                                            : (target.owner_path == full_path);
+                            if (matches) ++matched_count;
+                        }
+                        if (matched_count == 0) continue;
+                        const bool is_multi = coarse_base || weaken_effect || (matched_count > 1);
+                        const bool allow_try = can_emit_try_guard && !is_multi;
+                        for (auto tit = it->second.targets.begin();
+                             tit != it->second.targets.end();) {
+                            const bool matches =
+                                coarse_base ? tit->second.owner_path.starts_with(base.base_path)
+                                            : (tit->second.owner_path == full_path);
+                            if (!matches) {
+                                ++tit;
+                                continue;
+                            }
+                            apply_effect_to_target(it->second, tit, base.owner_var, fe, is_multi,
+                                                   allow_try);
+                        }
+                    }
+
+                    if (coarse_effect) {
+                        LambdaCallOpSummary::FieldEffect fe = *coarse_effect;
+                        fe.from_owns.exit_bits |= LambdaCallOpSummary::MayOwn;
+                        fe.from_not_owns.exit_bits |= LambdaCallOpSummary::MayUnlocked;
+                        for (auto tit = it->second.targets.begin();
+                             tit != it->second.targets.end();) {
+                            if (!tit->second.owner_path.starts_with(base.base_path) ||
+                                handled_exact_paths.count(tit->second.owner_path)) {
+                                ++tit;
+                                continue;
+                            }
+                            apply_effect_to_target(it->second, tit, base.owner_var, fe,
+                                                   /*is_multi_target=*/true,
+                                                   /*allow_try_entries=*/false);
+                        }
+                    }
+
+                    if (it->second.targets.empty()) {
+                        state.adopted_guards.erase(it);
+                    }
+                }
+                }
             }
+        }
+
+        if (!pending_try_guard.entries.empty() && call_expr) {
+            expr_guards[call_expr] = std::move(pending_try_guard);
         }
     }
 
@@ -15289,7 +16373,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     is_in_std_namespace(fn->getDeclContext()) &&
                                     call_arg->getNumArgs() == 1) {
                                     const llvm::StringRef n = fn->getName();
-                                    if (n == "ref" || n == "move" || n == "forward") {
+                                    if (n == "ref" || n == "cref" || n == "move" ||
+                                        n == "forward") {
                                         arg = call_arg->getArg(0);
                                         continue;
                                     }
@@ -15348,7 +16433,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const Expr* raw_recv = unwrap_invoke_raw_recv(call->getArg(0));
                     const Expr* recv = raw_recv ? strip_wrappers(raw_recv) : nullptr;
                     if (recv) {
-                        const QualType rty = recv->getType().getNonReferenceType();
+                        QualType rty = recv->getType().getNonReferenceType();
+                        if (auto rw_inner =
+                                get_std_template_first_type_arg(rty, "reference_wrapper")) {
+                            rty = rw_inner->getNonReferenceType();
+                        }
                         if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
                             rd && rd->isLambda()) {
                             consumed_args = 1;

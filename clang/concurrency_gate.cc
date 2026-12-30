@@ -3865,6 +3865,7 @@ bool is_invalid_cmpxchg_failure_order(MemOrder success,
 bool is_non_async_signal_safe_fn(llvm::StringRef name) {
     name.consume_front("__gthrw_");
     return name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
+           name == "__builtin_operator_new" || name == "__builtin_operator_delete" ||
            name == "printf" || name == "fprintf" || name == "sprintf" || name == "snprintf" ||
            name == "vprintf" || name == "vfprintf" || name == "puts" || name == "fputs" ||
            name == "fwrite" || name == "fread" || name == "fopen" || name == "fclose" ||
@@ -3888,6 +3889,20 @@ bool is_non_async_signal_safe_fn(llvm::StringRef name) {
            name == "pthread_barrier_init" || name == "pthread_barrier_destroy" ||
            name == "pthread_once" || name == "localtime" || name == "gmtime" ||
            name == "strsignal" || name == "strerror";
+}
+
+bool is_allocation_or_deallocation_operator(const FunctionDecl* fn) {
+    if (!fn) return false;
+    const OverloadedOperatorKind op = fn->getOverloadedOperator();
+    return op == OO_New || op == OO_Array_New || op == OO_Delete || op == OO_Array_Delete;
+}
+
+bool is_reserved_placement_operator(const FunctionDecl* fn) {
+    if (!is_allocation_or_deallocation_operator(fn)) return false;
+    if (fn->isFunctionTemplateSpecialization() || fn->getDescribedFunctionTemplate()) {
+        return false;
+    }
+    return fn->isReservedGlobalPlacementOperator();
 }
 
 void extract_handler_functions_impl(
@@ -9873,9 +9888,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             bool VisitCXXNewExpr(const CXXNewExpr* ne) {
-                if (const FunctionDecl* op = ne->getOperatorNew()) {
-                    if (op->isReservedGlobalPlacementOperator()) return true;
-                }
+                if (is_reserved_placement_operator(ne->getOperatorNew())) return true;
                 return report_unsafe(ne->getBeginLoc(), ne->getSourceRange());
             }
 
@@ -9943,7 +9956,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return cont;
                 }
 
-                // Check std::*mutex* and std::unique_lock/shared_lock lock/try_lock/unlock methods.
+                // Explicit allocation/deallocation operator calls (`operator new`, `operator new[]`,
+                // `operator delete`, `operator delete[]`, global or class-specific) have no
+                // identifier and library declarations have no body to scan. Reject them
+                // consistently with `VisitCXXNewExpr`/`VisitCXXDeleteExpr`, while retaining the
+                // exemption for the standard reserved non-allocating placement operators.
+                if (is_allocation_or_deallocation_operator(callee)) {
+                    if (is_reserved_placement_operator(callee)) {
+                        return true;
+                    }
+                    flagged_this_call = true;
+                    return report_unsafe(call_loc, call_range);
+                }
+
+                // Check std::*mutex*, std::unique_lock/shared_lock, and std::allocator methods.
                 if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
                     bool is_rec = false;
                     if (md->getIdentifier()) {
@@ -9959,7 +9985,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             is_unique_or_shared_lock_record(md->getParent()) &&
                             (mname == "lock" || mname == "try_lock" || mname == "try_lock_for" ||
                              mname == "try_lock_until" || mname == "unlock");
-                        if (is_unsafe_mutex_op || is_unsafe_guard_op) {
+                        const bool is_unsafe_allocator_op =
+                            is_std_record_named(md->getParent(), "allocator") &&
+                            (mname == "allocate" || mname == "allocate_at_least" ||
+                             mname == "deallocate");
+                        if (is_unsafe_mutex_op || is_unsafe_guard_op || is_unsafe_allocator_op) {
                             flagged_this_call = true;
                             return report_unsafe(call_loc, call_range);
                         }

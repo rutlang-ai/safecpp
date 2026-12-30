@@ -112,7 +112,10 @@ struct weak_ptr {
 };
 
 template <typename T>
-struct allocator {};
+struct allocator {
+    T* allocate(size_t);
+    void deallocate(T*, size_t);
+};
 
 template <typename T>
 struct less {};
@@ -12984,6 +12987,186 @@ void test_r36_thread_array_init_ok(size_t idx) {
     {
         std::array<std::thread, 2> workers{std::thread([] {}), std::thread([] {})};
         workers.at(idx).detach();
+    }
+}
+
+// ===========================================================================
+// Round 37 regressions:
+//   Recognize explicit allocation/deallocation operator calls (`operator new`,
+//   `operator new[]`, `operator delete`, `operator delete[]`, plus builtins
+//   and `std::allocator` allocate/deallocate) inside signal handlers while
+//   retaining the exemption for reserved global placement operators.
+// ===========================================================================
+
+namespace std {
+struct nothrow_t {
+    explicit nothrow_t() = default;
+};
+inline constexpr nothrow_t nothrow{};
+
+struct destroying_delete_t {
+    explicit destroying_delete_t() = default;
+};
+inline constexpr destroying_delete_t destroying_delete{};
+} // namespace std
+
+void* operator new(size_t, const std::nothrow_t&) noexcept;
+void* operator new[](size_t, const std::nothrow_t&) noexcept;
+void* operator new(size_t, std::align_val_t, const std::nothrow_t&) noexcept;
+void* operator new[](size_t, std::align_val_t, const std::nothrow_t&) noexcept;
+void operator delete(void*, const std::nothrow_t&) noexcept;
+void operator delete[](void*, const std::nothrow_t&) noexcept;
+void operator delete(void*, std::align_val_t, const std::nothrow_t&) noexcept;
+void operator delete[](void*, std::align_val_t, const std::nothrow_t&) noexcept;
+
+inline void* operator new(size_t, void* p) noexcept { return p; }
+inline void* operator new[](size_t, void* p) noexcept { return p; }
+inline void operator delete(void*, void*) noexcept {}
+inline void operator delete[](void*, void*) noexcept {}
+
+struct R37PlacementTag {};
+void* operator new(size_t, R37PlacementTag);
+void* operator new[](size_t, R37PlacementTag);
+void operator delete(void*, R37PlacementTag) noexcept;
+void operator delete[](void*, R37PlacementTag) noexcept;
+void* operator new(size_t, char*);
+void* operator new(size_t, const void*);
+template <typename T>
+void* operator new(size_t, T*);
+
+struct R37ClassAllocDeclOnly {
+    static void* operator new(size_t);
+    static void* operator new[](size_t);
+    static void operator delete(void*) noexcept;
+    static void operator delete[](void*) noexcept;
+    static void* operator new(size_t, void*) noexcept;
+    static void operator delete(void*, void*) noexcept;
+};
+
+struct R37ClassAllocInlineBody {
+    alignas(16) static inline char pool[64]{};
+    static void* operator new(size_t) noexcept { return pool; }
+    static void operator delete(void*) noexcept {}
+};
+
+struct R37DestroyingDelete {
+    static void operator delete(R37DestroyingDelete*, std::destroying_delete_t) noexcept;
+};
+
+struct R37ExplicitDeleteDtor {
+    void* ptr = nullptr;
+    ~R37ExplicitDeleteDtor() { ::operator delete(ptr); }
+};
+
+void r37_helper_explicit_new() {
+    void* p = ::operator new(16);
+    ::operator delete(p);
+}
+
+void r37_helper_reserved_placement(void* buf) {
+    void* p = ::operator new(sizeof(int), buf);
+    ::operator delete(p, buf);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r37_signal_explicit_alloc_ops_bad(int) {
+    void* p = ::operator new(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(p); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(p, 16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pa = ::operator new[](32); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](pa); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](pa, 32); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pal = ::operator new(16, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(pal, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(pal, 16, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* paal = ::operator new[](32, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](paal, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](paal, 32, std::align_val_t{64}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pnt = ::operator new(16, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(pnt, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* pant = ::operator new[](32, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](pant, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* palnt = ::operator new(16, std::align_val_t{64}, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(palnt, std::align_val_t{64}, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* paalnt = ::operator new[](32, std::align_val_t{64}, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](paalnt, std::align_val_t{64}, std::nothrow); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    alignas(16) char buf[32]{};
+    const void* cbuf = buf;
+    void* ptag = ::operator new(16, R37PlacementTag{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete(ptag, R37PlacementTag{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* patag = ::operator new[](32, R37PlacementTag{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ::operator delete[](patag, R37PlacementTag{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)::operator new(16, buf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)::operator new(16, cbuf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)::operator new<void>(16, static_cast<void*>(buf)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pc1 = R37ClassAllocDeclOnly::operator new(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R37ClassAllocDeclOnly::operator delete(pc1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* pc2 = R37ClassAllocDeclOnly::operator new[](32); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R37ClassAllocDeclOnly::operator delete[](pc2); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* pc3 = R37ClassAllocDeclOnly::operator new(16, static_cast<void*>(buf)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R37ClassAllocDeclOnly::operator delete(pc3, static_cast<void*>(buf)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pc4 = R37ClassAllocInlineBody::operator new(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R37ClassAllocInlineBody::operator delete(pc4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    R37DestroyingDelete* dd = nullptr;
+    R37DestroyingDelete::operator delete(dd, std::destroying_delete); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    constexpr auto alloc_fn = static_cast<void* (*)(size_t)>(&::operator new);
+    constexpr auto dealloc_fn = static_cast<void (*)(void*) noexcept>(&::operator delete);
+    void* pind = alloc_fn(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    dealloc_fn(pind); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    void* pinv = std::invoke(alloc_fn, 16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(dealloc_fn, pinv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    void* pbi = __builtin_operator_new(16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    __builtin_operator_delete(pbi); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    std::allocator<int> alloc;
+    int* pstd = alloc.allocate(4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    alloc.deallocate(pstd, 4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    r37_helper_explicit_new(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R37ExplicitDeleteDtor dtor_obj; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dtor_obj;
+
+    // Nested unsafe call inside reserved placement operator argument must still be caught.
+    (void)::operator new(sizeof(int), ::operator new(16)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r37_signal_reserved_placement_ok(int) {
+    alignas(int) char buf[32]{};
+    void* vbuf = buf;
+
+    void* p1 = ::operator new(sizeof(int), vbuf);
+    void* p2 = ::operator new[](sizeof(int) * 2, vbuf);
+    ::operator delete(p1, vbuf);
+    ::operator delete[](p2, vbuf);
+
+    int* q1 = ::new (vbuf) int(7);
+    int* q2 = ::new (vbuf) int[2];
+    (void)q1;
+    (void)q2;
+
+    constexpr auto place_new = static_cast<void* (*)(size_t, void*) noexcept>(&::operator new);
+    constexpr auto place_del = static_cast<void (*)(void*, void*) noexcept>(&::operator delete);
+    void* p3 = place_new(sizeof(int), vbuf);
+    place_del(p3, vbuf);
+    void* p4 = std::invoke(place_new, sizeof(int), vbuf);
+    std::invoke(place_del, p4, vbuf);
+
+    r37_helper_reserved_placement(vbuf);
+
+    (void)sizeof(::operator new(16));
+    (void)noexcept(::operator delete(nullptr));
+    if consteval {
+        void* pc = ::operator new(16);
+        ::operator delete(pc);
     }
 }
 

@@ -133,26 +133,34 @@ struct FieldStep {
 // A first-class resource storage location: either a root local variable `(var, {})`, a
 // nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`, a
 // synthetic constant descriptor slot `(var == nullptr, const_fd >= 3)` created by dup2/dup3,
-// or a synthetic temporary descriptor slot `(var == nullptr, temp_expr != nullptr)` created
-// for an unslotted acquisition passed to fdopen/fdopendir.
+// a synthetic temporary descriptor slot `(var == nullptr, temp_expr != nullptr)` created
+// for an unslotted acquisition passed to fdopen/fdopendir, or a synthetic `std::exchange`
+// pre-overwrite result slot `(var == nullptr, exchange_call != nullptr, path)`.
 struct Slot {
     const VarDecl* var = nullptr;
     int64_t const_fd = -1;
     const Expr* temp_expr = nullptr;
+    const CallExpr* exchange_call = nullptr;
     llvm::SmallVector<FieldStep, 4> path;
     QualType type;
     uint32_t id = 0;
 
     bool is_const_fd() const { return !var && const_fd >= 0; }
-    bool is_temp_fd() const { return !var && temp_expr != nullptr; }
+    bool is_temp_fd() const { return !var && temp_expr != nullptr && !exchange_call; }
+    bool is_exchange_result() const { return !var && exchange_call != nullptr; }
     bool is_synthetic() const { return !var; }
     bool is_root() const { return path.empty(); }
     bool has_param_root() const { return var && isa<ParmVarDecl>(var); }
 
     bool has_prefix(const Slot* prefix) const {
         if (!prefix) return false;
-        if (is_synthetic() || prefix->is_synthetic()) return this == prefix;
-        if (var != prefix->var) return false;
+        if (exchange_call || prefix->exchange_call) {
+            if (exchange_call != prefix->exchange_call) return false;
+        } else if (is_synthetic() || prefix->is_synthetic()) {
+            return this == prefix;
+        } else if (var != prefix->var) {
+            return false;
+        }
         if (prefix->path.size() > path.size()) return false;
         for (size_t i = 0; i < prefix->path.size(); ++i) {
             if (path[i] != prefix->path[i]) return false;
@@ -167,6 +175,7 @@ class SlotPool {
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 4>> by_var;
     llvm::DenseMap<int64_t, const Slot*> by_const_fd;
     llvm::DenseMap<const CallExpr*, const Slot*> by_temp_fd;
+    llvm::DenseMap<const CallExpr*, llvm::SmallVector<const Slot*, 4>> by_exchange;
 
 public:
     const Slot* get_root(const VarDecl* var) {
@@ -178,7 +187,7 @@ public:
         if (fd < 3) return nullptr;
         if (auto it = by_const_fd.find(fd); it != by_const_fd.end()) return it->second;
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, fd, nullptr, {}, int_ty, id});
+        storage.push_back(Slot{nullptr, fd, nullptr, nullptr, {}, int_ty, id});
         const Slot* ptr = &storage.back();
         by_const_fd[fd] = ptr;
         return ptr;
@@ -196,7 +205,7 @@ public:
         const Expr* loc_expr =
             (temp_expr && temp_expr->getBeginLoc().isValid()) ? temp_expr : call;
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, -1, loc_expr, {}, int_ty, id});
+        storage.push_back(Slot{nullptr, -1, loc_expr, nullptr, {}, int_ty, id});
         const Slot* ptr = &storage.back();
         by_temp_fd[call] = ptr;
         return ptr;
@@ -206,6 +215,48 @@ public:
         if (!call) return nullptr;
         auto it = by_temp_fd.find(call);
         return (it != by_temp_fd.end()) ? it->second : nullptr;
+    }
+
+    const Slot* get_exchange_slot(const CallExpr* call,
+                                  llvm::ArrayRef<FieldStep> path = {},
+                                  QualType explicit_type = QualType()) {
+        if (!call) return nullptr;
+        auto& list = by_exchange[call];
+        for (const Slot* s : list) {
+            if (s->path.size() == path.size() &&
+                std::equal(s->path.begin(), s->path.end(), path.begin())) {
+                return s;
+            }
+        }
+        QualType ty = explicit_type;
+        if (ty.isNull()) {
+            if (path.empty()) {
+                ty = call->getType();
+            } else if (path.back().field) {
+                ty = path.back().field->getType();
+            }
+        }
+        if (!ty.isNull()) ty = ty.getNonReferenceType();
+        const uint32_t id = static_cast<uint32_t>(storage.size());
+        storage.push_back(Slot{nullptr, -1, call, call,
+                               llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
+        const Slot* ptr = &storage.back();
+        list.push_back(ptr);
+        return ptr;
+    }
+
+    const Slot* find_exchange_slot(const CallExpr* call,
+                                   llvm::ArrayRef<FieldStep> path = {}) const {
+        if (!call) return nullptr;
+        auto it = by_exchange.find(call);
+        if (it == by_exchange.end()) return nullptr;
+        for (const Slot* s : it->second) {
+            if (s->path.size() == path.size() &&
+                std::equal(s->path.begin(), s->path.end(), path.begin())) {
+                return s;
+            }
+        }
+        return nullptr;
     }
 
     const Slot* get_slot(const VarDecl* var,
@@ -229,7 +280,7 @@ public:
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{var, -1, nullptr,
+        storage.push_back(Slot{var, -1, nullptr, nullptr,
                                llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
@@ -240,6 +291,9 @@ public:
         if (!parent || !field) return nullptr;
         llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
         path.push_back(FieldStep{field, -1});
+        if (parent->is_exchange_result()) {
+            return get_exchange_slot(parent->exchange_call, path, field->getType());
+        }
         return get_slot(parent->var, path, field->getType());
     }
 
@@ -250,6 +304,9 @@ public:
         if (suffix.empty()) return parent;
         llvm::SmallVector<FieldStep, 4> path(parent->path.begin(), parent->path.end());
         path.append(suffix.begin(), suffix.end());
+        if (parent->is_exchange_result()) {
+            return get_exchange_slot(parent->exchange_call, path, explicit_type);
+        }
         return get_slot(parent->var, path, explicit_type);
     }
 };
@@ -854,7 +911,10 @@ struct CfgState {
 
         const Slot* target = nullptr;
         for (const Slot* m : alias_group(slot)) {
-            if (m == slot || (skip_var && m->var == skip_var) || !vars.count(m)) continue;
+            if (m == slot || m->is_exchange_result() || (skip_var && m->var == skip_var) ||
+                !vars.count(m)) {
+                continue;
+            }
             if (!target) {
                 target = m;
                 continue;
@@ -903,7 +963,8 @@ struct CfgState {
             const llvm::SmallVector<const Slot*, 2> deps = dep_it->second;
             bool all_survive = true;
             for (const Slot* d : deps) {
-                if (!d || d == slot || (skip_var && d->var == skip_var) || !vars.count(d)) {
+                if (!d || d == slot || d->is_exchange_result() ||
+                    (skip_var && d->var == skip_var) || !vars.count(d)) {
                     all_survive = false;
                     break;
                 }
@@ -1056,6 +1117,13 @@ bool is_std_move_or_forward(const CallExpr* call) {
     if (!fn || !fn->getIdentifier()) return false;
     const llvm::StringRef name = fn->getName();
     if (name != "move" && name != "forward") return false;
+    return is_global_or_std_ns(fn);
+}
+
+bool is_std_exchange(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 2) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier() || fn->getName() != "exchange") return false;
     return is_global_or_std_ns(fn);
 }
 
@@ -1484,6 +1552,9 @@ const Slot* extract_result_slot(
     expr = strip_wrappers(expr);
     if (!expr) return nullptr;
     if (const Slot* s = extract_direct_slot(expr, fn, slots)) return s;
+    if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
+        return slots.find_exchange_slot(call);
+    }
     if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
         if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
             return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state, lambda_summaries);
@@ -3548,6 +3619,28 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             mark_consumed_temp_member(cond->getFalseExpr(), field, depth + 1);
             return;
         }
+        if (const auto* call = dyn_cast<CallExpr>(base); call && is_std_exchange(call)) {
+            consumed.insert(call);
+            return;
+        }
+        if (const auto* inner_mem = dyn_cast<MemberExpr>(base);
+            inner_mem && !inner_mem->isArrow()) {
+            const Expr* cur = inner_mem->getBase();
+            unsigned d = depth;
+            while (cur && d < 8) {
+                cur = strip_wrappers(cur);
+                if (const auto* c = dyn_cast_or_null<CallExpr>(cur); c && is_std_exchange(c)) {
+                    consumed.insert(c);
+                    return;
+                }
+                if (const auto* m = dyn_cast_or_null<MemberExpr>(cur); m && !m->isArrow()) {
+                    cur = m->getBase();
+                    ++d;
+                    continue;
+                }
+                break;
+            }
+        }
         if (const auto* init_list = dyn_cast<InitListExpr>(base)) {
             if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
                 init_list = init_list->getSemanticForm();
@@ -3601,7 +3694,8 @@ public:
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (!acquire_return_kind(call, context).empty() ||
                 is_freopen_fn(call->getDirectCallee()) ||
-                is_signalfd_fn(call->getDirectCallee())) {
+                is_signalfd_fn(call->getDirectCallee()) ||
+                is_std_exchange(call)) {
                 consumed.insert(call);
             }
             return;
@@ -3755,6 +3849,11 @@ public:
 
     bool VisitCallExpr(CallExpr* call) {
         if (!call || unevaluated.count(call)) return true;
+        if (is_std_exchange(call)) {
+            mark_consumed_expr(call->getArg(1));
+            mark_release_arg_commas(call->getArg(0));
+            return true;
+        }
         const FunctionDecl* callee = call->getDirectCallee();
         if (!callee) return true;
         if (!builtin_release_kind(callee).empty() && call->getNumArgs() >= 1) {
@@ -3842,6 +3941,12 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (is_std_exchange(call)) {
+                if (in_cond) {
+                    escaped_exprs.insert(call);
+                }
+                return;
+            }
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 if (in_cond) {
@@ -3865,6 +3970,24 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             } else if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
                 if (extract_direct_slot(mem, fn, slots)) {
                     escaped_exprs.insert(mem);
+                } else {
+                    const Expr* base = mem->getBase();
+                    unsigned d = 0;
+                    while (base && d < 8) {
+                        base = strip_wrappers(base);
+                        if (const auto* c = dyn_cast_or_null<CallExpr>(base);
+                            c && is_std_exchange(c)) {
+                            escaped_exprs.insert(mem);
+                            break;
+                        }
+                        if (const auto* m = dyn_cast_or_null<MemberExpr>(base);
+                            m && !m->isArrow()) {
+                            base = m->getBase();
+                            ++d;
+                            continue;
+                        }
+                        break;
+                    }
                 }
             } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
                        op && op->getOperator() == OO_Call) {
@@ -5745,6 +5868,20 @@ private:
                 sm.getExpansionLoc(slot->temp_expr->getBeginLoc()).getRawEncoding();
             return (1ULL << 62) ^ (loc_raw * 0x9e3779b97f4a7c15ULL);
         }
+        if (slot->is_exchange_result()) {
+            const auto& sm = context.getSourceManager();
+            uint64_t h = (1ULL << 61) ^
+                         (sm.getExpansionLoc(slot->exchange_call->getBeginLoc()).getRawEncoding() *
+                          0x9e3779b97f4a7c15ULL);
+            for (const FieldStep& step : slot->path) {
+                const uint64_t step_val =
+                    step.field ? sm.getExpansionLoc(step.field->getLocation()).getRawEncoding()
+                               : static_cast<uint64_t>(step.synthetic_index + 1);
+                h = h * 0x9e3779b97f4a7c15ULL ^
+                    (step_val + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+            }
+            return h;
+        }
         if (!slot->var) return 0;
         const auto& sm = context.getSourceManager();
         uint64_t h = sm.getExpansionLoc(slot->var->getLocation()).getRawEncoding();
@@ -6229,11 +6366,247 @@ private:
         }
     }
 
+    bool is_exchange_slot_referenced(const Slot* slot, const CfgState& state) const {
+        if (!slot || !slot->is_exchange_result()) return false;
+        for (const auto& [k, info] : state.pending_rebinds) {
+            if (k == slot || info.target == slot || info.has_saved_slot(slot)) {
+                return true;
+            }
+        }
+        // Keep the exchange slot alive if an adopted wrapper (e.g. fdopen/fdopendir)
+        // references it as `src_fd` and no surviving non-exchange alias can take over.
+        for (const auto& [wrapper, info] : state.adopted_from) {
+            if (info.src_fd == slot && !info.src_closed) {
+                bool has_other_alias = false;
+                for (const Slot* m : state.alias_group(slot)) {
+                    if (m != slot && !m->is_exchange_result() && state.vars.count(m)) {
+                        has_other_alias = true;
+                        break;
+                    }
+                }
+                if (!has_other_alias) return true;
+            }
+        }
+        return false;
+    }
+
+    void retire_exchange_subtree(const Slot* root, CfgState& state) const {
+        if (!root || !root->is_exchange_result()) return;
+        llvm::SmallVector<const Slot*, 4> to_retire = state.slots_with_prefix(root);
+        if (std::find(to_retire.begin(), to_retire.end(), root) == to_retire.end()) {
+            to_retire.push_back(root);
+        }
+        for (const Slot* s : to_retire) {
+            if (is_exchange_slot_referenced(s, state)) continue;
+            state.invalidate_adoptions_for(s);
+            state.invalidate_pending_rebinds_for(s);
+            state.break_aliases_for(s);
+            state.invalidate_guards_for(s);
+            state.bool_guards.erase(s);
+            state.vars.erase(s);
+        }
+    }
+
+    void clear_exchange_slot(const CallExpr* call, CfgState& state) const {
+        const Slot* ex_root = current_slots->find_exchange_slot(call);
+        if (!ex_root) return;
+        llvm::SmallVector<const Slot*, 4> ex_slots;
+        llvm::SmallPtrSet<const Slot*, 8> seen;
+        auto collect = [&](const Slot* s) {
+            if (s && s->exchange_call == call && seen.insert(s).second) {
+                ex_slots.push_back(s);
+            }
+        };
+        for (const auto& [s, _] : state.vars) collect(s);
+        for (const auto& [s, _] : state.alias_of) collect(s);
+        for (const auto& [s, _] : state.open_alias_deps) collect(s);
+        for (const auto& [s, _] : state.bool_guards) collect(s);
+        for (const auto& [s, _] : state.adopted_from) collect(s);
+        for (const auto& [s, _] : state.pending_rebinds) collect(s);
+        std::sort(ex_slots.begin(), ex_slots.end(), CfgState::slot_less);
+        for (const Slot* s : ex_slots) {
+            state.invalidate_adoptions_for(s);
+            state.invalidate_pending_rebinds_for(s);
+            state.break_aliases_for(s);
+            state.invalidate_guards_for(s);
+            state.bool_guards.erase(s);
+            state.vars.erase(s);
+        }
+    }
+
+    void retire_consumed_exchange_slots(const Expr* expr,
+                                        const FunctionDecl* fn,
+                                        CfgState& state,
+                                        unsigned depth = 0) const {
+        if (!expr || depth > 8) return;
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
+            if (const Slot* ex_slot = current_slots->find_exchange_slot(call)) {
+                retire_exchange_subtree(ex_slot, state);
+            }
+            return;
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            retire_consumed_exchange_slots(die->getExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            retire_consumed_exchange_slots(dae->getExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                retire_consumed_exchange_slots(cast_expr->getSubExpr(), fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            retire_consumed_exchange_slots(cond->getTrueExpr(), fn, state, depth + 1);
+            retire_consumed_exchange_slots(cond->getFalseExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                retire_consumed_exchange_slots(bin->getRHS(), fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            if (const Slot* s = resolve_result_slot(mem, fn, &state);
+                s && s->is_exchange_result()) {
+                retire_exchange_subtree(s, state);
+                return;
+            }
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                const Expr* base = strip_wrappers(mem->getBase());
+                if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(base)) {
+                    auto retire_branch_field = [&](const Expr* branch) {
+                        if (const Slot* bslot = resolve_result_slot(branch, fn, &state);
+                            bslot && bslot->is_exchange_result() &&
+                            is_trackable_aggregate_type(bslot->type)) {
+                            if (const Slot* fslot = current_slots->get_field(bslot, field)) {
+                                retire_exchange_subtree(fslot, state);
+                            }
+                        }
+                    };
+                    retire_branch_field(cond->getTrueExpr());
+                    retire_branch_field(cond->getFalseExpr());
+                }
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (decl && !is_raii_class(decl->getParent())) {
+                if (is_fieldwise_identity_copy_or_move_ctor(decl)) {
+                    if (ctor->getNumArgs() >= 1) {
+                        retire_consumed_exchange_slots(ctor->getArg(0), fn, state, depth + 1);
+                    }
+                    return;
+                }
+                const CtorParamSummary& summary = summarize_ctor_params(decl, ctor_param_cache);
+                const bool allow_synthetic =
+                    ctor_has_trivial_empty_body(decl) && !decl->isCopyOrMoveConstructor();
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    bool mapped_whole =
+                        summary.is_param_consumed(i) || summary.is_param_opaque(i);
+                    bool mapped_any = false;
+                    for (const CtorParamPath& entry : summary.surviving_param_paths) {
+                        if (entry.param_idx != i) continue;
+                        mapped_any = true;
+                        if (entry.src_path.empty()) {
+                            mapped_whole = true;
+                            break;
+                        }
+                    }
+                    if (mapped_whole || (!mapped_any && allow_synthetic)) {
+                        retire_consumed_exchange_slots(ctor->getArg(i), fn, state, depth + 1);
+                    } else if (mapped_any) {
+                        if (const Slot* arg_slot = resolve_result_slot(ctor->getArg(i), fn, &state);
+                            arg_slot && arg_slot->is_exchange_result()) {
+                            for (const CtorParamPath& entry : summary.surviving_param_paths) {
+                                if (entry.param_idx != i || entry.src_path.empty()) continue;
+                                if (const Slot* sub =
+                                        current_slots->get_subpath(arg_slot, entry.src_path)) {
+                                    retire_exchange_subtree(sub, state);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
+            for (const Expr* init : init_list->inits()) {
+                retire_consumed_exchange_slots(init, fn, state, depth + 1);
+            }
+            return;
+        }
+    }
+
+    // Snapshot `src`'s pre-exchange resource identity into synthetic slot `ex_slot`
+    // before `src` is overwritten by `std::exchange`'s second argument.
+    void snapshot_slot_to_exchange(const Slot* src, const Slot* ex_slot, CfgState& state) const {
+        if (!src || !ex_slot) return;
+        const ResourceValue rv = state.get_slot(src);
+        bool is_adopted_src = false;
+        for (const auto& [_, info] : state.adopted_from) {
+            if (info.src_fd == src) {
+                is_adopted_src = true;
+                break;
+            }
+        }
+        const bool track_alias =
+            rv.bits != ResourceValue::BitUnowned || !rv.kind.empty() ||
+            src->has_param_root() || state.alias_group(src).size() > 1 ||
+            state.adopted_from.count(src) != 0 || is_adopted_src;
+        state.vars[ex_slot] = rv;
+        if (rv.may_be_open()) {
+            if (auto dep_it = state.open_alias_deps.find(src);
+                dep_it != state.open_alias_deps.end()) {
+                llvm::SmallVector<const Slot*, 2> moved = dep_it->second;
+                state.open_alias_deps.erase(dep_it);
+                CfgState::normalize_dep_list(ex_slot, moved);
+                if (!moved.empty()) {
+                    state.open_alias_deps[ex_slot] = std::move(moved);
+                }
+            }
+            for (const Slot* member : state.alias_group(src)) {
+                auto it = state.vars.find(member);
+                if (it != state.vars.end() && it->second.may_be_open()) {
+                    it->second.bits = static_cast<uint8_t>(
+                        (it->second.bits & ~ResourceValue::BitOpen) | ResourceValue::BitEscaped);
+                }
+            }
+        }
+        if (auto rb_it = state.pending_rebinds.find(src);
+            rb_it != state.pending_rebinds.end() && !rb_it->second.direct_call &&
+            !rb_it->second.has_saved_slot(src)) {
+            PendingRebindInfo moved_rb = std::move(rb_it->second);
+            state.pending_rebinds.erase(rb_it);
+            state.pending_rebinds[ex_slot] = std::move(moved_rb);
+        }
+        if (track_alias) {
+            if (src->has_param_root()) {
+                state.vars.try_emplace(src, ResourceValue::unowned());
+            }
+            state.add_alias(ex_slot, src);
+        }
+    }
+
     // Escape a tracked slot (and all nested sub-slots under it, plus all their aliases).
     void escape_slot(const Slot* slot, SourceLocation loc, CfgState& state, bool diagnose) {
         if (!slot) return;
         check_use_after_close(slot, loc, state, diagnose);
         escape_slot_if_open(slot, state);
+        if (slot->is_exchange_result()) {
+            retire_exchange_subtree(slot, state);
+        }
     }
 
     // Transition an open tracked slot, all strict sub-slots under it, and all their aliases
@@ -6334,6 +6707,12 @@ private:
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (is_std_exchange(call)) {
+                if (const Slot* ex_slot = current_slots->find_exchange_slot(call)) {
+                    escape_slot(ex_slot, call->getBeginLoc(), state, diagnose);
+                }
+                return;
+            }
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 const Expr* arg1 = call->getArg(1);
@@ -6593,24 +6972,50 @@ private:
         return nullptr;
     }
 
-    void handle_release(const Expr* arg,
-                        llvm::StringRef expected_kind,
-                        SourceLocation call_loc,
-                        const FunctionDecl* fn,
-                        CfgState& state,
-                        bool diagnose) {
-        const Slot* slot = nullptr;
-        bool from_rebind_call = false;
-        if (expected_kind == "fd") {
-            slot = find_const_fd_slot_for_expr(arg);
+    void collect_cond_exchange_release_slots(const Expr* expr,
+                                             const FunctionDecl* fn,
+                                             const CfgState& state,
+                                             llvm::SmallVectorImpl<const Slot*>& out,
+                                             unsigned depth = 0) const {
+        if (!expr || depth > 8) return;
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                collect_cond_exchange_release_slots(cast_expr->getSubExpr(), fn, state, out,
+                                                    depth + 1);
+            }
+            return;
         }
-        if (!slot) {
-            slot = resolve_result_slot(arg, fn, &state);
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            collect_cond_exchange_release_slots(bin->getRHS(), fn, state, out, depth + 1);
+            return;
         }
-        if (!slot) {
-            slot = resolve_rebind_release_slot(arg, fn, state);
-            from_rebind_call = (slot != nullptr);
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                collect_cond_exchange_release_slots(
+                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn, state, out,
+                    depth + 1);
+                return;
+            }
+            collect_cond_exchange_release_slots(cond->getTrueExpr(), fn, state, out, depth + 1);
+            collect_cond_exchange_release_slots(cond->getFalseExpr(), fn, state, out, depth + 1);
+            return;
         }
+        if (const Slot* s = resolve_result_slot(expr, fn, &state); s && s->is_exchange_result()) {
+            if (std::find(out.begin(), out.end(), s) == out.end()) {
+                out.push_back(s);
+            }
+        }
+    }
+
+    void release_slot(const Slot* slot,
+                      bool from_rebind_call,
+                      llvm::StringRef expected_kind,
+                      SourceLocation call_loc,
+                      CfgState& state,
+                      bool diagnose) {
         if (!slot) return;
 
         bool has_direct_rebind = false;
@@ -6724,6 +7129,39 @@ private:
                 }
             }
         }
+
+        if (slot->is_exchange_result()) {
+            retire_exchange_subtree(slot, state);
+        }
+    }
+
+    void handle_release(const Expr* arg,
+                        llvm::StringRef expected_kind,
+                        SourceLocation call_loc,
+                        const FunctionDecl* fn,
+                        CfgState& state,
+                        bool diagnose) {
+        const Slot* slot = nullptr;
+        bool from_rebind_call = false;
+        if (expected_kind == "fd") {
+            slot = find_const_fd_slot_for_expr(arg);
+        }
+        if (!slot) {
+            slot = resolve_result_slot(arg, fn, &state);
+        }
+        if (!slot) {
+            slot = resolve_rebind_release_slot(arg, fn, state);
+            from_rebind_call = (slot != nullptr);
+        }
+        if (slot) {
+            release_slot(slot, from_rebind_call, expected_kind, call_loc, state, diagnose);
+            return;
+        }
+        llvm::SmallVector<const Slot*, 2> cond_ex_slots;
+        collect_cond_exchange_release_slots(arg, fn, state, cond_ex_slots);
+        for (const Slot* ex_s : cond_ex_slots) {
+            release_slot(ex_s, false, expected_kind, call_loc, state, diagnose);
+        }
     }
 
     llvm::SmallVector<std::pair<const Slot*, ResourceValue>, 4> capture_group_states(
@@ -6792,6 +7230,25 @@ private:
                 llvm::SmallVectorImpl<llvm::SmallVector<FieldStep, 4>>& dst_sibs) -> bool {
             if (!b.value.may_be_open()) return true;
             if (b.source_slot) {
+                if (b.source_slot->is_exchange_result()) {
+                    if (auto it = state.open_alias_deps.find(b.source_slot);
+                        it != state.open_alias_deps.end() && !it->second.empty()) {
+                        for (const Slot* d : it->second) {
+                            if (d && !d->is_exchange_result()) {
+                                dst.push_back(state.alias_root(d));
+                            }
+                        }
+                        return !dst.empty();
+                    }
+                    for (const Slot* m : state.alias_group(b.source_slot)) {
+                        if (m != b.source_slot && !m->is_exchange_result() &&
+                            state.vars.count(m)) {
+                            dst.push_back(state.alias_root(m));
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 dst.push_back(state.alias_root(b.source_slot));
                 return true;
             }
@@ -6897,6 +7354,14 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(rhs)) {
+            if (is_std_exchange(call)) {
+                if (const Slot* ex_slot = current_slots->find_exchange_slot(call)) {
+                    if (state.vars.count(ex_slot)) {
+                        return RhsInfo{state.get_slot(ex_slot), ex_slot, nullptr, true, false};
+                    }
+                }
+                return {};
+            }
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 const Expr* arg1 = call->getArg(1);
@@ -8422,6 +8887,7 @@ private:
                     }
                 }
                 apply_ctor_param_resets(rhs, dst, fn, state);
+                retire_consumed_exchange_slots(rhs, fn, state);
                 return;
             }
         }
@@ -8434,6 +8900,7 @@ private:
             drop_old_sub_slots(dst, assign_loc, state, diagnose, is_init);
         }
         assign_single_slot_info(dst, info, assign_loc, assign_loc, state, diagnose, is_init);
+        retire_consumed_exchange_slots(rhs, fn, state);
     }
 
     // Apply unconditional source-field resets performed by non-RAII move constructors
@@ -8626,6 +9093,109 @@ private:
                   local_consumed_calls, /*is_root=*/true, in_comparison);
     }
 
+    void eval_std_exchange(const CallExpr* call,
+                           const FunctionDecl* fn,
+                           CfgState& state,
+                           bool diagnose,
+                           const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                           const llvm::DenseSet<const Stmt*>& unevaluated,
+                           const llvm::DenseSet<const CallExpr*>& consumed_calls) {
+        const Expr* arg0 = call->getArg(0);
+        const Expr* arg1 = call->getArg(1);
+
+        // Evaluate new_value (arg1) if not already evaluated by CFG (skipping direct slot to
+        // avoid duplicate UAC, matching BO_Assign).
+        const Slot* rhs_slot = extract_direct_slot(arg1, fn, *current_slots);
+        if (!rhs_slot) {
+            eval_stmt(arg1, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+        }
+
+        // Wipe any leftover exchange-result slots for this CallExpr (e.g. from a prior loop iter).
+        clear_exchange_slot(call, state);
+
+        const Slot* dst = resolve_result_slot(arg0, fn, &state, arg0->isLValue());
+        if (dst && !dst->is_exchange_result()) {
+            if (!extract_direct_slot(arg0, fn, *current_slots)) {
+                eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
+            }
+
+            // Step 1: Capture pre-exchange resource state from `dst` (and any strict sub-slots)
+            // into synthetic exchange-result slot(s) keyed by `call`.
+            const Slot* ex_root = current_slots->get_exchange_slot(call);
+            const auto dst_subs = state.slots_with_prefix(dst, /*strict=*/true);
+            if (!dst_subs.empty()) {
+                if (state.vars.count(dst)) {
+                    const ResourceValue root_rv = state.get_slot(dst);
+                    if (root_rv.bits != ResourceValue::BitUnowned || !root_rv.kind.empty() ||
+                        state.alias_group(dst).size() > 1 || state.adopted_from.count(dst)) {
+                        snapshot_slot_to_exchange(dst, ex_root, state);
+                    }
+                }
+                for (const Slot* sub : dst_subs) {
+                    llvm::ArrayRef<FieldStep> suffix =
+                        llvm::ArrayRef<FieldStep>(sub->path).drop_front(dst->path.size());
+                    const Slot* ex_sub = current_slots->get_subpath(ex_root, suffix, sub->type);
+                    snapshot_slot_to_exchange(sub, ex_sub, state);
+                }
+            } else {
+                snapshot_slot_to_exchange(dst, ex_root, state);
+            }
+
+            // Step 2: Assign `arg1` into `dst` (updates `dst`'s state, breaks `dst` from the
+            // pre-exchange alias group unless `arg1` is `dst` or an alias of `dst`, and retires
+            // any inner exchange-result slots consumed by `arg1`).
+            assign_to_slot(dst, arg1, call->getBeginLoc(), fn, state, diagnose, /*is_init=*/false);
+            if (const CXXRecordDecl* dst_rec =
+                    !dst->type.isNull() ? dst->type->getAsCXXRecordDecl() : nullptr;
+                dst_rec && is_raii_class(dst_rec) && !dst_rec->isLambda()) {
+                escape_lambda_releases_in_expr(arg1, state);
+            }
+
+            // Step 3: Handle escaping conditional branch or discarded return value.
+            if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(call)) {
+                escape_slot(ex_root, call->getBeginLoc(), state, diagnose);
+            } else if (!consumed_calls.count(call)) {
+                const auto ex_slots = state.slots_with_prefix(ex_root);
+                for (const Slot* ex_s : ex_slots) {
+                    if (!state.transfer_open_to_surviving_alias(ex_s)) {
+                        if (state.get_slot(ex_s).may_be_open() && diagnose) {
+                            emit_slot(call->getBeginLoc(), DiagKind::Leak, kDiagLeak, ex_s);
+                        }
+                    }
+                }
+                for (const Slot* ex_s : ex_slots) {
+                    const ResourceValue rv = state.get_slot(ex_s);
+                    const bool was_closed = rv.may_be_closed();
+                    const std::string kind = rv.kind;
+                    state.invalidate_adoptions_for(ex_s);
+                    state.invalidate_pending_rebinds_for(ex_s);
+                    state.break_aliases_for(ex_s);
+                    state.invalidate_guards_for(ex_s);
+                    state.bool_guards.erase(ex_s);
+                    if (was_closed) {
+                        state.vars[ex_s] = ResourceValue::closed(kind);
+                    } else {
+                        state.vars.erase(ex_s);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Non-tracked target (e.g., `this->fd_`, global, `*ptr`, `arr[i]`, reference parameter).
+        eval_lhs_subexprs(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
+        if (is_escaping_lhs(arg0, fn, *current_slots)) {
+            escape_lambda_releases_in_expr(arg1, state);
+            if (rhs_slot) {
+                escape_slot(rhs_slot, arg1->getBeginLoc(), state, diagnose);
+            } else {
+                escape_return_expr(arg1, fn, state, diagnose);
+            }
+        } else if (rhs_slot) {
+            check_use_after_close(rhs_slot, arg1->getBeginLoc(), state, diagnose);
+        }
+    }
+
     // Evaluate a statement/expression in CFG order.
     // `is_root` is true for the top-level CFGStmt being evaluated; subexpressions that are
     // themselves in `cfg_stmts` were already evaluated by the CFG and are not re-evaluated.
@@ -8738,7 +9308,8 @@ private:
                               false);
                 }
 
-                if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue())) {
+                if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue());
+                    dst && !dst->is_exchange_result()) {
                     if (!extract_direct_slot(lhs, fn, *current_slots)) {
                         eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                          consumed_calls);
@@ -8807,7 +9378,8 @@ private:
             if (!rhs_slot) {
                 eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
-            if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue())) {
+            if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue());
+                dst && !dst->is_exchange_result()) {
                 if (!extract_direct_slot(lhs, fn, *current_slots)) {
                     eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
@@ -8868,6 +9440,11 @@ private:
         // Function / method call
         if (const auto* call = dyn_cast<CallExpr>(s)) {
             if (is_std_move_or_forward(call)) return;
+            if (is_std_exchange(call)) {
+                eval_std_exchange(call, fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls);
+                return;
+            }
 
             const FunctionDecl* callee = call->getDirectCallee();
             const unsigned offset = callee ? call_arg_offset(call, callee) : 0;
@@ -9204,6 +9781,10 @@ private:
                     if (extract_direct_slot(un->getSubExpr(), fn, *current_slots)) continue;
                 }
                 eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+                if (const Slot* ex = resolve_result_slot(arg, fn, &state);
+                    ex && ex->is_exchange_result()) {
+                    check_use_after_close(ex, arg->getBeginLoc(), state, diagnose);
+                }
             }
 
             // Check discarded return value of an acquirer call.
@@ -9465,6 +10046,13 @@ private:
                     }
                 }
                 return;
+            } else if (!mem->isArrow() && current_escaped_cond_exprs &&
+                       current_escaped_cond_exprs->count(mem)) {
+                if (const Slot* slot = resolve_result_slot(mem, fn, &state);
+                    slot && slot->is_exchange_result()) {
+                    escape_slot(slot, mem->getBeginLoc(), state, diagnose);
+                    return;
+                }
             }
             eval_stmt(mem->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false);
@@ -10003,7 +10591,9 @@ private:
                 std::sort(open_slots.begin(), open_slots.end(), CfgState::slot_less);
                 for (const Slot* slot : open_slots) {
                     const SourceLocation loc =
-                        slot->is_temp_fd() ? slot->temp_expr->getBeginLoc() : body->getEndLoc();
+                        (slot->is_temp_fd() || slot->is_exchange_result())
+                            ? slot->temp_expr->getBeginLoc()
+                            : body->getEndLoc();
                     emit_slot(loc, DiagKind::Leak, kDiagLeak, slot);
                 }
             }

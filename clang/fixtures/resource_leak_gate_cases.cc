@@ -9458,3 +9458,594 @@ void bad_r23_generic_lambda_and_ctor_dead_branches() {
         (void)holder;
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+// ============================================================================
+// Round 24 regression tests:
+// 1. Track std::exchange results in ordinary function bodies (PRRT_kwDOWaTJHM7KZQvE)
+// ============================================================================
+
+SAFECPP_ACQUIRE_RESOURCE("mem") void* alloc_mem_r24();
+void free_mem_r24(SAFECPP_RELEASE_RESOURCE("mem") void* p);
+void release_wrong_mem_r24(SAFECPP_RELEASE_RESOURCE("fd") void* p);
+void use_fd_r24(int fd);
+
+struct HolderR24 {
+    int fd;
+};
+
+struct PairR24 {
+    int a;
+    int b;
+};
+
+struct IgnoreCtorR24 {
+    int fd = -1;
+    explicit IgnoreCtorR24(int) { use_fd_r24(0); }
+};
+
+struct TakeCtorR24 {
+    int fd = -1;
+    explicit TakeCtorR24(int f) : fd(f) {}
+};
+
+struct RaiiGuardR24 {
+    int fd = -1;
+    explicit RaiiGuardR24(int f) : fd(f) {}
+    ~RaiiGuardR24() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct MemberExchangeR24 {
+    int fd_ = -1;
+
+    int release_via_exchange() { return std::exchange(this->fd_, -1); }
+    void close_via_exchange() { close(std::exchange(this->fd_, -1)); }
+    void replace_from_local() {
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        close(std::exchange(this->fd_, fd));
+    }
+    void replace_from_direct_acquire() { close(std::exchange(this->fd_, open("m2", 0))); }
+};
+
+int ok_r24_return_exchange_direct() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return std::exchange(fd, -1);
+}
+
+int ok_r24_return_exchange_cond(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return cond ? std::exchange(fd, -1) : (close(fd), -1);
+}
+
+void ok_r24_swap_in_ref_param(int& out) {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    close(std::exchange(out, fd));
+}
+
+void ok_r24_std_exchange_direct_release(bool cond, bool fail) {
+    {
+        // Exact Codex repro: early return closing via std::exchange(fd, -1).
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        if (fail) {
+            close(std::exchange(fd, -1));
+            return;
+        }
+        close(fd);
+    }
+    {
+        FILE* fp = fopen("b", "r");
+        if (!fp) return;
+        fclose(std::exchange(fp, nullptr));
+    }
+    {
+        void* p = alloc_mem_r24();
+        if (!p) return;
+        free_mem_r24(std::exchange(p, nullptr));
+    }
+    {
+        // Guarded repeated cleanup with std::exchange.
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        if (cond) {
+            close(std::exchange(fd, -1));
+        }
+        if (fd >= 0) {
+            close(std::exchange(fd, -1));
+        }
+    }
+    {
+        // Wrapped std::exchange in std::move, explicit cast, and comma expression.
+        int fd1 = open("d1", 0);
+        if (fd1 < 0) return;
+        close(std::move(std::exchange(fd1, -1)));
+
+        int fd2 = open("d2", 0);
+        if (fd2 < 0) return;
+        close(static_cast<int>(std::exchange(fd2, -1)));
+
+        int fd3 = open("d3", 0);
+        if (fd3 < 0) return;
+        close((use_fd_r24(0), std::exchange(fd3, -1)));
+        // Reading fd3 after std::exchange(fd3, -1) is reading -1 (Unowned), not use-after-close.
+        use_fd_r24(fd3);
+    }
+    {
+        // Conditional release with std::exchange.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        close(cond ? std::exchange(fd1, -1) : -1);
+        if (fd1 >= 0) close(fd1);
+    }
+    {
+        int fd1 = open("e2", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("e3", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        close(cond ? std::exchange(fd1, -1) : std::exchange(fd2, -1));
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+    }
+}
+
+void ok_r24_std_exchange_capture_and_escape(bool cond, int* out_fd) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int old = std::exchange(fd, -1);
+        close(old);
+    }
+    {
+        // Unvalidated acquire exchanged into local, then validated and closed.
+        int fd = open("b", 0);
+        int old = std::exchange(fd, -1);
+        if (old >= 0) close(old);
+    }
+    {
+        // C++17 if-init capture.
+        int fd = open("c", 0);
+        if (int old = std::exchange(fd, -1); old >= 0) {
+            close(old);
+        }
+    }
+    {
+        // Lifetime-extended const reference capture.
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        const int& old = std::exchange(fd, -1);
+        close(old);
+    }
+    {
+        // Escape via annotated escape function, out-pointer, RAII guard, and lambda init-capture.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        escape_fd(std::exchange(fd1, -1));
+
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) return;
+        *out_fd = std::exchange(fd2, -1);
+
+        int fd3 = open("e3", 0);
+        if (fd3 < 0) return;
+        auto lam = [owned = std::exchange(fd3, -1)] { (void)owned; };
+        (void)lam;
+
+        int fd4 = open("e4", 0);
+        if (fd4 < 0) return;
+        RaiiGuardR24 g1(std::exchange(fd4, -1));
+        (void)g1;
+
+        int fd5 = open("e5", 0);
+        if (fd5 < 0) return;
+        RaiiGuardR24 g2{std::exchange(fd5, -1)};
+        (void)g2;
+    }
+    {
+        // Conditional capture of two exchanged fds.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int chosen = cond ? std::exchange(fd1, -1) : std::exchange(fd2, -1);
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        close(chosen);
+    }
+}
+
+void ok_r24_std_exchange_replace_aliases_and_loops(int n) {
+    {
+        // Exchanging fd1 with fd2 and closing both via old + fd1.
+        int fd1 = open("a1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("a2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int old = std::exchange(fd1, fd2);
+        close(old);
+        close(fd1);
+    }
+    {
+        // Releasing old fd1 directly while moving fd2 into fd1.
+        int fd1 = open("b1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("b2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        close(std::exchange(fd1, fd2));
+        close(fd1);
+    }
+    {
+        // Releasing old fd while acquiring a new fd directly in arg1.
+        int fd = open("c1", 0);
+        if (fd < 0) return;
+        close(std::exchange(fd, open("c2", 0)));
+        if (fd >= 0) close(fd);
+    }
+    {
+        // Nested std::exchange.
+        int fd1 = open("d1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("d2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        int old = std::exchange(fd1, std::exchange(fd2, -1));
+        close(old);
+        close(fd1);
+    }
+    {
+        // Manual 3-way swap via std::exchange.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        fd1 = std::exchange(fd2, fd1);
+        close(fd1);
+        close(fd2);
+    }
+    {
+        // Self-exchange: discarded keeps fd open; direct close closes fd.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        (void)std::exchange(fd1, fd1);
+        close(fd1);
+
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) return;
+        close(std::exchange(fd2, fd2));
+    }
+    {
+        // Alias survival on discarded exchange; alias closed via direct exchange release.
+        int fd1 = open("g1", 0);
+        if (fd1 < 0) return;
+        int copy1 = fd1;
+        (void)std::exchange(fd1, -1);
+        close(copy1);
+
+        int fd2 = open("g2", 0);
+        if (fd2 < 0) return;
+        int copy2 = fd2;
+        close(std::exchange(fd2, -1));
+        (void)copy2;
+    }
+    {
+        // Loop handle replacement idiom.
+        int fd = -1;
+        for (int i = 0; i < n; ++i) {
+            int next = open("h", 0);
+            if (next < 0) break;
+            int prev = std::exchange(fd, next);
+            if (prev >= 0) close(prev);
+        }
+        if (fd >= 0) close(fd);
+    }
+    {
+        // fdopen adoption released via std::exchange.
+        int fd = open("i", 0);
+        if (fd < 0) return;
+        FILE* fp = fdopen(fd, "r");
+        if (!fp) {
+            close(fd);
+            return;
+        }
+        fclose(std::exchange(fp, nullptr));
+    }
+    {
+        // Resetting an already-invalid handle via discarded std::exchange is harmless.
+        int fd = open("j", 0);
+        if (fd >= 0) {
+            close(fd);
+            return;
+        }
+        (void)std::exchange(fd, -1);
+    }
+    {
+        // freopen with std::exchange(fp, nullptr).
+        FILE* fp = fopen("k", "r");
+        if (!fp) return;
+        FILE* fp2 = freopen("k2", "r", std::exchange(fp, nullptr));
+        if (!fp2) return;
+        fclose(fp2);
+    }
+    {
+        // for-loop increment releasing via std::exchange.
+        for (int fd = open("l", 0); fd >= 0; close(std::exchange(fd, -1))) {
+            use_fd_r24(fd);
+        }
+    }
+    {
+        // Non-RAII constructor taking exchanged handle, then closing it.
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        TakeCtorR24 tc(std::exchange(fd, -1));
+        close(tc.fd);
+    }
+    {
+        // Static local escaping target.
+        static int s_fd = -1;
+        int fd = open("n", 0);
+        if (fd < 0) return;
+        close(std::exchange(s_fd, fd));
+        close(std::exchange(s_fd, open("n2", 0)));
+    }
+}
+
+void ok_r24_by_value_param_exchange(int param_fd) {
+    close(std::exchange(param_fd, -1));
+    param_fd = open("a", 0);
+    if (param_fd < 0) return;
+    close(std::exchange(param_fd, -1));
+}
+
+void ok_r24_std_exchange_members_and_aggregates() {
+    {
+        HolderR24 h{open("a", 0)};
+        if (h.fd < 0) return;
+        close(std::exchange(h.fd, -1));
+    }
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        int& r = fd;
+        close(std::exchange(r, -1));
+    }
+    {
+        PairR24 p{open("c1", 0), open("c2", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        PairR24 old = std::exchange(p, PairR24{-1, -1});
+        close(old.a);
+        close(old.b);
+    }
+    {
+        HolderR24 h{open("d", 0)};
+        if (h.fd < 0) return;
+        close(std::exchange(h, HolderR24{-1}).fd);
+    }
+}
+
+int bad_r24_return_cond_exchange_leak(bool cond) {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    return cond ? std::exchange(fd, -1) : -1;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r24_std_exchange_leaks_and_errors(int n) {
+    {
+        // Discarded return value (void cast).
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        (void)std::exchange(fd, -1);  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // Bare expression statement discarding return value.
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        std::exchange(fd, -1);  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // Discarded in comparison.
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        if (std::exchange(fd, -1) >= 0) {  // expected-warning {{resource handle leaked without release}}
+        }
+    }
+    {
+        // Captured in local variable without closing.
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        int old = std::exchange(fd, -1);
+        (void)old;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Captured in lifetime-extended const reference without closing.
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        const int& old = std::exchange(fd, -1);
+        (void)old;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Exchanging fd1 with fd2 and closing old fd1, but leaking moved-in fd2/fd1.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        close(std::exchange(fd1, fd2));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Closing old fd while acquiring new fd into fd, then leaking new fd.
+        int fd = open("g1", 0);
+        if (fd < 0) return;
+        close(std::exchange(fd, open("g2", 0)));
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Discarding old fd while closing new fd -> old fd still leaks.
+        int fd = open("h1", 0);
+        if (fd < 0) return;
+        (void)std::exchange(fd, open("h2", 0));  // expected-warning {{resource handle leaked without release}}
+        if (fd >= 0) close(fd);
+    }
+    {
+        // Overwriting an open local with std::exchange result.
+        int fd1 = open("i1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("i2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        fd1 = std::exchange(fd2, -1);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(fd1);
+    }
+    {
+        // Double release via std::exchange on an already-closed fd.
+        int fd = open("j", 0);
+        if (fd < 0) return;
+        close(fd);
+        close(std::exchange(fd, -1));  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Alias double release after closing via std::exchange.
+        int fd = open("k", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        close(std::exchange(fd, -1));
+        close(copy);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Adopted fd double release after fclose(std::exchange(fp, nullptr)).
+        int fd = open("l", 0);
+        if (fd < 0) return;
+        FILE* fp = fdopen(fd, "r");
+        if (!fp) {
+            close(fd);
+            return;
+        }
+        fclose(std::exchange(fp, nullptr));
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // fdopen(std::exchange(fd, -1), "r") failing leaks the exchanged old fd.
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        FILE* fp = fdopen(std::exchange(fd, -1), "r");  // expected-warning {{resource handle leaked without release}}
+        if (!fp) return;
+        fclose(fp);
+    }
+    {
+        // Use-after-close via std::exchange capture and regular call argument.
+        int fd1 = open("n1", 0);
+        if (fd1 < 0) return;
+        close(fd1);
+        int old = std::exchange(fd1, -1);  // expected-warning {{use of resource handle after close/release}}
+        (void)old;
+
+        int fd2 = open("n2", 0);
+        if (fd2 < 0) return;
+        close(fd2);
+        use_fd_r24(std::exchange(fd2, -1));  // expected-warning {{use of resource handle after close/release}}
+    }
+    {
+        // Mismatched releaser via std::exchange.
+        void* p = alloc_mem_r24();
+        if (!p) return;
+        release_wrong_mem_r24(std::exchange(p, nullptr));  // expected-warning {{resource handle released with mismatched releaser}}
+    }
+    {
+        // Aggregate partial field extraction leaks unextracted open sibling field.
+        PairR24 p{open("o1", 0), open("o2", 0)};
+        if (p.a < 0) {
+            if (p.b >= 0) close(p.b);
+            return;
+        }
+        if (p.b < 0) {
+            close(p.a);
+            return;
+        }
+        close(std::exchange(p, PairR24{-1, -1}).a);  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // Loop replacement leaking prev when not closed.
+        int fd = -1;
+        for (int i = 0; i < n; ++i) {
+            int next = open("p", 0);
+            if (next < 0) break;
+            int prev = std::exchange(fd, next);
+            (void)prev;
+        }  // expected-warning {{resource handle leaked without release}}
+        if (fd >= 0) close(fd);
+    }
+    {
+        // Alias use-after-close after close(std::exchange(fd, -1)).
+        int fd = open("q", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        close(std::exchange(fd, -1));
+        use_fd_r24(copy);  // expected-warning {{use of resource handle after close/release}}
+    }
+    {
+        // Alias double-release after capturing via std::exchange and closing old.
+        int fd = open("r", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        int old = std::exchange(fd, -1);
+        close(old);
+        close(copy);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Non-RAII constructor ignoring exchanged handle must still report leak.
+        int fd = open("s", 0);
+        if (fd < 0) return;
+        IgnoreCtorR24 ic(std::exchange(fd, -1));  // expected-warning {{resource handle leaked without release}}
+        (void)ic;
+    }
+    {
+        // freopen with std::exchange(fp, nullptr) leaking returned fp2.
+        FILE* fp = fopen("t", "r");
+        if (!fp) return;
+        FILE* fp2 = freopen("t2", "r", std::exchange(fp, nullptr));
+        if (!fp2) return;
+        (void)fp2;
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r24_by_value_param_exchange(int param_fd) {
+    {
+        close(param_fd);
+        close(std::exchange(param_fd, -1));  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        param_fd = open("a", 0);
+        if (param_fd < 0) return;
+        (void)std::exchange(param_fd, -1);  // expected-warning {{resource handle leaked without release}}
+    }
+}

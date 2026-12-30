@@ -9705,4 +9705,230 @@ SAFECPP_SIGNAL_HANDLER void test_r28_signal_safe_ok(int) {
     }
 }
 
+// ===========================================================================
+// Round 29: Resolve constant callees before checking annotated thread
+// boundaries and stack-escape pre-scan / lifetime analysis
+// (Codex P2 PRRT_kwDOWaTJHM7KY_yr)
+// ===========================================================================
+
+namespace {
+
+struct SAFECPP_NOT_SEND R29Handle {};
+
+int r29_global_int = 0;
+UnsafeCell r29_global_cell{};
+
+SAFECPP_SPAWN_THREAD void r29_spawn_handle(R29Handle h);
+void r29_spawn_handle(R29Handle h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r29_spawn_handle_b(R29Handle h) { (void)h; }
+void r29_safe_handle(R29Handle h) { (void)h; }
+
+SAFECPP_SPAWN_THREAD void r29_spawn_cell_ptr(UnsafeCell* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r29_spawn_cell_ref(UnsafeCell& c) { (void)c; }
+
+SAFECPP_SPAWN_THREAD void r29_spawn_int_ptr(int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r29_spawn_int_ptr_b(int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r29_spawn_int_ref(int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r29_spawn_rw(std::reference_wrapper<int> rw) { (void)rw; }
+
+template <typename F>
+SAFECPP_SPAWN_THREAD void r29_spawn_tpl(F f) {
+    (void)f;
+}
+
+struct R29Spawner {
+    SAFECPP_SPAWN_THREAD void spawn_handle(R29Handle h) { (void)h; }
+    SAFECPP_SPAWN_THREAD void spawn_int_ptr(int* p) { (void)p; }
+    SAFECPP_SPAWN_THREAD static void static_spawn(R29Handle h) { (void)h; }
+    void safe_handle(R29Handle h) { (void)h; }
+
+    static constexpr auto kSpawn = &r29_spawn_handle;
+    static constexpr auto kPmfHandle = &R29Spawner::spawn_handle;
+    static constexpr auto kPmfPtr = &R29Spawner::spawn_int_ptr;
+};
+
+struct R29Dispatcher {
+    void (*fn)(R29Handle);
+};
+
+constexpr R29Dispatcher kR29Dispatcher{&r29_spawn_handle};
+constexpr void (*kR29Table[])(R29Handle) = {&r29_spawn_handle, &r29_safe_handle};
+
+constexpr auto r29_get_spawn() { return &r29_spawn_handle; }
+
+template <auto Fn>
+void r29_call_nttp_bad(R29Handle h) {
+    Fn(h); // expected-warning {{non-Send type transferred across thread boundary}}
+}
+
+template <auto Fn>
+void r29_call_nttp_ok(R29Handle h) {
+    Fn(h);
+}
+
+void* r29_pthread_worker(void* p) { return p; }
+
+}  // namespace
+
+// --- Positive (must-diagnose) cases ---
+
+void test_r29_indirect_spawn_send_sync_bad(bool cond) {
+    // Exact Codex repro: constexpr function pointer to SAFECPP_SPAWN_THREAD.
+    constexpr auto indirect_spawn = &r29_spawn_handle;
+    indirect_spawn(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // const function pointer, decay without '&', function reference, const ref to fn ptr.
+    void (*const const_fp)(R29Handle) = &r29_spawn_handle;
+    const_fp(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    void (*const decay_fp)(R29Handle) = r29_spawn_handle;
+    decay_fp(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    void (&fn_ref)(R29Handle) = r29_spawn_handle;
+    fn_ref(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    const auto& ref_to_fp = indirect_spawn;
+    ref_to_fp(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Address-of, deref, unary-+, comma expressions.
+    (&r29_spawn_handle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (*indirect_spawn)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (+r29_spawn_handle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    ((void)0, &r29_spawn_handle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Static constexpr member, static member fn ptr, pointer-to-member-function.
+    R29Spawner sp;
+    R29Spawner* spp = &sp;
+    R29Spawner::kSpawn(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    sp.kSpawn(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    constexpr auto static_fp = &R29Spawner::static_spawn;
+    static_fp(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (sp.*R29Spawner::kPmfHandle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (spp->*R29Spawner::kPmfHandle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Constexpr struct field, constexpr array table, constexpr helper, NTTP.
+    kR29Dispatcher.fn(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    kR29Table[0](R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    r29_get_spawn()(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    r29_call_nttp_bad<&r29_spawn_handle>(R29Handle{});
+
+    // Multi-target ternary: single diagnostic even when both branches are SAFECPP_SPAWN_THREAD.
+    (cond ? &r29_spawn_handle : &r29_spawn_handle_b)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (cond ? &r29_safe_handle : &r29_spawn_handle)(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    void (*const cond_fp)(R29Handle) = cond ? &r29_spawn_handle : &r29_safe_handle;
+    cond_fp(R29Handle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Non-Sync pointer and reference through constant function pointers.
+    constexpr auto fp_cell_ptr = &r29_spawn_cell_ptr;
+    fp_cell_ptr(&r29_global_cell); // expected-warning {{non-Sync type shared across thread boundary}}
+    constexpr auto fp_cell_ref = &r29_spawn_cell_ref;
+    fp_cell_ref(r29_global_cell); // expected-warning {{non-Sync type shared across thread boundary}}
+}
+
+void test_r29_indirect_spawn_lifetime_bad(bool cond) {
+    int local = 0;
+
+    // Direct &local and flow-sensitive reassigned pointer via constexpr fn ptr.
+    constexpr auto fp_ptr = &r29_spawn_int_ptr;
+    fp_ptr(&local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int* p = &r29_global_int;
+    p = &local;
+    fp_ptr(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Pointer-to-member-function stack escape.
+    R29Spawner sp;
+    (sp.*R29Spawner::kPmfPtr)(&local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Explicit lvalue-reference parameter via function reference & const fn ptr.
+    void (&ref_spawn)(int&) = r29_spawn_int_ref;
+    ref_spawn(local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Flow-sensitive std::reference_wrapper via constexpr fn ptr.
+    constexpr auto fp_rw = &r29_spawn_rw;
+    auto rw = std::ref(r29_global_int);
+    rw = std::ref(local);
+    fp_rw(rw); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Dangling by-ref and pointer-capturing lambdas via template specialization fn ptr.
+    auto lam_ref = [&local]() { (void)local; };
+    constexpr auto fp_lam_ref = &r29_spawn_tpl<decltype(lam_ref)>;
+    fp_lam_ref(lam_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* lp = &r29_global_int;
+    lp = &local;
+    auto lam_ptr = [lp]() { (void)lp; };
+    constexpr auto fp_lam_ptr = &r29_spawn_tpl<decltype(lam_ptr)>;
+    fp_lam_ptr(lam_ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Multi-target ternary stack escape (deduplicated to one warning).
+    (cond ? &r29_spawn_int_ptr : &r29_spawn_int_ptr_b)(&local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Constant function pointer to pthread_create.
+    constexpr auto pc = &pthread_create;
+    pthread_t tid{};
+    pc(&tid, nullptr, r29_pthread_worker, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// --- Negative (clean) cases ---
+
+void test_r29_param_fp_ok(void (*const param_fp)(R29Handle) = &r29_spawn_handle) {
+    param_fp(R29Handle{});
+}
+
+void test_r29_indirect_spawn_ok(int runtime_idx) {
+    // Mutable / reassigned non-const function pointers must not trigger false positives.
+    void (*mut_fp)(R29Handle) = &r29_spawn_handle;
+    mut_fp = &r29_safe_handle;
+    mut_fp(R29Handle{});
+
+    auto mut_fp2 = &r29_spawn_handle;
+    mut_fp2(R29Handle{});
+
+    // Const reference / const pointer to mutable function pointer.
+    void (*const& ref_mut)(R29Handle) = mut_fp;
+    ref_mut(R29Handle{});
+    void (**const pp_mut)(R29Handle) = &mut_fp;
+    (*pp_mut)(R29Handle{});
+
+    // Volatile const function pointer.
+    void (*const volatile vfp)(R29Handle) = &r29_spawn_handle;
+    vfp(R29Handle{});
+
+    // Mutable pointer-to-member-function.
+    R29Spawner sp;
+    void (R29Spawner::*mut_pmf)(R29Handle) = &R29Spawner::spawn_handle;
+    mut_pmf = &R29Spawner::safe_handle;
+    (sp.*mut_pmf)(R29Handle{});
+
+    // Compile-time constant false ternary, safe table entry, runtime table index, safe NTTP.
+    (false ? &r29_spawn_handle : &r29_safe_handle)(R29Handle{});
+    kR29Table[1](R29Handle{});
+    kR29Table[runtime_idx](R29Handle{});
+    r29_call_nttp_ok<&r29_safe_handle>(R29Handle{});
+
+    // Flow-sensitive SAFE stack provenance via constant fn ptr (verifies CFG pre-scan & collection).
+    int local = 0;
+    constexpr auto fp_ptr = &r29_spawn_int_ptr;
+    int* p = &local;
+    p = &r29_global_int;
+    fp_ptr(p);
+
+    constexpr auto fp_rw = &r29_spawn_rw;
+    auto rw = std::ref(local);
+    rw = std::ref(r29_global_int);
+    fp_rw(rw);
+
+    constexpr auto fp_ref = &r29_spawn_int_ref;
+    fp_ref(r29_global_int);
+
+    int* p2 = &local;
+    p2 = &r29_global_int;
+    auto lam_ok = [p2]() { (void)p2; };
+    constexpr auto fp_lam_ok = &r29_spawn_tpl<decltype(lam_ok)>;
+    fp_lam_ok(lam_ok);
+
+    constexpr auto pc = &pthread_create;
+    pthread_t tid{};
+    int* p3 = &local;
+    p3 = &r29_global_int;
+    pc(&tid, nullptr, r29_pthread_worker, p3);
+}
+
 #pragma clang diagnostic pop

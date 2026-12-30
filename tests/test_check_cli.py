@@ -2326,6 +2326,89 @@ SAFECPP_SIGNAL_HANDLER void test_r28_real_sig_shared_bad(int) {
         self.assertIn('concurrency=10', out_r28_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r28_sig)
 
+        # 15) Real <functional>/<pthread.h>: round-29 regressions for constant
+        #     indirect callees to SAFECPP_SPAWN_THREAD / pthread_create across
+        #     both Send/Sync checks and CFG stack-boundary lifetime analysis.
+        r29_src = self.root / 'round29_real.cc'
+        r29_src.write_text('''#include "safecpp/concurrency.h"
+#include <functional>
+#include <pthread.h>
+
+struct SAFECPP_NOT_SEND R29Handle {};
+struct SAFECPP_NOT_SYNC R29Cell { int v = 0; };
+
+int g_r29_int = 0;
+R29Cell g_r29_cell{};
+
+SAFECPP_SPAWN_THREAD void r29_spawn_handle(R29Handle h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r29_spawn_handle_b(R29Handle h) { (void)h; }
+void r29_safe_handle(R29Handle h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r29_spawn_cell_ref(R29Cell& c) { (void)c; }
+SAFECPP_SPAWN_THREAD void r29_spawn_int_ptr(int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r29_spawn_int_ref(int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r29_spawn_rw(std::reference_wrapper<int> rw) { (void)rw; }
+void* r29_worker(void* p) { return p; }
+
+void test_r29_real_ok(void (*const param_fp)(R29Handle) = &r29_spawn_handle) {
+    param_fp(R29Handle{});
+    void (*mut_fp)(R29Handle) = &r29_spawn_handle;
+    mut_fp = &r29_safe_handle;
+    mut_fp(R29Handle{});
+    (false ? &r29_spawn_handle : &r29_safe_handle)(R29Handle{});
+
+    // Flow-sensitive safe overwrites through constant function pointers.
+    int local = 0;
+    constexpr auto fp_ptr = &r29_spawn_int_ptr;
+    int* p = &local;
+    p = &g_r29_int;
+    fp_ptr(p);
+
+    constexpr auto fp_rw = &r29_spawn_rw;
+    auto rw = std::ref(local);
+    rw = std::ref(g_r29_int);
+    fp_rw(rw);
+
+    constexpr auto pc = &pthread_create;
+    pthread_t tid{};
+    int* p2 = &local;
+    p2 = &g_r29_int;
+    pc(&tid, nullptr, r29_worker, p2);
+}
+
+#ifdef TEST_BAD_R29_INDIRECT_SPAWN
+void test_r29_real_bad(bool cond) {
+    constexpr auto indirect_spawn = &r29_spawn_handle;
+    indirect_spawn(R29Handle{});
+    void (&fn_ref)(R29Handle) = r29_spawn_handle;
+    fn_ref(R29Handle{});
+    (cond ? &r29_spawn_handle : &r29_spawn_handle_b)(R29Handle{});
+    constexpr auto fp_cell_ref = &r29_spawn_cell_ref;
+    fp_cell_ref(g_r29_cell);
+
+    int local = 0;
+    constexpr auto fp_ptr = &r29_spawn_int_ptr;
+    int* p = &g_r29_int;
+    p = &local;
+    fp_ptr(p);
+
+    constexpr auto fp_ref = &r29_spawn_int_ref;
+    fp_ref(local);
+
+    constexpr auto pc = &pthread_create;
+    pthread_t tid{};
+    pc(&tid, nullptr, r29_worker, &local);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r29_src)
+        out_r29_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r29_src, '--', '-DTEST_BAD_R29_INDIRECT_SPAWN')
+        self.assertIn('concurrency=7', out_r29_bad)
+        self.assertIn('non-Send type transferred across thread boundary', out_r29_bad)
+        self.assertIn('non-Sync type shared across thread boundary', out_r29_bad)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r29_bad)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

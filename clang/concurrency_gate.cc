@@ -2190,6 +2190,11 @@ public:
     bool has_thread_detach() const { return found; }
 };
 
+// Resolve provably constant function targets of a CallExpr (direct callee or
+// constant function pointer / reference / member-pointer expressions).
+llvm::SmallVector<const FunctionDecl*, 2> resolve_constant_callees(const ASTContext& ctx,
+                                                                   const CallExpr* call);
+
 // Fast pre-check to skip stack-provenance CFG construction when a function has
 // no stack-checked thread spawn boundary (SAFECPP_SPAWN_THREAD, pthread_create,
 // or a detached std::thread / std::jthread constructor).
@@ -2281,16 +2286,16 @@ public:
 
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
-        const FunctionDecl* fn = call->getDirectCallee();
-        if (!fn) return true;
-        if (has_any_annotation(fn, kAnnSpawnThread)) {
-            found = true;
-            return false;
-        }
-        if (fn->getIdentifier() && fn->getName() == "pthread_create" &&
-            is_global_or_std_context(fn->getDeclContext()) && call->getNumArgs() >= 4) {
-            found = true;
-            return false;
+        for (const FunctionDecl* fn : resolve_constant_callees(ctx, call)) {
+            if (has_any_annotation(fn, kAnnSpawnThread)) {
+                found = true;
+                return false;
+            }
+            if (fn->getIdentifier() && fn->getName() == "pthread_create" &&
+                is_global_or_std_context(fn->getDeclContext()) && call->getNumArgs() >= 4) {
+                found = true;
+                return false;
+            }
         }
         return true;
     }
@@ -2740,6 +2745,17 @@ llvm::SmallVector<const FunctionDecl*, 2> extract_handler_functions(const ASTCon
     llvm::SmallPtrSet<const VarDecl*, 8> visited;
     extract_handler_functions_impl(ctx, e, out, visited, /*depth=*/0);
     return out;
+}
+
+llvm::SmallVector<const FunctionDecl*, 2> resolve_constant_callees(const ASTContext& ctx,
+                                                                   const CallExpr* call) {
+    llvm::SmallVector<const FunctionDecl*, 2> out;
+    if (!call) return out;
+    if (const FunctionDecl* direct = call->getDirectCallee()) {
+        out.push_back(direct);
+        return out;
+    }
+    return extract_handler_functions(ctx, call->getCallee());
 }
 
 bool is_sigaction_handler_field(const FieldDecl* field) {
@@ -11136,17 +11152,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             const FunctionDecl* callee = call->getDirectCallee();
-            if (collect && callee) {
-                if (has_any_annotation(callee, kAnnSpawnThread)) {
-                    const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
-                    for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
-                        record_spawn_arg_prov(call->getArg(i), /*is_pthread_arg=*/false, prov_ctx);
+            if (collect) {
+                for (const FunctionDecl* target : resolve_constant_callees(context, call)) {
+                    if (has_any_annotation(target, kAnnSpawnThread)) {
+                        const unsigned arg_offset = call_expr_param_arg_offset(call, target);
+                        for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                            record_spawn_arg_prov(call->getArg(i), /*is_pthread_arg=*/false,
+                                                  prov_ctx);
+                        }
                     }
-                }
-                if (callee->getIdentifier() && callee->getName() == "pthread_create" &&
-                    is_global_or_std_context(callee->getDeclContext()) &&
-                    call->getNumArgs() >= 4) {
-                    record_spawn_arg_prov(call->getArg(3), /*is_pthread_arg=*/true, prov_ctx);
+                    if (target->getIdentifier() && target->getName() == "pthread_create" &&
+                        is_global_or_std_context(target->getDeclContext()) &&
+                        call->getNumArgs() >= 4) {
+                        record_spawn_arg_prov(call->getArg(3), /*is_pthread_arg=*/true, prov_ctx);
+                    }
                 }
             }
 
@@ -11683,85 +11702,89 @@ public:
     // Check (a), (b), and (c) registration for CallExpr.
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
-        const FunctionDecl* fn = call->getDirectCallee();
-        if (!fn) return true;
+        const auto callees = resolve_constant_callees(context, call);
+        if (callees.empty()) return true;
 
-        // Check (a): SAFECPP_SPAWN_THREAD functions/methods.
-        if (has_any_annotation(fn, kAnnSpawnThread)) {
-            const unsigned arg_offset = call_expr_param_arg_offset(call, fn);
-            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
-                const unsigned param_idx = i - arg_offset;
-                const bool param_ref = param_is_explicit_ref(fn, param_idx);
-                check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
-                                 /*check_stack=*/true, /*is_pthread_arg=*/false, param_ref);
+        const auto* mce = dyn_cast<CXXMemberCallExpr>(call);
+        for (const FunctionDecl* fn : callees) {
+            if (!fn) continue;
+
+            // Check (a): SAFECPP_SPAWN_THREAD functions/methods.
+            if (has_any_annotation(fn, kAnnSpawnThread)) {
+                const unsigned arg_offset = call_expr_param_arg_offset(call, fn);
+                for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                    const unsigned param_idx = i - arg_offset;
+                    const bool param_ref = param_is_explicit_ref(fn, param_idx);
+                    check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
+                                     /*check_stack=*/true, /*is_pthread_arg=*/false, param_ref);
+                }
             }
-        }
 
-        // Check (b): std::atomic / std::atomic_ref member calls.
-        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
-            const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && md->getIdentifier() &&
-                (is_std_atomic_record(md->getParent()) ||
-                 is_std_atomic_record(get_member_call_receiver_record(mce)))) {
-                const llvm::StringRef mname = md->getName();
-                if (mname == "load") {
-                    check_atomic_load_order(call, 0);
-                } else if (mname == "store") {
-                    check_atomic_store_order(call, 1);
-                } else if (mname == "compare_exchange_weak" ||
-                           mname == "compare_exchange_strong") {
-                    if (call->getNumArgs() >= 4) {
-                        check_atomic_cmpxchg_order(call, 2, 3);
+            // Check (b): std::atomic / std::atomic_ref member calls (direct or via PMF).
+            if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+                if (md->getIdentifier() &&
+                    (is_std_atomic_record(md->getParent()) ||
+                     (mce && is_std_atomic_record(get_member_call_receiver_record(mce))))) {
+                    const llvm::StringRef mname = md->getName();
+                    if (mname == "load") {
+                        check_atomic_load_order(call, 0);
+                    } else if (mname == "store") {
+                        check_atomic_store_order(call, 1);
+                    } else if (mname == "compare_exchange_weak" ||
+                               mname == "compare_exchange_strong") {
+                        if (call->getNumArgs() >= 4) {
+                            check_atomic_cmpxchg_order(call, 2, 3);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (!fn->getIdentifier()) continue;
+            const llvm::StringRef name = fn->getName();
+
+            // Check (a): std::async
+            if (name == "async" && is_in_std_namespace(fn->getDeclContext())) {
+                const bool is_deferred_only =
+                    call->getNumArgs() >= 2 &&
+                    is_provably_deferred_launch(context, call->getArg(0));
+                if (!is_deferred_only) {
+                    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                        check_thread_arg(call->getArg(i), call->getExprLoc(),
+                                         call->getSourceRange(), /*check_stack=*/false,
+                                         /*is_pthread_arg=*/false, /*param_is_lval_ref=*/false);
                     }
                 }
             }
-            return true;
-        }
 
-        if (!fn->getIdentifier()) return true;
-        const llvm::StringRef name = fn->getName();
-
-        // Check (a): std::async
-        if (name == "async" && is_in_std_namespace(fn->getDeclContext())) {
-            const bool is_deferred_only =
-                call->getNumArgs() >= 2 &&
-                is_provably_deferred_launch(context, call->getArg(0));
-            if (!is_deferred_only) {
-                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
-                    check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
-                                     /*check_stack=*/false, /*is_pthread_arg=*/false,
+            // Check (a): pthread_create(thread, attr, start_routine, arg)
+            if (name == "pthread_create" && is_global_or_std_context(fn->getDeclContext())) {
+                if (call->getNumArgs() >= 4) {
+                    check_thread_arg(call->getArg(3), call->getExprLoc(), call->getSourceRange(),
+                                     /*check_stack=*/true, /*is_pthread_arg=*/true,
                                      /*param_is_lval_ref=*/false);
                 }
             }
-        }
 
-        // Check (a): pthread_create(thread, attr, start_routine, arg)
-        if (name == "pthread_create" && is_global_or_std_context(fn->getDeclContext())) {
-            if (call->getNumArgs() >= 4) {
-                check_thread_arg(call->getArg(3), call->getExprLoc(), call->getSourceRange(),
-                                 /*check_stack=*/true, /*is_pthread_arg=*/true,
-                                 /*param_is_lval_ref=*/false);
+            // Check (b): free atomic functions and atomic_thread_fence
+            if (is_global_or_std_context(fn->getDeclContext())) {
+                if (name == "atomic_thread_fence") {
+                    check_atomic_fence_order(call, 0);
+                } else if (name == "atomic_load_explicit") {
+                    check_atomic_load_order(call, 1);
+                } else if (name == "atomic_store_explicit") {
+                    check_atomic_store_order(call, 2);
+                } else if (name == "atomic_compare_exchange_weak_explicit" ||
+                           name == "atomic_compare_exchange_strong_explicit") {
+                    check_atomic_cmpxchg_order(call, 3, 4);
+                }
             }
-        }
 
-        // Check (b): free atomic functions and atomic_thread_fence
-        if (is_global_or_std_context(fn->getDeclContext())) {
-            if (name == "atomic_thread_fence") {
-                check_atomic_fence_order(call, 0);
-            } else if (name == "atomic_load_explicit") {
-                check_atomic_load_order(call, 1);
-            } else if (name == "atomic_store_explicit") {
-                check_atomic_store_order(call, 2);
-            } else if (name == "atomic_compare_exchange_weak_explicit" ||
-                       name == "atomic_compare_exchange_strong_explicit") {
-                check_atomic_cmpxchg_order(call, 3, 4);
-            }
-        }
-
-        // Check (c): signal(sig, handler)
-        if (name == "signal" && is_global_or_std_context(fn->getDeclContext())) {
-            if (call->getNumArgs() >= 2) {
-                register_signal_handlers(call->getArg(1));
+            // Check (c): signal(sig, handler)
+            if (name == "signal" && is_global_or_std_context(fn->getDeclContext())) {
+                if (call->getNumArgs() >= 2) {
+                    register_signal_handlers(call->getArg(1));
+                }
             }
         }
 

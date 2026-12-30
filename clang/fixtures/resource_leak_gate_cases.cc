@@ -15895,3 +15895,292 @@ void good_r36_full_bf_nonempty_ctor_direct() {
 }
 
 }  // namespace
+
+// ===========================================================================
+// Round 37 regressions: check wrapped handles (std::move / std::forward /
+// std::as_const / std::move_if_noexcept / std::forward_like) when consumed by
+// enclosing value conversions or ordinary function/operator arguments, while
+// keeping bare reference binding, validity comparisons, discarded expressions,
+// and overwrite/rebind/out-param idioms warning-free.
+// ===========================================================================
+
+int side_effect_r37();
+size_t fread_r37(void* ptr, size_t size, size_t nmemb, FILE* stream);
+void use_cref_r37(const int& fd);
+void use_rref_r37(int&& fd);
+void use_lref_r37(int& fd);
+void take_ptr_r37(int* p);
+void out_acquire_r37(SAFECPP_ACQUIRE_RESOURCE("fd") int& out);
+
+struct HolderR37 {
+    int fd;
+};
+
+struct CustomHandleR37 {
+    int raw;
+    void ping() const;
+};
+SAFECPP_ACQUIRE_RESOURCE("custom_r37") CustomHandleR37 acquire_custom_r37();
+void release_custom_r37(SAFECPP_RELEASE_RESOURCE("custom_r37") CustomHandleR37 h);
+void use_custom_val_r37(CustomHandleR37 h);
+void use_custom_cref_r37(const CustomHandleR37& h);
+void use_custom_rref_r37(CustomHandleR37&& h);
+
+struct DmiMoveConsumeR37 {
+    int a = open("a", 0);
+    int b = (close(a), static_cast<int>(read(std::move(a), nullptr, 0)));
+};
+
+struct DmiMoveCopyR37 {
+    int a = open("a", 0);
+    int b = (close(a), 0);
+    int c = std::move(a);
+};
+
+int g_fd_r37 = -1;
+short g_short_r37 = -1;
+
+struct NarrowBfR37 {
+    int fd : 8;
+};
+
+struct CtorMemInitUacR37 {
+    int a, b;
+    CtorMemInitUacR37()
+        : a(open("a", 0)), b((a >= 0 ? (close(a), static_cast<int>(read(std::move(a), nullptr, 0))) : 0)) {}
+};
+
+struct CtorMemInitOkCmpR37 {
+    int a, b;
+    CtorMemInitOkCmpR37()
+        : a(open("a", 0)), b((a >= 0 ? (close(a), (std::move(a) < 0 ? 1 : 0)) : 0)) {}
+};
+
+struct CtorMemInitOkOpenR37 {
+    int a, b;
+    CtorMemInitOkOpenR37()
+        : a(open("a", 0)), b((a >= 0 ? static_cast<int>(read(std::move(a), nullptr, 0)) : 0)) {}
+};
+
+int bad_r37_return_moved_closed_fd() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    close(fd);
+    return std::move(fd);  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_r37_wrapped_handle_use_after_close(bool cond) {
+    // Exact Codex reproducer and wrapper variants.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        read(std::move(fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::forward<int>(fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::as_const(fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::move_if_noexcept(fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::forward_like<int>(fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::move(std::as_const(fd)), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::ref(fd).get(), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read((side_effect_r37(), std::move(fd)), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::move((side_effect_r37(), fd)), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        use_cref_r37(std::as_const(fd));  // expected-warning {{use of resource handle after close/release}}
+        use_rref_r37(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        use_lref_r37(std::forward<int&>(fd));  // expected-warning {{use of resource handle after close/release}}
+        int copy = std::move(fd);  // expected-warning {{use of resource handle after close/release}}
+        short narrow = std::move(fd);  // expected-warning {{use of resource handle after close/release}}
+        int arith = std::move(fd) + 1;  // expected-warning {{use of resource handle after close/release}}
+        (void)(std::move(fd) + 1);  // expected-warning {{use of resource handle after close/release}}
+        HolderR37 box{std::move(fd)};  // expected-warning {{use of resource handle after close/release}}
+        (void)copy;
+        (void)narrow;
+        (void)arith;
+        (void)box;
+        dup2(std::move(fd), 1);  // expected-warning {{use of resource handle after close/release}}
+        close(std::move(fd));  // expected-warning {{double release/close of resource handle}}
+    }
+    // Pointer handle passed by value or dereferenced through wrappers.
+    {
+        FILE* fp = fopen("a", "r");
+        if (!fp) return;
+        fclose(fp);
+        char buf[4];
+        fread_r37(buf, 1, 1, std::move(fp));  // expected-warning {{use of resource handle after close/release}}
+        (void)fgetc(std::as_const(fp));  // expected-warning {{use of resource handle after close/release}}
+        (void)(*std::move(fp));  // expected-warning {{use of resource handle after close/release}}
+        (void)(std::move(fp)->dummy);  // expected-warning {{use of resource handle after close/release}}
+        (void)(std::move(fp)[0]);  // expected-warning {{use of resource handle after close/release}}
+        (void)((side_effect_r37(), std::move(fp))->dummy);  // expected-warning {{use of resource handle after close/release}}
+    }
+    // Conditional expressions consuming wrapped closed handle.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int fd2 = open("b", 0);
+        if (fd2 < 0) {
+            close(fd);
+            return;
+        }
+        close(fd);
+        read(cond ? std::move(fd) : fd2, nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(cond ? std::move(fd) : std::move(fd2), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        int c = cond ? std::move(fd) : fd2;  // expected-warning {{use of resource handle after close/release}}
+        (void)c;
+        close(fd2);
+    }
+    // Member handle wrapped in std::move.
+    {
+        HolderR37 h{open("a", 0)};
+        if (h.fd < 0) return;
+        close(h.fd);
+        read(std::move(h.fd), nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+        read(std::move(h).fd, nullptr, 0);  // expected-warning {{use of resource handle after close/release}}
+    }
+    // Custom struct handle consumed via wrappers.
+    {
+        CustomHandleR37 ch = acquire_custom_r37();
+        release_custom_r37(ch);
+        use_custom_val_r37(std::move(ch));  // expected-warning {{use of resource handle after close/release}}
+        use_custom_cref_r37(std::as_const(ch));  // expected-warning {{use of resource handle after close/release}}
+        use_custom_rref_r37(std::move(ch));  // expected-warning {{use of resource handle after close/release}}
+        std::move(ch).ping();  // expected-warning {{use of resource handle after close/release}}
+    }
+    // Inline DMI evaluation consuming wrapped closed field.
+    {
+        DmiMoveConsumeR37 d1{};  // expected-warning {{use of resource handle after close/release}}
+        DmiMoveCopyR37 d2{};  // expected-warning {{use of resource handle after close/release}}
+        (void)d1;
+        (void)d2;
+    }
+    // Narrow bit-field assignment/init from closed handle (wrapped or direct).
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        NarrowBfR37 h{};
+        h.fd = std::move(fd);  // expected-warning {{use of resource handle after close/release}}
+        h.fd = fd;  // expected-warning {{use of resource handle after close/release}}
+        h.fd = static_cast<int>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        NarrowBfR37 h2{std::move(fd)};  // expected-warning {{use of resource handle after close/release}}
+        (void)h;
+        (void)h2;
+    }
+    // Constructor member-initializer list consuming wrapped closed field.
+    {
+        CtorMemInitUacR37 s{};  // expected-warning {{use of resource handle after close/release}}
+        (void)s;
+    }
+    // Explicit value-preserving and narrowing casts of wrapped closed handle emit a single UAC.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        long wide = static_cast<long>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        long wide2 = static_cast<long>(std::move(std::as_const(fd)));  // expected-warning {{use of resource handle after close/release}}
+        long wide3 = 0;
+        wide3 = static_cast<long>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        short narrow = static_cast<short>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        g_fd_r37 = static_cast<int>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        g_short_r37 = static_cast<int>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        double dbl = static_cast<long>(std::move(fd));  // expected-warning {{use of resource handle after close/release}}
+        (void)wide;
+        (void)wide2;
+        (void)wide3;
+        (void)narrow;
+        (void)dbl;
+    }
+}
+
+void good_r37_wrapped_handle_exempt_idioms(bool cond) {
+    // Bare reference bindings, validity comparisons, discarded expressions, out-params,
+    // overwrites, std::swap, std::exchange, and open-handle reads stay warning-free.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+
+        auto&& r1 = std::move(fd);
+        const auto& cr1 = std::as_const(fd);
+        int& r2 = std::forward<int&>(fd);
+        auto&& r3 = cond ? std::move(fd) : std::move(fd);
+        (void)r1;
+        (void)cr1;
+        (void)r2;
+        (void)r3;
+
+        if (std::move(fd) < 0) {}
+        if (std::forward<int>(fd) == -1) {}
+        if (std::as_const(fd) >= 0) {}
+        if ((cond ? std::move(fd) : std::move(fd)) < 0) {}
+        (void)std::move(fd);
+        (void)std::as_const(fd);
+
+        take_ptr_r37(&std::forward<int&>(fd));
+        out_acquire_r37(std::forward<int&>(fd));
+        close(fd);
+
+        fd = open("b", 0);
+        if (fd >= 0) {
+            read(std::move(fd), nullptr, 0);
+            close(fd);
+        }
+
+        std::forward<int&>(fd) = open("c", 0);
+        if (fd >= 0) {
+            read(std::as_const(fd), nullptr, 0);
+            close(std::move(fd));
+        }
+
+        int fd_open = open("d", 0);
+        if (fd_open >= 0) {
+            // Discarded closed handle on comma LHS does not poison open RHS.
+            read(((void)std::move(fd), fd_open), nullptr, 0);
+            std::swap(std::forward<int&>(fd), fd_open);
+            close(fd);
+        }
+
+        (void)std::exchange(std::forward<int&>(fd), open("e", 0));
+        if (fd >= 0) close(fd);
+    }
+    // Pointer handle validity comparisons and boolean conversions.
+    {
+        FILE* fp = fopen("a", "r");
+        if (!fp) return;
+        fclose(fp);
+        if (std::as_const(fp) == nullptr) {}
+        if (!std::move(fp)) {}
+        if (std::move(fp)) {}
+        bool b1 = static_cast<bool>(std::move(fp));
+        bool b2 = std::move(fp);
+        (void)b1;
+        (void)b2;
+    }
+    // Conditional branch closing a different fd than the moved open fd stays warning-free.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int fd2 = open("b", 0);
+        if (fd2 < 0) {
+            close(fd);
+            return;
+        }
+        read(cond ? (close(fd), std::move(fd2)) : (close(fd), std::move(fd2)), nullptr, 0);
+        close(fd2);
+    }
+    // Narrow bit-field assigned from open wrapped handle (original properly closed) stays clean.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR37 h{};
+        h.fd = std::move(fd);
+        close(fd);
+        (void)h;
+    }
+    // Constructor member-initializer list with comparison or open wrapped handle stays clean.
+    {
+        CtorMemInitOkCmpR37 s1{};
+        (void)s1;
+        CtorMemInitOkOpenR37 s2{};
+        if (s2.a >= 0) close(s2.a);
+    }
+}

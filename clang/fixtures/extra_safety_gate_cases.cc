@@ -16434,6 +16434,206 @@ int good_r43_transparent_trivial_functor_observers(
     return *g_r43_opt;
 }
 
+// ============================================================================
+// Round 44: Virtual-base offset resolution from most-derived record layout
+// ============================================================================
+
+#if defined(__LP64__) && !defined(_MSC_VER)
+struct R44V {
+    char c;
+};
+struct R44B : virtual R44V {
+    char b;
+};
+struct R44D : R44B {
+    int x;
+};
+static_assert(sizeof(R44D) == 24);
+
+struct R44DiaV {
+    char c;
+};
+struct R44DiaB1 : virtual R44DiaV {
+    char b1;
+};
+struct R44DiaB2 : virtual R44DiaV {
+    char b2;
+};
+struct R44DiaD : R44DiaB1, R44DiaB2 {
+    int x;
+};
+static_assert(sizeof(R44DiaD) == 40);
+
+struct R44PolyV {
+    virtual void f() {}
+};
+struct R44PolyB1 : virtual R44PolyV {
+    char b1;
+};
+struct R44PolyB2 : virtual R44PolyV {
+    char b2;
+};
+struct R44PolyD : R44PolyB1, R44PolyB2 {
+    int x;
+};
+static_assert(sizeof(R44PolyD) == 32);
+
+struct R44TrV1 {
+    char c1;
+};
+struct R44TrV2 : virtual R44TrV1 {
+    char c2;
+};
+struct R44TrMid : R44TrV2 {
+    int m;
+};
+struct R44TrTop : virtual R44TrMid {
+    char t;
+};
+static_assert(sizeof(R44TrTop) == 40);
+
+struct R44NV {
+    char nv;
+};
+struct R44VNV : R44NV {
+    char v;
+};
+struct R44BNV : virtual R44VNV {
+    char b;
+};
+struct R44DNV : R44BNV {
+    int x;
+};
+static_assert(sizeof(R44DNV) == 24);
+
+struct R44Wrapper {
+    char tag;
+    R44D d;
+};
+static_assert(sizeof(R44Wrapper) == 32);
+
+struct R44EmptyV {};
+struct R44EmptyB : virtual R44EmptyV {
+    char b;
+};
+struct R44EmptyD : R44EmptyB {
+    int x;
+};
+static_assert(sizeof(R44EmptyD) == 16);
+
+// Positive cases (MUST warn): padding bytes where standalone base layouts placed virtual bases,
+// plus true inter-field and tail padding.
+void bad_r44_virtual_base_padding_leaks(const R44D& d,
+                                        const R44DiaD& dia,
+                                        const R44PolyD& poly,
+                                        const R44TrTop& tr,
+                                        const R44DNV& dnv,
+                                        const R44Wrapper& wrap,
+                                        const R44EmptyD& empty_d,
+                                        unsigned char* buf) {
+    // Exact Codex reproducer: byte 9 is padding in R44D (R44V::c moved to byte 16).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&d) + 9, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&d) + 11, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&d) + 17, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&d), sizeof(d));
+
+    // Diamond virtual inheritance: bytes 9 and 25 are padding in R44DiaD (R44DiaV::c is at 32).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 9, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 25, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 33, 1);
+
+    // Diamond polymorphic primary virtual base: padding at bytes 9..15 and 25..27.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&poly) + 9, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&poly) + 25, 1);
+
+    // Transitive virtual base: byte 25 is padding in R44TrTop (R44TrV1::c1 is at 32).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 9, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 25, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 33, 1);
+
+    // Virtual base with non-virtual base: bytes 9 and 10 are padding in R44DNV (VNV is at 16..17).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dnv) + 9, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dnv) + 10, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&dnv) + 18, 1);
+
+    // Struct holding a member with virtual bases: byte 17 (8 + 9) is padding in wrap.d.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 17, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 25, 1);
+
+    // Empty virtual base: bytes 9..11 are still padding in R44EmptyD.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&empty_d) + 9, 1);
+}
+
+// Negative cases (MUST NOT warn): initialized value bytes at true most-derived offsets.
+void good_r44_virtual_base_value_bytes(const R44D& d,
+                                       const R44DiaD& dia,
+                                       const R44PolyD& poly,
+                                       const R44TrTop& tr,
+                                       const R44DNV& dnv,
+                                       const R44Wrapper& wrap,
+                                       const R44EmptyD& empty_d,
+                                       unsigned char* buf) {
+    // Exact Codex reproducer: R44V::c at byte 16, R44D::x+R44V::c at 12..16, vptr+b at 0..8.
+    std::memcpy(buf, reinterpret_cast<const char*>(&d) + 16, 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&d) + 12, 5);
+    std::memcpy(buf, reinterpret_cast<const char*>(&d), 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&d.c), 1);
+
+    // Diamond virtual inheritance: R44DiaV::c at byte 32, R44DiaB2 vptr+b2 at 16..24, x+c at 28..32.
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 32, 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 28, 5);
+    std::memcpy(buf, reinterpret_cast<const char*>(&dia) + 16, 9);
+
+    // Diamond polymorphic primary virtual base: primary vptr+b1 at 0..8, lost-primary vptr+b2 at
+    // 16..24, x at 28..31.
+    std::memcpy(buf, reinterpret_cast<const char*>(&poly), 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&poly) + 16, 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&poly) + 28, 4);
+
+    // Transitive virtual base: R44TrMid/R44TrV2 vptr+c2 at 16..24, m+c1 at 28..32, c1 at 32.
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr), 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 16, 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 28, 5);
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr) + 32, 1);
+
+    // Virtual base with non-virtual base: x+nv+v contiguous at 12..17.
+    std::memcpy(buf, reinterpret_cast<const char*>(&dnv) + 16, 2);
+    std::memcpy(buf, reinterpret_cast<const char*>(&dnv) + 12, 6);
+
+    // Struct holding a member with virtual bases: wrap.tag at 0, wrap.d vptr+b at 8..16,
+    // wrap.d.x+wrap.d.c at 20..24.
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 8, 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 20, 5);
+    std::memcpy(buf, reinterpret_cast<const char*>(&wrap) + 24, 1);
+
+    // Empty virtual base: vptr+b at 0..8, x at 12..15.
+    std::memcpy(buf, reinterpret_cast<const char*>(&empty_d), 9);
+    std::memcpy(buf, reinterpret_cast<const char*>(&empty_d) + 12, 4);
+}
+#endif
+
+
 
 
 

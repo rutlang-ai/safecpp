@@ -3872,7 +3872,8 @@ void collect_record_value_bits(ASTContext& context,
                                uint64_t req_start_bit,
                                uint64_t req_end_bit,
                                llvm::SmallVectorImpl<BitInterval>& intervals,
-                               unsigned depth = 0);
+                               unsigned depth = 0,
+                               bool is_most_derived = true);
 
 void collect_type_value_bits(ASTContext& context,
                              QualType qt,
@@ -4104,7 +4105,8 @@ void collect_record_value_bits(ASTContext& context,
                                uint64_t req_start_bit,
                                uint64_t req_end_bit,
                                llvm::SmallVectorImpl<BitInterval>& intervals,
-                               unsigned depth) {
+                               unsigned depth,
+                               bool is_most_derived) {
     if (req_start_bit >= req_end_bit || !rd) return;
     rd = rd->getDefinition();
     if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
@@ -4112,7 +4114,11 @@ void collect_record_value_bits(ASTContext& context,
     }
 
     const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
-    const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+    const CharUnits obj_size =
+        (!is_most_derived && cxx) ? layout.getNonVirtualSize() : layout.getSize();
+    if (obj_size <= CharUnits::Zero()) return;
+    const uint64_t total_bits = static_cast<uint64_t>(context.toBits(obj_size));
     if (total_bits == 0) return;
 
     const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
@@ -4159,10 +4165,13 @@ void collect_record_value_bits(ASTContext& context,
         return;
     }
 
-    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+    if (cxx) {
         if (cxx->isEmpty()) return;
-        if (layout.hasOwnVFPtr()) {
-            const uint64_t ptr_bits = context.getTypeSize(context.VoidPtrTy);
+        const uint64_t ptr_bits = context.getTypeSize(context.VoidPtrTy);
+        // Under the Itanium ABI, a class with a primary virtual base still carries a vtable
+        // pointer at offset 0 of its subobject even when that virtual base is placed elsewhere in
+        // a more-derived object (lost-primary secondary vptr).
+        if (layout.hasOwnVFPtr() || (layout.getPrimaryBase() && layout.isPrimaryBaseVirtual())) {
             const uint64_t vptr_end =
                 (base_bit <= max_u64 - ptr_bits) ? (base_bit + ptr_bits) : max_u64;
             const uint64_t s = std::max(base_bit, win_start);
@@ -4171,18 +4180,63 @@ void collect_record_value_bits(ASTContext& context,
                 intervals.push_back({s, e});
             }
         }
+        if (layout.hasOwnVBPtr()) {
+            const CharUnits vbptr_off = layout.getVBPtrOffset();
+            if (!vbptr_off.isNegative()) {
+                const uint64_t vbptr_off_bits = static_cast<uint64_t>(context.toBits(vbptr_off));
+                if (base_bit <= max_u64 - vbptr_off_bits) {
+                    const uint64_t vbptr_start = base_bit + vbptr_off_bits;
+                    const uint64_t vbptr_end =
+                        (vbptr_start <= max_u64 - ptr_bits) ? (vbptr_start + ptr_bits) : max_u64;
+                    const uint64_t s = std::max(vbptr_start, win_start);
+                    const uint64_t e = std::min(vbptr_end, win_end);
+                    if (s < e) {
+                        intervals.push_back({s, e});
+                    }
+                }
+            }
+        }
+        // Traverse non-virtual base subobjects relative to this subobject; virtual bases are
+        // resolved once from the most-derived object's layout below.
         for (const CXXBaseSpecifier& base : cxx->bases()) {
+            if (base.isVirtual()) continue;
             const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl();
             if (!base_rd) continue;
             base_rd = base_rd->getDefinition();
-            if (!base_rd || !base_rd->isCompleteDefinition() || base_rd->isEmpty()) continue;
-            const CharUnits boff = base.isVirtual() ? layout.getVBaseClassOffset(base_rd)
-                                                    : layout.getBaseClassOffset(base_rd);
+            if (!base_rd || !base_rd->isCompleteDefinition() || base_rd->isInvalidDecl() ||
+                base_rd->isDependentContext() || base_rd->isEmpty()) {
+                continue;
+            }
+            const CharUnits boff = layout.getBaseClassOffset(base_rd);
+            if (boff.isNegative()) continue;
             const uint64_t boff_bits = static_cast<uint64_t>(context.toBits(boff));
             if (base_bit > max_u64 - boff_bits) continue;
             const uint64_t base_bits = base_bit + boff_bits;
             collect_record_value_bits(context, base_rd, base_bits, win_start, win_end, intervals,
-                                      depth + 1);
+                                      depth + 1, /*is_most_derived=*/false);
+        }
+        if (is_most_derived) {
+            llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_vbases;
+            const auto& vbase_offsets = layout.getVBaseOffsetsMap();
+            for (const CXXBaseSpecifier& vbase : cxx->vbases()) {
+                const CXXRecordDecl* vbase_rd = vbase.getType()->getAsCXXRecordDecl();
+                if (!vbase_rd) continue;
+                vbase_rd = vbase_rd->getDefinition();
+                if (!vbase_rd || !vbase_rd->isCompleteDefinition() || vbase_rd->isInvalidDecl() ||
+                    vbase_rd->isDependentContext() || vbase_rd->isEmpty()) {
+                    continue;
+                }
+                if (!visited_vbases.insert(vbase_rd).second) continue;
+                const auto it = vbase_offsets.find(vbase_rd);
+                if (it == vbase_offsets.end()) continue;
+                const CharUnits voff = it->second.VBaseOffset;
+                if (voff.isNegative()) continue;
+                const uint64_t voff_bits = static_cast<uint64_t>(context.toBits(voff));
+                if (base_bit > max_u64 - voff_bits) continue;
+                const uint64_t vbase_bits = base_bit + voff_bits;
+                collect_record_value_bits(context, vbase_rd, vbase_bits, win_start, win_end,
+                                          intervals, depth + 1, /*is_most_derived=*/false);
+            }
         }
     }
 

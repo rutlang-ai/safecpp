@@ -992,6 +992,115 @@ std::size_t ok_array_fill_outer_iter_and_ref() {
                 self.assertIn('lifetime-ext=1', out)
                 self.assertIn(expected, out)
 
+    def test_lifetime_ext_stdlib_structured_binding_moves(self):
+        src = self.root / 'lifetime_ext_sb_moves.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <memory>
+#include <tuple>
+#include <utility>
+
+#ifdef TEST_SB_VALUE_PAIR_BAD
+int bad_sb_value_pair() {
+    auto [p, tag] = std::pair{std::make_unique<int>(42), 0};
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *p;
+}
+#endif
+
+#ifdef TEST_SB_VALUE_TUPLE_BAD
+int bad_sb_value_tuple() {
+    auto [a, b] = std::tuple{std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a);
+    (void)taken;
+    (void)*b;
+    return *a;
+}
+#endif
+
+#ifdef TEST_SB_REF_PAIR_USE_FIELD_BAD
+int bad_sb_ref_pair_use_field() {
+    auto pv = std::pair{std::make_unique<int>(42), 0};
+    auto& [p, tag] = pv;
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *pv.first;
+}
+#endif
+
+#ifdef TEST_SB_TIE_USE_ORIG_BAD
+int bad_sb_tie_use_orig() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto [rp, rt] = std::tie(u, tag0);
+    auto taken = std::move(rp);
+    (void)taken;
+    (void)rt;
+    return *u;
+}
+#endif
+
+int ok_sb_value_reinit_and_swap() {
+    auto [p, tag] = std::pair{std::make_unique<int>(42), 7};
+    auto taken = std::move(p);
+    p = std::make_unique<int>(1);
+    int sum = *p + tag;
+
+    auto q = std::make_unique<int>(2);
+    auto taken2 = std::move(p);
+    std::swap(p, q);
+    sum += *p;
+
+    auto q2 = std::make_unique<int>(22);
+    auto taken3 = std::move(p);
+    std::iter_swap(&p, &q2);
+    (void)taken;
+    (void)taken2;
+    (void)taken3;
+    return sum + *p;
+}
+
+int ok_sb_ref_pair_reinit() {
+    auto pv = std::pair{std::make_unique<int>(42), 1};
+    auto& [p, tag] = pv;
+    auto t1 = std::move(p);
+    pv.first = std::make_unique<int>(2);
+    int sum = *p;
+
+    auto t2 = std::move(p);
+    pv = std::pair{std::make_unique<int>(3), 2};
+    (void)t1;
+    (void)t2;
+    return sum + *p + tag;
+}
+
+int ok_sb_tie_reinit() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto [rp, rt] = std::tie(u, tag0);
+    auto taken = std::move(rp);
+    u = std::make_unique<int>(7);
+    (void)taken;
+    return *rp + rt;
+}
+''')
+        # Negative cases pass cleanly with no false positives.
+        self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20')
+
+        for define in [
+            '-DTEST_SB_VALUE_PAIR_BAD',
+            '-DTEST_SB_VALUE_TUPLE_BAD',
+            '-DTEST_SB_REF_PAIR_USE_FIELD_BAD',
+            '-DTEST_SB_TIE_USE_ORIG_BAD',
+        ]:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', define)
+                self.assertIn('lifetime-ext=1', out)
+                self.assertIn('use of object after std::move', out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

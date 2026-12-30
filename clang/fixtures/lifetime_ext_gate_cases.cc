@@ -737,6 +737,20 @@ template <size_t I, typename T, size_t N>
 constexpr const T& get(const array<T, N>& a) noexcept {
     return a.elems_[I];
 }
+template <size_t I, typename T, size_t N>
+constexpr T&& get(array<T, N>&& a) noexcept {
+    return std::move(a.elems_[I]);
+}
+
+template <typename T, size_t N>
+struct tuple_size<array<T, N>> {
+    static constexpr size_t value = N;
+};
+
+template <size_t I, typename T, size_t N>
+struct tuple_element<I, array<T, N>> {
+    using type = T;
+};
 
 class [[clang::annotate("safecpp.allow_view_field")]] string {
     char* buf_ = nullptr;
@@ -13563,6 +13577,525 @@ int ok_array_fill_other_outer_vector_index() {
     auto it = v[1][0].begin();
     v[0].fill(std::vector<int>{});
     return *it;
+}
+
+// ============================================================================
+// Round-31 regressions:
+//   Track consuming moves from structured-binding names (owning value bindings
+//   and identity-preserving reference bindings).
+// ============================================================================
+
+struct Round31OwnedAgg {
+    std::unique_ptr<int> p;
+    std::unique_ptr<int> q;
+    int tag;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] Round31RefAgg {
+    std::unique_ptr<int>& p;
+};
+
+// --- Positive (MUST warn): owning structured-binding elements ---
+
+int bad_sb_value_pair_move_and_deref() {
+    auto [p, tag] = std::pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_tuple_pair_move_and_deref() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_tuple_move_and_deref() {
+    auto [a, b] = std::tuple<std::unique_ptr<int>, std::unique_ptr<int>>(
+        std::make_unique<int>(1), std::make_unique<int>(2));
+    auto taken = std::move(a);
+    (void)taken;
+    use_int(*b);
+    return *a; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_aggregate_move_and_deref() {
+    auto [p, q, tag] = Round31OwnedAgg{std::make_unique<int>(1), std::make_unique<int>(2), 3};
+    auto taken = std::move(p);
+    (void)taken;
+    use_int(*q + tag);
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+void bad_sb_value_c_array_move_and_use() {
+    std::string arr[2] = {std::string("a"), std::string("b")};
+    auto [a, b] = arr;
+    consume_str_val(std::move(a));
+    use_cstr(b.c_str());
+    use_cstr(a.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_std_array_move_and_deref() {
+    auto [a, b] = std::array<std::unique_ptr<int>, 2>{
+        std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a);
+    (void)taken;
+    use_int(*b);
+    return *a; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_rvalue_temp_lifetime_ext_move_and_deref() {
+    auto&& [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_move_via_ref_and_ptr() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    auto& rp = p;
+    auto* pp = &p;
+    auto taken = std::move(rp);
+    (void)taken;
+    (void)tag;
+    use_int(**pp); // expected-warning {{use of object after std::move}}
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_move_via_ptr_deref() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    auto* pp = &p;
+    auto taken = std::move(*pp);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_conditional_branch_move(bool cond) {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 0};
+    if (cond) {
+        auto taken = std::move(p);
+        (void)taken;
+    }
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_swap_transfers_moved_state() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(1), 0};
+    auto q = std::make_unique<int>(2);
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    std::swap(p, q);
+    use_int(*p);
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_iter_swap_transfers_moved_state() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(1), 0};
+    auto q = std::make_unique<int>(2);
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    std::iter_swap(&p, &q);
+    use_int(*p);
+    return *q; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_value_lambda_init_capture_move() {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(1), 0};
+    auto fn = [q = std::move(p)]() { return *q; };
+    (void)fn;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+// --- Positive (MUST warn): reference-element structured bindings ---
+
+int bad_sb_tie_move_binding_use_orig() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto [rp, rt] = std::tie(u, tag0);
+    auto taken = std::move(rp);
+    (void)taken;
+    (void)rt;
+    return *u; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_tie_move_orig_use_binding() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto [rp, rt] = std::tie(u, tag0);
+    auto taken = std::move(u);
+    (void)taken;
+    (void)rt;
+    return *rp; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_to_tie_var_preserves_identity() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto refs = std::tie(u, tag0);
+    auto& [rp, rt] = refs;
+    auto taken = std::move(rp);
+    (void)taken;
+    (void)rt;
+    return *u; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_forward_as_tuple_move_binding() {
+    auto u = std::make_unique<int>(42);
+    auto [rp] = std::forward_as_tuple(std::move(u));
+    auto taken = std::move(rp);
+    (void)taken;
+    return *u; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_aggregate_move_binding_use_orig() {
+    auto u = std::make_unique<int>(42);
+    auto [rp] = Round31RefAgg{u};
+    auto taken = std::move(rp);
+    (void)taken;
+    return *u; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_tie_to_pair_field_move_and_use_field() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto [rp] = std::tie(pv.first);
+    auto taken = std::move(rp);
+    (void)taken;
+    return *pv.first; // expected-warning {{use of object after std::move}}
+}
+
+// --- Positive (MUST warn): reference decomposition bindings (`auto& [..] = obj`) ---
+
+int bad_sb_ref_pair_move_binding_use_binding_and_field() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto& [p, tag] = pv;
+    auto taken = std::move(p);
+    (void)taken;
+    use_int(tag + pv.second);
+    use_int(*pv.first); // expected-warning {{use of object after std::move}}
+    use_int(*std::get<0>(pv)); // expected-warning {{use of object after std::move}}
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_pair_two_bindings_share_identity() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto& [p1, t1] = pv;
+    auto& [p2, t2] = pv;
+    auto taken = std::move(p1);
+    (void)taken;
+    (void)t1;
+    (void)t2;
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_pair_move_whole_use_binding() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto& [p, tag] = pv;
+    auto pv2 = std::move(pv);
+    (void)pv2;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_pair_move_whole_before_binding() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto pv2 = std::move(pv);
+    (void)pv2;
+    auto& [p, tag] = pv;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_pair_move_field_use_binding() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto& [p, tag] = pv;
+    auto taken = std::move(pv.first);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_rval_ref_pair_move_binding() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto&& [p, tag] = pv;
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *pv.first; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_rval_ref_std_move_pair_move_binding() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 0};
+    auto&& [p, tag] = std::move(pv);
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *pv.first; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_aggregate_move_binding_use_field() {
+    Round31OwnedAgg s{std::make_unique<int>(1), std::make_unique<int>(2), 3};
+    auto& [p, q, tag] = s;
+    auto taken = std::move(p);
+    (void)taken;
+    use_int(*q + *s.q + tag + s.tag);
+    use_int(*s.p); // expected-warning {{use of object after std::move}}
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_c_array_move_binding_use_elem() {
+    std::unique_ptr<int> arr[2] = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto& [a, b] = arr;
+    auto taken = std::move(a);
+    (void)taken;
+    use_int(*b + *arr[1]);
+    use_int(*arr[0]); // expected-warning {{use of object after std::move}}
+    return *a; // expected-warning {{use of object after std::move}}
+}
+
+void bad_sb_ref_std_array_move_binding_use_elem() {
+    std::array<std::string, 2> arr{std::string("hi"), std::string("lo")};
+    auto& [a, b] = arr;
+    consume_str_val(std::move(a));
+    use_cstr(b.c_str());
+    use_cstr(arr[1].c_str());
+    use_cstr(arr[0].c_str()); // expected-warning {{use of object after std::move}}
+    use_cstr(arr.at(0).c_str()); // expected-warning {{use of object after std::move}}
+    use_cstr(arr.front().c_str()); // expected-warning {{use of object after std::move}}
+    use_cstr(a.c_str()); // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_swap_whole_pair_relocates_subobject_move() {
+    std::tuple_pair<std::unique_ptr<int>, int> pv1{std::make_unique<int>(1), 0};
+    std::tuple_pair<std::unique_ptr<int>, int> pv2{std::make_unique<int>(2), 0};
+    auto& [p1, t1] = pv1;
+    auto& [p2, t2] = pv2;
+    auto taken = std::move(p1);
+    (void)taken;
+    (void)t1;
+    (void)t2;
+    std::swap(pv1, pv2);
+    use_int(*p1);
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_ref_by_value_param_pair(std::tuple_pair<std::unique_ptr<int>, int> pv) {
+    auto& [p, tag] = pv;
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_sb_nested_ref_pair_move_and_use_outer_field() {
+    std::tuple_pair<std::tuple_pair<std::unique_ptr<int>, int>, int> outer{
+        std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 1}, 2};
+    auto& [inner, outer_tag] = outer;
+    auto& [p, inner_tag] = inner;
+    auto taken = std::move(p);
+    (void)taken;
+    (void)outer_tag;
+    (void)inner_tag;
+    return *outer.first.first; // expected-warning {{use of object after std::move}}
+}
+
+// --- Negative (must NOT warn): reinit, reset, swap, sibling isolation, loops ---
+
+int ok_sb_value_reassign_reset_swap_iter_swap(int* raw) {
+    auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 7};
+    auto taken = std::move(p);
+    use_int(tag);
+    p = std::make_unique<int>(1);
+    use_int(*p);
+
+    auto taken2 = std::move(p);
+    p.reset(raw);
+    use_int(*p);
+
+    auto q = std::make_unique<int>(2);
+    auto taken3 = std::move(p);
+    std::swap(p, q);
+    use_int(*p);
+
+    auto q2 = std::make_unique<int>(22);
+    auto taken4 = std::move(p);
+    std::iter_swap(&p, &q2);
+    use_int(*p);
+
+    auto r = std::make_unique<int>(3);
+    auto taken5 = std::move(p);
+    p.swap(r);
+    use_int(*p);
+
+    (void)taken;
+    (void)taken2;
+    (void)taken3;
+    (void)taken4;
+    (void)taken5;
+    return *p;
+}
+
+void ok_sb_value_out_param_and_ptr_reset() {
+    auto [s, tag] = std::tuple_pair<std::string, int>{std::string("hi"), 1};
+    consume_str_val(std::move(s));
+    fill_str_out(s);
+    use_cstr(s.c_str());
+
+    consume_str_val(std::move(s));
+    fill_str_ptr_out(&s);
+    use_cstr(s.c_str());
+
+    auto* ps = &s;
+    consume_str_val(std::move(s));
+    ps->clear();
+    use_cstr(s.c_str());
+    use_int(tag);
+}
+
+int ok_sb_value_loop_reinitializes_binding() {
+    int sum = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto [p, tag] = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(i), i};
+        auto taken = std::move(p);
+        sum += *taken + tag;
+    }
+    return sum;
+}
+
+int ok_sb_tie_reinit_restores_both() {
+    auto u = std::make_unique<int>(42);
+    int tag0 = 0;
+    auto [rp, rt] = std::tie(u, tag0);
+    auto taken = std::move(rp);
+    u = std::make_unique<int>(7);
+    use_int(*rp);
+
+    auto taken2 = std::move(u);
+    rp = std::make_unique<int>(8);
+    use_int(*u);
+
+    auto refs = std::tie(u, tag0);
+    auto& [rp2, rt2] = refs;
+    auto taken3 = std::move(rp2);
+    u = std::make_unique<int>(9);
+    (void)taken;
+    (void)taken2;
+    (void)taken3;
+    (void)rt;
+    (void)rt2;
+    return *rp2;
+}
+
+int ok_sb_forward_as_tuple_bind_only_does_not_move() {
+    auto u = std::make_unique<int>(42);
+    auto [rp] = std::forward_as_tuple(std::move(u));
+    return *u + *rp;
+}
+
+int ok_sb_ref_pair_reinit_via_field_get_or_whole(int* raw) {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(42), 1};
+    auto& [p, tag] = pv;
+
+    auto t1 = std::move(p);
+    pv.first = std::make_unique<int>(2);
+    use_int(*p + *pv.first);
+
+    auto t2 = std::move(p);
+    std::get<0>(pv) = std::make_unique<int>(3);
+    use_int(*p + *std::get<0>(pv));
+
+    auto t3 = std::move(p);
+    pv.first.reset(raw);
+    use_int(*p);
+
+    auto t4 = std::move(p);
+    pv = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(4), 2};
+    use_int(*p + tag);
+
+    auto t5 = std::move(pv);
+    p = std::make_unique<int>(5);
+    use_int(*p + *pv.first);
+
+    (void)t1;
+    (void)t2;
+    (void)t3;
+    (void)t4;
+    (void)t5;
+    return *p;
+}
+
+void ok_sb_ref_std_array_reinit_and_fill() {
+    std::array<std::string, 2> arr{std::string("a"), std::string("b")};
+    auto& [a, b] = arr;
+    consume_str_val(std::move(a));
+    arr[0] = std::string("restored");
+    use_cstr(a.c_str());
+
+    consume_str_val(std::move(a));
+    arr.fill(std::string("filled"));
+    use_cstr(a.c_str());
+    use_cstr(b.c_str());
+}
+
+int ok_sb_ref_c_array_loop_reinit() {
+    int sum = 0;
+    for (int i = 0; i < 2; ++i) {
+        std::unique_ptr<int> arr[2] = {std::make_unique<int>(i), std::make_unique<int>(i + 1)};
+        auto& [a, b] = arr;
+        auto taken = std::move(a);
+        sum += *taken + *b;
+    }
+    return sum;
+}
+
+int ok_sb_ref_conditional_move_then_reinit_both_paths(bool cond) {
+    std::tuple_pair<std::unique_ptr<int>, int> pv{std::make_unique<int>(1), 0};
+    auto& [p, tag] = pv;
+    if (cond) {
+        auto taken = std::move(p);
+        (void)taken;
+        p = std::make_unique<int>(2);
+    }
+    (void)tag;
+    return *p;
+}
+
+void ok_sb_ref_lvalue_param_external_refill(
+    std::tuple_pair<std::unique_ptr<int>, int>& param_pair,
+    void (*refill)(std::tuple_pair<std::unique_ptr<int>, int>&)) {
+    auto& [p, tag] = param_pair;
+    auto taken = std::move(p);
+    (void)taken;
+    (void)tag;
+    refill(param_pair);
+    use_int(*p);
+}
+
+int ok_sb_const_ref_std_move_copies() {
+    std::tuple_pair<std::string, int> pv{std::string("hello"), 0};
+    const auto& [s, tag] = pv;
+    consume_str_val(std::move(s));
+    use_cstr(s.c_str());
+    return tag;
+}
+
+int ok_sb_nested_ref_pair_reinit_outer_inner() {
+    std::tuple_pair<std::tuple_pair<std::unique_ptr<int>, int>, int> outer{
+        std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(42), 1}, 2};
+    auto& [inner, outer_tag] = outer;
+    auto& [p, inner_tag] = inner;
+    auto taken = std::move(p);
+    (void)taken;
+    outer.first = std::tuple_pair<std::unique_ptr<int>, int>{std::make_unique<int>(7), 3};
+    return *p + inner_tag + outer_tag;
 }
 
 }  // namespace lifetime_ext_tests

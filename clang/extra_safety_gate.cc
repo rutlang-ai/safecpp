@@ -432,6 +432,13 @@ void collect_format_literals(const ASTContext& context,
     }
 }
 
+const NamedDecl* unwrap_using_shadow(const NamedDecl* nd) {
+    while (const auto* usd = dyn_cast_or_null<UsingShadowDecl>(nd)) {
+        nd = usd->getUnderlyingDecl();
+    }
+    return nd;
+}
+
 QualType unique_ptr_pointer_type(const CXXRecordDecl* rd) {
     if (!rd) return QualType();
     const CXXRecordDecl* def = rd->getDefinition();
@@ -442,13 +449,15 @@ QualType unique_ptr_pointer_type(const CXXRecordDecl* rd) {
     ASTContext& ctx = def->getASTContext();
     const IdentifierInfo& ptr_id = ctx.Idents.get("pointer");
     for (const NamedDecl* nd : def->lookup(&ptr_id)) {
-        if (const auto* tnd = dyn_cast<TypedefNameDecl>(nd)) {
+        const NamedDecl* target = unwrap_using_shadow(nd);
+        if (const auto* tnd = dyn_cast_or_null<TypedefNameDecl>(target)) {
             return tnd->getUnderlyingType().getCanonicalType();
         }
     }
     const IdentifierInfo& get_id = ctx.Idents.get("get");
     for (const NamedDecl* nd : def->lookup(&get_id)) {
-        if (const auto* md = dyn_cast<CXXMethodDecl>(nd); md && md->getNumParams() == 0) {
+        const NamedDecl* target = unwrap_using_shadow(nd);
+        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(target); md && md->getNumParams() == 0) {
             return md->getReturnType().getCanonicalType();
         }
     }
@@ -7488,8 +7497,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
         const IdentifierInfo& id = context.Idents.get(name);
         for (const NamedDecl* nd : def->lookup(&id)) {
-            const NamedDecl* target = nd->getUnderlyingDecl();
-            if (const auto* tnd = dyn_cast<TypedefNameDecl>(target)) {
+            const NamedDecl* target = unwrap_using_shadow(nd);
+            if (const auto* tnd = dyn_cast_or_null<TypedefNameDecl>(target)) {
                 const QualType ut = tnd->getUnderlyingType().getCanonicalType();
                 return !ut->isPointerType();
             }
@@ -8692,11 +8701,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const Decl* canon_ftd = ftd->getCanonicalDecl();
         for (const DeclContext* ans : assoc_nss) {
             for (const NamedDecl* nd : ans->lookup(dn)) {
-                if (const auto* usd = dyn_cast<UsingShadowDecl>(nd)) {
-                    const NamedDecl* target = usd->getUnderlyingDecl();
-                    while (const auto* inner = dyn_cast_or_null<UsingShadowDecl>(target)) {
-                        target = inner->getUnderlyingDecl();
-                    }
+                if (isa<UsingShadowDecl>(nd)) {
+                    const NamedDecl* target = unwrap_using_shadow(nd);
                     if (target && target->getCanonicalDecl() == canon_ftd) {
                         return true;
                     }
@@ -9318,7 +9324,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (inspect_cmp(md)) return true;
         }
         for (const Decl* d : def->decls()) {
-            const auto* ftd = dyn_cast<FunctionTemplateDecl>(d);
+            const NamedDecl* target = dyn_cast<NamedDecl>(d);
+            if (target) target = unwrap_using_shadow(target);
+            const auto* ftd = dyn_cast_or_null<FunctionTemplateDecl>(target);
             if (!ftd) continue;
             const auto* tfn = dyn_cast_or_null<CXXMethodDecl>(ftd->getTemplatedDecl());
             if (!tfn) continue;
@@ -10178,33 +10186,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
-    bool has_custom_adl_swap_in_ns(const DeclContext* ns, const CXXRecordDecl* def) const {
-        if (!ns || !def) return false;
-        const IdentifierInfo& swap_id = context.Idents.get("swap");
-        const DeclarationName swap_name(&swap_id);
-        const CXXRecordDecl* canon_def = def->getCanonicalDecl();
-        for (const DeclContext* cur = ns; cur;) {
-            if (cur->isStdNamespace()) break;
-            for (const NamedDecl* nd : cur->lookup(swap_name)) {
-                if (isa<FunctionTemplateDecl>(nd)) {
-                    return true;
-                }
-                if (const auto* fd = dyn_cast<FunctionDecl>(nd)) {
-                    if (fd->getNumParams() >= 2) {
-                        const QualType p0 = fd->getParamDecl(0)->getType().getNonReferenceType();
-                        if (const CXXRecordDecl* p0_rd = p0->getAsCXXRecordDecl()) {
-                            const CXXRecordDecl* p0_def = p0_rd->getDefinition();
-                            if (!p0_def) p0_def = p0_rd;
-                            if (p0_def->getCanonicalDecl() == canon_def ||
-                                def->isDerivedFrom(p0_def)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (const auto* nsd = dyn_cast<NamespaceDecl>(cur); nsd && nsd->isInline()) {
-                cur = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext() : nullptr;
+    static bool is_std_namespace_context(const DeclContext* dc) {
+        while (dc) {
+            if (dc->isStdNamespace()) return true;
+            if (const auto* nsd = dyn_cast<NamespaceDecl>(dc); nsd && nsd->isInline()) {
+                dc = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext() : nullptr;
             } else {
                 break;
             }
@@ -10212,37 +10198,136 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
+    bool swap_decl_matches_record(const NamedDecl* nd, const CXXRecordDecl* def) const {
+        if (!nd || !def) return false;
+        const NamedDecl* target = unwrap_using_shadow(nd);
+        if (!target) return false;
+
+        auto fn_swaps_record = [&](const FunctionDecl* fd) -> bool {
+            if (!fd || fd->isInvalidDecl() || fd->isDeleted() || isa<CXXMethodDecl>(fd)) {
+                return false;
+            }
+            if (!fn_accepts_arity(fd, 2) || fd->getNumParams() < 2) return false;
+            const QualType p0 = fd->getParamDecl(0)->getType();
+            const QualType p1 = fd->getParamDecl(1)->getType();
+            return record_concrete_param_can_accept(p0, def) &&
+                   record_concrete_param_can_accept(p1, def);
+        };
+
+        auto ftd_swaps_record = [&](const FunctionTemplateDecl* ftd) -> bool {
+            if (!ftd || ftd->isInvalidDecl()) return false;
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                if (fn_swaps_record(spec)) return true;
+            }
+            const FunctionDecl* tfn = ftd->getTemplatedDecl();
+            if (!tfn || tfn->isDeleted() || isa<CXXMethodDecl>(tfn) || !fn_accepts_arity(tfn, 2)) {
+                return false;
+            }
+            if (tfn->getNumParams() == 0) return false;
+            if (tfn->getNumParams() == 1) {
+                return tfn->getParamDecl(0)->isParameterPack() && !is_template_constrained(ftd);
+            }
+            const QualType p0 = tfn->getParamDecl(0)->getType();
+            const QualType p1 = tfn->getParamDecl(1)->getType();
+            if (!record_template_param_can_accept(p0, def) ||
+                !record_template_param_can_accept(p1, def)) {
+                return false;
+            }
+            const QualType p0_nr = p0.getNonReferenceType();
+            const QualType p1_nr = p1.getNonReferenceType();
+            if (!p0_nr->isDependentType() || !p1_nr->isDependentType()) {
+                return true;
+            }
+            return !is_template_constrained(ftd);
+        };
+
+        if (is_system_header_loc(target->getLocation())) {
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+                for (const FunctionDecl* spec : ftd->specializations()) {
+                    if (spec && !spec->isInvalidDecl() &&
+                        spec->getTemplateSpecializationKind() == TSK_ExplicitSpecialization &&
+                        !is_system_header_loc(spec->getLocation()) &&
+                        fn_swaps_record(spec)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+            return ftd_swaps_record(ftd);
+        }
+        if (const auto* fd = dyn_cast<FunctionDecl>(target)) {
+            return fn_swaps_record(fd);
+        }
+        return false;
+    }
+
     bool record_has_custom_swap(const CXXRecordDecl* def) const {
         if (!def || !def->isCompleteDefinition()) return true;
-        for (const DeclContext* dc = def; dc; dc = dc->getParent()) {
-            const auto* rd = dyn_cast<CXXRecordDecl>(dc);
-            if (!rd) break;
-            for (const FriendDecl* fr : rd->friends()) {
+        llvm::SmallVector<const CXXRecordDecl*, 8> assoc_classes;
+        llvm::SmallVector<const DeclContext*, 8> assoc_nss;
+        llvm::DenseSet<const Decl*> visited_entities;
+        collect_record_associated_entities(def, assoc_classes, assoc_nss, visited_entities);
+
+        for (const CXXRecordDecl* canon_cls : assoc_classes) {
+            const CXXRecordDecl* cls_def = canon_cls->getDefinition();
+            if (!cls_def || !cls_def->isCompleteDefinition() || cls_def->isInvalidDecl()) continue;
+            for (const FriendDecl* fr : cls_def->friends()) {
                 const NamedDecl* fnd = fr->getFriendDecl();
-                if (fnd && fnd->getIdentifier() && fnd->getName() == "swap") {
+                if (!fnd || !fnd->getIdentifier() || fnd->getName() != "swap") continue;
+                if (swap_decl_matches_record(fnd, def)) {
                     return true;
                 }
             }
         }
-        return has_custom_adl_swap_in_ns(def->getEnclosingNamespaceContext(), def);
+
+        const IdentifierInfo& swap_id = context.Idents.get("swap");
+        const DeclarationName swap_name(&swap_id);
+        for (const DeclContext* ans : assoc_nss) {
+            if (!ans || is_std_namespace_context(ans)) continue;
+            for (const NamedDecl* nd : ans->lookup(swap_name)) {
+                if (swap_decl_matches_record(nd, def)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     bool enum_has_custom_swap(const EnumDecl* ed) const {
         if (!ed) return false;
         const EnumDecl* canon_ed = ed->getCanonicalDecl();
         auto fn_swaps_enum = [&](const FunctionDecl* fd) -> bool {
-            if (!fd || fd->getNumParams() < 2) return false;
+            if (!fd || fd->isInvalidDecl() || fd->isDeleted() || isa<CXXMethodDecl>(fd)) {
+                return false;
+            }
+            if (!fn_accepts_arity(fd, 2) || fd->getNumParams() < 2) return false;
             const QualType p0 = fd->getParamDecl(0)->getType().getNonReferenceType();
             const EnumDecl* p0_ed = p0->getAsEnumDecl();
-            return p0_ed && p0_ed->getCanonicalDecl() == canon_ed;
+            if (!p0_ed || p0_ed->getCanonicalDecl() != canon_ed) return false;
+            const QualType p1_full = fd->getParamDecl(1)->getType();
+            const QualType p1 = p1_full.getNonReferenceType();
+            const EnumDecl* p1_ed = p1->getAsEnumDecl();
+            if (p1_ed && p1_ed->getCanonicalDecl() == canon_ed) return true;
+            return !ed->isScoped() &&
+                   !(p1_full->isLValueReferenceType() && !p1.isConstQualified()) &&
+                   p1->isArithmeticType() && !p1->isEnumeralType();
         };
         auto ftd_swaps_enum = [&](const FunctionTemplateDecl* ftd) -> bool {
-            if (!ftd) return false;
+            if (!ftd || ftd->isInvalidDecl()) return false;
             for (const FunctionDecl* spec : ftd->specializations()) {
                 if (fn_swaps_enum(spec)) return true;
             }
             const FunctionDecl* tfn = ftd->getTemplatedDecl();
-            if (!tfn || tfn->getNumParams() < 2) return false;
+            if (!tfn || tfn->isDeleted() || isa<CXXMethodDecl>(tfn) || !fn_accepts_arity(tfn, 2)) {
+                return false;
+            }
+            if (tfn->getNumParams() == 0) return false;
+            if (tfn->getNumParams() == 1) {
+                return tfn->getParamDecl(0)->isParameterPack() && !is_template_constrained(ftd);
+            }
             const QualType p0 = tfn->getParamDecl(0)->getType().getNonReferenceType();
             const QualType p1 = tfn->getParamDecl(1)->getType().getNonReferenceType();
             auto param_ok = [&](QualType qt) -> bool {
@@ -10261,6 +10346,30 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
             return !is_template_constrained(ftd);
         };
+        auto check_enum_swap_target = [&](const NamedDecl* nd) -> bool {
+            const NamedDecl* target = unwrap_using_shadow(nd);
+            if (!target) return false;
+            if (is_system_header_loc(target->getLocation())) {
+                if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+                    for (const FunctionDecl* spec : ftd->specializations()) {
+                        if (spec && !spec->isInvalidDecl() &&
+                            spec->getTemplateSpecializationKind() == TSK_ExplicitSpecialization &&
+                            !is_system_header_loc(spec->getLocation()) &&
+                            fn_swaps_enum(spec)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+                return ftd_swaps_enum(ftd);
+            }
+            if (const auto* fd = dyn_cast<FunctionDecl>(target)) {
+                return fn_swaps_enum(fd);
+            }
+            return false;
+        };
 
         for (const DeclContext* dc = ed->getDeclContext(); dc; dc = dc->getParent()) {
             const auto* rd = dyn_cast<CXXRecordDecl>(dc);
@@ -10270,30 +10379,16 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             for (const FriendDecl* fr : def->friends()) {
                 const NamedDecl* fnd = fr->getFriendDecl();
                 if (!fnd || !fnd->getIdentifier() || fnd->getName() != "swap") continue;
-                if (is_system_header_loc(fnd->getLocation())) continue;
-                if (const auto* fd = dyn_cast<FunctionDecl>(fnd)) {
-                    if (fn_swaps_enum(fd)) return true;
-                } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(fnd)) {
-                    if (ftd_swaps_enum(ftd)) return true;
-                }
+                if (check_enum_swap_target(fnd)) return true;
             }
         }
 
         const IdentifierInfo& swap_id = context.Idents.get("swap");
         const DeclarationName swap_name(&swap_id);
         for (const DeclContext* cur = ed->getEnclosingNamespaceContext(); cur;) {
-            if (cur->isStdNamespace()) break;
+            if (is_std_namespace_context(cur)) break;
             for (const NamedDecl* nd : cur->lookup(swap_name)) {
-                const NamedDecl* target = nd;
-                if (const auto* usd = dyn_cast<UsingShadowDecl>(target)) {
-                    target = usd->getUnderlyingDecl();
-                }
-                if (!target || is_system_header_loc(target->getLocation())) continue;
-                if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
-                    if (ftd_swaps_enum(ftd)) return true;
-                } else if (const auto* fd = dyn_cast<FunctionDecl>(target)) {
-                    if (fn_swaps_enum(fd)) return true;
-                }
+                if (check_enum_swap_target(nd)) return true;
             }
             if (const auto* nsd = dyn_cast<NamespaceDecl>(cur); nsd && nsd->isInline()) {
                 cur = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext() : nullptr;
@@ -10354,7 +10449,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 }
                             }
                         }
-                        return false;
+                        return record_has_custom_swap(def);
                     }
                 }
             }

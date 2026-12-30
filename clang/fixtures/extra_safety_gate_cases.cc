@@ -17684,6 +17684,440 @@ int good_r48_std_expected_unexpected_prunes_unreachable() {
     return *def;
 }
 
+// ============================================================================
+// Round 49: Using-declared ADL swaps, inline-namespace swaps, associated-entity
+// swaps, and using-declared ADL comparisons (both positive and negative cases).
+// ============================================================================
+
+namespace r49_using_swap {
+std::optional<int> g;
+struct X {
+    int v;
+};
+namespace impl {
+void swap(X& a, X& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_using_swap
+
+namespace r49_using_template_swap {
+std::optional<int> g;
+template <class T>
+struct Box {
+    T v;
+};
+template <class T>
+struct ConstrainedBox {
+    T v;
+};
+namespace impl {
+template <class T>
+void swap(Box<T>& a, Box<T>& b) noexcept {
+    g.reset();
+    T t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+template <class T>
+    requires std::is_same_v<T, int>
+void swap(ConstrainedBox<T>& a, ConstrainedBox<T>& b) noexcept {
+    g.reset();
+    T t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_using_template_swap
+
+namespace r49_chained_using_swap {
+std::optional<int> g;
+struct X {
+    int v;
+};
+namespace ns1 {
+void swap(X& a, X& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace ns1
+namespace ns2 {
+using ns1::swap;
+}  // namespace ns2
+using ns2::swap;
+}  // namespace r49_chained_using_swap
+
+namespace r49_inline_outer_swap {
+std::optional<int> g;
+inline namespace v1 {
+struct X {
+    int v;
+};
+}  // namespace v1
+namespace impl {
+void swap(X& a, X& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_inline_outer_swap
+
+namespace r49_inline_inner_swap {
+std::optional<int> g;
+struct X {
+    int v;
+};
+inline namespace v1 {
+namespace impl {
+void swap(X& a, X& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace v1
+}  // namespace r49_inline_inner_swap
+
+namespace r49_inline_sibling_swap {
+std::optional<int> g;
+inline namespace v1 {
+struct X {
+    int v;
+};
+}  // namespace v1
+inline namespace v2 {
+namespace impl {
+void swap(X& a, X& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace v2
+}  // namespace r49_inline_sibling_swap
+
+namespace r49_base_ns {
+std::optional<int> g;
+struct Base {
+    int v;
+};
+}  // namespace r49_base_ns
+
+namespace r49_derived_ns {
+struct Derived : r49_base_ns::Base {};
+}  // namespace r49_derived_ns
+
+namespace r49_base_ns {
+namespace impl {
+void swap(r49_derived_ns::Derived& a, r49_derived_ns::Derived& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_base_ns
+
+namespace r49_wrap_outer {
+template <class T>
+struct Wrap {
+    int v;
+};
+}  // namespace r49_wrap_outer
+
+namespace r49_wrap_tag {
+std::optional<int> g;
+struct Tag {};
+namespace impl {
+void swap(r49_wrap_outer::Wrap<Tag>& a, r49_wrap_outer::Wrap<Tag>& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_wrap_tag
+
+namespace r49_enum_chained_swap {
+std::optional<int> g;
+enum class E { A, B };
+namespace ns1 {
+void swap(E& a, E& b) noexcept {
+    g.reset();
+    E t = a;
+    a = b;
+    b = t;
+}
+}  // namespace ns1
+namespace ns2 {
+using ns1::swap;
+}  // namespace ns2
+using ns2::swap;
+}  // namespace r49_enum_chained_swap
+
+namespace r49_using_cmp {
+std::optional<int> g;
+struct Y {
+    int v;
+};
+struct YTpl {
+    int v;
+};
+struct YBase {
+    int v;
+    bool operator==(const YBase&) const = default;
+    auto operator<=>(const YBase&) const = default;
+};
+struct YDerived : YBase {};
+namespace impl {
+bool operator==(const Y& a, const Y& b) {
+    g.reset();
+    return a.v == b.v;
+}
+bool operator<(const Y& a, const Y& b) {
+    g.reset();
+    return a.v < b.v;
+}
+std::strong_ordering operator<=>(const Y& a, const Y& b) {
+    g.reset();
+    return a.v <=> b.v;
+}
+template <class T>
+    requires (std::is_same_v<T, YTpl> || std::is_same_v<T, YDerived>)
+bool operator==(const T& a, const T& b) {
+    g.reset();
+    return a.v == b.v;
+}
+template <class T>
+    requires (std::is_same_v<T, YTpl> || std::is_same_v<T, YDerived>)
+std::strong_ordering operator<=>(const T& a, const T& b) {
+    g.reset();
+    return a.v <=> b.v;
+}
+}  // namespace impl
+using impl::operator==;
+using impl::operator<;
+using impl::operator<=>;
+}  // namespace r49_using_cmp
+
+namespace r49_std_swap_ok {
+std::optional<int> g;
+using std::swap;
+struct X {
+    int v;
+};
+}  // namespace r49_std_swap_ok
+
+namespace r49_unrelated_using_swap_ok {
+std::optional<int> g;
+struct Other {
+    int v;
+};
+template <class T>
+struct Box {
+    T v;
+};
+struct X {
+    int v;
+};
+namespace impl {
+void swap(Other& a, Other& b) noexcept {
+    g.reset();
+    int t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+template <class T>
+void swap(Box<T>& a, Box<T>& b) noexcept {
+    g.reset();
+    T t = a.v;
+    a.v = b.v;
+    b.v = t;
+}
+}  // namespace impl
+using impl::swap;
+}  // namespace r49_unrelated_using_swap_ok
+
+// Positive cases (MUST warn on unchecked *g)
+
+int bad_r49_using_swap_member() {
+    std::optional<r49_using_swap::X> a(r49_using_swap::X{1}), b(r49_using_swap::X{2});
+    r49_using_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_using_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_swap_std_swap() {
+    std::optional<r49_using_swap::X> a(r49_using_swap::X{1}), b(r49_using_swap::X{2});
+    r49_using_swap::g.emplace(1);
+    std::swap(a, b);
+    return *r49_using_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_template_swap() {
+    std::optional<r49_using_template_swap::Box<int>> a(r49_using_template_swap::Box<int>{1}),
+        b(r49_using_template_swap::Box<int>{2});
+    r49_using_template_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_using_template_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_constrained_template_swap() {
+    std::optional<r49_using_template_swap::ConstrainedBox<int>>
+        a(r49_using_template_swap::ConstrainedBox<int>{1}),
+        b(r49_using_template_swap::ConstrainedBox<int>{2});
+    r49_using_template_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_using_template_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_chained_using_swap() {
+    std::optional<r49_chained_using_swap::X> a(r49_chained_using_swap::X{1}),
+        b(r49_chained_using_swap::X{2});
+    r49_chained_using_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_chained_using_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_inline_outer_swap() {
+    std::optional<r49_inline_outer_swap::X> a(r49_inline_outer_swap::X{1}),
+        b(r49_inline_outer_swap::X{2});
+    r49_inline_outer_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_inline_outer_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_inline_inner_swap() {
+    std::optional<r49_inline_inner_swap::X> a(r49_inline_inner_swap::X{1}),
+        b(r49_inline_inner_swap::X{2});
+    r49_inline_inner_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_inline_inner_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_inline_sibling_swap() {
+    std::optional<r49_inline_sibling_swap::X> a(r49_inline_sibling_swap::X{1}),
+        b(r49_inline_sibling_swap::X{2});
+    r49_inline_sibling_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_inline_sibling_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_base_ns_using_swap() {
+    std::optional<r49_derived_ns::Derived> a(r49_derived_ns::Derived{{1}}),
+        b(r49_derived_ns::Derived{{2}});
+    r49_base_ns::g.emplace(1);
+    a.swap(b);
+    return *r49_base_ns::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_template_arg_ns_using_swap() {
+    std::optional<r49_wrap_outer::Wrap<r49_wrap_tag::Tag>>
+        a(r49_wrap_outer::Wrap<r49_wrap_tag::Tag>{1}),
+        b(r49_wrap_outer::Wrap<r49_wrap_tag::Tag>{2});
+    r49_wrap_tag::g.emplace(1);
+    a.swap(b);
+    return *r49_wrap_tag::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_enum_chained_using_swap() {
+    std::optional<r49_enum_chained_swap::E> a(r49_enum_chained_swap::E::A),
+        b(r49_enum_chained_swap::E::B);
+    r49_enum_chained_swap::g.emplace(1);
+    a.swap(b);
+    return *r49_enum_chained_swap::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_eq_optional() {
+    std::optional<r49_using_cmp::Y> a(r49_using_cmp::Y{1}), b(r49_using_cmp::Y{2});
+    r49_using_cmp::g.emplace(1);
+    (void)(a == b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_lt_optional() {
+    std::optional<r49_using_cmp::Y> a(r49_using_cmp::Y{1}), b(r49_using_cmp::Y{2});
+    r49_using_cmp::g.emplace(1);
+    (void)(a < b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_spaceship_optional() {
+    std::optional<r49_using_cmp::Y> a(r49_using_cmp::Y{1}), b(r49_using_cmp::Y{2});
+    r49_using_cmp::g.emplace(1);
+    (void)(a <=> b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_pair_eq() {
+    std::pair<r49_using_cmp::Y, int> a{r49_using_cmp::Y{1}, 1}, b{r49_using_cmp::Y{2}, 2};
+    r49_using_cmp::g.emplace(1);
+    (void)(a == b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_template_eq_optional() {
+    const std::optional<r49_using_cmp::YTpl> a(r49_using_cmp::YTpl{1}),
+        b(r49_using_cmp::YTpl{2});
+    r49_using_cmp::g.emplace(1);
+    (void)(a == b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r49_using_cmp_template_spaceship_pair() {
+    const std::pair<r49_using_cmp::YDerived, int> a{r49_using_cmp::YDerived{{1}}, 1},
+        b{r49_using_cmp::YDerived{{2}}, 2};
+    r49_using_cmp::g.emplace(1);
+    (void)(a <=> b);
+    return *r49_using_cmp::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn)
+
+int good_r49_using_std_swap_stays_clean() {
+    std::optional<r49_std_swap_ok::X> a(r49_std_swap_ok::X{1}), b(r49_std_swap_ok::X{2});
+    r49_std_swap_ok::g.emplace(1);
+    a.swap(b);
+    std::swap(a, b);
+    return *r49_std_swap_ok::g;
+}
+
+int good_r49_unrelated_using_swap_stays_clean() {
+    std::optional<r49_unrelated_using_swap_ok::X> a(r49_unrelated_using_swap_ok::X{1}),
+        b(r49_unrelated_using_swap_ok::X{2});
+    r49_unrelated_using_swap_ok::g.emplace(1);
+    a.swap(b);
+    std::swap(a, b);
+    return *r49_unrelated_using_swap_ok::g;
+}
+
+int good_r49_unsatisfied_constrained_template_swap_stays_clean() {
+    std::optional<r49_using_template_swap::ConstrainedBox<long>>
+        a(r49_using_template_swap::ConstrainedBox<long>{1}),
+        b(r49_using_template_swap::ConstrainedBox<long>{2});
+    r49_using_template_swap::g.emplace(1);
+    a.swap(b);
+    std::swap(a, b);
+    return *r49_using_template_swap::g;
+}
+
+
 
 
 

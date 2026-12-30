@@ -9185,3 +9185,274 @@ int good_r23_std_adaptors_stay_pure(
     (void)pq.top();
     return *g_r23_opt;
 }
+
+// ============================================================================
+// Round 24: Path-sensitive inline branching in SAFECPP_OUT_PARAM defaults &
+//           default-argument unwrapping in scanf format collection
+// ============================================================================
+
+[[noreturn]] void r24_stop() noexcept;
+[[noreturn]] void r24_stop_throwing();
+extern bool g_r24_flag;
+extern const char* g_r24_dyn_fmt;
+
+void r24_consume_ternary_false(int = false ? (r24_stop(), 0) : 0);
+void r24_consume_ternary_true(int = true ? (r24_stop(), 0) : 0);
+void r24_consume_ternary_true_live(int = true ? 0 : (r24_stop(), 0));
+void r24_consume_land_false(bool = false && (r24_stop(), true));
+void r24_consume_land_true(bool = true && (r24_stop(), true));
+void r24_consume_lor_true(bool = true || (r24_stop(), false));
+void r24_consume_lor_false(bool = false || (r24_stop(), false));
+void r24_consume_bco_true(int = 1 ?: (r24_stop(), 0));
+void r24_consume_bco_false(int = 0 ?: (r24_stop(), 1));
+void r24_consume_dyn_one_term(int = g_r24_flag ? (r24_stop(), 0) : 0);
+void r24_consume_dyn_both_term(int = g_r24_flag ? (r24_stop(), 0) : (r24_stop(), 0));
+void r24_consume_dyn_both_one_throws(
+    int = g_r24_flag ? (r24_stop(), 0) : (r24_stop_throwing(), 0));
+void r24_consume_dyn_land(bool = g_r24_flag && (r24_stop(), true));
+void r24_consume_dyn_lor(bool = g_r24_flag || (r24_stop(), false));
+void r24_consume_dyn_bco(int = g_r24_flag ?: (r24_stop(), 1));
+void r24_consume_cond_comma_stops(int = (r24_stop(), false) ? 0 : 1);
+
+struct R24InitTernaryFalse {
+    int x = false ? (r24_stop(), 0) : 0;
+};
+
+struct R24InitTernaryTrue {
+    int x = true ? (r24_stop(), 0) : 0;
+};
+
+struct R24InitLAndFalse {
+    bool x = false && (r24_stop(), true);
+};
+
+struct R24InitLOrTrue {
+    bool x = true || (r24_stop(), false);
+};
+
+struct R24InitBcoTrue {
+    int x = 1 ?: (r24_stop(), 0);
+};
+
+struct R24InitBcoFalse {
+    int x = 0 ?: (r24_stop(), 1);
+};
+
+struct R24InitDynOneTerm {
+    int x = g_r24_flag ? (r24_stop(), 0) : 0;
+};
+
+struct R24InitDynBothTerm {
+    int x = g_r24_flag ? (r24_stop(), 0) : (r24_stop(), 0);
+};
+
+// Positive out-param cases (must warn)
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_ternary_false(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_ternary_false();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_ternary_true_live(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_ternary_true_live();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_land_false(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_land_false();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_lor_true(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_lor_true();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_bco_true(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_bco_true();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_dyn_one_term(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_dyn_one_term();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_dyn_land(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_dyn_land();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_dyn_lor(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_dyn_lor();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_arg_dyn_bco(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_dyn_bco();
+}
+
+void bad_r24_out_default_arg_both_term_one_throws_caught(SAFECPP_OUT_PARAM int* out) {
+    try {
+        r24_consume_dyn_both_one_throws();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_init_ternary_false(SAFECPP_OUT_PARAM int* out) {
+    R24InitTernaryFalse s{};
+    (void)s;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_init_land_false(SAFECPP_OUT_PARAM int* out) {
+    R24InitLAndFalse s{};
+    (void)s;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_init_lor_true(SAFECPP_OUT_PARAM int* out) {
+    R24InitLOrTrue s{};
+    (void)s;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_init_bco_true(SAFECPP_OUT_PARAM int* out) {
+    R24InitBcoTrue s{};
+    (void)s;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_default_init_dyn_one_term(SAFECPP_OUT_PARAM int* out) {
+    R24InitDynOneTerm s{};
+    (void)s;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_untaken_write_ternary(SAFECPP_OUT_PARAM int* out) {
+    (void)(false ? (*out = 1, 0) : 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_untaken_write_land(SAFECPP_OUT_PARAM int* out) {
+    (void)(false && (*out = 1, true));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_untaken_write_lor(SAFECPP_OUT_PARAM int* out) {
+    (void)(true || (*out = 1, false));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_untaken_write_bco(SAFECPP_OUT_PARAM int* out) {
+    (void)(1 ?: (*out = 1, 0));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r24_out_dyn_one_branch_writes(bool c, SAFECPP_OUT_PARAM int* out) {
+    (void)(c ? (*out = 1, 0) : 0);
+}
+
+// Negative out-param cases (must NOT warn)
+void good_r24_out_default_arg_ternary_true(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_ternary_true();
+}
+
+void good_r24_out_default_arg_land_true(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_land_true();
+}
+
+void good_r24_out_default_arg_lor_false(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_lor_false();
+}
+
+void good_r24_out_default_arg_bco_false(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_bco_false();
+}
+
+void good_r24_out_default_arg_dyn_both_term(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_dyn_both_term();
+}
+
+void good_r24_out_default_arg_cond_comma_stops(SAFECPP_OUT_PARAM int* out) {
+    r24_consume_cond_comma_stops();
+}
+
+void good_r24_out_default_init_ternary_true(SAFECPP_OUT_PARAM int* out) {
+    R24InitTernaryTrue s{};
+    (void)s;
+}
+
+void good_r24_out_default_init_bco_false(SAFECPP_OUT_PARAM int* out) {
+    R24InitBcoFalse s{};
+    (void)s;
+}
+
+void good_r24_out_default_init_dyn_both_term(SAFECPP_OUT_PARAM int* out) {
+    R24InitDynBothTerm s{};
+    (void)s;
+}
+
+void good_r24_out_taken_writes_and_both_branches(bool c, SAFECPP_OUT_PARAM int* out) {
+    (void)(true ? (*out = 1, 0) : 0);
+}
+
+void good_r24_out_dyn_both_branches_write(bool c, SAFECPP_OUT_PARAM int* out) {
+    (void)(c ? (*out = 1, 0) : (*out = 2, 0));
+}
+
+void good_r24_out_dyn_one_writes_one_stops(bool c, SAFECPP_OUT_PARAM int* out) {
+    (void)(c ? (*out = 1, 0) : (r24_stop(), 0));
+}
+
+// Defaulted scanf format arguments (PRRT_kwDOWaTJHM7KRp_T)
+static constexpr const char* kR24BadFmt = "%s";
+static constexpr const char* kR24SafeFmt = "%15s";
+
+int r24_scan_into_bad(char* dst, const char* format = "%s")
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_safe(char* dst, const char* format = "%15s")
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_cond_bad(char* dst, const char* format = g_r24_flag ? "%s" : "%15s")
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_cond_safe(char* dst, const char* format = g_r24_flag ? "%15s" : "%31s")
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_bco_bad(char* dst, const char* format = g_r24_dyn_fmt ?: "%s")
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_comma_bad(char* dst, const char* format = (scanf_side_effect(), "%[a-z]"))
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_const_bad(char* dst, const char* format = kR24BadFmt)
+    __attribute__((format(scanf, 2, 0)));
+int r24_scan_into_const_safe(char* dst, const char* format = kR24SafeFmt)
+    __attribute__((format(scanf, 2, 0)));
+
+struct R24ScanReader {
+    int scan_bad(char* dst, const char* format = "%s") __attribute__((format(scanf, 3, 0)));
+    int scan_safe(char* dst, const char* format = "%15s") __attribute__((format(scanf, 3, 0)));
+};
+
+void test_r24_default_scanf_format(char* dst, R24ScanReader& reader) {
+    // Positive cases (must warn)
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    r24_scan_into_bad(dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    r24_scan_into_cond_bad(dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    r24_scan_into_bco_bad(dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    r24_scan_into_comma_bad(dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    r24_scan_into_const_bad(dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    reader.scan_bad(dst);
+
+    // Negative cases (must NOT warn)
+    r24_scan_into_safe(dst);
+    r24_scan_into_bad(dst, "%15s");
+    r24_scan_into_cond_safe(dst);
+    r24_scan_into_const_safe(dst);
+    reader.scan_safe(dst);
+    reader.scan_bad(dst, "%15s");
+}

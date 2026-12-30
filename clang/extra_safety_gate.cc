@@ -239,14 +239,37 @@ void collect_format_literals(const Expr* expr,
     if (!expr || depth > 16) return;
     expr = expr->IgnoreParenImpCasts();
     if (!expr) return;
-    while (const auto* cast = dyn_cast<CastExpr>(expr)) {
-        const CastKind ck = cast->getCastKind();
-        if (ck == CK_NoOp || ck == CK_ArrayToPointerDecay || ck == CK_LValueToRValue) {
-            expr = cast->getSubExpr()->IgnoreParenImpCasts();
-            if (!expr) return;
+    while (expr) {
+        if (const auto* cast = dyn_cast<CastExpr>(expr)) {
+            const CastKind ck = cast->getCastKind();
+            if (ck == CK_NoOp || ck == CK_ArrayToPointerDecay || ck == CK_LValueToRValue) {
+                expr = cast->getSubExpr();
+                if (expr) expr = expr->IgnoreParenImpCasts();
+                continue;
+            }
+        } else if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            if (expr) expr = expr->IgnoreParenImpCasts();
+            continue;
+        } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
+            expr = mte->getSubExpr();
+            if (expr) expr = expr->IgnoreParenImpCasts();
+            continue;
+        } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+            expr = bte->getSubExpr();
+            if (expr) expr = expr->IgnoreParenImpCasts();
             continue;
         }
         break;
+    }
+    if (!expr) return;
+    if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+        collect_format_literals(dae->getExpr(), out, depth + 1);
+        return;
+    }
+    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+        collect_format_literals(die->getExpr(), out, depth + 1);
+        return;
     }
     if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
         collect_format_literals(ove->getSourceExpr(), out, depth + 1);
@@ -2263,6 +2286,53 @@ class OutParamAnalyzer {
         }
     }
 
+    std::optional<bool> eval_known_bool_condition(const Expr* cond) const {
+        if (!cond || cond->isValueDependent() || cond->isTypeDependent()) {
+            return std::nullopt;
+        }
+        const QualType ty = cond->getType();
+        if (ty.isNull() || !ty->isScalarType()) {
+            return std::nullopt;
+        }
+        bool result = false;
+        if (cond->EvaluateAsBooleanCondition(result, context)) {
+            return result;
+        }
+        return std::nullopt;
+    }
+
+    static void merge_branch_states(CfgState& dst, const CfgState& a, const CfgState& b) {
+        const bool a_live = !a.terminated;
+        const bool b_live = !b.terminated;
+        if (a_live && b_live) {
+            dst = a;
+            dst.join_from(b);
+            dst.terminated = false;
+            dst.terminated_by_throw = false;
+        } else if (a_live) {
+            dst = a;
+        } else if (b_live) {
+            dst = b;
+        } else if (a.terminated_by_throw && b.terminated_by_throw) {
+            dst = a;
+            dst.join_from(b);
+            dst.terminated = true;
+            dst.terminated_by_throw = true;
+        } else if (a.terminated_by_throw) {
+            dst = a;
+            dst.terminated = true;
+            dst.terminated_by_throw = true;
+        } else if (b.terminated_by_throw) {
+            dst = b;
+            dst.terminated = true;
+            dst.terminated_by_throw = true;
+        } else {
+            dst = a;
+            dst.terminated = true;
+            dst.terminated_by_throw = false;
+        }
+    }
+
     void eval_stmt(const Stmt* stmt,
                    CfgState& state,
                    bool emit_diag,
@@ -2385,8 +2455,64 @@ class OutParamAnalyzer {
                 erase_ptr_alias(state, bop->getLHS());
                 return;
             }
+            if (bop->getOpcode() == BO_Comma) {
+                eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
+                eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                return;
+            }
+            if (bop->getOpcode() == BO_LAnd || bop->getOpcode() == BO_LOr) {
+                eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
+                const bool is_and = (bop->getOpcode() == BO_LAnd);
+                if (const auto known = eval_known_bool_condition(bop->getLHS())) {
+                    if (*known == is_and) {
+                        eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+                    }
+                    return;
+                }
+                CfgState st_short = state;
+                CfgState st_rhs = state;
+                eval_stmt(bop->getRHS(), st_rhs, emit_diag, cfg_stmts, unevaluated, false);
+                merge_branch_states(state, st_short, st_rhs);
+                return;
+            }
             eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
             eval_stmt(bop->getRHS(), state, emit_diag, cfg_stmts, unevaluated, false);
+            return;
+        }
+
+        if (const auto* cond_op = dyn_cast<ConditionalOperator>(stmt)) {
+            eval_stmt(cond_op->getCond(), state, emit_diag, cfg_stmts, unevaluated, false);
+            if (state.terminated) return;
+            if (const auto known = eval_known_bool_condition(cond_op->getCond())) {
+                eval_stmt(*known ? cond_op->getTrueExpr() : cond_op->getFalseExpr(),
+                          state, emit_diag, cfg_stmts, unevaluated, false);
+                return;
+            }
+            CfgState st_t = state;
+            CfgState st_f = state;
+            eval_stmt(cond_op->getTrueExpr(), st_t, emit_diag, cfg_stmts, unevaluated, false);
+            eval_stmt(cond_op->getFalseExpr(), st_f, emit_diag, cfg_stmts, unevaluated, false);
+            merge_branch_states(state, st_t, st_f);
+            return;
+        }
+
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(stmt)) {
+            eval_stmt(bco->getCommon(), state, emit_diag, cfg_stmts, unevaluated, false);
+            if (state.terminated) return;
+            eval_stmt(bco->getCond(), state, emit_diag, cfg_stmts, unevaluated, false);
+            if (state.terminated) return;
+            if (const auto known = eval_known_bool_condition(bco->getCommon())) {
+                eval_stmt(*known ? bco->getTrueExpr() : bco->getFalseExpr(),
+                          state, emit_diag, cfg_stmts, unevaluated, false);
+                return;
+            }
+            CfgState st_t = state;
+            CfgState st_f = state;
+            eval_stmt(bco->getTrueExpr(), st_t, emit_diag, cfg_stmts, unevaluated, false);
+            eval_stmt(bco->getFalseExpr(), st_f, emit_diag, cfg_stmts, unevaluated, false);
+            merge_branch_states(state, st_t, st_f);
             return;
         }
 
@@ -2593,7 +2719,7 @@ public:
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
         for (const CFGBlock* b : *cfg) {
-            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!b) continue;
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
                     cfg_stmts.insert(cs->getStmt());

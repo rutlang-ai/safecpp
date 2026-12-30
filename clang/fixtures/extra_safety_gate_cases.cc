@@ -9813,12 +9813,14 @@ int bad_r25_optional_sv_user_range(R25MutatingCharRange& cr) {
     return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
 
+#if defined(__cpp_lib_containers_ranges) && __cpp_lib_containers_ranges >= 202202L
 int bad_r25_vector_from_range_user(R25MutatingRange& r) {
     g_r25_opt.emplace(1);
     std::vector<int> v(std::from_range, r);
     (void)v;
     return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
+#endif
 
 int bad_r25_vector_custom_iter_pair(int* p) {
     g_r25_opt.emplace(1);
@@ -9827,12 +9829,14 @@ int bad_r25_vector_custom_iter_pair(int* p) {
     return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
 
+#if defined(__cpp_lib_containers_ranges) && __cpp_lib_containers_ranges >= 202202L
 int bad_r25_string_from_range_user(R25MutatingCharRange& cr) {
     g_r25_opt.emplace(1);
     std::string s(std::from_range, cr);
     (void)s;
     return *g_r25_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
+#endif
 
 int bad_r25_string_custom_iter_pair(const char* p) {
     g_r25_opt.emplace(1);
@@ -9918,9 +9922,13 @@ int good_r25_string_view_and_wrapper_known_pure_ctors(std::array<char, 3>& char_
     opt_span.emplace(int_vec);
     std::pair<int, std::span<int>> pr_span(1, int_arr);
 
+#if defined(__cpp_lib_containers_ranges) && __cpp_lib_containers_ranges >= 202202L
     std::vector<int> v_from_arr(std::from_range, int_arr);
-    std::vector<int> v_from_it(int_vec.begin(), int_vec.end());
     std::string s_from_vec(std::from_range, char_vec);
+    (void)v_from_arr;
+    (void)s_from_vec;
+#endif
+    std::vector<int> v_from_it(int_vec.begin(), int_vec.end());
     std::set<int> st_pure(int_vec.begin(), int_vec.end());
 
     (void)sv_def;
@@ -9934,9 +9942,163 @@ int good_r25_string_view_and_wrapper_known_pure_ctors(std::array<char, 3>& char_
     (void)sv_str;
     (void)opt_span;
     (void)pr_span;
-    (void)v_from_arr;
     (void)v_from_it;
-    (void)s_from_vec;
     (void)st_pure;
     return *g_r25_opt;
+}
+
+// ---------------------------------------------------------------------------
+// 8z. Round-26: ternary branch-evaluated engagement tracking
+// ---------------------------------------------------------------------------
+
+static std::optional<int> g_r26_opt;
+std::optional<int> r26_get_opt();
+
+int r26_default_ternary_deref(
+    int v = *(g_r26_opt.has_value() ? (g_r26_opt.reset(), std::optional<int>{})
+                                    : std::optional<int>{1})) {
+    return v;
+}
+
+// Positive cases (MUST warn)
+
+int bad_r26_ternary_true_arm_resets_cond_opt() {
+    std::optional<int> o = 1;
+    std::optional<int> x =
+        o.has_value() ? (o.reset(), std::optional<int>{}) : std::optional<int>{1};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_ternary_assign_true_arm_resets_cond_opt() {
+    std::optional<int> o = 1;
+    std::optional<int> x = 2;
+    x = o.has_value() ? (o.reset(), std::optional<int>{}) : std::optional<int>{1};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_ternary_direct_deref_resets_cond_opt() {
+    std::optional<int> o = 1;
+    return *(o.has_value() ? (o.reset(), std::optional<int>{})  // expected-warning {{unchecked dereference of optional/expected value}}
+                           : std::optional<int>{1});
+}
+
+int bad_r26_ternary_direct_value_resets_cond_opt() {
+    std::optional<int> o = 1;
+    return (o.has_value() ? (o.reset(), std::optional<int>{}) : std::optional<int>{1})
+        .value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_ternary_false_arm_emplaces_cond_opt() {
+    std::optional<int> o;
+    std::optional<int> x =
+        o.has_value() ? std::optional<int>{1} : (o.emplace(1), std::optional<int>{});
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_ternary_true_arm_resets_and_returns_o() {
+    std::optional<int> o = 1;
+    std::optional<int> x = o.has_value() ? (o.reset(), o) : std::optional<int>{1};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_bco_false_arm_emplaces_cond_opt() {
+    std::optional<int> o;
+    std::optional<int> x = o ?: (o.emplace(1), std::optional<int>{});
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_bco_lvalue_false_arm_emplaces_cond_opt() {
+    std::optional<int> o;
+    std::optional<int> empty_b;
+    auto& r = o ?: (o.emplace(1), empty_b);
+    return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_nested_ternary_arm_resets_cond_opt() {
+    std::optional<int> o = 1;
+    std::optional<int> x =
+        o.has_value()
+            ? (o.reset(), (o.has_value() ? std::optional<int>{1} : std::optional<int>{}))
+            : std::optional<int>{1};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_short_circuit_or_cond_arm_resets(bool flag) {
+    std::optional<int> o = 1;
+    std::optional<int> x =
+        (o.has_value() || flag) ? (o.reset(), std::optional<int>{}) : std::optional<int>{1};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_short_circuit_and_cond_arm_emplaces(bool flag) {
+    std::optional<int> o;
+    std::optional<int> x =
+        (flag && o.has_value()) ? std::optional<int>{1} : (o.emplace(1), std::optional<int>{});
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_default_arg_ternary_resets_cond_opt() {
+    g_r26_opt.emplace(1);
+    return r26_default_ternary_deref();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_expected_ternary_arm_resets_cond() {
+    std::expected<int, int> e = 1;
+    std::expected<int, int> x =
+        e.has_value() ? (e = std::unexpected(0), std::expected<int, int>{std::unexpected(1)})
+                      : std::expected<int, int>{2};
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r26_glvalue_ternary_mutated_before_assign(bool cond) {
+    std::optional<int> a = 1;
+    std::optional<int> b = 1;
+    std::optional<int> x;
+    (a.reset(), x) = (cond ? a : b);
+    return *x;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn)
+
+int good_r26_ternary_fallback_engaged(std::optional<int> o) {
+    std::optional<int> x = o.has_value() ? o : std::optional<int>{2};
+    return *x;
+}
+
+int good_r26_ternary_both_arms_engaged(bool cond) {
+    std::optional<int> x = cond ? std::optional<int>{1} : std::optional<int>{2};
+    return *x;
+}
+
+int good_r26_ternary_true_arm_resets_but_yields_engaged() {
+    std::optional<int> o = 1;
+    std::optional<int> x =
+        o.has_value() ? (o.reset(), std::optional<int>{1}) : std::optional<int>{};
+    return *x;
+}
+
+int good_r26_ternary_false_arm_emplaces_and_yields_o(std::optional<int> o) {
+    std::optional<int> x = o.has_value() ? o : (o.emplace(1), o);
+    return *x;
+}
+
+int good_r26_bco_fallback_engaged(std::optional<int> o) {
+    std::optional<int> x = o ?: std::optional<int>{2};
+    return *x;
+}
+
+int good_r26_bco_untracked_rvalue_fallback_engaged() {
+    std::optional<int> x = r26_get_opt() ?: std::optional<int>{2};
+    return *x;
+}
+
+int good_r26_nested_ternary_all_paths_engaged(bool c1, std::optional<int> o) {
+    std::optional<int> x =
+        c1 ? (o.has_value() ? o : std::optional<int>{1}) : std::optional<int>{2};
+    return *x;
+}
+
+int good_r26_default_arg_ternary_false_arm_engaged() {
+    g_r26_opt.reset();
+    return r26_default_ternary_deref();
 }

@@ -639,6 +639,25 @@ struct LogicalExprFact {
     }
 };
 
+struct TernaryEngageFact {
+    EngageState state = EngageState::Unknown;
+    bool is_glvalue = false;
+
+    bool join_from(const TernaryEngageFact& other) {
+        bool changed = false;
+        const EngageState joined = join_engage(state, other.state);
+        if (joined != state) {
+            state = joined;
+            changed = true;
+        }
+        if (other.is_glvalue && !is_glvalue) {
+            is_glvalue = true;
+            changed = true;
+        }
+        return changed;
+    }
+};
+
 struct OptCfgState {
     bool initialized = false;
     bool terminated = false;
@@ -650,6 +669,10 @@ struct OptCfgState {
     // Outcome-indexed optional engagement facts captured at merge points of
     // materialized `&&`/`||` expressions (and inline default-arg evaluation).
     llvm::DenseMap<const BinaryOperator*, LogicalExprFact> expr_facts;
+    // Evaluation-time engagement facts captured on incoming CFG edges of
+    // optional/expected conditional operators (and inline default-arg evaluation)
+    // so post-arm mutations to condition operands cannot mis-select the other arm.
+    llvm::DenseMap<const AbstractConditionalOperator*, TernaryEngageFact> ternary_facts;
     // Must-alias map for reference declarations: canonical ref ValueDecl -> target OptPlaceKey.
     llvm::DenseMap<const ValueDecl*, OptPlaceKey> ref_aliases;
     // Tracked optional places that may be aliased by an untracked reference or pointer
@@ -974,6 +997,14 @@ struct OptCfgState {
         }
     }
 
+    void widen_glvalue_ternary_facts() {
+        for (auto& entry : ternary_facts) {
+            if (entry.second.is_glvalue) {
+                entry.second.state = EngageState::MaybeEmpty;
+            }
+        }
+    }
+
     void set_place_direct(const OptPlaceKey& k, EngageState es) {
         places[k] = es;
         auto matches_k = [&](const OptPlaceKey& t) {
@@ -1095,9 +1126,11 @@ struct OptCfgState {
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
         erase_expr_fact_places(obj_may_alias_place);
+        widen_glvalue_ternary_facts();
     }
 
     void invalidate_escaped_places() {
+        widen_glvalue_ternary_facts();
         llvm::SmallVector<OptPlaceKey, 8> to_inv;
         for (const OptPlaceKey& pk : escaped_places) {
             to_inv.push_back(pk);
@@ -1152,6 +1185,7 @@ struct OptCfgState {
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
         erase_expr_fact_places(matches_untracked);
+        widen_glvalue_ternary_facts();
     }
 
     void invalidate_escaped_bools() {
@@ -1175,6 +1209,7 @@ struct OptCfgState {
         set_place_direct(k, es);
         if (!is_mutation) return;
         propagate_alias_mutation(k, es);
+        widen_glvalue_ternary_facts();
     }
 
     void detach_ref_aliases_to_place(const OptPlaceKey& raw_k) {
@@ -1262,6 +1297,7 @@ struct OptCfgState {
         for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
         erase_expr_fact_places(under_k);
         detach_ref_aliases_to_place(k);
+        widen_glvalue_ternary_facts();
     }
 
     void invalidate_place_tree(const OptPlaceKey& raw_k) {
@@ -1294,6 +1330,7 @@ struct OptCfgState {
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
         erase_expr_fact_places(under_field);
         detach_ptr_field_ref_aliases(k);
+        widen_glvalue_ternary_facts();
     }
 
     void invalidate_fields_of(const ValueDecl* base) {
@@ -1327,6 +1364,7 @@ struct OptCfgState {
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
         erase_expr_fact_places([&](const OptPlaceKey& t) { return t.base == base; });
         detach_ptr_field_ref_aliases(root_k);
+        widen_glvalue_ternary_facts();
     }
 
     void invalidate_globals() {
@@ -1381,6 +1419,7 @@ struct OptCfgState {
         }
         for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
         erase_expr_fact_places([](const OptPlaceKey& t) { return is_global_var(t.base); });
+        widen_glvalue_ternary_facts();
     }
 
     bool join_from(const OptCfgState& other) {
@@ -1393,6 +1432,7 @@ struct OptCfgState {
             places = other.places;
             bool_facts = other.bool_facts;
             expr_facts = other.expr_facts;
+            ternary_facts = other.ternary_facts;
             ref_aliases = other.ref_aliases;
             escaped_places = other.escaped_places;
             escaped_indirect_opt_types = other.escaped_indirect_opt_types;
@@ -1440,6 +1480,19 @@ struct OptCfgState {
         }
         for (const BinaryOperator* bo : drop_expr_facts) {
             expr_facts.erase(bo);
+            changed = true;
+        }
+        llvm::SmallVector<const AbstractConditionalOperator*, 4> drop_ternary_facts;
+        for (auto& entry : ternary_facts) {
+            const auto oit = other.ternary_facts.find(entry.first);
+            if (oit == other.ternary_facts.end()) {
+                drop_ternary_facts.push_back(entry.first);
+            } else if (entry.second.join_from(oit->second)) {
+                changed = true;
+            }
+        }
+        for (const AbstractConditionalOperator* aco : drop_ternary_facts) {
+            ternary_facts.erase(aco);
             changed = true;
         }
         llvm::SmallVector<const ValueDecl*, 4> drop_aliases;
@@ -3887,6 +3940,16 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return EngageState::Engaged;
     }
 
+    EngageState eval_bco_true_engagement(const BinaryConditionalOperator* bco,
+                                         const OptCfgState& st) {
+        const EngageState true_es = eval_engagement(bco->getTrueExpr(), st);
+        if (true_es != EngageState::MaybeEmpty) return true_es;
+        if (bco->getCommon() && is_optional_like_type(bco->getCommon()->getType())) {
+            return EngageState::Engaged;
+        }
+        return true_es;
+    }
+
     EngageState eval_engagement(const Expr* e, const OptCfgState& st) {
         e = strip_transparent(e);
         if (!e) return EngageState::MaybeEmpty;
@@ -3912,39 +3975,28 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* cond_op = dyn_cast<ConditionalOperator>(e)) {
-            OptCfgState st_true = st;
-            OptCfgState st_false = st;
-            const bool can_true = refine_opt_condition(cond_op->getCond(), true, st_true);
-            const bool can_false = refine_opt_condition(cond_op->getCond(), false, st_false);
-            if (can_true && !can_false) {
-                return eval_engagement(cond_op->getTrueExpr(), st_true);
+            const auto fit = st.ternary_facts.find(cond_op);
+            if (fit != st.ternary_facts.end()) {
+                return fit->second.state;
             }
-            if (!can_true && can_false) {
-                return eval_engagement(cond_op->getFalseExpr(), st_false);
+            if (auto lit = extract_bool_literal(cond_op->getCond())) {
+                return eval_engagement(*lit ? cond_op->getTrueExpr() : cond_op->getFalseExpr(), st);
             }
-            if (can_true && can_false) {
-                return join_engage(eval_engagement(cond_op->getTrueExpr(), st_true),
-                                   eval_engagement(cond_op->getFalseExpr(), st_false));
-            }
-            return EngageState::Unknown;
+            return join_engage(eval_engagement(cond_op->getTrueExpr(), st),
+                               eval_engagement(cond_op->getFalseExpr(), st));
         }
 
         if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
-            OptCfgState st_true = st;
-            OptCfgState st_false = st;
-            const bool can_true = refine_opt_condition(bco->getCommon(), true, st_true);
-            const bool can_false = refine_opt_condition(bco->getCommon(), false, st_false);
-            if (can_true && !can_false) {
-                return eval_engagement(bco->getCommon(), st_true);
+            const auto fit = st.ternary_facts.find(bco);
+            if (fit != st.ternary_facts.end()) {
+                return fit->second.state;
             }
-            if (!can_true && can_false) {
-                return eval_engagement(bco->getFalseExpr(), st_false);
+            if (auto lit = extract_bool_literal(bco->getCommon())) {
+                return *lit ? eval_bco_true_engagement(bco, st)
+                            : eval_engagement(bco->getFalseExpr(), st);
             }
-            if (can_true && can_false) {
-                return join_engage(eval_engagement(bco->getCommon(), st_true),
-                                   eval_engagement(bco->getFalseExpr(), st_false));
-            }
-            return EngageState::Unknown;
+            return join_engage(eval_bco_true_engagement(bco, st),
+                               eval_engagement(bco->getFalseExpr(), st));
         }
 
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
@@ -7962,6 +8014,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 }
                 const bool t_live = can_t && !st_t.terminated;
                 const bool f_live = can_f && !st_f.terminated;
+                const bool track_ternary = is_optional_like_type(cond_op->getType());
+                EngageState ternary_es = EngageState::Unknown;
+                if (track_ternary) {
+                    if (t_live && f_live) {
+                        ternary_es = join_engage(eval_engagement(cond_op->getTrueExpr(), st_t),
+                                                 eval_engagement(cond_op->getFalseExpr(), st_f));
+                    } else if (t_live) {
+                        ternary_es = eval_engagement(cond_op->getTrueExpr(), st_t);
+                    } else if (f_live) {
+                        ternary_es = eval_engagement(cond_op->getFalseExpr(), st_f);
+                    }
+                }
                 if (t_live && f_live) {
                     st = st_t;
                     st.join_from(st_f);
@@ -7973,6 +8037,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     st = st_t;
                 } else if (can_f && st_f.terminated) {
                     st = st_f;
+                }
+                if (track_ternary && !st.terminated) {
+                    st.ternary_facts[cond_op] =
+                        TernaryEngageFact{ternary_es, cond_op->isGLValue()};
                 }
                 return;
             }
@@ -7997,6 +8065,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                            unevaluated_stmts, false);
                 }
                 const bool f_live = can_f && !st_f.terminated;
+                const bool track_ternary = is_optional_like_type(bco->getType());
+                EngageState ternary_es = EngageState::Unknown;
+                if (track_ternary) {
+                    if (can_t && f_live) {
+                        ternary_es = join_engage(eval_bco_true_engagement(bco, st_t),
+                                                 eval_engagement(bco->getFalseExpr(), st_f));
+                    } else if (can_t) {
+                        ternary_es = eval_bco_true_engagement(bco, st_t);
+                    } else if (f_live) {
+                        ternary_es = eval_engagement(bco->getFalseExpr(), st_f);
+                    }
+                }
                 if (can_t && f_live) {
                     st = st_t;
                     st.join_from(st_f);
@@ -8006,6 +8086,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     st = st_f;
                 } else if (can_f && st_f.terminated) {
                     st = st_f;
+                }
+                if (track_ternary && !st.terminated) {
+                    st.ternary_facts[bco] = TernaryEngageFact{ternary_es, bco->isGLValue()};
                 }
                 return;
             }
@@ -8446,12 +8529,76 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseMap<const AbstractConditionalOperator*, const CFGBlock*> aco_to_merge;
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
             for (const CFGElement& elem : *b) {
                 if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
                     cfg_stmts.insert(cfg_stmt->getStmt());
                 }
+            }
+            if (!b->empty()) {
+                if (const auto first_stmt = (*b)[0].getAs<CFGStmt>()) {
+                    if (const auto* aco =
+                            dyn_cast_or_null<AbstractConditionalOperator>(first_stmt->getStmt());
+                        aco && is_optional_like_type(aco->getType())) {
+                        aco_to_merge[aco] = b;
+                    }
+                }
+            }
+        }
+
+        struct TernaryMergeInfo {
+            const AbstractConditionalOperator* aco = nullptr;
+            const CFGBlock* term_block = nullptr;
+            llvm::BitVector true_arm_blocks;
+            llvm::BitVector false_arm_blocks;
+        };
+        llvm::DenseMap<const CFGBlock*, TernaryMergeInfo> ternary_merges;
+        if (!aco_to_merge.empty()) {
+            auto mark_arm = [&](const CFGBlock* entry,
+                                const CFGBlock* term_block,
+                                const CFGBlock* merge_block,
+                                llvm::BitVector& visited) {
+                visited.resize(num_blocks, false);
+                if (!entry || entry == merge_block || entry == term_block) return;
+                llvm::SmallVector<const CFGBlock*, 16> arm_stack;
+                visited.set(entry->getBlockID());
+                arm_stack.push_back(entry);
+                while (!arm_stack.empty()) {
+                    const CFGBlock* cur_b = arm_stack.pop_back_val();
+                    for (const CFGBlock::AdjacentBlock& s_adj : cur_b->succs()) {
+                        const CFGBlock* s_blk = s_adj.getReachableBlock();
+                        if (!s_blk || s_blk == merge_block || s_blk == term_block) continue;
+                        if (is_eh_dispatch_or_catch_block(s_blk)) continue;
+                        const unsigned sid = s_blk->getBlockID();
+                        if (!visited.test(sid)) {
+                            visited.set(sid);
+                            arm_stack.push_back(s_blk);
+                        }
+                    }
+                }
+            };
+            for (const CFGBlock* b : *cfg) {
+                if (!b || b->succ_size() != 2) continue;
+                const auto* aco =
+                    dyn_cast_or_null<AbstractConditionalOperator>(b->getTerminatorStmt());
+                if (!aco) continue;
+                const auto mit = aco_to_merge.find(aco);
+                if (mit == aco_to_merge.end()) continue;
+                const CFGBlock* merge_block = mit->second;
+                auto succ_it = b->succ_begin();
+                const CFGBlock* t_entry = succ_it->getReachableBlock();
+                if (!t_entry) t_entry = succ_it->getPossiblyUnreachableBlock();
+                ++succ_it;
+                const CFGBlock* f_entry = succ_it->getReachableBlock();
+                if (!f_entry) f_entry = succ_it->getPossiblyUnreachableBlock();
+                TernaryMergeInfo info;
+                info.aco = aco;
+                info.term_block = b;
+                mark_arm(t_entry, b, merge_block, info.true_arm_blocks);
+                mark_arm(f_entry, b, merge_block, info.false_arm_blocks);
+                ternary_merges[merge_block] = std::move(info);
             }
         }
 
@@ -8613,6 +8760,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                               /*at_cfg_terminator=*/true)) {
                         continue;
                     }
+                    if (const auto* term_aco =
+                            dyn_cast_or_null<AbstractConditionalOperator>(term_stmt)) {
+                        edge_state.ternary_facts.erase(term_aco);
+                    }
                 }
 
                 if (!is_eh_edge && !s->empty()) {
@@ -8644,6 +8795,43 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             }
                             edge_state.expr_facts[merge_bo] = std::move(fact);
                         }
+                    }
+                    const auto tmit = ternary_merges.find(s);
+                    if (tmit != ternary_merges.end()) {
+                        const TernaryMergeInfo& info = tmit->second;
+                        const AbstractConditionalOperator* merge_aco = info.aco;
+                        bool in_true = false;
+                        bool in_false = false;
+                        if (b == info.term_block && cond_branch) {
+                            in_true = (idx == 0);
+                            in_false = (idx == 1);
+                        } else {
+                            const unsigned pred_id = b->getBlockID();
+                            in_true = pred_id < info.true_arm_blocks.size() &&
+                                      info.true_arm_blocks.test(pred_id);
+                            in_false = pred_id < info.false_arm_blocks.size() &&
+                                       info.false_arm_blocks.test(pred_id);
+                        }
+                        auto eval_true_arm = [&]() -> EngageState {
+                            if (const auto* bco =
+                                    dyn_cast<BinaryConditionalOperator>(merge_aco)) {
+                                return eval_bco_true_engagement(bco, edge_state);
+                            }
+                            return eval_engagement(merge_aco->getTrueExpr(), edge_state);
+                        };
+                        auto eval_false_arm = [&]() -> EngageState {
+                            return eval_engagement(merge_aco->getFalseExpr(), edge_state);
+                        };
+                        EngageState arm_es = EngageState::MaybeEmpty;
+                        if (in_true && !in_false) {
+                            arm_es = eval_true_arm();
+                        } else if (in_false && !in_true) {
+                            arm_es = eval_false_arm();
+                        } else {
+                            arm_es = join_engage(eval_true_arm(), eval_false_arm());
+                        }
+                        edge_state.ternary_facts[merge_aco] =
+                            TernaryEngageFact{arm_es, merge_aco->isGLValue()};
                     }
                 }
 

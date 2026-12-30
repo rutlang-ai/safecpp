@@ -129,19 +129,24 @@ struct FieldStep {
     bool operator!=(const FieldStep& other) const { return !(*this == other); }
 };
 
-// A first-class resource storage location: either a root local variable `(var, {})` or a
-// nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`.
+// A first-class resource storage location: either a root local variable `(var, {})`, a
+// nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`, or
+// a synthetic constant descriptor slot `(var == nullptr, const_fd >= 3)` created by dup2/dup3.
 struct Slot {
     const VarDecl* var = nullptr;
+    int64_t const_fd = -1;
     llvm::SmallVector<FieldStep, 4> path;
     QualType type;
     uint32_t id = 0;
 
+    bool is_const_fd() const { return !var && const_fd >= 0; }
     bool is_root() const { return path.empty(); }
     bool has_param_root() const { return var && isa<ParmVarDecl>(var); }
 
     bool has_prefix(const Slot* prefix) const {
-        if (!prefix || var != prefix->var) return false;
+        if (!prefix) return false;
+        if (is_const_fd() || prefix->is_const_fd()) return this == prefix;
+        if (var != prefix->var) return false;
         if (prefix->path.size() > path.size()) return false;
         for (size_t i = 0; i < prefix->path.size(); ++i) {
             if (path[i] != prefix->path[i]) return false;
@@ -154,11 +159,28 @@ struct Slot {
 class SlotPool {
     std::deque<Slot> storage;
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 4>> by_var;
+    llvm::DenseMap<int64_t, const Slot*> by_const_fd;
 
 public:
     const Slot* get_root(const VarDecl* var) {
         if (!var) return nullptr;
         return get_slot(var, {});
+    }
+
+    const Slot* get_const_fd(int64_t fd, QualType int_ty) {
+        if (fd < 3) return nullptr;
+        if (auto it = by_const_fd.find(fd); it != by_const_fd.end()) return it->second;
+        const uint32_t id = static_cast<uint32_t>(storage.size());
+        storage.push_back(Slot{nullptr, fd, {}, int_ty, id});
+        const Slot* ptr = &storage.back();
+        by_const_fd[fd] = ptr;
+        return ptr;
+    }
+
+    const Slot* find_const_fd(int64_t fd) const {
+        if (fd < 3) return nullptr;
+        auto it = by_const_fd.find(fd);
+        return (it != by_const_fd.end()) ? it->second : nullptr;
     }
 
     const Slot* get_slot(const VarDecl* var,
@@ -182,8 +204,8 @@ public:
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{var, llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty,
-                               id});
+        storage.push_back(Slot{var, -1, llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()),
+                               ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
         return ptr;
@@ -229,6 +251,8 @@ struct PendingRebindInfo {
     RebindFailureAction on_failure = RebindFailureAction::RestoreTarget;
     // Canonical (id-sorted) pre-call ResourceValue for each slot in target's alias group.
     llvm::SmallVector<std::pair<const Slot*, ResourceValue>, 4> saved_states;
+    // Pre-call conditional open-alias coverage for target (if any).
+    llvm::SmallVector<const Slot*, 2> saved_open_deps;
     // True when keyed on `target` itself for a direct call in a condition
     // (e.g. `if (dup2(src, dst) < 0)` or `if (!freopen(..., f))`).
     bool direct_call = false;
@@ -249,7 +273,8 @@ struct PendingRebindInfo {
         if (target != other.target || on_failure != other.on_failure ||
             direct_call != other.direct_call || overwritten_slot != other.overwritten_slot ||
             assign_loc.getRawEncoding() != other.assign_loc.getRawEncoding() ||
-            saved_states.size() != other.saved_states.size()) {
+            saved_states.size() != other.saved_states.size() ||
+            saved_open_deps != other.saved_open_deps) {
             return false;
         }
         for (size_t i = 0; i < saved_states.size(); ++i) {
@@ -1630,7 +1655,8 @@ public:
         if (!expr) return;
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (!acquire_return_kind(call, context).empty() ||
-                is_freopen_fn(call->getDirectCallee())) {
+                is_freopen_fn(call->getDirectCallee()) ||
+                is_signalfd_fn(call->getDirectCallee())) {
                 consumed.insert(call);
             }
             return;
@@ -2394,7 +2420,12 @@ public:
 
 private:
     uint64_t slot_diag_key(const Slot* slot) const {
-        if (!slot || !slot->var) return 0;
+        if (!slot) return 0;
+        if (slot->is_const_fd()) {
+            return (1ULL << 63) ^
+                   (static_cast<uint64_t>(slot->const_fd) * 0x9e3779b97f4a7c15ULL);
+        }
+        if (!slot->var) return 0;
         const auto& sm = context.getSourceManager();
         uint64_t h = sm.getExpansionLoc(slot->var->getLocation()).getRawEncoding();
         for (const FieldStep& step : slot->path) {
@@ -2458,6 +2489,108 @@ private:
         return nullptr;
     }
 
+    enum class SignalfdMode : uint8_t {
+        None,
+        Acquire,
+        ReconfigConst,
+        ReconfigSlot,
+        MaybeAcquireReconfigSlot,
+    };
+
+    bool is_borrowed_param_slot(const Slot* slot, const CfgState& state) const {
+        if (!slot) return false;
+        for (const Slot* m : state.alias_group(slot)) {
+            if (m->has_param_root()) return true;
+        }
+        return false;
+    }
+
+    bool signalfd_arg_may_acquire(const Expr* expr,
+                                  const FunctionDecl* fn,
+                                  const CfgState& state,
+                                  unsigned depth = 0) const {
+        if (!expr || depth > 8) return false;
+        expr = strip_wrappers(expr);
+        if (!expr) return false;
+        int64_t cval = 0;
+        if (eval_int_const(expr, cval)) {
+            return cval == -1;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                return signalfd_arg_may_acquire(cast_expr->getSubExpr(), fn, state, depth + 1);
+            }
+            return false;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            return signalfd_arg_may_acquire(bin->getRHS(), fn, state, depth + 1);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            return signalfd_arg_may_acquire(cond->getTrueExpr(), fn, state, depth + 1) ||
+                   signalfd_arg_may_acquire(cond->getFalseExpr(), fn, state, depth + 1);
+        }
+        if (const Slot* s = extract_result_slot(expr, fn, *current_slots, &state)) {
+            if (is_borrowed_param_slot(s, state)) return false;
+            return state.get_slot(s).has(ResourceValue::BitUnowned);
+        }
+        return false;
+    }
+
+    SignalfdMode classify_signalfd_call(const CallExpr* call,
+                                        const FunctionDecl* fn,
+                                        const CfgState& state,
+                                        const Slot*& out_slot) const {
+        out_slot = nullptr;
+        if (!call || call->getNumArgs() < 1 || !is_signalfd_fn(call->getDirectCallee())) {
+            return SignalfdMode::None;
+        }
+        const Expr* arg0 = call->getArg(0);
+        int64_t cval = 0;
+        if (eval_int_const(arg0, cval)) {
+            return (cval == -1) ? SignalfdMode::Acquire : SignalfdMode::ReconfigConst;
+        }
+        if (const Slot* fd_slot = extract_result_slot(arg0, fn, *current_slots, &state)) {
+            out_slot = fd_slot;
+            if (is_borrowed_param_slot(fd_slot, state)) {
+                return SignalfdMode::ReconfigSlot;
+            }
+            const ResourceValue rv = state.get_slot(fd_slot);
+            if (rv.bits == ResourceValue::BitClosed || !rv.has(ResourceValue::BitUnowned)) {
+                return SignalfdMode::ReconfigSlot;
+            }
+            bool has_tracked_resource =
+                (rv.bits & (ResourceValue::BitOpen | ResourceValue::BitEscaped |
+                            ResourceValue::BitClosed)) != 0;
+            if (!has_tracked_resource) {
+                for (const Slot* m : state.alias_group(fd_slot)) {
+                    if (m == fd_slot) continue;
+                    const ResourceValue mrv = state.get_slot(m);
+                    if (mrv.bits & (ResourceValue::BitOpen | ResourceValue::BitEscaped)) {
+                        has_tracked_resource = true;
+                        break;
+                    }
+                }
+            }
+            if (has_tracked_resource) {
+                return SignalfdMode::MaybeAcquireReconfigSlot;
+            }
+            out_slot = nullptr;
+            return SignalfdMode::Acquire;
+        }
+        if (signalfd_arg_may_acquire(arg0, fn, state)) {
+            return SignalfdMode::Acquire;
+        }
+        return SignalfdMode::ReconfigConst;
+    }
+
+    const Slot* find_const_fd_slot_for_expr(const Expr* expr) const {
+        int64_t cval = 0;
+        if (eval_int_const(expr, cval) && cval >= 3) {
+            return current_slots->find_const_fd(cval);
+        }
+        return nullptr;
+    }
+
     // Extract a slot being checked in a condition, including `h.fd`, `(fd = open(...))`,
     // `(h.fd = open(...))`, `(do_log(), h.fd)`, `dup2(src, dst)` / `dup3(src, dst, flags)`,
     // `signalfd(fd, ...)`, and `freopen(..., f)`.
@@ -2484,14 +2617,33 @@ private:
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 int64_t cval = 0;
-                if (!eval_int_const(call->getArg(1), cval)) {
+                if (eval_int_const(call->getArg(1), cval)) {
+                    if (cval >= 3) {
+                        if (const Slot* cslot = current_slots->find_const_fd(cval)) {
+                            if (from_direct_call) *from_direct_call = true;
+                            return cslot;
+                        }
+                    }
+                } else {
                     if (from_direct_call) *from_direct_call = true;
                     return extract_result_slot(call->getArg(1), fn, *current_slots, state);
                 }
             }
-            if (is_signalfd_reconfig_call(call, context)) {
-                if (from_direct_call) *from_direct_call = true;
-                return extract_result_slot(call->getArg(0), fn, *current_slots, state);
+            if (is_signalfd_fn(callee) && call->getNumArgs() >= 1) {
+                if (state) {
+                    const Slot* fd_slot = nullptr;
+                    const SignalfdMode mode =
+                        classify_signalfd_call(call, fn, *state, fd_slot);
+                    if ((mode == SignalfdMode::ReconfigSlot ||
+                         mode == SignalfdMode::MaybeAcquireReconfigSlot) &&
+                        fd_slot) {
+                        if (from_direct_call) *from_direct_call = true;
+                        return fd_slot;
+                    }
+                } else if (is_signalfd_reconfig_call(call, context)) {
+                    if (from_direct_call) *from_direct_call = true;
+                    return extract_result_slot(call->getArg(0), fn, *current_slots, state);
+                }
             }
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 if (from_direct_call) *from_direct_call = true;
@@ -2798,6 +2950,17 @@ private:
         escape_lambda_releases_in_expr(expr, state);
         expr = strip_wrappers(expr);
         if (!expr) return;
+        if (const Slot* cslot = find_const_fd_slot_for_expr(expr)) {
+            escape_slot_if_open(cslot, state);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr);
+            call && is_dup_replace_fn(call->getDirectCallee()) && call->getNumArgs() >= 2) {
+            if (const Slot* cslot = find_const_fd_slot_for_expr(call->getArg(1))) {
+                escape_slot_if_open(cslot, state);
+                return;
+            }
+        }
         if (const Slot* slot = extract_direct_slot(expr, fn, *current_slots)) {
             escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             return;
@@ -2903,7 +3066,13 @@ private:
                         const FunctionDecl* fn,
                         CfgState& state,
                         bool diagnose) {
-        const Slot* slot = extract_result_slot(arg, fn, *current_slots, &state);
+        const Slot* slot = nullptr;
+        if (expected_kind == "fd") {
+            slot = find_const_fd_slot_for_expr(arg);
+        }
+        if (!slot) {
+            slot = extract_result_slot(arg, fn, *current_slots, &state);
+        }
         if (!slot) return;
 
         const auto group = state.alias_group(slot);
@@ -2994,6 +3163,7 @@ private:
         bool has_resource = false;
         bool from_rebind_call = false;
         llvm::SmallVector<const Slot*, 2> open_alias_deps;
+        bool may_acquire_rebind = false;
     };
 
     static void merge_conditional_open_deps(const RhsInfo& t,
@@ -3059,6 +3229,15 @@ private:
                     // Duplicating onto stdin/stdout/stderr (0/1/2) does not create an owned handle.
                     if (cval >= 0 && cval <= 2) return {};
                     if (cval >= 3) {
+                        int64_t src_cval = 0;
+                        const bool same_const_fd =
+                            eval_int_const(call->getArg(0), src_cval) && src_cval == cval;
+                        if (const Slot* cslot = current_slots->find_const_fd(cval);
+                            cslot && state.vars.count(cslot)) {
+                            return RhsInfo{state.get_slot(cslot), cslot, nullptr, true,
+                                           !same_const_fd};
+                        }
+                        if (same_const_fd) return {};
                         return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
                     }
                     return {};
@@ -3071,16 +3250,29 @@ private:
                 }
                 return {};
             }
-            if (is_signalfd_reconfig_call(call, context)) {
-                if (const Slot* fd_slot =
-                        extract_result_slot(call->getArg(0), fn, *current_slots, &state)) {
-                    if (state.vars.count(fd_slot)) {
-                        const ResourceValue rv = state.get_slot(fd_slot);
-                        if (rv.bits == ResourceValue::BitClosed) return {};
-                        return RhsInfo{rv, fd_slot, nullptr, true, true};
-                    }
+            if (is_signalfd_fn(callee) && call->getNumArgs() >= 1) {
+                const Slot* fd_slot = nullptr;
+                const SignalfdMode mode = classify_signalfd_call(call, fn, state, fd_slot);
+                switch (mode) {
+                    case SignalfdMode::Acquire:
+                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
+                    case SignalfdMode::ReconfigSlot:
+                        if (fd_slot && state.vars.count(fd_slot)) {
+                            const ResourceValue rv = state.get_slot(fd_slot);
+                            if (rv.bits == ResourceValue::BitClosed) return {};
+                            return RhsInfo{rv, fd_slot, nullptr, true, true};
+                        }
+                        return {};
+                    case SignalfdMode::MaybeAcquireReconfigSlot:
+                        if (fd_slot && state.vars.count(fd_slot)) {
+                            return RhsInfo{ResourceValue::open("fd"), fd_slot, nullptr, true, true,
+                                           {}, /*may_acquire_rebind=*/true};
+                        }
+                        return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
+                    case SignalfdMode::ReconfigConst:
+                    case SignalfdMode::None:
+                        return {};
                 }
-                return {};
             }
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 const Expr* arg2 = call->getArg(2);
@@ -3102,7 +3294,10 @@ private:
             if (!k.empty()) {
                 const Slot* adopted = nullptr;
                 if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
-                    adopted = extract_result_slot(call->getArg(0), fn, *current_slots, &state);
+                    adopted = find_const_fd_slot_for_expr(call->getArg(0));
+                    if (!adopted) {
+                        adopted = extract_result_slot(call->getArg(0), fn, *current_slots, &state);
+                    }
                 }
                 return RhsInfo{ResourceValue::open(k), nullptr, adopted, true, false};
             }
@@ -3768,6 +3963,25 @@ private:
         // Self-assignment `h = h` (or `dst = dup2(src, dst)`, `fd = signalfd(fd, ...)`,
         // `f = freopen(..., f)`).
         if (info.source_slot == dst) {
+            if (info.may_acquire_rebind) {
+                // Nonconstant signalfd(fd, ...) where fd may be -1 or an existing open fd:
+                // on success `dst` holds a guaranteed Open fd (possibly newly acquired and thus
+                // no longer guaranteed to alias prior aliases/open_alias_deps), while failure
+                // restores/diagnoses via pending_rebinds.
+                for (const Slot* member : state.alias_group(dst)) {
+                    if (member == dst) continue;
+                    auto it = state.vars.find(member);
+                    if (it != state.vars.end() && it->second.may_be_open()) {
+                        it->second.bits = static_cast<uint8_t>(
+                            (it->second.bits & ~ResourceValue::BitOpen) |
+                            ResourceValue::BitEscaped);
+                    }
+                }
+                state.break_aliases_for(dst);
+                state.open_alias_deps.erase(dst);
+                state.invalidate_guards_for(dst);
+                state.vars[dst] = info.value;
+            }
             if (has_rebind && info.from_rebind_call) {
                 rebind_info.overwritten_slot = dst;
                 rebind_info.assign_loc = assign_loc;
@@ -3792,6 +4006,21 @@ private:
             if (!info.from_rebind_call && info.value.may_be_closed()) {
                 check_use_after_close(info.source_slot, uac_loc, state, diagnose);
             }
+            if (info.may_acquire_rebind) {
+                for (const Slot* member : state.alias_group(info.source_slot)) {
+                    if (member == dst) continue;
+                    auto it = state.vars.find(member);
+                    if (it != state.vars.end() && it->second.may_be_open()) {
+                        it->second.bits = static_cast<uint8_t>(
+                            (it->second.bits & ~ResourceValue::BitOpen) |
+                            ResourceValue::BitEscaped);
+                    }
+                }
+                state.break_aliases_for(dst);
+                state.open_alias_deps.erase(dst);
+                state.invalidate_guards_for(dst);
+                state.vars[dst] = info.value;
+            }
             if (has_rebind && info.from_rebind_call) {
                 rebind_info.overwritten_slot = dst;
                 rebind_info.assign_loc = assign_loc;
@@ -3812,13 +4041,15 @@ private:
             }
             // Preserve alias-group membership even when src already transferred Open ownership
             // to another alias (e.g. `int b = a; int c = a; close(c); close(b);`).
-            const bool track_alias = info.value.bits != ResourceValue::BitUnowned ||
-                                     !info.value.kind.empty() ||
-                                     info.source_slot->has_param_root() ||
-                                     state.alias_group(info.source_slot).size() > 1 ||
-                                     has_rebind;
+            // When `info.may_acquire_rebind` is true, `dst` may hold a newly created fd while
+            // `info.source_slot` remains -1, so do not must-alias `dst` to `info.source_slot`.
+            const bool track_alias =
+                !info.may_acquire_rebind &&
+                (info.value.bits != ResourceValue::BitUnowned || !info.value.kind.empty() ||
+                 info.source_slot->has_param_root() ||
+                 state.alias_group(info.source_slot).size() > 1 || has_rebind);
             // Avoid populating strictly-Unowned non-aliased non-root field slots (e.g., `tag`).
-            if (!dst->is_root() && !track_alias &&
+            if (!dst->is_root() && !track_alias && !info.may_acquire_rebind &&
                 info.value.bits == ResourceValue::BitUnowned && info.value.kind.empty()) {
                 state.vars.erase(dst);
                 return;
@@ -3826,14 +4057,16 @@ private:
             state.vars[dst] = info.value;
             if (info.value.may_be_open()) {
                 // Propagate any conditional open-alias coverage from source_slot to dst before
-                // marking source_slot's alias group as Escaped.
-                if (auto dep_it = state.open_alias_deps.find(info.source_slot);
-                    dep_it != state.open_alias_deps.end()) {
-                    llvm::SmallVector<const Slot*, 2> moved = dep_it->second;
-                    state.open_alias_deps.erase(dep_it);
-                    CfgState::normalize_dep_list(dst, moved);
-                    if (!moved.empty()) {
-                        state.open_alias_deps[dst] = std::move(moved);
+                // marking source_slot's alias group as Escaped (unless dst may be newly acquired).
+                if (!info.may_acquire_rebind) {
+                    if (auto dep_it = state.open_alias_deps.find(info.source_slot);
+                        dep_it != state.open_alias_deps.end()) {
+                        llvm::SmallVector<const Slot*, 2> moved = dep_it->second;
+                        state.open_alias_deps.erase(dep_it);
+                        CfgState::normalize_dep_list(dst, moved);
+                        if (!moved.empty()) {
+                            state.open_alias_deps[dst] = std::move(moved);
+                        }
                     }
                 }
                 // Mark source (and any open aliases in its group) as Escaped so only dst warns
@@ -4580,91 +4813,116 @@ private:
                 // Evaluate arg 0 (src) first so dup2(fd, fd) after close(fd) still reports UAC.
                 eval_stmt(call->getArg(0), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
+                if (const Slot* src_cslot = find_const_fd_slot_for_expr(call->getArg(0))) {
+                    check_use_after_close(src_cslot, call->getArg(0)->getBeginLoc(), state,
+                                          diagnose);
+                }
                 handled_arg[0] = true;
 
                 const Expr* arg1 = call->getArg(1);
+                const Slot* dst_slot = nullptr;
                 int64_t cval = 0;
                 if (eval_int_const(arg1, cval)) {
                     handled_arg[1] = true;
+                    int64_t src_cval = 0;
+                    const bool same_const_fd =
+                        eval_int_const(call->getArg(0), src_cval) && src_cval == cval;
+                    // Track nonstandard constant destinations (>= 3) via a synthetic constant-fd
+                    // slot; stdio descriptors 0..2 and no-op self-dup remain exempt.
+                    if (cval >= 3 && !same_const_fd) {
+                        dst_slot = current_slots->get_const_fd(cval, context.IntTy);
+                    }
                 } else {
                     eval_release_arg(arg1, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                     handled_arg[1] = true;
-                    if (const Slot* dst_slot =
-                            extract_result_slot(arg1, fn, *current_slots, &state)) {
-                        const auto saved = capture_group_states(dst_slot, state);
-                        state.invalidate_guards_for(dst_slot);
-                        state.invalidate_pending_rebinds_for(dst_slot);
-                        const auto group = state.alias_group(dst_slot);
-                        if (dst_slot->has_param_root()) {
+                    dst_slot = extract_result_slot(arg1, fn, *current_slots, &state);
+                }
+                if (dst_slot) {
+                    const auto saved = capture_group_states(dst_slot, state);
+                    state.invalidate_guards_for(dst_slot);
+                    state.invalidate_pending_rebinds_for(dst_slot);
+                    const auto group = state.alias_group(dst_slot);
+                    if (dst_slot->has_param_root()) {
+                        for (const Slot* m : group) {
+                            auto it = state.vars.find(m);
+                            if (it != state.vars.end()) {
+                                if (it->second.may_be_closed()) {
+                                    it->second.bits = static_cast<uint8_t>(
+                                        (it->second.bits & ~ResourceValue::BitClosed) |
+                                        ResourceValue::BitUnowned);
+                                }
+                                if (it->second.kind.empty()) it->second.kind = "fd";
+                            }
+                        }
+                    } else {
+                        bool any_open = false;
+                        for (const Slot* m : group) {
+                            if (state.get_slot(m).may_be_open()) any_open = true;
+                        }
+                        if (any_open) {
                             for (const Slot* m : group) {
                                 auto it = state.vars.find(m);
                                 if (it != state.vars.end()) {
-                                    if (it->second.may_be_closed()) {
-                                        it->second.bits = static_cast<uint8_t>(
-                                            (it->second.bits & ~ResourceValue::BitClosed) |
-                                            ResourceValue::BitUnowned);
+                                    it->second.bits = static_cast<uint8_t>(
+                                        it->second.bits & ~ResourceValue::BitClosed);
+                                    if (it->second.bits == 0) {
+                                        it->second.bits = ResourceValue::BitEscaped;
                                     }
                                     if (it->second.kind.empty()) it->second.kind = "fd";
                                 }
                             }
                         } else {
-                            bool any_open = false;
                             for (const Slot* m : group) {
-                                if (state.get_slot(m).may_be_open()) any_open = true;
-                            }
-                            if (any_open) {
-                                for (const Slot* m : group) {
-                                    auto it = state.vars.find(m);
-                                    if (it != state.vars.end()) {
-                                        it->second.bits = static_cast<uint8_t>(
-                                            it->second.bits & ~ResourceValue::BitClosed);
-                                        if (it->second.bits == 0) {
-                                            it->second.bits = ResourceValue::BitEscaped;
-                                        }
-                                        if (it->second.kind.empty()) it->second.kind = "fd";
-                                    }
-                                }
-                            } else {
-                                for (const Slot* m : group) {
-                                    if (m == dst_slot) {
-                                        state.vars[m] = ResourceValue::open("fd");
-                                    } else {
-                                        state.vars[m] = ResourceValue::escaped("fd");
-                                    }
+                                if (m == dst_slot) {
+                                    state.vars[m] = ResourceValue::open("fd");
+                                } else {
+                                    state.vars[m] = ResourceValue::escaped("fd");
                                 }
                             }
                         }
-                        state.pending_rebinds[dst_slot] = PendingRebindInfo{
-                            dst_slot, RebindFailureAction::RestoreTarget, saved,
-                            /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                     }
+                    state.pending_rebinds[dst_slot] = PendingRebindInfo{
+                        dst_slot, RebindFailureAction::RestoreTarget, saved, {},
+                        /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                 }
             }
 
-            // Built-in `signalfd(existing_fd, mask, flags)` reconfigures arg 0 in place and
-            // returns the same descriptor on success, preserving arg 0 on failure.
-            if (callee && is_signalfd_reconfig_call(call, context)) {
+            // Built-in `signalfd(fd, mask, flags)`:
+            // - `fd == -1` (or a nonconstant local that may be unowned/-1) creates a new fd.
+            // - An existing open/borrowed `fd` reconfigures it in place and preserves `fd` on
+            //   failure.
+            const Slot* sfd_slot = nullptr;
+            const SignalfdMode sfd_mode =
+                (callee && is_signalfd_fn(callee))
+                    ? classify_signalfd_call(call, fn, state, sfd_slot)
+                    : SignalfdMode::None;
+            if ((sfd_mode == SignalfdMode::ReconfigSlot ||
+                 sfd_mode == SignalfdMode::MaybeAcquireReconfigSlot) &&
+                sfd_slot) {
                 const Expr* arg0 = call->getArg(0);
                 eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
                 handled_arg[0] = true;
-                if (const Slot* fd_slot =
-                        extract_result_slot(arg0, fn, *current_slots, &state)) {
-                    check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
-                    if (state.get_slot(fd_slot).bits != ResourceValue::BitClosed) {
-                        const auto saved = capture_group_states(fd_slot, state);
-                        state.invalidate_pending_rebinds_for(fd_slot);
-                        for (const Slot* m : state.alias_group(fd_slot)) {
-                            auto it = state.vars.find(m);
-                            if (it != state.vars.end() && it->second.kind.empty()) {
-                                it->second.kind = "fd";
-                            }
-                        }
-                        state.pending_rebinds[fd_slot] = PendingRebindInfo{
-                            fd_slot, RebindFailureAction::RestoreTarget, saved,
-                            /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
+                check_use_after_close(sfd_slot, arg0->getBeginLoc(), state, diagnose);
+                if (sfd_mode == SignalfdMode::MaybeAcquireReconfigSlot ||
+                    state.get_slot(sfd_slot).bits != ResourceValue::BitClosed) {
+                    const auto saved = capture_group_states(sfd_slot, state);
+                    llvm::SmallVector<const Slot*, 2> saved_deps;
+                    if (auto dep_it = state.open_alias_deps.find(sfd_slot);
+                        dep_it != state.open_alias_deps.end()) {
+                        saved_deps = dep_it->second;
                     }
+                    state.invalidate_pending_rebinds_for(sfd_slot);
+                    for (const Slot* m : state.alias_group(sfd_slot)) {
+                        auto it = state.vars.find(m);
+                        if (it != state.vars.end() && it->second.kind.empty()) {
+                            it->second.kind = "fd";
+                        }
+                    }
+                    state.pending_rebinds[sfd_slot] = PendingRebindInfo{
+                        sfd_slot, RebindFailureAction::RestoreTarget, saved, saved_deps,
+                        /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                 }
             }
 
@@ -4726,7 +4984,7 @@ private:
                             }
                         }
                         state.pending_rebinds[stream_slot] = PendingRebindInfo{
-                            stream_slot, RebindFailureAction::CloseTarget, saved,
+                            stream_slot, RebindFailureAction::CloseTarget, saved, {},
                             /*direct_call=*/true, /*overwritten_slot=*/nullptr, SourceLocation()};
                     }
                 }
@@ -4804,12 +5062,16 @@ private:
             }
 
             // Check discarded return value of an acquirer call.
+            const bool is_discarded_signalfd_acquire =
+                sfd_mode == SignalfdMode::Acquire ||
+                sfd_mode == SignalfdMode::MaybeAcquireReconfigSlot;
             const bool is_discarded_freopen_temp =
                 callee && is_freopen_fn(callee) && call->getNumArgs() >= 3 &&
                 !extract_result_slot(call->getArg(2), fn, *current_slots, &state) &&
                 compute_rhs(call->getArg(2), fn, state).has_resource;
             if (callee &&
-                (!acquire_return_kind(call, context).empty() || is_discarded_freopen_temp) &&
+                (!acquire_return_kind(call, context).empty() || is_discarded_signalfd_acquire ||
+                 is_discarded_freopen_temp) &&
                 !consumed_calls.count(call)) {
                 if (diagnose) {
                     emit(call->getBeginLoc(), DiagKind::Leak, kDiagLeak, call->getBeginLoc());
@@ -5203,6 +5465,26 @@ private:
                         }
                     }
                     if (lost_open) {
+                        bool covered_by_saved_deps = false;
+                        if (!surviving_target && !info.saved_open_deps.empty()) {
+                            covered_by_saved_deps = true;
+                            for (const Slot* d : info.saved_open_deps) {
+                                if (!d || !edge_state.vars.count(d)) {
+                                    covered_by_saved_deps = false;
+                                    break;
+                                }
+                            }
+                            if (covered_by_saved_deps) {
+                                for (const Slot* d : info.saved_open_deps) {
+                                    ResourceValue& dst_rv = edge_state.vars[d];
+                                    dst_rv.bits = static_cast<uint8_t>(
+                                        dst_rv.bits | ResourceValue::BitOpen);
+                                    if (!lost_kind.empty() && dst_rv.kind.empty()) {
+                                        dst_rv.kind = lost_kind;
+                                    }
+                                }
+                            }
+                        }
                         if (surviving_target) {
                             ResourceValue& dst_rv = edge_state.vars[surviving_target];
                             dst_rv.bits =
@@ -5210,7 +5492,7 @@ private:
                             if (!lost_kind.empty() && dst_rv.kind.empty()) {
                                 dst_rv.kind = lost_kind;
                             }
-                        } else if (diagnose) {
+                        } else if (!covered_by_saved_deps && diagnose) {
                             const SourceLocation diag_loc =
                                 info.assign_loc.isValid() ? info.assign_loc
                                                           : term_stmt->getBeginLoc();

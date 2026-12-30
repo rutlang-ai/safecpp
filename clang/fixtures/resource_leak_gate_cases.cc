@@ -606,6 +606,67 @@ void ok_signalfd_reconfig_patterns(int param_sfd, const void* mask1, const void*
     if (fd6 >= 0) close(fd6);
 }
 
+void ok_signalfd_reconfig_param_void(int fd, const void* m) {
+    (void)signalfd(fd, m, 0);
+    int alias = fd;
+    (void)signalfd(alias, m, 0);
+}
+
+void ok_signalfd_nonconst_patterns(bool cond, const void* mask1, const void* mask2) {
+    // Nonconstant local initialized to -1: acquires a new fd, closed cleanly.
+    int fd1 = -1;
+    fd1 = signalfd(fd1, mask1, 0);
+    if (fd1 < 0) return;
+    close(fd1);
+
+    // Nonconstant local initialized to -1 stored into a separate return variable.
+    int fd2 = -1;
+    int r2 = signalfd(fd2, mask1, 0);
+    if (r2 < 0) return;
+    close(r2);
+
+    // Discarded void-cast reconfiguration of an existing open signalfd stays clean.
+    int fd3 = signalfd(-1, mask1, 0);
+    if (fd3 < 0) return;
+    (void)signalfd(fd3, mask2, 0);
+    close(fd3);
+
+    // Conditional existing-or--1 local stored into separate return var.
+    int fd4 = -1;
+    if (cond) {
+        fd4 = signalfd(-1, mask1, 0);
+        if (fd4 < 0) return;
+    }
+    int r4 = signalfd(fd4, mask2, 0);
+    if (r4 < 0) {
+        if (fd4 >= 0) close(fd4);
+        return;
+    }
+    close(r4);
+
+    // Conditional existing-or--1 local self-assigned with a surviving alias for failure.
+    int fd5 = -1;
+    if (cond) {
+        fd5 = signalfd(-1, mask1, 0);
+        if (fd5 < 0) return;
+    }
+    int saved5 = fd5;
+    fd5 = signalfd(fd5, mask2, 0);
+    if (fd5 < 0) {
+        if (saved5 >= 0) close(saved5);
+        return;
+    }
+    close(fd5);
+
+    // Retry after failed signalfd(-1, ...) when fd is refined to < 0.
+    int fd6 = signalfd(-1, mask1, 0);
+    if (fd6 < 0) {
+        fd6 = signalfd(fd6, mask2, 0);
+        if (fd6 < 0) return;
+    }
+    close(fd6);
+}
+
 void ok_popen_pclose() {
     FILE* p = popen("ls", "r");
     if (!p) return;
@@ -933,6 +994,82 @@ void ok_dup2_dup3_self_assign_safe_patterns(int src, int param_dst) {
     dst5 = dup2(src, dst5);
     if (dst5 < 0) fatal_trap("dup2 failed");
     close(dst5);
+}
+
+void ok_dup2_dup3_const_nonstandard_patterns() {
+    int src = open("a", 0);
+    if (src < 0) return;
+
+    // Discarded dup2/dup3 onto nonstandard constant fd released via close(const_fd).
+    dup2(src, 100);
+    close(100);
+    dup3(src, 101, 0);
+    close(101);
+
+    // Direct condition check on constant nonstandard destination.
+    if (dup2(src, 102) < 0) {
+        close(src);
+        return;
+    }
+    close(102);
+
+    if (dup3(src, 103, 0) >= 0) {
+        close(103);
+    }
+
+    // Assigned return value closed via return var or via constant fd number.
+    int d1 = dup2(src, 104);
+    if (d1 >= 0) close(d1);
+
+    int d2 = dup2(src, 105);
+    if (d2 >= 0) close(105);
+
+    // Atomic replacement of already-open constant fd and reopening of closed constant fd.
+    dup2(src, 106);
+    dup2(src, 106);
+    close(106);
+
+    dup2(src, 107);
+    close(107);
+    dup2(src, 107);
+    close(107);
+
+    // Constexpr nonstandard destination matched across dup2 and close.
+    constexpr int kTargetFd = 108;
+    dup2(src, kTargetFd);
+    close(kTargetFd);
+
+    // Self-duplication dup2(109, 109) / dup3(109, 109, 0) is a no-op / EINVAL.
+    dup2(109, 109);
+    dup3(109, 109, 0);
+    int r_noop = dup2(109, 109);
+    (void)r_noop;
+
+    // Standard stdio descriptors 0/1/2 remain exempt.
+    dup2(src, 0);
+    dup2(src, 1);
+    dup2(src, 2);
+    dup3(src, 1, 0);
+
+    // Adopting a duplicated constant fd into FILE* via fdopen.
+    dup2(src, 110);
+    FILE* f = fdopen(110, "r");
+    if (!f) {
+        close(110);
+        close(src);
+        return;
+    }
+    fclose(f);
+    close(src);
+}
+
+int ok_dup2_const_return_call(int src) {
+    return dup2(src, 111);
+}
+
+int ok_dup2_const_return_num(int src) {
+    dup2(src, 112);
+    return 112;
 }
 
 void ok_unevaluated() {
@@ -1977,6 +2114,105 @@ void bad_signalfd_self_assign_fail_leaks_saved_alias(const void* mask1, const vo
     close(fd);
 }
 
+void bad_signalfd_nonconst_neg1_self_assign_leak(const void* mask) {
+    int fd = -1;
+    fd = signalfd(fd, mask, 0);
+    if (fd < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_signalfd_nonconst_neg1_ret_leak(const void* mask) {
+    int fd = -1;
+    int r = signalfd(fd, mask, 0);
+    if (r < 0) return;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_signalfd_nonconst_neg1_ret_close_orig_still_leaks(const void* mask) {
+    int fd = -1;
+    int r = signalfd(fd, mask, 0);
+    if (r < 0) return;
+    close(fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_signalfd_nonconst_neg1_discarded(const void* mask) {
+    int fd = -1;
+    signalfd(fd, mask, 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_signalfd_cond_expr_discarded(bool cond, const void* mask1, const void* mask2) {
+    int fd = signalfd(-1, mask1, 0);
+    if (fd < 0) return;
+    signalfd(cond ? fd : -1, mask2, 0);  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_signalfd_cond_var_discarded(bool cond, const void* mask1, const void* mask2) {
+    int fd = -1;
+    if (cond) {
+        fd = signalfd(-1, mask1, 0);
+        if (fd < 0) return;
+    }
+    signalfd(fd, mask2, 0);  // expected-warning {{resource handle leaked without release}}
+    if (fd >= 0) close(fd);
+}
+
+void bad_signalfd_cond_var_self_assign_no_saved(bool cond, const void* mask1, const void* mask2) {
+    int fd = -1;
+    if (cond) {
+        fd = signalfd(-1, mask1, 0);
+        if (fd < 0) return;
+    }
+    fd = signalfd(fd, mask2, 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd < 0) return;
+    close(fd);
+}
+
+void bad_signalfd_cond_var_ret_close_orig_leaks_new(bool cond, const void* mask1,
+                                                    const void* mask2) {
+    int fd = -1;
+    if (cond) {
+        fd = signalfd(-1, mask1, 0);
+        if (fd < 0) return;
+    }
+    int r = signalfd(fd, mask2, 0);
+    if (r < 0) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    close(fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup2_const_discarded_leak() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    dup2(src, 100);
+    close(src);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup3_const_discarded_leak() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    dup3(src, 100, 0);
+    close(src);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup2_const_cond_leak() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    if (dup2(src, 100) < 0) {
+        close(src);
+        return;
+    }
+    close(src);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup2_const_constexpr_discarded_leak() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    constexpr int kFd = 100;
+    dup2(src, kFd);
+    close(src);
+}  // expected-warning {{resource handle leaked without release}}
+
 void bad_freopen_leak() {
     FILE* f = fopen("a", "r");
     if (!f) return;
@@ -2315,6 +2551,28 @@ void bad_double_close_signalfd_reconfig(const void* mask1, const void* mask2) {
     }
     close(r);
     close(fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_double_close_dup2_const() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    dup2(src, 100);
+    close(100);
+    close(100);  // expected-warning {{double release/close of resource handle}}
+    close(src);
+}
+
+void bad_double_close_dup2_const_ret_and_num() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    int d = dup2(src, 100);
+    if (d < 0) {
+        close(src);
+        return;
+    }
+    close(d);
+    close(100);  // expected-warning {{double release/close of resource handle}}
+    close(src);
 }
 
 void bad_double_close_freopen_orig_and_ret() {

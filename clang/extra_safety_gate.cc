@@ -219,40 +219,113 @@ std::optional<unsigned> scanf_format_arg_index(llvm::StringRef name) {
     return std::nullopt;
 }
 
-bool extract_format_literals(const Expr* expr,
+bool is_immutable_format_var(const VarDecl* vd) {
+    if (!vd || isa<ParmVarDecl>(vd)) return false;
+    if (vd->isConstexpr()) return true;
+    const QualType ty = vd->getType();
+    if (ty.isNull()) return false;
+    if (ty->isArrayType()) {
+        return ty.isConstQualified();
+    }
+    if (ty->isPointerType()) {
+        return ty.isConstQualified() && ty->getPointeeType().isConstQualified();
+    }
+    return false;
+}
+
+void collect_format_literals(const Expr* expr,
                              llvm::SmallVectorImpl<const StringLiteral*>& out,
                              unsigned depth = 0) {
-    if (!expr || depth > 16) return false;
+    if (!expr || depth > 16) return;
     expr = expr->IgnoreParenImpCasts();
+    if (!expr) return;
+    while (const auto* cast = dyn_cast<CastExpr>(expr)) {
+        const CastKind ck = cast->getCastKind();
+        if (ck == CK_NoOp || ck == CK_ArrayToPointerDecay || ck == CK_LValueToRValue) {
+            expr = cast->getSubExpr()->IgnoreParenImpCasts();
+            if (!expr) return;
+            continue;
+        }
+        break;
+    }
+    if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
+        collect_format_literals(ove->getSourceExpr(), out, depth + 1);
+        return;
+    }
     if (const auto* lit = dyn_cast<StringLiteral>(expr)) {
         out.push_back(lit);
-        return true;
+        return;
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(expr)) {
+        if (ile->getNumInits() == 1) {
+            collect_format_literals(ile->getInit(0), out, depth + 1);
+        }
+        return;
     }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-        return extract_format_literals(cond->getTrueExpr(), out, depth + 1) &&
-               extract_format_literals(cond->getFalseExpr(), out, depth + 1);
+        collect_format_literals(cond->getTrueExpr(), out, depth + 1);
+        collect_format_literals(cond->getFalseExpr(), out, depth + 1);
+        return;
+    }
+    if (const auto* bco = dyn_cast<BinaryConditionalOperator>(expr)) {
+        collect_format_literals(bco->getCommon(), out, depth + 1);
+        collect_format_literals(bco->getFalseExpr(), out, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
+        if (bo->getOpcode() == BO_Comma) {
+            collect_format_literals(bo->getRHS(), out, depth + 1);
+        }
+        return;
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-            if (vd->isConstexpr()) {
+            if (is_immutable_format_var(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
-                    return extract_format_literals(init, out, depth + 1);
+                    collect_format_literals(init, out, depth + 1);
                 }
             }
         }
-        return false;
+        return;
     }
     if (const auto* me = dyn_cast<MemberExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
-            if (vd->isConstexpr()) {
+            if (is_immutable_format_var(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
-                    return extract_format_literals(init, out, depth + 1);
+                    collect_format_literals(init, out, depth + 1);
                 }
             }
         }
-        return false;
+        return;
     }
-    return false;
+}
+
+QualType unique_ptr_pointer_type(const CXXRecordDecl* rd) {
+    if (!rd) return QualType();
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return QualType();
+    if (!def->isInStdNamespace() || !def->getIdentifier() || def->getName() != "unique_ptr") {
+        return QualType();
+    }
+    ASTContext& ctx = def->getASTContext();
+    const IdentifierInfo& ptr_id = ctx.Idents.get("pointer");
+    for (const NamedDecl* nd : def->lookup(&ptr_id)) {
+        if (const auto* tnd = dyn_cast<TypedefNameDecl>(nd)) {
+            return tnd->getUnderlyingType().getCanonicalType();
+        }
+    }
+    const IdentifierInfo& get_id = ctx.Idents.get("get");
+    for (const NamedDecl* nd : def->lookup(&get_id)) {
+        if (const auto* md = dyn_cast<CXXMethodDecl>(nd); md && md->getNumParams() == 0) {
+            return md->getReturnType().getCanonicalType();
+        }
+    }
+    return QualType();
+}
+
+bool unique_ptr_has_builtin_pointer_type(const CXXRecordDecl* rd) {
+    const QualType pty = unique_ptr_pointer_type(rd);
+    return !pty.isNull() && pty->isPointerType();
 }
 
 bool has_unbounded_scanf_specifier(llvm::StringRef fmt) {
@@ -741,6 +814,14 @@ struct OptCfgState {
                     name == "unique_ptr" || name == "shared_ptr" || name == "weak_ptr" ||
                     name == "reference_wrapper") {
                     if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(cxx)) {
+                        if (name == "unique_ptr") {
+                            const QualType pty = unique_ptr_pointer_type(cxx);
+                            if (pty.isNull()) return true;
+                            if (!pty->isPointerType() &&
+                                type_may_contain_or_alias_opt(pty, target_opt_ty, depth + 1)) {
+                                return true;
+                            }
+                        }
                         for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
                             if (targ.getKind() == TemplateArgument::Type) {
                                 if (type_may_contain_or_alias_opt(targ.getAsType(), target_opt_ty,
@@ -2952,7 +3033,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!fmt_arg || fmt_arg->isTypeDependent() || fmt_arg->isValueDependent()) return;
 
         llvm::SmallVector<const StringLiteral*, 4> literals;
-        if (!extract_format_literals(fmt_arg, literals)) return;
+        collect_format_literals(fmt_arg, literals);
 
         for (const StringLiteral* lit : literals) {
             if (lit->getCharByteWidth() != 1) continue;
@@ -4983,7 +5064,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
-            if (name == "unique_ptr" || name == "shared_ptr" || name == "bitset" ||
+            if (name == "unique_ptr") {
+                return !unique_ptr_has_builtin_pointer_type(def);
+            }
+            if (name == "shared_ptr" || name == "bitset" ||
                 name == "error_code" || name == "error_condition" || name == "monostate" ||
                 name == "nullopt_t" || name == "strong_ordering" || name == "weak_ordering" ||
                 name == "partial_ordering" || name == "type_index") {
@@ -5209,14 +5293,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             (is_nullopt_type(t1) && is_optional_like_type(t0))) {
                             return true;
                         }
-                        // Comparing std smart pointers / function wrappers against nullptr is pure.
+                        // Comparing std smart pointers / function wrappers against nullptr is pure
+                        // when unique_ptr uses a built-in raw pointer type (not a fancy pointer).
                         auto is_std_nullable_handle = [](QualType qt) -> bool {
                             const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
                             if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) {
                                 return false;
                             }
                             const llvm::StringRef n = rd->getName();
-                            return n == "unique_ptr" || n == "shared_ptr" || n == "function" ||
+                            if (n == "unique_ptr") {
+                                return unique_ptr_has_builtin_pointer_type(rd);
+                            }
+                            return n == "shared_ptr" || n == "function" ||
                                    n == "move_only_function" || n == "copyable_function";
                         };
                         if ((t0->isNullPtrType() && is_std_nullable_handle(t1)) ||
@@ -5317,6 +5405,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (cls == "unique_ptr" || cls == "shared_ptr" || cls == "weak_ptr") {
+            if (cls == "unique_ptr" && !unique_ptr_has_builtin_pointer_type(def)) {
+                return false;
+            }
             if (isa<CXXConversionDecl>(md) && md->getReturnType()->isBooleanType() &&
                 md->getNumParams() == 0) {
                 return true;
@@ -5886,6 +5977,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
                     const TemplateArgumentList& targs = spec->getTemplateArgs();
                     if (targs.size() >= 2 && targs[1].getKind() == TemplateArgument::Type &&
+                        unique_ptr_has_builtin_pointer_type(def) &&
                         (is_std_default_delete_type(targs[1].getAsType()) ||
                          !type_ops_may_have_side_effects(targs[1].getAsType(), depth + 1))) {
                         return any_arg_ops_may_have_side_effects();

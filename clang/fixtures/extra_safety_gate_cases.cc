@@ -352,6 +352,66 @@ void test_scanf_family(std::FILE* f,
     scanf(dyn_fmt, buf);
 }
 
+void scanf_side_effect();
+
+void test_scanf_mixed_opaque_branches(const char* dyn_fmt,
+                                      char* buf,
+                                      bool flag,
+                                      bool flag2,
+                                      CustomScanner& cs) {
+    // Positive: known unbounded literal in any branch must still be diagnosed even when another
+    // branch is opaque.
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(flag ? "%s" : dyn_fmt, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(flag ? dyn_fmt : "%s", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(flag ? (flag2 ? "%s" : dyn_fmt) : "%c", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(flag ? "%c" : (flag2 ? dyn_fmt : "%[a-z]"), buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(dyn_fmt ?: "%s", buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf("%s" ?: dyn_fmt, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf((scanf_side_effect(), "%s"), buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(flag ? (scanf_side_effect(), "%s") : dyn_fmt, buf);
+    const char kLocalBadArr[] = "%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(kLocalBadArr, buf);
+    const char kLocalBracedBadArr[] = {"%s"};
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(kLocalBracedBadArr, buf);
+    const char* const kLocalBadPtr = flag ? "%s" : dyn_fmt;
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::scanf(kLocalBadPtr, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    custom_fmt_scan(flag ? "%s" : dyn_fmt, buf);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    cs.scan(flag ? dyn_fmt : "%[0-9]", buf);
+
+    // Negative: bounded literal mixed with opaque branch, const locals with bounded formats,
+    // and mutable reassigned format pointer stay clean.
+    std::scanf(flag ? "%15s" : dyn_fmt, buf);
+    std::scanf(flag ? dyn_fmt : "%15s", buf);
+    std::scanf(flag ? (flag2 ? "%15s" : dyn_fmt) : "%c", buf);
+    std::scanf(dyn_fmt ?: "%15s", buf);
+    std::scanf((scanf_side_effect(), "%15s"), buf);
+    const char kLocalSafeArr[] = "%15s";
+    std::scanf(kLocalSafeArr, buf);
+    const char* const kLocalSafePtr = flag ? "%15s" : dyn_fmt;
+    std::scanf(kLocalSafePtr, buf);
+    const char* mutable_fmt = "%s";
+    mutable_fmt = "%15s";
+    std::scanf(mutable_fmt, buf);
+}
+
+void test_scanf_default_param_not_treated_as_literal(const char* const fmt = "%s",
+                                                     char* buf = nullptr) {
+    std::scanf(fmt, buf);
+}
+
 // ============================================================================
 // 5. Weak PRNG
 // ============================================================================
@@ -8456,4 +8516,206 @@ void test_templates_and_generic_lambdas(PolyBad* pb, PolyGood* pg, std::optional
         *out = 1;
     };
     lam_out_good(true, &tmp);
+}
+
+// ============================================================================
+// 11. unique_ptr with fancy D::pointer vs built-in raw pointer
+// ============================================================================
+
+struct FancyPtr {
+    int* raw = nullptr;
+
+    FancyPtr() { g_erased_opt.reset(); }
+    FancyPtr(std::nullptr_t) : raw(nullptr) { g_erased_opt.reset(); }
+    FancyPtr(const FancyPtr& o) : raw(o.raw) { g_erased_opt.reset(); }
+    FancyPtr& operator=(const FancyPtr& o) {
+        raw = o.raw;
+        g_erased_opt.reset();
+        return *this;
+    }
+    FancyPtr& operator=(std::nullptr_t) {
+        raw = nullptr;
+        g_erased_opt.reset();
+        return *this;
+    }
+    explicit operator bool() const {
+        g_erased_opt.reset();
+        return raw != nullptr;
+    }
+    int& operator*() const {
+        g_erased_opt.reset();
+        return *raw;
+    }
+    int* operator->() const {
+        g_erased_opt.reset();
+        return raw;
+    }
+    int& operator[](std::size_t i) const {
+        g_erased_opt.reset();
+        return raw[i];
+    }
+    friend bool operator==(const FancyPtr& a, const FancyPtr& b) {
+        g_erased_opt.reset();
+        return a.raw == b.raw;
+    }
+    friend bool operator!=(const FancyPtr& a, const FancyPtr& b) {
+        g_erased_opt.reset();
+        return a.raw != b.raw;
+    }
+    friend bool operator<(const FancyPtr& a, const FancyPtr& b) {
+        g_erased_opt.reset();
+        return a.raw < b.raw;
+    }
+    friend std::strong_ordering operator<=>(const FancyPtr& a, const FancyPtr& b) {
+        g_erased_opt.reset();
+        return a.raw <=> b.raw;
+    }
+};
+
+struct FancyDeleter {
+    using pointer = FancyPtr;
+    void operator()(pointer) const {}
+};
+
+struct PlainCustomDeleter {
+    void operator()(int* p) const { delete p; }
+};
+
+int bad_fancy_unique_ptr_eq(const std::unique_ptr<int, FancyDeleter>& a,
+                            const std::unique_ptr<int, FancyDeleter>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_ne(const std::unique_ptr<int, FancyDeleter>& a,
+                            const std::unique_ptr<int, FancyDeleter>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a != b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_lt(const std::unique_ptr<int, FancyDeleter>& a,
+                            const std::unique_ptr<int, FancyDeleter>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a < b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_spaceship(const std::unique_ptr<int, FancyDeleter>& a,
+                                   const std::unique_ptr<int, FancyDeleter>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a <=> b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_nullptr_rhs(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)(a == nullptr);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_nullptr_lhs(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)(nullptr == a);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_bool(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)static_cast<bool>(a);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_get(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)a.get();
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_deref(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)*a;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_subscript(const std::unique_ptr<int[], FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    (void)a[0];
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_if_bool(const std::unique_ptr<int, FancyDeleter>& a) {
+    g_erased_opt.emplace(1);
+    if (a) {
+        return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_default_ctor() {
+    g_erased_opt.emplace(1);
+    std::unique_ptr<int, FancyDeleter> local_fancy;
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_array_eq(const std::unique_ptr<int[], FancyDeleter>& a,
+                                  const std::unique_ptr<int[], FancyDeleter>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_ref_deleter_eq(const std::unique_ptr<int, FancyDeleter&>& a,
+                                        const std::unique_ptr<int, FancyDeleter&>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_fancy_unique_ptr_in_optional_eq(
+    const std::optional<std::unique_ptr<int, FancyDeleter>>& a,
+    const std::optional<std::unique_ptr<int, FancyDeleter>>& b) {
+    g_erased_opt.emplace(1);
+    (void)(a == b);
+    return *g_erased_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int good_builtin_unique_ptr_ops_stay_pure(
+    const std::unique_ptr<int>& a,
+    const std::unique_ptr<int>& b,
+    const std::unique_ptr<int, PlainCustomDeleter>& c,
+    const std::unique_ptr<int, PlainCustomDeleter>& d,
+    const std::unique_ptr<int[]>& arr_a,
+    const std::unique_ptr<int[]>& arr_b) {
+    g_erased_opt.emplace(42);
+    (void)(a == b);
+    (void)(a != b);
+    (void)(a < b);
+    (void)(a <=> b);
+    (void)(a == nullptr);
+    (void)(nullptr == a);
+    (void)static_cast<bool>(a);
+    (void)a.get();
+    (void)(c == d);
+    (void)(c != d);
+    (void)(c < d);
+    (void)(c <=> d);
+    (void)(c == nullptr);
+    (void)(nullptr == c);
+    (void)static_cast<bool>(c);
+    (void)c.get();
+    (void)(arr_a == arr_b);
+    (void)(arr_a == nullptr);
+    (void)arr_a.get();
+    return *g_erased_opt;
+}
+
+int good_builtin_unique_ptr_default_ctor_stays_pure() {
+    g_erased_opt.emplace(7);
+    const std::unique_ptr<int> u1;
+    const std::unique_ptr<int, PlainCustomDeleter> u2;
+    (void)(u1 == nullptr);
+    (void)(u2 == nullptr);
+    return *g_erased_opt;
 }

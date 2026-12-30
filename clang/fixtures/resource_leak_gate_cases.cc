@@ -13724,3 +13724,470 @@ void ok_r32_unmutated_saved_validity_guards(bool enabled, void (*fp_cref)(const 
 }
 
 }  // namespace
+
+// ============================================================================
+// Round 33: Reject value-changing casts when extracting validity guards
+// ============================================================================
+
+struct BaseR33 {
+    virtual ~BaseR33() = default;
+};
+
+struct DerivedR33 : BaseR33 {};
+
+[[clang::annotate("safecpp.acquire_resource:base_r33")]] BaseR33* acquire_base_r33();
+void release_base_r33(BaseR33* p [[clang::annotate("safecpp.release_resource:base_r33")]]);
+
+[[clang::annotate("safecpp.acquire_resource:derived_r33")]] DerivedR33* acquire_derived_r33();
+void release_derived_r33(DerivedR33* p [[clang::annotate("safecpp.release_resource:derived_r33")]]);
+
+extern "C" {
+[[clang::annotate("safecpp.acquire_resource:custom_r33")]] int acquire_custom_r33();
+void release_custom_r33(int h [[clang::annotate("safecpp.release_resource:custom_r33")]]);
+
+[[clang::annotate("safecpp.acquire_resource:u32_r33")]] unsigned int acquire_u32_r33();
+void release_u32_r33(unsigned int h [[clang::annotate("safecpp.release_resource:u32_r33")]]);
+}  // extern "C"
+
+namespace {
+
+using uintptr_t_r33 = __UINTPTR_TYPE__;
+using intptr_t_r33 = __INTPTR_TYPE__;
+
+// --- Positive tests (must warn on leak): value/sign/null-changing casts ---
+
+void bad_r33_fd_narrowing_casts() {
+    {
+        int fd = open("a", 0);
+        if (static_cast<signed char>(fd) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if (static_cast<signed char>(fd) == -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        if (static_cast<signed char>(fd) <= -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        if (0 > static_cast<signed char>(fd)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        if (static_cast<short>(fd) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        if (static_cast<short>(fd) == -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("h", 0);
+        if (static_cast<char>(fd) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("i", 0);
+        if ((signed char)fd < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("j", 0);
+        if (static_cast<long>(static_cast<signed char>(fd)) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("k", 0);
+        if (int{static_cast<signed char>(fd)} < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r33_fd_narrowing_ge_else() {
+    int fd = open("d", 0);
+    if (static_cast<signed char>(fd) >= 0) {
+        close(fd);
+        return;
+    }
+    return;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r33_fd_sign_changing_casts() {
+    {
+        int fd = open("a", 0);
+        if (static_cast<unsigned int>(fd) == static_cast<unsigned int>(-1)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if ((unsigned)fd == (unsigned)-1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        if ((unsigned)fd == -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        if ((unsigned)fd <= -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        if (static_cast<size_t>(fd) == static_cast<size_t>(-1)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        if (static_cast<unsigned long>(fd) == static_cast<unsigned long>(-1)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        if (fd <= -1u) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("h", 0);
+        if (static_cast<long long>(static_cast<unsigned int>(fd)) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wtautological-constant-compare"
+#pragma clang diagnostic ignored "-Wtautological-constant-out-of-range-compare"
+
+void bad_r33_fd_bool_float_ptr_casts() {
+    {
+        int fd = open("a", 0);
+        if (!static_cast<bool>(fd)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if (static_cast<bool>(fd) == false) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        if (static_cast<bool>(fd) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        if (static_cast<int>(static_cast<bool>(fd)) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        if (static_cast<int>(static_cast<bool>(fd)) == -1) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        if (static_cast<double>(fd) < 0.0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        if (static_cast<float>(fd) < 0.0f) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("h", 0);
+        if (fd < 0.0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("i", 0);
+        if (reinterpret_cast<void*>(static_cast<intptr_t_r33>(fd)) == nullptr) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r33_fd_bool_ne_neg1() {
+    int fd = open("e2", 0);
+    if (static_cast<bool>(fd) != -1) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+#pragma clang diagnostic pop
+
+void bad_r33_fd_narrowing_in_compound_forms() {
+    {
+        int fd = open("a", 0);
+        bool ok = (static_cast<signed char>(fd) >= 0);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if (!(static_cast<signed char>(fd) >= 0)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        int r = (static_cast<signed char>(fd) < 0) ? -1 : (close(fd), 0);
+        (void)r;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        auto narrow = [&fd]() -> int { return static_cast<signed char>(fd); };
+        if (narrow() < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        if ((true ? fd : 0u) <= -1u) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r33_fd_narrowing_logical_and(bool flag) {
+    int fd = open("c", 0);
+    if (static_cast<signed char>(fd) >= 0 && flag) {
+        close(fd);
+        return;
+    }
+    return;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r33_fd_narrowing_switch_initlist() {
+    int fd = open("e", 0);
+    switch (int{static_cast<signed char>(fd)}) {
+    case -1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r33_pointer_and_custom_handle_bad_casts() {
+    {
+        FILE* fp = fopen("a", "r");
+        if (static_cast<unsigned char>(reinterpret_cast<uintptr_t_r33>(fp)) == 0) return;  // expected-warning {{resource handle leaked without release}}
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("b", "r");
+        if (!static_cast<int>(reinterpret_cast<intptr_t_r33>(fp))) return;  // expected-warning {{resource handle leaked without release}}
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("c", "r");
+        if ((int)(intptr_t_r33)fp == 0) return;  // expected-warning {{resource handle leaked without release}}
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("d", "r");
+        if (reinterpret_cast<uintptr_t_r33>(fp) == 0) return;  // expected-warning {{resource handle leaked without release}}
+        fclose(fp);
+    }
+    {
+        BaseR33* bp = acquire_base_r33();
+        if (dynamic_cast<DerivedR33*>(bp) == nullptr) return;  // expected-warning {{resource handle leaked without release}}
+        release_base_r33(bp);
+    }
+    {
+        BaseR33* bp = acquire_base_r33();
+        if (!dynamic_cast<DerivedR33*>(bp)) return;  // expected-warning {{resource handle leaked without release}}
+        release_base_r33(bp);
+    }
+    {
+        int h = acquire_custom_r33();
+        if (!static_cast<signed char>(h)) return;  // expected-warning {{resource handle leaked without release}}
+        release_custom_r33(h);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh <= -1) return;  // expected-warning {{resource handle leaked without release}}
+        release_u32_r33(uh);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (static_cast<unsigned char>(uh) == 0) return;  // expected-warning {{resource handle leaked without release}}
+        release_u32_r33(uh);
+    }
+}
+
+// --- Negative tests (must stay warning-free): value/sign/null-preserving casts ---
+
+void ok_r33_fd_value_preserving_guards() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        if (fd == -1) return;
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        if (fd <= -1) return;
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        if (!(fd >= 0)) return;
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        if (!(fd > -1)) return;
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        if (static_cast<long>(fd) < 0) return;
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        if (static_cast<long long>(fd) >= 0) {
+            close(fd);
+            return;
+        }
+    }
+    {
+        int fd = open("h", 0);
+        if (static_cast<long>(fd) == -1) return;
+        close(fd);
+    }
+    {
+        int fd = open("i", 0);
+        if (0 > static_cast<long>(fd)) return;
+        close(fd);
+    }
+    {
+        int fd = open("j", 0);
+        if (fd < 0L) return;
+        close(fd);
+    }
+    {
+        int fd = open("k", 0);
+        if (fd == -1LL) return;
+        close(fd);
+    }
+    {
+        const int cfd = open("l", 0);
+        if (cfd < 0) return;
+        close(cfd);
+    }
+    {
+        int fd = open("m", 0);
+        const int& rfd = fd;
+        if (rfd < 0) return;
+        close(fd);
+    }
+    {
+        int fd = open("n", 0);
+        if (bool ok = (fd >= 0); !ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("o", 0);
+        if (bool ok = (static_cast<long>(fd) >= 0); !ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("p", 0);
+        if (static_cast<int>(fd >= 0)) {
+            close(fd);
+            return;
+        }
+    }
+    {
+        int fd = open("q", 0);
+        auto wide = [&fd]() -> long { return fd; };
+        if (wide() < 0) return;
+        close(fd);
+    }
+    {
+        int fd = open("r", 0);
+        switch (static_cast<long>(fd)) {
+        case -1:
+            return;
+        default:
+            close(fd);
+            return;
+        }
+    }
+}
+
+void ok_r33_pointer_and_custom_handle_preserving_guards() {
+    {
+        FILE* fp = fopen("a", "r");
+        if (!fp) return;
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("b", "r");
+        if (fp == nullptr) return;
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("c", "r");
+        if (fp != nullptr) {
+            fclose(fp);
+            return;
+        }
+    }
+    {
+        FILE* fp = fopen("d", "r");
+        if (static_cast<void*>(fp) == nullptr) return;
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("e", "r");
+        if (static_cast<const void*>(fp) == nullptr) return;
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("f", "r");
+        if (!static_cast<const void*>(fp)) return;
+        fclose(fp);
+    }
+    {
+        FILE* fp = fopen("g", "r");
+        if (static_cast<bool>(fp) == false) return;
+        fclose(fp);
+    }
+    {
+        FILE* const cfp = fopen("h", "r");
+        if (!cfp) return;
+        fclose(cfp);
+    }
+    {
+        DerivedR33* dp = acquire_derived_r33();
+        if (static_cast<BaseR33*>(dp) == nullptr) return;
+        release_derived_r33(dp);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        release_u32_r33(uh);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (static_cast<unsigned long>(uh) == 0) return;
+        release_u32_r33(uh);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (static_cast<long long>(uh) == 0) return;
+        release_u32_r33(uh);
+    }
+}
+
+}  // namespace

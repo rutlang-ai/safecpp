@@ -1412,7 +1412,7 @@ bool is_boolean_converting_cast(const CastExpr* cast_expr) {
            (!sub || !sub->getType()->isBooleanType());
 }
 
-const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
+const Expr* strip_non_cast_wrappers(const Expr* expr) {
     while (expr) {
         expr = expr->IgnoreParens();
         if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
@@ -1445,13 +1445,22 @@ const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
                 continue;
             }
         }
+        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
+            expr = call->getArg(0);
+            continue;
+        }
+        break;
+    }
+    return expr;
+}
+
+const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
+    while (expr) {
+        expr = strip_non_cast_wrappers(expr);
+        if (!expr) break;
         if (const auto* imp = dyn_cast<ImplicitCastExpr>(expr)) {
             if (!unwrap_bool_casts && is_boolean_converting_cast(imp)) break;
             expr = imp->getSubExpr();
-            continue;
-        }
-        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
-            expr = call->getArg(0);
             continue;
         }
         break;
@@ -3215,23 +3224,101 @@ const Expr* unwrap_bool_switch_cond(const Expr* cond, const ASTContext& context)
     return nullptr;
 }
 
+// Check whether converting an integer value from `src_ty` to `dst_ty` preserves its exact
+// numeric value (no narrowing truncation, signed-to-unsigned / same-width unsigned-to-signed
+// reinterpretation, or boolean collapse).
+bool is_value_preserving_int_type_conversion(QualType src_ty,
+                                             QualType dst_ty,
+                                             const ASTContext& context) {
+    if (src_ty.isNull() || dst_ty.isNull()) return false;
+    src_ty = src_ty.getNonReferenceType();
+    dst_ty = dst_ty.getNonReferenceType();
+    if (dst_ty->isBooleanType() || src_ty->isBooleanType()) {
+        return false;
+    }
+    const bool src_signed = src_ty->isSignedIntegerType();
+    const bool src_unsigned = src_ty->isUnsignedIntegerType();
+    const bool dst_signed = dst_ty->isSignedIntegerType();
+    const bool dst_unsigned = dst_ty->isUnsignedIntegerType();
+    if ((!src_signed && !src_unsigned) || (!dst_signed && !dst_unsigned)) {
+        return false;
+    }
+    const uint64_t dst_bits = context.getTypeSize(dst_ty);
+    const uint64_t src_bits = context.getTypeSize(src_ty);
+    const bool same_sign = (src_signed == dst_signed);
+    const bool widening_unsigned_to_signed =
+        src_unsigned && dst_signed && dst_bits > src_bits;
+    return (same_sign && dst_bits >= src_bits) || widening_unsigned_to_signed;
+}
+
+// Check whether a single CastExpr preserves exact integer values.
+bool is_value_preserving_int_cast(const CastExpr* cast_expr, const ASTContext& context) {
+    if (!cast_expr) return false;
+    const CastKind ck = cast_expr->getCastKind();
+    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+        return true;
+    }
+    if (ck != CK_IntegralCast) {
+        return false;
+    }
+    const Expr* sub = cast_expr->getSubExpr();
+    if (!sub) return false;
+    return is_value_preserving_int_type_conversion(sub->getType(), cast_expr->getType(), context);
+}
+
+// Check whether a type conversion from `src_ty` to `dst_ty` preserves validity-guard semantics
+// (exact value/sign for integer handles, non-truncating pointer representation for pointers,
+// or identical unqualified type for bool/opaque handles).
+bool is_guard_preserving_type_conversion(QualType src_ty,
+                                         QualType dst_ty,
+                                         const ASTContext& context) {
+    if (src_ty.isNull() || dst_ty.isNull()) return false;
+    src_ty = src_ty.getNonReferenceType();
+    dst_ty = dst_ty.getNonReferenceType();
+    if (context.hasSameUnqualifiedType(src_ty, dst_ty)) {
+        return true;
+    }
+    if (src_ty->isPointerType() && dst_ty->isPointerType()) {
+        return context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
+    }
+    return is_value_preserving_int_type_conversion(src_ty, dst_ty, context);
+}
+
+// Check whether a single CastExpr preserves validity-guard semantics (sentinel/sign for integer
+// handles, nullness for pointer handles). Rejects narrowing/sign-changing integer casts,
+// floating-point casts, boolean conversions, dynamic_cast (which may return nullptr for a valid
+// non-null pointer), and pointer<->integer conversions.
+bool is_guard_preserving_cast(const CastExpr* cast_expr, const ASTContext& context) {
+    if (!cast_expr) return false;
+    const CastKind ck = cast_expr->getCastKind();
+    if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+        return true;
+    }
+    if (ck == CK_IntegralCast) {
+        return is_value_preserving_int_cast(cast_expr, context);
+    }
+    if (ck == CK_BitCast || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+        ck == CK_BaseToDerived) {
+        const Expr* sub = cast_expr->getSubExpr();
+        if (!sub) return false;
+        const QualType dst_ty = cast_expr->getType().getNonReferenceType();
+        const QualType src_ty = sub->getType().getNonReferenceType();
+        if (dst_ty.isNull() || src_ty.isNull() || !dst_ty->isPointerType() ||
+            !src_ty->isPointerType()) {
+            return false;
+        }
+        return ck != CK_BitCast || context.getTypeSize(dst_ty) == context.getTypeSize(src_ty);
+    }
+    return false;
+}
+
 // Check that any integral casts wrapping a switched integer handle preserve its exact value
 // (no narrowing truncation, sign reinterpretation, or pointer-to-integer cast).
 bool is_value_preserving_int_switch_expr(const Expr* expr, const ASTContext& context) {
     unsigned depth = 0;
     while (expr && depth++ < 32) {
-        expr = expr->IgnoreParens();
-        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
-            expr = clean->getSubExpr();
-            continue;
-        }
-        if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
-            if (const Expr* src = ove->getSourceExpr()) {
-                expr = src;
-                continue;
-            }
-            return true;
-        }
+        expr = strip_non_cast_wrappers(expr);
+        if (!expr) return false;
         if (const auto* bin = dyn_cast<BinaryOperator>(expr);
             bin && bin->getOpcode() == BO_Comma) {
             expr = bin->getRHS();
@@ -3242,38 +3329,15 @@ bool is_value_preserving_int_switch_expr(const Expr* expr, const ASTContext& con
             continue;
         }
         if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
-            const CastKind ck = cast_expr->getCastKind();
-            if (ck == CK_LValueToRValue || ck == CK_NoOp) {
-                expr = cast_expr->getSubExpr();
-                continue;
+            if (!is_value_preserving_int_cast(cast_expr, context)) {
+                return false;
             }
-            if (ck == CK_IntegralCast) {
-                const Expr* sub = cast_expr->getSubExpr();
-                const QualType dst_ty = cast_expr->getType();
-                const QualType src_ty = sub ? sub->getType() : QualType();
-                if (dst_ty.isNull() || src_ty.isNull() || !dst_ty->isIntegerType() ||
-                    dst_ty->isBooleanType() || !src_ty->isIntegerType() ||
-                    src_ty->isBooleanType()) {
-                    return false;
-                }
-                const uint64_t dst_bits = context.getTypeSize(dst_ty);
-                const uint64_t src_bits = context.getTypeSize(src_ty);
-                const bool same_sign =
-                    dst_ty->isSignedIntegerType() == src_ty->isSignedIntegerType();
-                const bool widening_unsigned_to_signed =
-                    src_ty->isUnsignedIntegerType() && dst_ty->isSignedIntegerType() &&
-                    dst_bits > src_bits;
-                if (!(same_sign && dst_bits >= src_bits) && !widening_unsigned_to_signed) {
-                    return false;
-                }
-                expr = sub;
-                continue;
-            }
-            return false;
+            expr = cast_expr->getSubExpr();
+            continue;
         }
         break;
     }
-    return true;
+    return expr && !isa<CastExpr>(expr);
 }
 
 const SwitchCase* find_matching_switch_case(const SwitchStmt* s,
@@ -5759,8 +5823,20 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
 
     bool collect_direct_return_slots(const Expr* expr,
                                      llvm::SmallPtrSetImpl<const Slot*>& out) const {
-        expr = strip_wrappers(expr);
-        if (!expr) return false;
+        unsigned depth = 0;
+        while (expr && depth++ < 32) {
+            expr = strip_non_cast_wrappers(expr);
+            if (!expr) return false;
+            if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
+                if (!is_guard_preserving_cast(cast_expr, context)) {
+                    return false;
+                }
+                expr = cast_expr->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        if (!expr || isa<CastExpr>(expr)) return false;
         if (const Slot* s = resolve_tracked(expr)) {
             out.insert(s);
             return true;
@@ -5791,12 +5867,6 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) {
                 return collect_direct_return_slots(bin->getRHS(), out);
-            }
-            return false;
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                return collect_direct_return_slots(cast_expr->getSubExpr(), out);
             }
             return false;
         }
@@ -7160,28 +7230,59 @@ private:
     // Extract a slot being checked in a condition, including `h.fd`, `(fd = open(...))`,
     // `(h.fd = open(...))`, `(do_log(), h.fd)`, `dup2(src, dst)` / `dup3(src, dst, flags)`,
     // `signalfd(fd, ...)`, and `freopen(..., f)`.
+    // Only unwraps casts that preserve validity-guard semantics (sentinel/sign for integer
+    // handles, nullness for pointer handles).
     const Slot* extract_checked_slot(const Expr* expr,
                                      const FunctionDecl* fn,
                                      const CfgState* state = nullptr,
                                      bool* from_direct_call = nullptr) const {
-        expr = strip_wrappers(expr, /*unwrap_bool_casts=*/true);
-        if (!expr) return nullptr;
+        unsigned depth = 0;
+        while (expr && depth++ < 32) {
+            expr = strip_non_cast_wrappers(expr);
+            if (!expr) return nullptr;
+            if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
+                if (!is_guard_preserving_cast(cast_expr, context)) {
+                    return nullptr;
+                }
+                expr = cast_expr->getSubExpr();
+                continue;
+            }
+            if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+                bin && bin->getOpcode() == BO_Comma) {
+                expr = bin->getRHS();
+                continue;
+            }
+            if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+                expr = sel;
+                continue;
+            }
+            break;
+        }
+        if (!expr || isa<CastExpr>(expr)) return nullptr;
         if (const Slot* s = resolve_direct_slot(expr, fn)) return s;
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Assign) {
-                return resolve_result_slot(bin->getLHS(), fn, state);
-            }
-            if (bin->getOpcode() == BO_Comma) {
-                return extract_checked_slot(bin->getRHS(), fn, state, from_direct_call);
+                const Slot* s = resolve_result_slot(bin->getLHS(), fn, state);
+                if (s && is_guard_preserving_type_conversion(s->type, bin->getType(), context)) {
+                    return s;
+                }
+                return nullptr;
             }
         }
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
-            return resolve_result_slot(op->getArg(0), fn, state, op->getArg(0)->isLValue());
+            const Slot* s = resolve_result_slot(op->getArg(0), fn, state, op->getArg(0)->isLValue());
+            if (s && is_guard_preserving_type_conversion(s->type, op->getType(), context)) {
+                return s;
+            }
+            return nullptr;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (const Slot* lam_slot = resolve_result_slot(call, fn, state)) {
-                return lam_slot;
+                if (is_guard_preserving_type_conversion(lam_slot->type, call->getType(), context)) {
+                    return lam_slot;
+                }
+                return nullptr;
             }
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
@@ -7229,12 +7330,6 @@ private:
                 return resolve_result_slot(call->getArg(2), fn, state);
             }
         }
-        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
-            return extract_checked_slot(sel, fn, state, from_direct_call);
-        }
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            return extract_checked_slot(cast_expr->getSubExpr(), fn, state, from_direct_call);
-        }
         return nullptr;
     }
 
@@ -7265,7 +7360,8 @@ private:
         if (!cond) return false;
         bool negate = false;
         while (cond) {
-            cond = strip_wrappers(cond, /*unwrap_bool_casts=*/true);
+            cond = strip_non_cast_wrappers(cond);
+            if (!cond) break;
             if (const auto* bin = dyn_cast<BinaryOperator>(cond);
                 bin && bin->getOpcode() == BO_Comma) {
                 cond = bin->getRHS();
@@ -7282,10 +7378,18 @@ private:
                 cond = op->getArg(0);
                 continue;
             }
-            if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(cond);
-                cast_expr && cast_expr->getType()->isBooleanType()) {
-                cond = cast_expr->getSubExpr();
-                continue;
+            if (const auto* cast_expr = dyn_cast<CastExpr>(cond)) {
+                const CastKind ck = cast_expr->getCastKind();
+                const Expr* sub = cast_expr->getSubExpr();
+                const bool bool_to_int =
+                    ck == CK_IntegralCast && sub && !sub->getType().isNull() &&
+                    sub->getType()->isBooleanType() && !cast_expr->getType().isNull() &&
+                    cast_expr->getType()->isIntegerType();
+                if (ck == CK_LValueToRValue || ck == CK_NoOp ||
+                    ck == CK_PointerToBoolean || ck == CK_IntegralToBoolean || bool_to_int) {
+                    cond = sub;
+                    continue;
+                }
             }
             break;
         }
@@ -7344,20 +7448,33 @@ private:
             if (op == BO_EQ || op == BO_NE) {
                 auto try_bool_guard_cmp = [&](const Expr* guard_expr,
                                               const Expr* const_expr) -> bool {
+                    if (!guard_expr || !const_expr || guard_expr->getType().isNull() ||
+                        const_expr->getType().isNull() ||
+                        !guard_expr->getType()->isIntegerType() ||
+                        !const_expr->getType()->isIntegerType()) {
+                        return false;
+                    }
                     const Expr* stripped = strip_wrappers(guard_expr);
                     if (!stripped || stripped->getType().isNull() ||
                         !stripped->getType()->isBooleanType()) {
                         return false;
                     }
-                    int64_t cval = 0;
-                    if (!eval_int_const(const_expr, cval) || (cval != 0 && cval != 1)) {
+                    llvm::APSInt cval_aps;
+                    if (!eval_const_int(const_expr, context, cval_aps)) {
+                        return false;
+                    }
+                    const bool is_zero =
+                        llvm::APSInt::compareValues(cval_aps, llvm::APSInt::get(0)) == 0;
+                    const bool is_one =
+                        llvm::APSInt::compareValues(cval_aps, llvm::APSInt::get(1)) == 0;
+                    if (!is_zero && !is_one) {
                         return false;
                     }
                     GuardInfo inner;
                     if (!extract_guard(stripped, fn, state, inner)) {
                         return false;
                     }
-                    const bool cmp_true = (cval == 1);
+                    const bool cmp_true = is_one;
                     const bool flip = (op == BO_EQ) ? !cmp_true : cmp_true;
                     out = inner;
                     if (flip != negate) {
@@ -7388,10 +7505,11 @@ private:
             }
             if (!slot || slot->type.isNull()) return false;
 
+            const QualType slot_ty = slot->type.getNonReferenceType();
             bool matched = false;
             bool true_is_valid = true;
 
-            if (slot->type->isPointerType()) {
+            if (slot_ty->isPointerType()) {
                 if (is_null_literal(other)) {
                     if (norm_op == BO_EQ) {
                         matched = true;
@@ -7401,14 +7519,21 @@ private:
                         true_is_valid = true;
                     }
                 }
-            } else if (slot->type->isIntegerType() && !slot->type->isBooleanType()) {
-                int64_t cval = 0;
-                if (eval_int_const(other, cval)) {
-                    if (cval == 0) {
-                        if (norm_op == BO_LT) {
+            } else if (slot_ty->isIntegerType() && !slot_ty->isBooleanType()) {
+                const QualType other_ty =
+                    other ? other->getType().getNonReferenceType() : QualType();
+                llvm::APSInt cval_aps;
+                if (!other_ty.isNull() && other_ty->isIntegerType() &&
+                    !other_ty->isBooleanType() && eval_const_int(other, context, cval_aps)) {
+                    const llvm::APSInt zero = llvm::APSInt::get(0);
+                    const llvm::APSInt neg_one = llvm::APSInt::get(-1);
+                    const bool signed_cmp =
+                        slot_ty->isSignedIntegerType() && other_ty->isSignedIntegerType();
+                    if (llvm::APSInt::compareValues(cval_aps, zero) == 0) {
+                        if (signed_cmp && norm_op == BO_LT) {
                             matched = true;
                             true_is_valid = false;
-                        } else if (norm_op == BO_GE) {
+                        } else if (signed_cmp && norm_op == BO_GE) {
                             matched = true;
                             true_is_valid = true;
                         } else if (!is_fd_kind(slot, state)) {
@@ -7420,7 +7545,8 @@ private:
                                 true_is_valid = true;
                             }
                         }
-                    } else if (cval == -1) {
+                    } else if (signed_cmp &&
+                               llvm::APSInt::compareValues(cval_aps, neg_one) == 0) {
                         if (norm_op == BO_EQ || norm_op == BO_LE) {
                             matched = true;
                             true_is_valid = false;

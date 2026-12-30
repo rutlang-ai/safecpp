@@ -4986,32 +4986,124 @@ bool is_invalid_cmpxchg_failure_order(MemOrder success,
 // ---------------------------------------------------------------------------
 
 bool is_non_async_signal_safe_fn(llvm::StringRef name) {
+    if (name == "__builtin_operator_new" || name == "__builtin_operator_delete") {
+        return true;
+    }
     name.consume_front("__gthrw_");
-    return name == "malloc" || name == "calloc" || name == "realloc" || name == "free" ||
-           name == "__builtin_operator_new" || name == "__builtin_operator_delete" ||
-           name == "printf" || name == "fprintf" || name == "sprintf" || name == "snprintf" ||
-           name == "vprintf" || name == "vfprintf" || name == "puts" || name == "fputs" ||
-           name == "fwrite" || name == "fread" || name == "fopen" || name == "fclose" ||
-           name == "fflush" || name == "syslog" || name == "exit" ||
-           name == "pthread_mutex_lock" || name == "pthread_mutex_trylock" ||
-           name == "pthread_mutex_timedlock" || name == "pthread_mutex_clocklock" ||
-           name == "pthread_mutex_unlock" || name == "pthread_mutex_init" ||
-           name == "pthread_mutex_destroy" || name == "pthread_mutex_consistent" ||
-           name == "pthread_rwlock_rdlock" || name == "pthread_rwlock_tryrdlock" ||
-           name == "pthread_rwlock_timedrdlock" || name == "pthread_rwlock_clockrdlock" ||
-           name == "pthread_rwlock_wrlock" || name == "pthread_rwlock_trywrlock" ||
-           name == "pthread_rwlock_timedwrlock" || name == "pthread_rwlock_clockwrlock" ||
-           name == "pthread_rwlock_unlock" || name == "pthread_rwlock_init" ||
-           name == "pthread_rwlock_destroy" || name == "pthread_cond_wait" ||
-           name == "pthread_cond_timedwait" || name == "pthread_cond_clockwait" ||
-           name == "pthread_cond_signal" || name == "pthread_cond_broadcast" ||
-           name == "pthread_cond_init" || name == "pthread_cond_destroy" ||
-           name == "pthread_spin_lock" || name == "pthread_spin_trylock" ||
-           name == "pthread_spin_unlock" || name == "pthread_spin_init" ||
-           name == "pthread_spin_destroy" || name == "pthread_barrier_wait" ||
-           name == "pthread_barrier_init" || name == "pthread_barrier_destroy" ||
-           name == "pthread_once" || name == "localtime" || name == "gmtime" ||
-           name == "strsignal" || name == "strerror";
+    name.consume_front("__builtin_");
+    name.consume_front("__isoc99_");
+    name.consume_front("__isoc23_");
+    if (name.starts_with("__")) {
+        if (name.ends_with("_chk_warn")) {
+            name = name.drop_front(2).drop_back(9);
+        } else if (name.ends_with("_chk")) {
+            name = name.drop_front(2).drop_back(4);
+        }
+    }
+
+    static const llvm::DenseSet<llvm::StringRef> kUnsafeFns = {
+        // Heap allocation / deallocation & heap-allocating string duplicators
+        "malloc", "calloc", "realloc", "reallocarray", "free", "cfree",
+        "aligned_alloc", "posix_memalign", "memalign", "valloc", "pvalloc",
+        "strdup", "strndup", "wcsdup",
+
+        // Formatted C input (narrow, wide, and Annex K *_s)
+        "scanf", "fscanf", "sscanf", "vscanf", "vfscanf", "vsscanf",
+        "wscanf", "fwscanf", "swscanf", "vwscanf", "vfwscanf", "vswscanf",
+        "scanf_s", "fscanf_s", "sscanf_s", "vscanf_s", "vfscanf_s", "vsscanf_s",
+        "wscanf_s", "fwscanf_s", "swscanf_s", "vwscanf_s", "vfwscanf_s", "vswscanf_s",
+
+        // Formatted C output (narrow, wide, POSIX/GNU, and Annex K *_s)
+        "printf", "fprintf", "sprintf", "snprintf",
+        "vprintf", "vfprintf", "vsprintf", "vsnprintf",
+        "dprintf", "vdprintf", "asprintf", "vasprintf",
+        "wprintf", "fwprintf", "swprintf", "vwprintf", "vfwprintf", "vswprintf",
+        "printf_s", "fprintf_s", "sprintf_s", "snprintf_s",
+        "vprintf_s", "vfprintf_s", "vsprintf_s", "vsnprintf_s",
+        "wprintf_s", "fwprintf_s", "swprintf_s", "vwprintf_s", "vfwprintf_s", "vswprintf_s",
+
+        // Standard C / POSIX stdio (FILE* operations are not async-signal-safe)
+        "puts", "fputs", "putchar", "putc", "fputc",
+        "gets", "gets_s", "fgets", "getchar", "getc", "fgetc", "ungetc",
+        "_IO_getc", "_IO_putc",
+        "fread", "fwrite",
+        "fopen", "freopen", "fdopen", "fopen64", "freopen64", "fopen_s", "freopen_s",
+        "fclose", "fflush", "fpurge",
+        "fseek", "fseeko", "fseeko64", "ftell", "ftello", "ftello64", "rewind",
+        "fgetpos", "fsetpos", "fgetpos64", "fsetpos64",
+        "setbuf", "setvbuf", "setbuffer", "setlinebuf",
+        "tmpfile", "tmpfile64", "tmpfile_s", "tmpnam", "tmpnam_r", "tmpnam_s", "tempnam",
+        "perror", "getline", "getdelim", "popen", "pclose",
+        "flockfile", "funlockfile", "ftrylockfile",
+        "getc_unlocked", "getchar_unlocked", "putc_unlocked", "putchar_unlocked",
+        "fgetc_unlocked", "fputc_unlocked", "fgets_unlocked", "fputs_unlocked",
+        "fread_unlocked", "fwrite_unlocked", "fflush_unlocked",
+        "feof", "ferror", "clearerr", "fileno",
+        "open_memstream", "open_wmemstream", "fmemopen",
+
+        // Wide-character stdio (<cwchar>)
+        "fgetwc", "fputwc", "getwc", "putwc", "getwchar", "putwchar", "ungetwc",
+        "fgetws", "fputws", "fwide",
+        "fgetwc_unlocked", "fputwc_unlocked", "getwc_unlocked", "putwc_unlocked",
+        "getwchar_unlocked", "putwchar_unlocked", "fgetws_unlocked", "fputws_unlocked",
+
+        // Process termination, environment, shell, PRNG, temp files (<cstdlib>)
+        // Note: `_exit`, `_Exit`, and `abort` ARE async-signal-safe and intentionally omitted.
+        "exit", "atexit", "quick_exit", "at_quick_exit", "system",
+        "setenv", "unsetenv", "putenv", "clearenv",
+        "rand", "srand", "random", "srandom", "initstate", "setstate",
+        "mkstemp", "mkstemp64", "mkostemp", "mkdtemp", "mktemp", "realpath",
+        "qsort", "qsort_r",
+
+        // Time, locale, and non-reentrant string helpers (<ctime>, <clocale>, <cstring>)
+        "localtime", "localtime_r", "localtime_s",
+        "gmtime", "gmtime_r", "gmtime_s",
+        "ctime", "ctime_r", "ctime_s",
+        "asctime", "asctime_r", "asctime_s",
+        "mktime", "timegm", "timelocal", "strftime", "wcsftime", "strptime", "tzset",
+        "setlocale", "localeconv", "newlocale", "duplocale", "freelocale", "uselocale",
+        "strsignal", "strerror", "strerror_l", "strerror_s", "strtok", "strtok_s",
+
+        // Syslog (<syslog.h>)
+        "syslog", "vsyslog", "openlog", "closelog", "setlogmask",
+
+        // Dynamic loader (<dlfcn.h>)
+        "dlopen", "dlsym", "dlvsym", "dlclose", "dlerror", "dladdr", "dlinfo",
+        "dl_iterate_phdr",
+
+        // Name resolution & user/group databases (<netdb.h>, <pwd.h>, <grp.h>)
+        "getaddrinfo", "freeaddrinfo", "getnameinfo", "gai_strerror",
+        "gethostbyname", "gethostbyname2", "gethostbyaddr",
+        "gethostbyname_r", "gethostbyaddr_r",
+        "getservbyname", "getservbyport",
+        "getpwnam", "getpwnam_r", "getpwuid", "getpwuid_r", "getpwent", "setpwent", "endpwent",
+        "getgrnam", "getgrnam_r", "getgrgid", "getgrgid_r", "getgrent", "setgrent", "endgrent",
+
+        // POSIX threads & synchronization (<pthread.h>, <semaphore.h>, <threads.h>)
+        // Note: `sem_post`, `pthread_sigmask`, `pthread_kill`, `pthread_self` are NOT flagged.
+        "pthread_create", "pthread_join", "pthread_detach", "pthread_cancel", "pthread_exit",
+        "pthread_key_create", "pthread_key_delete", "pthread_setspecific", "pthread_getspecific",
+        "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_timedlock",
+        "pthread_mutex_clocklock", "pthread_mutex_unlock", "pthread_mutex_init",
+        "pthread_mutex_destroy", "pthread_mutex_consistent",
+        "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock", "pthread_rwlock_timedrdlock",
+        "pthread_rwlock_clockrdlock", "pthread_rwlock_wrlock", "pthread_rwlock_trywrlock",
+        "pthread_rwlock_timedwrlock", "pthread_rwlock_clockwrlock", "pthread_rwlock_unlock",
+        "pthread_rwlock_init", "pthread_rwlock_destroy",
+        "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_clockwait",
+        "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_init",
+        "pthread_cond_destroy",
+        "pthread_spin_lock", "pthread_spin_trylock", "pthread_spin_unlock",
+        "pthread_spin_init", "pthread_spin_destroy",
+        "pthread_barrier_wait", "pthread_barrier_init", "pthread_barrier_destroy",
+        "pthread_once",
+        "sem_wait", "sem_trywait", "sem_timedwait", "sem_clockwait",
+        "sem_init", "sem_destroy", "sem_open", "sem_close",
+        "mtx_lock", "mtx_trylock", "mtx_timedlock", "mtx_unlock", "mtx_init", "mtx_destroy",
+        "cnd_wait", "cnd_timedwait", "cnd_signal", "cnd_broadcast", "cnd_init", "cnd_destroy",
+        "call_once", "thrd_create", "thrd_join", "thrd_detach", "thrd_exit",
+    };
+    return kUnsafeFns.contains(name);
 }
 
 bool is_allocation_or_deallocation_operator(const FunctionDecl* fn) {

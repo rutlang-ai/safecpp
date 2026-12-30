@@ -4014,6 +4014,151 @@ SAFECPP_SIGNAL_HANDLER void test_r50_real_throws_bad(int) {
                 '--', '-stdlib=libc++', '-DTEST_BAD_R50_THROWS')
             self.assertIn('concurrency=9', out_throws_libcxx)
 
+    def test_r51_signal_handler_c_stdio_and_posix_real_headers(self):
+        r51_src = self.root / 'round51_signal_real.cc'
+        r51_src.write_text('''#include "safecpp/concurrency.h"
+#include <clocale>
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <cwchar>
+#include <functional>
+#include <unistd.h>
+
+namespace r51_user {
+int scanf(const char*, int*) { return 0; }
+void exit(int) {}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r51_real_clean(int sig) {
+    char a[8] = "hi";
+    char b[8] = {};
+    (void)std::memcpy(b, a, 3);
+    (void)std::memset(b, 0, sizeof(b));
+    (void)std::strlen(a);
+    (void)write(2, a, 2);
+    int v = 0;
+    (void)r51_user::scanf("%d", &v);
+    r51_user::exit(0);
+    if constexpr (false) {
+        (void)std::scanf("%d", &v);
+    }
+    if (sig == 0) {
+        _exit(1);
+    } else if (sig == 1) {
+        std::_Exit(1);
+    } else if (sig == 2) {
+        std::abort();
+    }
+}
+
+void test_r51_non_signal_ok() {
+    int v = 0;
+    (void)std::scanf("%d", &v);
+}
+
+#ifdef TEST_BAD_R51_SCANF
+static void r51_helper_scanf(int* out) { (void)std::scanf("%d", out); }
+static void r51_registered_scanf(int) {
+    int value = 0;
+    (void)std::scanf("%d", &value);
+}
+void r51_reg_scanf() { std::signal(SIGINT, r51_registered_scanf); }
+
+SAFECPP_SIGNAL_HANDLER void test_r51_real_scanf_bad(int, std::FILE* fp, std::va_list ap) {
+    int v = 0;
+    char buf[16] = "42";
+    wchar_t wbuf[16] = L"42";
+    (void)std::scanf("%d", &v);
+    (void)::scanf("%d", &v);
+    (void)std::fscanf(fp, "%d", &v);
+    (void)std::sscanf(buf, "%d", &v);
+    (void)std::vscanf("%d", ap);
+    (void)std::vfscanf(fp, "%d", ap);
+    (void)std::vsscanf(buf, "%d", ap);
+    (void)std::wscanf(L"%d", &v);
+    (void)std::fwscanf(fp, L"%d", &v);
+    (void)std::swscanf(wbuf, L"%d", &v);
+    (void)std::vwscanf(L"%d", ap);
+    (void)std::vfwscanf(fp, L"%d", ap);
+    (void)std::vswscanf(wbuf, L"%d", ap);
+    constexpr auto kScanf = &std::scanf;
+    (void)kScanf("%d", &v);
+    (void)std::invoke(&std::vscanf, "%d", ap);
+    r51_helper_scanf(&v);
+}
+#endif
+
+#ifdef TEST_BAD_R51_STDIO_POSIX
+SAFECPP_SIGNAL_HANDLER void test_r51_real_stdio_posix_bad(int, std::FILE* fp, std::va_list ap) {
+    char buf[32] = {};
+    wchar_t wbuf[32] = {};
+    std::time_t now = 0;
+    (void)std::wprintf(L"%d", 1);
+    (void)std::vsnprintf(buf, sizeof(buf), "%d", ap);
+    (void)std::fgets(buf, sizeof(buf), fp);
+    (void)std::fread(buf, 1, 4, fp);
+    (void)std::fwrite(buf, 1, 4, fp);
+    (void)std::fopen("x", "r");
+    (void)std::fclose(fp);
+    (void)std::fflush(fp);
+    std::perror("x");
+    (void)std::fgetws(wbuf, 32, fp);
+    (void)std::system("true");
+    (void)std::localtime(&now);
+    (void)std::setlocale(LC_ALL, "");
+    (void)std::strerror(1);
+    std::exit(1);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r51_src)
+        out_scanf = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r51_src, '--', '-DTEST_BAD_R51_SCANF')
+        self.assertIn('concurrency=17', out_scanf)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler',
+                      out_scanf)
+
+        out_stdio = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                 r51_src, '--', '-DTEST_BAD_R51_STDIO_POSIX')
+        self.assertIn('concurrency=15', out_stdio)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler',
+                      out_stdio)
+
+        # Also verify under -O2 -D_FORTIFY_SOURCE=2 (glibc inline/fortified wrappers).
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+                     '--', '-O2', '-D_FORTIFY_SOURCE=2')
+        out_fortify_scanf = self.run_cli(
+            1, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+            '--', '-O2', '-D_FORTIFY_SOURCE=2', '-DTEST_BAD_R51_SCANF')
+        self.assertIn('concurrency=17', out_fortify_scanf)
+        out_fortify_stdio = self.run_cli(
+            1, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+            '--', '-O2', '-D_FORTIFY_SOURCE=2', '-DTEST_BAD_R51_STDIO_POSIX')
+        self.assertIn('concurrency=15', out_fortify_stdio)
+
+        # Also verify against libc++ when installed.
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <cstdio>\n#include <cwchar>\n#include <cstdlib>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+                         '--', '-stdlib=libc++')
+            out_scanf_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R51_SCANF')
+            self.assertIn('concurrency=17', out_scanf_libcxx)
+            out_stdio_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r51_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R51_STDIO_POSIX')
+            self.assertIn('concurrency=15', out_stdio_libcxx)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

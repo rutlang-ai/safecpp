@@ -19022,4 +19022,432 @@ void test_r50_non_signal_handler_clean() {
     g_r50_map[1] = 2;
 }
 
+// ===========================================================================
+// Round 51 regressions:
+//   Recognize formatted C input (scanf/fscanf/sscanf/vscanf/vfscanf/vsscanf,
+//   wide wscanf/fwscanf/swscanf/vwscanf/vfwscanf/vswscanf, glibc
+//   __isoc99_*/__isoc23_* redirects, Annex K *_s) and complete the audit of
+//   non-async-signal-safe C/POSIX stdio, wide-stdio, stdlib, time, locale,
+//   syslog, dynamic-loader, and NSS functions while keeping POSIX
+//   async-signal-safe functions and unrelated user functions clean.
+// ===========================================================================
+
+extern "C" {
+struct R51File {
+    int dummy;
+};
+struct R51Tm {
+    int tm_sec;
+};
+struct R51AddrInfo {
+    int ai_flags;
+};
+struct R51Sem {
+    int dummy;
+};
+
+int scanf(const char*, ...);
+int fscanf(R51File*, const char*, ...);
+int sscanf(const char*, const char*, ...);
+int vscanf(const char*, __builtin_va_list);
+int vfscanf(R51File*, const char*, __builtin_va_list);
+int vsscanf(const char*, const char*, __builtin_va_list);
+int wscanf(const wchar_t*, ...);
+int fwscanf(R51File*, const wchar_t*, ...);
+int swscanf(const wchar_t*, const wchar_t*, ...);
+int vwscanf(const wchar_t*, __builtin_va_list);
+int vfwscanf(R51File*, const wchar_t*, __builtin_va_list);
+int vswscanf(const wchar_t*, const wchar_t*, __builtin_va_list);
+int __isoc99_scanf(const char*, ...);
+int __isoc99_fscanf(R51File*, const char*, ...);
+int __isoc99_sscanf(const char*, const char*, ...);
+int __isoc23_scanf(const char*, ...);
+int __isoc23_vswscanf(const wchar_t*, const wchar_t*, __builtin_va_list);
+int scanf_s(const char*, ...);
+int sscanf_s(const char*, const char*, ...);
+
+int vsprintf(char*, const char*, __builtin_va_list);
+int vsnprintf(char*, size_t, const char*, __builtin_va_list);
+int dprintf(int, const char*, ...);
+int vdprintf(int, const char*, __builtin_va_list);
+int asprintf(char**, const char*, ...);
+int vasprintf(char**, const char*, __builtin_va_list);
+int wprintf(const wchar_t*, ...);
+int fwprintf(R51File*, const wchar_t*, ...);
+int swprintf(wchar_t*, size_t, const wchar_t*, ...);
+int vwprintf(const wchar_t*, __builtin_va_list);
+int vfwprintf(R51File*, const wchar_t*, __builtin_va_list);
+int vswprintf(wchar_t*, size_t, const wchar_t*, __builtin_va_list);
+int __printf_chk(int, const char*, ...);
+int __fgets_chk(char*, size_t, int, R51File*);
+
+int putchar(int);
+int putc(int, R51File*);
+int fputc(int, R51File*);
+char* fgets(char*, int, R51File*);
+int getchar(void);
+int getc(R51File*);
+int fgetc(R51File*);
+int ungetc(int, R51File*);
+size_t fread(void*, size_t, size_t, R51File*);
+size_t fwrite(const void*, size_t, size_t, R51File*);
+R51File* fopen(const char*, const char*);
+R51File* freopen(const char*, const char*, R51File*);
+R51File* fdopen(int, const char*);
+int fclose(R51File*);
+int fflush(R51File*);
+int fseek(R51File*, long, int);
+long ftell(R51File*);
+void rewind(R51File*);
+int setvbuf(R51File*, char*, int, size_t);
+R51File* tmpfile(void);
+void perror(const char*);
+long getline(char**, size_t*, R51File*);
+long getdelim(char**, size_t*, int, R51File*);
+R51File* popen(const char*, const char*);
+int pclose(R51File*);
+void flockfile(R51File*);
+void funlockfile(R51File*);
+int ftrylockfile(R51File*);
+int getc_unlocked(R51File*);
+int putc_unlocked(int, R51File*);
+int fgetwc(R51File*);
+int fputwc(wchar_t, R51File*);
+wchar_t* fgetws(wchar_t*, int, R51File*);
+int fputws(const wchar_t*, R51File*);
+int fwide(R51File*, int);
+R51File* open_memstream(char**, size_t*);
+R51File* fmemopen(void*, size_t, const char*);
+
+void* aligned_alloc(size_t, size_t);
+int posix_memalign(void**, size_t, size_t);
+char* strdup(const char*);
+int atexit(void (*)(void));
+void quick_exit(int);
+int at_quick_exit(void (*)(void));
+int system(const char*);
+int setenv(const char*, const char*, int);
+int unsetenv(const char*);
+int putenv(char*);
+int rand(void);
+void srand(unsigned);
+char* ctime(const long*);
+char* asctime(const R51Tm*);
+long mktime(R51Tm*);
+size_t strftime(char*, size_t, const char*, const R51Tm*);
+void tzset(void);
+char* setlocale(int, const char*);
+void* localeconv(void);
+char* strtok(char*, const char*);
+void vsyslog(int, const char*, __builtin_va_list);
+void openlog(const char*, int, int);
+void closelog(void);
+void* dlopen(const char*, int);
+void* dlsym(void*, const char*);
+int dlclose(void*);
+char* dlerror(void);
+int getaddrinfo(const char*, const char*, const R51AddrInfo*, R51AddrInfo**);
+void freeaddrinfo(R51AddrInfo*);
+void* getpwnam(const char*);
+void* getpwuid(unsigned);
+void* getgrnam(const char*);
+void* getgrgid(unsigned);
+int mkstemp(char*);
+char* mkdtemp(char*);
+char* realpath(const char*, char*);
+void qsort(void*, size_t, size_t, int (*)(const void*, const void*));
+
+// Async-signal-safe POSIX/C functions (must NOT be flagged)
+void _Exit(int);
+void abort(void);
+long read(int, void*, size_t);
+int open(const char*, int);
+int close(int);
+int kill(int, int);
+int raise(int);
+int sigaction(int, const struct sigaction*, struct sigaction*);
+int sigprocmask(int, const void*, void*);
+int sem_post(R51Sem*);
+void* memcpy(void*, const void*, size_t);
+void* memmove(void*, const void*, size_t);
+void* memset(void*, int, size_t);
+size_t strlen(const char*);
+int strcmp(const char*, const char*);
+size_t strnlen(const char*, size_t);
+char* stpcpy(char*, const char*);
+char* strncpy(char*, const char*, size_t);
+char* strtok_r(char*, const char*, char**);
+long __read_chk(int, void*, size_t, size_t);
+}  // extern "C"
+
+namespace std {
+using ::scanf;
+using ::fscanf;
+using ::sscanf;
+using ::vscanf;
+using ::vfscanf;
+using ::vsscanf;
+using ::wscanf;
+using ::fwscanf;
+using ::swscanf;
+using ::vwscanf;
+using ::vfwscanf;
+using ::vswscanf;
+using ::vsprintf;
+using ::vsnprintf;
+using ::wprintf;
+using ::fwprintf;
+using ::swprintf;
+using ::vwprintf;
+using ::vfwprintf;
+using ::vswprintf;
+using ::fgets;
+using ::fread;
+using ::fwrite;
+using ::fopen;
+using ::fclose;
+using ::fflush;
+using ::perror;
+using ::exit;
+using ::_Exit;
+using ::quick_exit;
+using ::system;
+using ::rand;
+using ::srand;
+using ::ctime;
+using ::asctime;
+using ::mktime;
+using ::strftime;
+using ::setlocale;
+using ::strtok;
+using ::abort;
+using ::memcpy;
+using ::memset;
+using ::strlen;
+}  // namespace std
+
+namespace r51_user_ns {
+int scanf(const char*, int*) { return 0; }
+void fgets(char*, int) {}
+void exit(int) {}
+void localtime(const long*) {}
+}  // namespace r51_user_ns
+
+struct R51CustomScanner {
+    int scanf(const char*, int*) { return 0; }
+    void exit(int) {}
+};
+
+static int r51_helper_scanf(int* out) {
+    return std::scanf("%d", out);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r51_signal_scanf_family_bad(
+    int, R51File* fp, __builtin_va_list ap) {
+    int v = 0;
+    char buf[16] = "42";
+    wchar_t wbuf[16] = L"42";
+
+    (void)std::scanf("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)::scanf("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fscanf(fp, "%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::sscanf(buf, "%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vscanf("%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vfscanf(fp, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vsscanf(buf, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    (void)std::wscanf(L"%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fwscanf(fp, L"%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::swscanf(wbuf, L"%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vwscanf(L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vfwscanf(fp, L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vswscanf(wbuf, L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    (void)__isoc99_scanf("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__isoc99_fscanf(fp, "%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__isoc99_sscanf(buf, "%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__isoc23_scanf("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__isoc23_vswscanf(wbuf, L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)scanf_s("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)sscanf_s(buf, "%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Function pointer, std::invoke, and transitive helper
+    constexpr auto kScanf = &std::scanf;
+    (void)kScanf("%d", &v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke(&std::vscanf, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r51_helper_scanf(&v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r51_signal_stdio_and_posix_bad(
+    int, R51File* fp, __builtin_va_list ap) {
+    char buf[32] = {};
+    wchar_t wbuf[32] = {};
+    char* line = nullptr;
+    size_t cap = 0;
+    void* mem = nullptr;
+    long t = 0;
+    R51Tm tm_v{};
+    R51AddrInfo* ai = nullptr;
+
+    // Formatted output (narrow, wide, POSIX, fortified)
+    (void)std::vsprintf(buf, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vsnprintf(buf, sizeof(buf), "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dprintf(1, "%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)vdprintf(1, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)asprintf(&line, "%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)vasprintf(&line, "%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::wprintf(L"%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fwprintf(fp, L"%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::swprintf(wbuf, 32, L"%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vwprintf(L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vfwprintf(fp, L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::vswprintf(wbuf, 32, L"%d", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__printf_chk(1, "%d", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__fgets_chk(buf, sizeof(buf), 16, fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Other stdio / wide-stdio FILE* operations
+    (void)putchar('a'); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)putc('a', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fputc('a', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fgets(buf, sizeof(buf), fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getchar(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getc(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fgetc(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ungetc('a', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fread(buf, 1, 4, fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fwrite(buf, 1, 4, fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fopen("a", "r"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)freopen("a", "r", fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fdopen(1, "r"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fclose(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::fflush(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fseek(fp, 0, 0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ftell(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    rewind(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)setvbuf(fp, buf, 0, sizeof(buf)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)tmpfile(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::perror("err"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getline(&line, &cap, fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getdelim(&line, &cap, '\n', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)popen("ls", "r"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pclose(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    flockfile(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    funlockfile(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)ftrylockfile(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getc_unlocked(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)putc_unlocked('a', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fgetwc(fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fputwc(L'a', fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fgetws(wbuf, 32, fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fputws(L"hi", fp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fwide(fp, 0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)open_memstream(&line, &cap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)fmemopen(buf, sizeof(buf), "r"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // stdlib, time, locale, syslog, dlfcn, NSS
+    (void)aligned_alloc(16, 16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)posix_memalign(&mem, 16, 16); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)strdup("a"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)atexit(nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::quick_exit(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)at_quick_exit(nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::system("true"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)setenv("K", "V", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)unsetenv("K"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)putenv(buf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::rand(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::srand(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::ctime(&t); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::asctime(&tm_v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::mktime(&tm_v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::strftime(buf, sizeof(buf), "%Y", &tm_v); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    tzset(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::setlocale(0, ""); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)localeconv(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::strtok(buf, ","); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    vsyslog(1, "%s", ap); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    openlog("app", 0, 0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    closelog(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dlopen("lib.so", 0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dlsym(mem, "sym"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dlclose(mem); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dlerror(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getaddrinfo("localhost", "80", nullptr, &ai); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    freeaddrinfo(ai); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getpwnam("root"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getpwuid(0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getgrnam("root"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)getgrgid(0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)mkstemp(buf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)mkdtemp(buf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)realpath("a", buf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    qsort(buf, 4, 1, nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r51_signal_async_safe_and_user_clean(int sig, R51Sem* sem) {
+    char buf[16] = "a,b";
+    char dst[16] = {};
+    char* save = nullptr;
+    struct sigaction sa{};
+
+    // POSIX async-signal-safe calls must remain clean
+    (void)write(2, "ok", 2);
+    (void)read(0, buf, sizeof(buf));
+    (void)__read_chk(0, buf, 4, sizeof(buf));
+    int fd = open("/dev/null", 0);
+    (void)close(fd);
+    (void)kill(0, sig);
+    (void)raise(sig);
+    (void)sigaction(sig, nullptr, &sa);
+    (void)sigprocmask(0, nullptr, nullptr);
+    (void)sem_post(sem);
+    (void)std::memcpy(dst, buf, 4);
+    (void)memmove(dst, buf, 4);
+    (void)std::memset(dst, 0, sizeof(dst));
+    (void)__builtin_memcpy(dst, buf, 4);
+    (void)std::strlen(buf);
+    (void)strcmp(dst, buf);
+    (void)strnlen(buf, sizeof(buf));
+    (void)stpcpy(dst, buf);
+    (void)strncpy(dst, buf, sizeof(dst));
+    (void)strtok_r(buf, ",", &save);
+
+    // User-defined functions in non-std namespaces and member functions must remain clean
+    int v = 0;
+    (void)r51_user_ns::scanf("%d", &v);
+    r51_user_ns::fgets(buf, sizeof(buf));
+    r51_user_ns::exit(0);
+    long t = 0;
+    r51_user_ns::localtime(&t);
+    R51CustomScanner cs;
+    (void)cs.scanf("%d", &v);
+    cs.exit(0);
+
+    // Discarded / unevaluated contexts must remain clean
+    if constexpr (false) {
+        (void)std::scanf("%d", &v);
+    }
+    if consteval {
+        (void)std::scanf("%d", &v);
+    }
+    (void)sizeof(std::scanf("%d", &v));
+
+    if (sig == 0) {
+        _exit(1);
+    } else if (sig == 1) {
+        std::_Exit(1);
+    } else if (sig == 2) {
+        std::abort();
+    }
+}
+
+void test_r51_non_signal_handler_clean(R51File* fp) {
+    int v = 0;
+    char buf[16] = {};
+    (void)std::scanf("%d", &v);
+    (void)std::fgets(buf, sizeof(buf), fp);
+    (void)std::setlocale(0, "");
+    std::exit(0);
+}
+
 #pragma clang diagnostic pop

@@ -219,7 +219,26 @@ struct flat_multimap {
 template <typename T, size_t N>
 struct array {
     T _M_elems[N]{};
+    T& operator[](size_t i) noexcept { return _M_elems[i]; }
+    const T& operator[](size_t i) const noexcept { return _M_elems[i]; }
+    T& at(size_t i) { return _M_elems[i]; }
+    const T& at(size_t i) const { return _M_elems[i]; }
+    T& front() noexcept { return _M_elems[0]; }
+    const T& front() const noexcept { return _M_elems[0]; }
+    T& back() noexcept { return _M_elems[N - 1]; }
+    const T& back() const noexcept { return _M_elems[N - 1]; }
+    T* data() noexcept { return _M_elems; }
+    const T* data() const noexcept { return _M_elems; }
 };
+
+template <size_t I, typename T, size_t N>
+T& get(array<T, N>& a) noexcept {
+    return a._M_elems[I];
+}
+template <size_t I, typename T, size_t N>
+const T& get(const array<T, N>& a) noexcept {
+    return a._M_elems[I];
+}
 
 template <typename T, typename Container = deque<T>>
 struct stack {
@@ -7617,6 +7636,558 @@ void test_r23_materialized_temporary_escape_ok(const int& param_ref) {
         r23_spawn_ref(s_ref);
     };
     outer();
+}
+
+// ============================================================================
+// Round 24: Invalidate try-lock predicates across mutating calls/aliases &
+//           Resolve constant-index mutex array elements
+// ============================================================================
+
+namespace {
+
+void r24_clear_bool_ref(bool& b) { b = false; }
+void r24_clear_bool_ptr(bool* b) { *b = false; }
+void r24_clear_bool_rref(bool&& b) { b = false; }
+void r24_clear_int_ref(int& r) { r = 0; }
+void r24_clear_int_ptr(int* r) { *r = 0; }
+void r24_log_bool_val(bool b) { (void)b; }
+void r24_log_bool_cref(const bool& b) { (void)b; }
+void r24_log_bool_cptr(const bool* b) { (void)b; }
+void r24_log_int_val(int r) { (void)r; }
+void r24_log_int_cref(const int& r) { (void)r; }
+void r24_log_variadic(const char*, ...) {}
+
+struct R24BoolMutator {
+    void operator()(bool& b) const { b = false; }
+    void reset(bool& b) const { b = false; }
+    void observe(const bool& b) const { (void)b; }
+};
+
+struct R24BoolCtorMutator {
+    explicit R24BoolCtorMutator(bool& b) { b = false; }
+};
+
+struct R24BoolCtorObserver {
+    explicit R24BoolCtorObserver(const bool& b) { (void)b; }
+};
+
+struct R24BoolRefBox {
+    bool& ref;
+};
+
+struct R24BoolConstRefBox {
+    const bool& ref;
+};
+
+void r24_mutate_ref_box(R24BoolRefBox box) { box.ref = false; }
+
+struct R24FieldBoolGuard {
+    std::mutex& m;
+    bool ok = false;
+
+    explicit R24FieldBoolGuard(std::mutex& mtx) : m(mtx) {}
+
+    void reset_self() { ok = false; }
+    void noop_const() const {}
+
+    void bad_pass_non_const_ref() {
+        ok = m.try_lock();
+        r24_clear_bool_ref(ok);
+        if (ok) m.unlock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+
+    void bad_non_const_method_on_this() {
+        ok = m.try_lock();
+        reset_self();
+        if (ok) m.unlock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+
+    void bad_ref_alias_to_field() {
+        ok = m.try_lock();
+        bool& r = ok;
+        r24_clear_bool_ref(r);
+        if (ok) m.unlock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+
+    void ok_const_observer() {
+        ok = m.try_lock();
+        r24_log_bool_cref(ok);
+        r24_log_bool_val(ok);
+        noop_const();
+        if (ok) m.unlock();
+    }
+};
+
+struct R24MutexArrayHolder {
+    std::mutex ms[2];
+    std::array<std::mutex, 2> arr;
+
+    void bad_member_array_leak() {
+        ms[0].lock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+
+    void bad_member_array_double() {
+        ms[0].lock();
+        ms[0].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        ms[0].unlock();
+    }
+
+    void ok_member_array_distinct() {
+        ms[0].lock();
+        ms[1].lock();
+        ms[1].unlock();
+        ms[0].unlock();
+        arr[0].lock();
+        arr[1].lock();
+        arr.at(1).unlock();
+        std::get<0>(arr).unlock();
+    }
+};
+
+struct R24MutexSlot {
+    std::mutex m;
+};
+
+enum R24SlotIdx {
+    R24SlotA = 0,
+    R24SlotB = 1,
+};
+
+bool r24_global_ok = false;
+void r24_clobber_globals() { r24_global_ok = false; }
+
+}  // namespace
+
+// --- PRRT_kwDOWaTJHM7KTEFU: positive (diagnostic expected) cases ---
+
+void test_r24_try_lock_pred_pass_non_const_ref_bad(std::mutex& m) {
+    // Exact Codex repro: clear(bool&) mutates saved try_lock result.
+    bool ok = m.try_lock();
+    r24_clear_bool_ref(ok);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_pass_ptr_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    r24_clear_bool_ptr(&ok);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_pass_addressof_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    r24_clear_bool_ptr(std::addressof(ok));
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_indirect_ptr_write_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    bool* p = &ok;
+    *p = false;
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_indirect_ptr_call_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    bool* p = &ok;
+    r24_clear_bool_ptr(p);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_ref_alias_call_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    bool& r = ok;
+    r24_clear_bool_ref(r);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_ref_alias_assign_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    bool& r = ok;
+    r = false;
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_const_ref_alias_of_mutated_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    const bool& cr = ok;
+    r24_clear_bool_ref(ok);
+    if (cr) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_rvalue_ref_call_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    r24_clear_bool_rref(std::move(ok));
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_lambda_ref_capture_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    auto fn = [&ok]() { ok = false; };
+    fn();
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_lambda_init_ref_capture_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    auto fn = [&r = ok]() { r = false; };
+    fn();
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_member_and_functor_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    R24BoolMutator mut;
+    mut(ok);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_ctor_non_const_ref_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    R24BoolCtorMutator mut(ok);
+    (void)mut;
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_ref_box_aggregate_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    R24BoolRefBox box{ok};
+    r24_mutate_ref_box(box);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_fn_ptr_non_const_ref_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    void (*fp)(bool&) = &r24_clear_bool_ref;
+    fp(ok);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_swap_and_compound_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    bool other = false;
+    std::swap(ok, other);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_compound_assign_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    ok &= false;
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_std_try_lock_int_pred_ref_bad(std::mutex& a, std::mutex& b) {
+    int res = std::try_lock(a, b);
+    r24_clear_int_ref(res);
+    if (res == -1) {
+        a.unlock();
+        b.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_std_try_lock_int_pred_ptr_bad(std::mutex& a, std::mutex& b) {
+    int res = std::try_lock(a, b);
+    r24_clear_int_ptr(&res);
+    if (res == -1) {
+        a.unlock();
+        b.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_std_try_lock_int_pred_inc_bad(std::mutex& a, std::mutex& b) {
+    int res = std::try_lock(a, b);
+    ++res;
+    if (res == -1) {
+        a.unlock();
+        b.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_exchange_bad(std::mutex& m) {
+    bool ok = m.try_lock();
+    (void)std::exchange(ok, false);
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_conditional_ref_bad(std::mutex& m1, std::mutex& m2, bool cond) {
+    bool ok1 = m1.try_lock();
+    bool ok2 = m2.try_lock();
+    bool& r = cond ? ok1 : ok2;
+    r = false;
+    if (ok1) m1.unlock();
+    if (ok2) m2.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_global_call_bad(std::mutex& m) {
+    r24_global_ok = m.try_lock();
+    r24_clobber_globals();
+    if (r24_global_ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_try_lock_pred_param_ref_call_bad(std::mutex& m, bool& ok) {
+    ok = m.try_lock();
+    r24_clobber_globals();
+    if (ok) m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_unique_lock_owns_pred_mutated_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m, std::try_to_lock);
+    bool ok = lk.owns_lock();
+    r24_clear_bool_ref(ok);
+    if (!ok) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- PRRT_kwDOWaTJHM7KTEFU: negative (clean) cases ---
+
+void test_r24_try_lock_pred_const_observers_ok(std::mutex& m, std::mutex& a, std::mutex& b) {
+    {
+        bool ok = m.try_lock();
+        r24_log_bool_val(ok);
+        r24_log_bool_cref(ok);
+        r24_log_variadic("%d", ok);
+        R24BoolMutator obs;
+        obs.observe(ok);
+        R24BoolCtorObserver cobs(ok);
+        (void)cobs;
+        R24BoolConstRefBox box{ok};
+        (void)box;
+        void (*fp)(const bool&) = &r24_log_bool_cref;
+        fp(ok);
+        auto by_val = [ok]() { r24_log_bool_val(ok); };
+        by_val();
+        if (ok) m.unlock();
+    }
+    {
+        const bool ok = m.try_lock();
+        r24_log_bool_cptr(&ok);
+        if (ok) m.unlock();
+    }
+    {
+        bool ok = m.try_lock();
+        bool copy = ok;
+        r24_clear_bool_ref(ok);
+        if (copy) m.unlock();
+    }
+    {
+        int res = std::try_lock(a, b);
+        r24_log_int_val(res);
+        r24_log_int_cref(res);
+        if (res == -1) {
+            a.unlock();
+            b.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk(m, std::try_to_lock);
+        bool ok = lk.owns_lock();
+        r24_log_bool_cref(ok);
+        if (!ok) {
+            m.lock();
+            m.unlock();
+        }
+    }
+}
+
+// --- PRRT_kwDOWaTJHM7KTEFW: positive (diagnostic expected) cases ---
+
+void test_r24_raw_array_leak_bad(std::mutex (&ms)[2]) {
+    // Exact Codex repro: raw array element lock without unlock.
+    ms[0].lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_raw_array_double_lock_bad(std::mutex (&ms)[2]) {
+    // Exact Codex repro: double lock on same raw array element.
+    ms[0].lock();
+    ms[0].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[0].unlock();
+}
+
+void test_r24_raw_array_reversed_subscript_double_bad(std::mutex (&ms)[2]) {
+    ms[0].lock();
+    0[ms].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[0].unlock();
+}
+
+void test_r24_raw_array_2d_leak_and_double_bad(std::mutex (&ms)[2][2]) {
+    ms[0][1].lock();
+    ms[0][1].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_raw_array_ptr_alias_double_bad(std::mutex (&ms)[2]) {
+    std::mutex* p = &ms[1];
+    ms[1].lock();
+    p->lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    p->unlock();
+}
+
+void test_r24_raw_array_decay_ptr_leak_bad(std::mutex (&ms)[2]) {
+    std::mutex* p = ms;
+    (p + 1)->lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_raw_array_lock_guard_double_bad(std::mutex (&ms)[2]) {
+    std::lock_guard<std::mutex> g(ms[0]);
+    ms[0].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[0].unlock();
+}
+
+void test_r24_raw_array_scoped_lock_same_elem_double_bad(std::mutex (&ms)[2]) {
+    std::scoped_lock<std::mutex, std::mutex> g(ms[0], ms[0]); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)g;
+}
+
+void test_r24_raw_array_unique_lock_release_leak_bad(std::mutex (&ms)[2]) {
+    std::unique_lock<std::mutex> g(ms[1]);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_raw_array_obj_field_leak_bad(R24MutexArrayHolder& h) {
+    h.ms[1].lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_struct_array_field_double_bad(R24MutexSlot (&slots)[2]) {
+    slots[0].m.lock();
+    slots[0].m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    slots[0].m.unlock();
+}
+
+void test_r24_std_array_leak_bad(std::array<std::mutex, 2>& ms) {
+    ms[0].lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r24_std_array_double_lock_bad(std::array<std::mutex, 2>& ms) {
+    ms[0].lock();
+    ms.at(0).lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    std::get<0>(ms).unlock();
+}
+
+void test_r24_std_array_get_front_back_double_bad(std::array<std::mutex, 2>& ms) {
+    ms.front().lock();
+    std::get<0>(ms).lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[0].unlock();
+    ms.back().lock();
+    ms.data()[1].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[1].unlock();
+}
+
+void test_r24_ptr_param_array_double_bad(std::mutex* ms) {
+    ms[0].lock();
+    ms->lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[0].unlock();
+    ms[1].lock();
+    (ms + 1)->lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    ms[1].unlock();
+}
+
+void test_r24_array_try_lock_pred_mutated_leak_bad(std::mutex (&ms)[2]) {
+    bool ok = ms[0].try_lock();
+    r24_clear_bool_ref(ok);
+    if (ok) ms[0].unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- PRRT_kwDOWaTJHM7KTEFW: negative (clean) cases ---
+
+void test_r24_raw_array_distinct_and_aliases_ok(std::mutex (&ms)[2],
+                                                std::mutex (&grid)[2][2],
+                                                R24MutexSlot (&slots)[2],
+                                                std::array<std::mutex, 2>& arr,
+                                                std::mutex* ptr,
+                                                int runtime_idx) {
+    // Distinct constant indices do not falsely double-lock.
+    ms[0].lock();
+    ms[1].lock();
+    ms[1].unlock();
+    0[ms].unlock();
+
+    // Constexpr / enum / arithmetic constant indices match canonical element.
+    constexpr int kOne = 1;
+    ms[R24SlotA].lock();
+    ms[kOne].lock();
+    ms[0 + 1].unlock();
+    ms[0].unlock();
+
+    // 2D array distinct elements.
+    grid[0][1].lock();
+    grid[1][0].lock();
+    grid[1][0].unlock();
+    grid[0][1].unlock();
+
+    // Pointer-to-element and decayed array pointer arithmetic match raw subscript.
+    std::mutex* p0 = &ms[0];
+    p0->lock();
+    ms[0].unlock();
+    std::mutex* p_base = ms;
+    (p_base + 1)->lock();
+    ms[1].unlock();
+    p_base = &ms[1];
+    p_base->lock();
+    p_base[-1].lock();
+    ms[0].unlock();
+    ms[1].unlock();
+
+    // RAII guards with distinct array elements.
+    {
+        std::lock_guard<std::mutex> g(ms[0]);
+        ms[1].lock();
+        ms[1].unlock();
+    }
+    {
+        std::scoped_lock<std::mutex, std::mutex> g(ms[0], ms[1]);
+        (void)g;
+    }
+    {
+        std::unique_lock<std::mutex> g(ms[0]);
+        g.release()->unlock();
+    }
+    {
+        std::lock(ms[0], ms[1]);
+        ms[0].unlock();
+        ms[1].unlock();
+    }
+    {
+        bool ok = ms[0].try_lock();
+        r24_log_bool_cref(ok);
+        if (ok) ms[0].unlock();
+    }
+
+    // Array of structs containing mutexes.
+    slots[0].m.lock();
+    slots[1].m.lock();
+    slots[1].m.unlock();
+    slots[0].m.unlock();
+
+    // std::array distinct indices and equivalent accessors.
+    arr[0].lock();
+    arr[1].lock();
+    arr.at(1).unlock();
+    std::get<0>(arr).unlock();
+    arr.front().lock();
+    arr.data()[0].unlock();
+    arr.back().lock();
+    arr[1].unlock();
+    {
+        bool ok = arr[0].try_lock();
+        if (ok) arr[0].unlock();
+    }
+
+    // Raw pointer parameter distinct elements.
+    ptr[0].lock();
+    ptr[1].lock();
+    (ptr + 1)->unlock();
+    ptr->unlock();
+
+    // Non-constant runtime index must not alias constant indices or crash.
+    ms[runtime_idx].lock();
+    ms[0].lock();
+    ms[0].unlock();
+    ms[runtime_idx].unlock();
+
+    arr[static_cast<size_t>(runtime_idx)].lock();
+    arr[0].lock();
+    arr[0].unlock();
+    arr[static_cast<size_t>(runtime_idx)].unlock();
 }
 
 #pragma clang diagnostic pop

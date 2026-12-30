@@ -5595,6 +5595,32 @@ private:
         apply_bool_set_swap(st.local_borrows, b0, b1);
     }
 
+    void transfer_free_swap_effects(const Expr* e0,
+                                    const Expr* e1,
+                                    CfgState& st,
+                                    bool emit_diags) {
+        const MovableTargets a0 = resolve_movable_targets(e0, st);
+        const MovableTargets a1 = resolve_movable_targets(e1, st);
+        transfer_swap_move_states(a0, a1, st);
+
+        const SwapAliasSlot slot0 = resolve_swap_alias_slot(e0, st, false);
+        const SwapAliasSlot slot1 = resolve_swap_alias_slot(e1, st, false);
+        transfer_swap_alias_slots(slot0, slot1, st);
+
+        const TupleVarTargets t0 = resolve_tuple_var_targets(e0, st, false);
+        const TupleVarTargets t1 = resolve_tuple_var_targets(e1, st, false);
+        transfer_swap_tuple_elem_aliases(t0, t1, st);
+
+        transfer_swap_ref_lambdas(e0, e1, false, st, emit_diags);
+
+        const Expr* args[2] = {e0, e1};
+        for (const Expr* arg : args) {
+            ContainerKeyList cks;
+            extract_container_keys(arg, st, cks);
+            st.invalidate_containers(cks);
+        }
+    }
+
     void check_decl_ref_use(const DeclRefExpr* dre,
                             const CfgState& st,
                             bool emit_diags,
@@ -6525,13 +6551,26 @@ private:
                 return;
             }
 
+            const std::optional<StdAlgorithmCall> ranges_alg = decode_std_algorithm_call(ocall);
+            const bool is_ranges_swap =
+                ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "swap" &&
+                ranges_alg->num_args == 2;
+
             const unsigned arg_offset =
                 (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
             const unsigned first_out_arg = md ? 1u : 0u;
 
-            // Evaluate arguments (never treating a member operator's receiver as an out-param).
+            // Evaluate arguments (never treating a member operator's receiver as an out-param,
+            // and skipping UAM checks on `std::ranges::swap(a, b)` operands).
             for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
                 const Expr* arg = ocall->getArg(i);
+                if (is_ranges_swap && i >= ranges_alg->first_arg &&
+                    !resolve_movable_targets(arg, st).vars.empty()) {
+                    check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                       unevaluated_stmts, /*skip_uam=*/true,
+                                                       /*skip_invalidated_alias=*/false);
+                    continue;
+                }
                 if (callee && i >= first_out_arg) {
                     const unsigned pidx = i - arg_offset;
                     check_call_arg_with_out_param(callee, pidx, arg, st, emit_diags, current_fn,
@@ -6581,6 +6620,12 @@ private:
                         invalidate_mut_ptr_ref_arg(param, ocall->getArg(i), st);
                     }
                 }
+            }
+
+            if (is_ranges_swap) {
+                transfer_free_swap_effects(ocall->getArg(ranges_alg->first_arg),
+                                           ocall->getArg(ranges_alg->first_arg + 1),
+                                           st, emit_diags);
             }
 
             if (is_noreturn_call(ocall)) st.terminated = true;
@@ -6795,7 +6840,7 @@ private:
             const bool is_free_swap =
                 callee && callee->getIdentifier() && callee->getName() == "swap" &&
                 call->getNumArgs() == 2 &&
-                (callee->isInStdNamespace() ||
+                (callee->isInStdNamespace() || is_in_std_ranges_namespace(callee) ||
                  (callee->getNumParams() >= 2 &&
                   callee->getParamDecl(0)->getType()->isLValueReferenceType() &&
                   !callee->getParamDecl(0)->getType().getNonReferenceType().isConstQualified() &&
@@ -6983,28 +7028,10 @@ private:
                 }
             }
 
-            // `swap(a, b)` (including `std::swap` and ADL `swap`) exchanges move/alias states and
-            // mutates both containers.
+            // `swap(a, b)` (including `std::swap`, free `std::ranges::swap`, and ADL `swap`)
+            // exchanges move/alias/callback states and mutates both containers.
             if (is_free_swap) {
-                const MovableTargets a0 = resolve_movable_targets(call->getArg(0), st);
-                const MovableTargets a1 = resolve_movable_targets(call->getArg(1), st);
-                transfer_swap_move_states(a0, a1, st);
-
-                const SwapAliasSlot slot0 = resolve_swap_alias_slot(call->getArg(0), st, false);
-                const SwapAliasSlot slot1 = resolve_swap_alias_slot(call->getArg(1), st, false);
-                transfer_swap_alias_slots(slot0, slot1, st);
-
-                const TupleVarTargets t0 = resolve_tuple_var_targets(call->getArg(0), st, false);
-                const TupleVarTargets t1 = resolve_tuple_var_targets(call->getArg(1), st, false);
-                transfer_swap_tuple_elem_aliases(t0, t1, st);
-
-                transfer_swap_ref_lambdas(call->getArg(0), call->getArg(1), false, st, emit_diags);
-
-                for (unsigned i = 0; i < 2; ++i) {
-                    ContainerKeyList cks;
-                    extract_container_keys(call->getArg(i), st, cks);
-                    st.invalidate_containers(cks);
-                }
+                transfer_free_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags);
             }
 
             // C++20 `std::erase(c, val)` / `std::erase_if(c, pred)` mutate container `c`.

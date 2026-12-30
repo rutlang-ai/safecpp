@@ -1596,6 +1596,23 @@ struct __partition_copy_fn {
 };
 inline constexpr __partition_copy_fn partition_copy{};
 
+struct __swap_fn {
+    template <typename T>
+    constexpr void operator()(T& a, T& b) const noexcept {
+        std::swap(a, b);
+    }
+};
+
+struct __iter_swap_fn {
+    template <typename I1, typename I2>
+    constexpr void operator()(I1&&, I2&&) const noexcept {}
+};
+
+inline namespace _Cpo {
+inline constexpr __swap_fn swap{};
+inline constexpr __iter_swap_fn iter_swap{};
+}  // namespace _Cpo
+
 struct __swap_ranges_fn {
     template <typename R1, typename R2>
     auto operator()(R1&& r1, R2&& r2) const {
@@ -9715,6 +9732,186 @@ auto ok_escape_lambda_make_reverse_iterator_ref_param(std::vector<int>& v) {
 auto ok_escape_lambda_back_inserter_ref_param(std::vector<int>& v) {
     auto bi = std::back_inserter(v);
     return [bi]() mutable { *bi = 1; };
+}
+
+// =========================================================================
+// Round-21 tests: std::ranges::swap CPO state transfer
+// =========================================================================
+
+// --- Positive (MUST warn) ---
+
+std::function<int()> bad_ranges_swap_fn_escapes() {
+    int local = 42;
+    std::function<int()> a, b;
+    a = [&local] { return local; };
+    b = [] { return 1; };
+    std::ranges::swap(a, b);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_ranges_swap_fn_to_out_param(std::function<int()>& out) {
+    int local = 42;
+    std::function<int()> a;
+    a = [&local] { return local; };
+    std::ranges::swap(a, out); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_ranges_swap_unique_ptr_transfers_moved() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::ranges::swap(p1, p2);
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_ranges_swap_unique_ptr_reversed_transfers_moved() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::ranges::swap(p2, p1);
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_ranges_swap_iterators_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::ranges::swap(it1, it2);
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_swap_using_decl_iterators_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    using std::ranges::swap;
+    swap(it1, it2);
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_swap_pointers_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    int* p1 = &a[0];
+    int* p2 = &b[0];
+    std::ranges::swap(p1, p2);
+    b.clear();
+    return *p1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ranges_swap_views_invalidated(std::string& a, std::string& b) {
+    std::string_view sv1 = a;
+    std::string_view sv2 = b;
+    std::ranges::swap(sv1, sv2);
+    b.push_back('!');
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_swap_pair_iterators_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    std::pair<std::vector<int>::iterator, std::vector<int>::iterator> pair1{a.begin(), a.end()};
+    std::pair<std::vector<int>::iterator, std::vector<int>::iterator> pair2{b.begin(), b.end()};
+    std::ranges::swap(pair1, pair2);
+    b.clear();
+    return *pair1.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ranges_swap_containers_invalidates_arg_then_clear(std::vector<int>& v1,
+                                                           std::vector<int>& v2) {
+    auto it = v2.begin();
+    std::ranges::swap(v1, v2);
+    v1.clear();
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_ranges_swap_containers_invalidates_first(std::vector<int>& v1, std::vector<int>& v2) {
+    auto it = v1.begin();
+    std::ranges::swap(v1, v2);
+    use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_iter_swap_does_not_swap_iterator_origins(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::ranges::iter_swap(it1, it2);
+    a.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Negative (must NOT warn) ---
+
+std::function<int()> ok_ranges_swap_fn_safe() {
+    int local = 42;
+    std::function<int()> a, b;
+    a = [&local] { return local; };
+    b = [] { return 1; };
+    std::ranges::swap(a, b);
+    return a;
+}
+
+int ok_ranges_swap_unique_ptr_use_restored() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::ranges::swap(p1, p2);
+    return *p1;
+}
+
+int ok_ranges_swap_unique_ptr_reversed_use_restored() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::ranges::swap(p2, p1);
+    return *p1;
+}
+
+int ok_ranges_swap_iterators_safe(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::ranges::swap(it1, it2);
+    a.clear();
+    return *it1;
+}
+
+int ok_ranges_swap_pointers_safe(std::vector<int>& a, std::vector<int>& b) {
+    int* p1 = &a[0];
+    int* p2 = &b[0];
+    std::ranges::swap(p1, p2);
+    a.clear();
+    return *p1;
+}
+
+void ok_ranges_swap_views_safe(std::string& a, std::string& b) {
+    std::string_view sv1 = a;
+    std::string_view sv2 = b;
+    std::ranges::swap(sv1, sv2);
+    a.push_back('!');
+    use_sv(sv1);
+}
+
+int ok_ranges_swap_pair_iterators_safe(std::vector<int>& a, std::vector<int>& b) {
+    std::pair<std::vector<int>::iterator, std::vector<int>::iterator> pair1{a.begin(), a.end()};
+    std::pair<std::vector<int>::iterator, std::vector<int>::iterator> pair2{b.begin(), b.end()};
+    std::ranges::swap(pair1, pair2);
+    a.clear();
+    return *pair1.first;
+}
+
+void ok_ranges_swap_unrelated_container(std::vector<int>& v1,
+                                        std::vector<int>& v2,
+                                        std::vector<int>& v3) {
+    auto it = v3.begin();
+    std::ranges::swap(v1, v2);
+    use_int(*it);
+}
+
+int ok_ranges_iter_swap_other_container_clear_safe(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::ranges::iter_swap(it1, it2);
+    b.clear();
+    return *it1;
 }
 
 }  // namespace lifetime_ext_tests

@@ -6,6 +6,7 @@
 #include "safecpp/trap.h"
 
 #include <array>
+#include <bitset>
 #include <compare>
 #include <cstdarg>
 #include <cstddef>
@@ -10717,4 +10718,264 @@ int good_r28_distinct_global_bools_preserve_predicate(std::optional<int> o) {
     g_r28_flag2 = true;
     if (g_r28_flag) return *o;
     return 0;
+}
+
+// ============================================================================
+// 8ac. Round-29: std::bitset constructor char_traits / allocator / conv effects
+// ============================================================================
+
+static std::optional<int> g_r29_opt;
+
+struct R29Char {
+    char v;
+};
+
+template <>
+struct std::char_traits<R29Char> {
+    using char_type = R29Char;
+    using int_type = int;
+    using off_type = std::streamoff;
+    using pos_type = std::streampos;
+    using state_type = std::mbstate_t;
+
+    static void assign(char_type& r, const char_type& a) noexcept { r = a; }
+    static bool eq(char_type a, char_type b) {
+        g_r29_opt.reset();
+        return a.v == b.v;
+    }
+    static bool lt(char_type a, char_type b) noexcept { return a.v < b.v; }
+    static int compare(const char_type* s1, const char_type* s2, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (s1[i].v < s2[i].v) return -1;
+            if (s2[i].v < s1[i].v) return 1;
+        }
+        return 0;
+    }
+    static std::size_t length(const char_type* s) {
+        g_r29_opt.reset();
+        std::size_t n = 0;
+        while (s[n].v != 0) ++n;
+        return n;
+    }
+    static const char_type* find(const char_type* s, std::size_t n, const char_type& a) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (eq(s[i], a)) return s + i;
+        }
+        return nullptr;
+    }
+    static char_type* move(char_type* s1, const char_type* s2, std::size_t n) {
+        if (s1 < s2) {
+            for (std::size_t i = 0; i < n; ++i) s1[i] = s2[i];
+        } else if (s1 > s2) {
+            for (std::size_t i = n; i > 0; --i) s1[i - 1] = s2[i - 1];
+        }
+        return s1;
+    }
+    static char_type* copy(char_type* s1, const char_type* s2, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) s1[i] = s2[i];
+        return s1;
+    }
+    static char_type* assign(char_type* s, std::size_t n, char_type a) {
+        for (std::size_t i = 0; i < n; ++i) s[i] = a;
+        return s;
+    }
+    static int_type not_eof(int_type c) noexcept { return c == eof() ? 0 : c; }
+    static char_type to_char_type(int_type c) noexcept {
+        return char_type{static_cast<char>(c)};
+    }
+    static int_type to_int_type(char_type c) noexcept { return static_cast<unsigned char>(c.v); }
+    static bool eq_int_type(int_type c1, int_type c2) noexcept { return c1 == c2; }
+    static int_type eof() noexcept { return -1; }
+};
+
+struct R29MutCharTraits : std::char_traits<char> {
+    static bool eq(char a, char b) {
+        g_r29_opt.reset();
+        return a == b;
+    }
+    static std::size_t length(const char* s) {
+        g_r29_opt.reset();
+        return std::char_traits<char>::length(s);
+    }
+};
+
+template <class T>
+struct R29Alloc {
+    using value_type = T;
+    R29Alloc() noexcept = default;
+    template <class U>
+    R29Alloc(const R29Alloc<U>&) noexcept {}
+    T* allocate(std::size_t n) { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, std::size_t n) { std::allocator<T>{}.deallocate(p, n); }
+    template <class U>
+    bool operator==(const R29Alloc<U>&) const noexcept {
+        return true;
+    }
+};
+
+struct R29ConvUll {
+    operator unsigned long long() const {
+        g_r29_opt.reset();
+        return 0;
+    }
+};
+
+struct R29ConvSize {
+    operator std::size_t() const {
+        g_r29_opt.reset();
+        return 1;
+    }
+};
+
+// Positive cases (MUST warn)
+
+int bad_r29_bitset_custom_char_ptr_explicit_len_resets_global(const R29Char* s) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(s, 1, R29Char{0}, R29Char{1});
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_custom_char_ptr_default_len_resets_global(const R29Char* s) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(s);
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_custom_traits_basic_string_resets_global(
+    const std::basic_string<char, R29MutCharTraits>& custom_str) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(custom_str);
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_custom_char_basic_string_resets_global(
+    const std::basic_string<R29Char>& custom_char_str) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(custom_char_str);
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_custom_alloc_basic_string_resets_global(
+    const std::basic_string<char, std::char_traits<char>, R29Alloc<char>>& custom_alloc_str) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(custom_alloc_str);
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+#if defined(__cpp_lib_bitset) && __cpp_lib_bitset >= 202306L
+int bad_r29_bitset_custom_traits_basic_string_view_resets_global(
+    std::basic_string_view<char, R29MutCharTraits> custom_sv) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(custom_sv);
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+#endif
+
+int bad_r29_bitset_user_conv_ull_resets_global() {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(R29ConvUll{});
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_user_conv_len_resets_global() {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b("1010", R29ConvSize{});
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_string_user_conv_pos_resets_global(const std::string& s) {
+    g_r29_opt.emplace(1);
+    std::bitset<8> b(s, R29ConvSize{});
+    (void)b;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_optional_in_place_bitset_custom_char_ptr_resets_global(const R29Char* s) {
+    g_r29_opt.emplace(1);
+    std::optional<std::bitset<8>> ob(std::in_place, s, 1, R29Char{0}, R29Char{1});
+    (void)ob;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_optional_emplace_bitset_custom_char_ptr_resets_global(const R29Char* s) {
+    std::optional<std::bitset<8>> ob;
+    g_r29_opt.emplace(1);
+    ob.emplace(s, 1, R29Char{0}, R29Char{1});
+    (void)ob;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_optional_converting_ctor_bitset_custom_char_ptr_resets_global(
+    const std::optional<const R29Char*>& src) {
+    g_r29_opt.emplace(1);
+    std::optional<std::bitset<8>> dst(src);
+    (void)dst;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r29_bitset_to_string_custom_traits_resets_global(const std::bitset<8>& b) {
+    g_r29_opt.emplace(1);
+    auto s = b.to_string<char, R29MutCharTraits>();
+    (void)s;
+    return *g_r29_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn)
+
+int good_r29_bitset_default_and_int_ctors_preserve_engaged() {
+    g_r29_opt.emplace(42);
+    std::bitset<8> b0;
+    const std::bitset<8> b1(0x55ULL);
+    std::bitset<8> b2(b1);
+    (void)b0;
+    (void)b1.size();
+    (void)b1.count();
+    (void)b1.all();
+    (void)b1.any();
+    (void)b1.none();
+    (void)b1.test(0);
+    (void)b1[0];
+    (void)(b1 == b2);
+    return *g_r29_opt;
+}
+
+int good_r29_bitset_builtin_char_ptr_ctors_preserve_engaged() {
+    g_r29_opt.emplace(42);
+    std::bitset<8> b3("1010");
+    std::bitset<8> b4("1010", 4, '0', '1');
+    std::bitset<8> b5(L"1010");
+    (void)b3;
+    (void)b4;
+    (void)b5;
+    return *g_r29_opt;
+}
+
+int good_r29_bitset_default_string_ctors_preserve_engaged() {
+    g_r29_opt.emplace(42);
+    std::string s = "1010";
+    std::bitset<8> b6(std::string("1010"));
+    std::bitset<8> b7(s, 1, 2, '0', '1');
+#if defined(__cpp_lib_bitset) && __cpp_lib_bitset >= 202306L
+    std::bitset<8> b8(std::string_view("1010"));
+    (void)b8;
+#endif
+    (void)b6;
+    (void)b7;
+    return *g_r29_opt;
+}
+
+int good_r29_optional_bitset_pure_forwarding_preserves_engaged() {
+    g_r29_opt.emplace(42);
+    std::optional<std::bitset<8>> ob(std::in_place, "1010");
+    ob.emplace(0x55ULL);
+    (void)ob;
+    return *g_r29_opt;
 }

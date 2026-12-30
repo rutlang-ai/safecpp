@@ -10946,4 +10946,445 @@ void test_r31_array_elem_ops_clean_ok(std::mutex& m1, std::mutex& m2) {
     }
 }
 
+// ===========================================================================
+// Round 32: Resolve member/array guards in std::try_lock transfer & edge
+// refinement (Codex P2 PRRT_kwDOWaTJHM7Ka7zR)
+// ===========================================================================
+
+struct R32Pair {
+    std::unique_lock<std::mutex> x;
+    std::unique_lock<std::mutex> y;
+};
+
+struct R32SharedPair {
+    std::shared_lock<std::shared_mutex> x;
+    std::unique_lock<std::mutex> y;
+};
+
+struct R32Nested {
+    R32Pair inner;
+    std::unique_lock<std::mutex> arr[2];
+};
+
+struct R32WrapperPair {
+    std::unique_lock<std::unique_lock<std::mutex>> x;
+    std::unique_lock<std::mutex> y;
+};
+
+// --- Positive (diagnostic expected) cases ---
+
+void test_r32_try_lock_member_both_release_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(p.x, p.y) == -1) {
+        (void)p.x.release();
+        (void)p.y.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_member_single_release_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(p.x, p.y) == -1) {
+        (void)p.x.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_member_success_double_lock_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(p.x, p.y) == -1) {
+        a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        a.unlock();
+    }
+}
+
+void test_r32_try_lock_member_saved_lt_zero_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    int r = std::try_lock(p.x, p.y);
+    if (r < 0) {
+        (void)p.y.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_member_ne_fallthrough_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(p.x, p.y) != -1) {
+        return;
+    }
+    (void)p.x.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_c_array_leak_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> guards[2] = {
+        {a, std::defer_lock},
+        {b, std::defer_lock},
+    };
+    if (std::try_lock(guards[0], guards[1]) == -1) {
+        (void)guards[0].release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_std_array_leak_and_double_bad(std::mutex& a, std::mutex& b) {
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(sa[0], sa.at(1)) == -1) {
+            a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+            a.unlock();
+        }
+    }
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(std::get<0>(sa), sa.back()) == -1) {
+            (void)sa.at(1).release();
+        }
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_nested_leak_bad(std::mutex& a, std::mutex& b, std::mutex& c, std::mutex& d) {
+    R32Nested n{
+        {{a, std::defer_lock}, {b, std::defer_lock}},
+        {{c, std::defer_lock}, {d, std::defer_lock}},
+    };
+    if (std::try_lock(n.inner.x, n.arr[1]) == -1) {
+        (void)n.arr[1].release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_shared_member_leak_bad(std::shared_mutex& sm, std::mutex& m) {
+    R32SharedPair sp{
+        std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+        std::unique_lock<std::mutex>(m, std::defer_lock),
+    };
+    if (std::try_lock(sp.x, sp.y) == -1) {
+        (void)sp.x.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_shared_member_wrong_unlock_bad(std::shared_mutex& sm, std::mutex& m) {
+    R32SharedPair sp{
+        std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+        std::unique_lock<std::mutex>(m, std::defer_lock),
+    };
+    if (std::try_lock(sp.x, sp.y) == -1) {
+        (void)sp.x.release();
+        sm.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_shared_member_double_lock_bad(std::shared_mutex& sm, std::mutex& m) {
+    R32SharedPair sp{
+        std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+        std::unique_lock<std::mutex>(m, std::defer_lock),
+    };
+    if (std::try_lock(sp.x, sp.y) == -1) {
+        sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        sm.unlock();
+    }
+}
+
+void test_r32_try_lock_mixed_raw_member_local_leak_bad(std::mutex& m1,
+                                                       std::mutex& m2,
+                                                       std::mutex& m3) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(m2, std::defer_lock),
+        std::unique_lock<std::mutex>(),
+    };
+    std::unique_lock<std::mutex> local_g(m3, std::defer_lock);
+    if (std::try_lock(m1, p.x, local_g) == -1) {
+        m1.unlock();
+        (void)p.x.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_wrapped_member_both_release_leak_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> inner(a, std::defer_lock);
+    R32WrapperPair pw{
+        std::unique_lock<std::unique_lock<std::mutex>>(inner, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(pw.x, pw.y) == -1) {
+        (void)pw.x.release();
+        (void)inner.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_outer_wrapping_member_both_release_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    std::unique_lock<std::unique_lock<std::mutex>> outer(p.x, std::defer_lock);
+    if (std::try_lock(outer, p.y) == -1) {
+        (void)outer.release();
+        (void)p.x.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_member_already_owns_double_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    if (std::try_lock(p.x, p.y) == -1) { // expected-warning {{double lock of non-recursive mutex on same path}}
+        do_work();
+    }
+}
+
+void test_r32_try_lock_array_already_owns_double_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> guards[2] = {
+        std::unique_lock<std::mutex>(a),
+        {b, std::defer_lock},
+    };
+    (void)std::try_lock(guards[0], guards[1]); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r32_try_lock_duplicate_mutex_double_bad(std::mutex& a) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(),
+    };
+    if (std::try_lock(p.x, a) == -1) { // expected-warning {{double lock of non-recursive mutex on same path}}
+        a.unlock();
+    }
+}
+
+void test_r32_try_lock_saved_move_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    int r = std::try_lock(p.x, p.y);
+    std::unique_lock<std::mutex> moved = std::move(p.x);
+    if (r == -1) {
+        (void)moved.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r32_try_lock_saved_swap_leak_bad(std::mutex& a, std::mutex& b) {
+    R32Pair p{
+        std::unique_lock<std::mutex>(a, std::defer_lock),
+        std::unique_lock<std::mutex>(b, std::defer_lock),
+    };
+    int r = std::try_lock(p.x, p.y);
+    std::swap(p.x, p.y);
+    if (r == -1) {
+        (void)p.y.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- Negative (clean, zero warnings) cases ---
+
+void test_r32_try_lock_member_clean_ok(std::mutex& a,
+                                       std::mutex& b,
+                                       std::mutex& c,
+                                       std::mutex& d,
+                                       std::shared_mutex& sm) {
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(p.x, p.y) == -1) {
+            do_work();
+        } else {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(p.x, p.y) == -1) {
+            p.x.release()->unlock();
+            p.y.release()->unlock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        int r = std::try_lock(p.x, p.y);
+        if (r >= 0) {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        } else {
+            p.x.unlock();
+            p.y.unlock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        while (std::try_lock(p.x, p.y) != -1) {
+            do_work();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        (void)std::try_lock(p.x, p.y);
+        if (!p.x) {
+            a.lock();
+            a.unlock();
+        }
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            {a, std::defer_lock},
+            {b, std::defer_lock},
+        };
+        if (std::try_lock(guards[0], guards[1]) == -1) {
+            do_work();
+        } else {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        }
+    }
+
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(sa[0], sa.at(1)) == -1) {
+            do_work();
+        } else {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        }
+    }
+
+    {
+        R32Nested n{
+            {{a, std::defer_lock}, {b, std::defer_lock}},
+            {{c, std::defer_lock}, {d, std::defer_lock}},
+        };
+        if (std::try_lock(n.inner.x, n.arr[1]) == -1) {
+            do_work();
+        } else {
+            a.lock();
+            a.unlock();
+            d.lock();
+            d.unlock();
+        }
+    }
+
+    {
+        R32SharedPair sp{
+            std::shared_lock<std::shared_mutex>(sm, std::defer_lock),
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+        };
+        if (std::try_lock(sp.x, sp.y) == -1) {
+            sp.x.release()->unlock_shared();
+        } else {
+            sm.lock();
+            sm.unlock();
+            a.lock();
+            a.unlock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+            std::unique_lock<std::mutex>(),
+        };
+        std::unique_lock<std::mutex> local_g(c, std::defer_lock);
+        if (std::try_lock(a, p.x, local_g) == -1) {
+            a.unlock();
+        } else {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+            c.lock();
+            c.unlock();
+        }
+    }
+
+    {
+        std::unique_lock<std::mutex> inner(a, std::defer_lock);
+        R32WrapperPair pw{
+            std::unique_lock<std::unique_lock<std::mutex>>(inner, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        if (std::try_lock(pw.x, pw.y) == -1) {
+            (void)pw.x.release();
+        } else {
+            (void)inner.try_lock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        std::unique_lock<std::unique_lock<std::mutex>> outer(p.x, std::defer_lock);
+        if (std::try_lock(outer, p.y) == -1) {
+            (void)outer.release();
+        } else {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        }
+    }
+
+    {
+        R32Pair p{
+            std::unique_lock<std::mutex>(a, std::defer_lock),
+            std::unique_lock<std::mutex>(b, std::defer_lock),
+        };
+        int r = std::try_lock(p.x, p.y);
+        std::unique_lock<std::mutex> moved = std::move(p.x);
+        if (r != -1) {
+            a.lock();
+            a.unlock();
+            b.lock();
+            b.unlock();
+        }
+        (void)moved;
+    }
+}
+
 #pragma clang diagnostic pop

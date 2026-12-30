@@ -1364,6 +1364,8 @@ struct LambdaCaptureSummary {
     // directly one of the tracked by-reference captured slots (e.g., `-1`, `nullptr`,
     // or an aggregate literal).
     bool has_non_direct_return = false;
+    // Per-specialization summaries for generic lambdas (`operator()<...>`).
+    llvm::DenseMap<const FunctionDecl*, std::unique_ptr<LambdaCaptureSummary>> spec_summaries;
 };
 
 const LambdaCaptureSummary* lookup_lambda_summary_in_map(
@@ -1382,19 +1384,28 @@ const LambdaCaptureSummary* lookup_lambda_call_summary_in_map(
     const CallExpr* call,
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries) {
     if (!call) return nullptr;
+    const LambdaCaptureSummary* cls_sum = nullptr;
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
         op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
-        return lookup_lambda_summary_in_map(op->getArg(0)->getType(), summaries);
-    }
-    if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+        cls_sum = lookup_lambda_summary_in_map(op->getArg(0)->getType(), summaries);
+    } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
         if (const CXXMethodDecl* md = mcall->getMethodDecl();
             md && md->getOverloadedOperator() == OO_Call) {
             if (const Expr* obj = mcall->getImplicitObjectArgument()) {
-                return lookup_lambda_summary_in_map(obj->getType(), summaries);
+                cls_sum = lookup_lambda_summary_in_map(obj->getType(), summaries);
             }
         }
     }
-    return nullptr;
+    if (!cls_sum) return nullptr;
+    if (const FunctionDecl* callee = call->getDirectCallee()) {
+        if (const FunctionDecl* canonical = callee->getCanonicalDecl()) {
+            if (auto it = cls_sum->spec_summaries.find(canonical);
+                it != cls_sum->spec_summaries.end() && it->second) {
+                return it->second.get();
+            }
+        }
+    }
+    return cls_sum;
 }
 
 void collect_lambda_releases_in_record_in_map(
@@ -2269,6 +2280,384 @@ void collect_param_paths_from_expr(
     }
 }
 
+enum class ConstBranch { Unknown, ThenOnly, ElseOnly };
+
+bool eval_const_bool_cond(const Expr* cond,
+                          const ASTContext& context,
+                          bool& result,
+                          unsigned depth = 0) {
+    if (!cond || depth > 16 || cond->isValueDependent() || cond->isTypeDependent()) return false;
+    if (cond->EvaluateAsBooleanCondition(result, context)) return true;
+    const Expr* stripped = cond->IgnoreParens()->IgnoreImplicit();
+    if (!stripped) return false;
+    if (const auto* bin = dyn_cast<BinaryOperator>(stripped)) {
+        if (bin->getOpcode() == BO_Comma) {
+            return eval_const_bool_cond(bin->getRHS(), context, result, depth + 1);
+        }
+        if (bin->getOpcode() == BO_LAnd) {
+            bool sub = false;
+            if (eval_const_bool_cond(bin->getLHS(), context, sub, depth + 1) && !sub) {
+                result = false;
+                return true;
+            }
+            if (eval_const_bool_cond(bin->getRHS(), context, sub, depth + 1) && !sub) {
+                result = false;
+                return true;
+            }
+        } else if (bin->getOpcode() == BO_LOr) {
+            bool sub = false;
+            if (eval_const_bool_cond(bin->getLHS(), context, sub, depth + 1) && sub) {
+                result = true;
+                return true;
+            }
+            if (eval_const_bool_cond(bin->getRHS(), context, sub, depth + 1) && sub) {
+                result = true;
+                return true;
+            }
+        }
+    } else if (const auto* un = dyn_cast<UnaryOperator>(stripped);
+               un && un->getOpcode() == UO_LNot) {
+        bool sub = false;
+        if (eval_const_bool_cond(un->getSubExpr(), context, sub, depth + 1)) {
+            result = !sub;
+            return true;
+        }
+    } else if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(stripped);
+               cast_expr && cast_expr->getType()->isBooleanType()) {
+        return eval_const_bool_cond(cast_expr->getSubExpr(), context, result, depth + 1);
+    } else if (const auto* cond_op = dyn_cast<ConditionalOperator>(stripped)) {
+        bool cval = false;
+        if (eval_const_bool_cond(cond_op->getCond(), context, cval, depth + 1)) {
+            return eval_const_bool_cond(cval ? cond_op->getTrueExpr() : cond_op->getFalseExpr(),
+                                        context, result, depth + 1);
+        }
+    }
+    return false;
+}
+
+bool eval_const_int(const Expr* expr,
+                    const ASTContext& context,
+                    llvm::APSInt& result,
+                    unsigned depth = 0) {
+    if (!expr || depth > 16 || expr->isValueDependent() || expr->isTypeDependent()) return false;
+    Expr::EvalResult res;
+    if (expr->EvaluateAsInt(res, context)) {
+        result = res.Val.getInt();
+        return true;
+    }
+    const Expr* stripped = expr->IgnoreParens()->IgnoreImplicit();
+    if (const auto* bin = dyn_cast_or_null<BinaryOperator>(stripped);
+        bin && bin->getOpcode() == BO_Comma) {
+        return eval_const_int(bin->getRHS(), context, result, depth + 1);
+    }
+    return false;
+}
+
+ConstBranch classify_if_stmt(const IfStmt* s,
+                             const FunctionDecl* current_fn,
+                             const ASTContext& context) {
+    if (!s) return ConstBranch::Unknown;
+    if (s->isConsteval()) {
+        const bool in_consteval_fn = current_fn && current_fn->isConsteval();
+        const bool take_then = s->isNonNegatedConsteval() ? in_consteval_fn : !in_consteval_fn;
+        return take_then ? ConstBranch::ThenOnly : ConstBranch::ElseOnly;
+    }
+    if (s->isConstexpr()) {
+        if (std::optional<const Stmt*> active = s->getNondiscardedCase(context)) {
+            return (*active == s->getThen()) ? ConstBranch::ThenOnly : ConstBranch::ElseOnly;
+        }
+        return ConstBranch::Unknown;
+    }
+    bool cond_val = false;
+    if (eval_const_bool_cond(s->getCond(), context, cond_val)) {
+        return cond_val ? ConstBranch::ThenOnly : ConstBranch::ElseOnly;
+    }
+    return ConstBranch::Unknown;
+}
+
+bool stmt_contains_label(const Stmt* s) {
+    if (!s || isa<LambdaExpr>(s)) return false;
+    if (isa<LabelStmt>(s)) return true;
+    for (const Stmt* child : s->children()) {
+        if (child && stmt_contains_label(child)) return true;
+    }
+    return false;
+}
+
+bool stmt_contains_jump_target(const Stmt* s) {
+    if (!s || isa<LambdaExpr>(s)) return false;
+    if (isa<LabelStmt>(s) || isa<SwitchCase>(s)) return true;
+    for (const Stmt* child : s->children()) {
+        if (child && stmt_contains_jump_target(child)) return true;
+    }
+    return false;
+}
+
+bool stmt_contains_direct_break(const Stmt* s,
+                                const FunctionDecl* current_fn,
+                                const ASTContext& context) {
+    if (!s || isa<LambdaExpr>(s) || isa<WhileStmt>(s) || isa<ForStmt>(s) ||
+        isa<CXXForRangeStmt>(s) || isa<DoStmt>(s) || isa<SwitchStmt>(s)) {
+        return false;
+    }
+    if (isa<BreakStmt>(s)) return true;
+    if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+        const ConstBranch branch = classify_if_stmt(ifs, current_fn, context);
+        if (branch == ConstBranch::ThenOnly) {
+            return stmt_contains_direct_break(ifs->getThen(), current_fn, context);
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            return stmt_contains_direct_break(ifs->getElse(), current_fn, context);
+        }
+    }
+    for (const Stmt* child : s->children()) {
+        if (child && stmt_contains_direct_break(child, current_fn, context)) return true;
+    }
+    return false;
+}
+
+bool stmt_contains_direct_continue(const Stmt* s,
+                                   const FunctionDecl* current_fn,
+                                   const ASTContext& context) {
+    if (!s || isa<LambdaExpr>(s) || isa<WhileStmt>(s) || isa<ForStmt>(s) ||
+        isa<CXXForRangeStmt>(s) || isa<DoStmt>(s)) {
+        return false;
+    }
+    if (isa<ContinueStmt>(s)) return true;
+    if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+        const ConstBranch branch = classify_if_stmt(ifs, current_fn, context);
+        if (branch == ConstBranch::ThenOnly) {
+            return stmt_contains_direct_continue(ifs->getThen(), current_fn, context);
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            return stmt_contains_direct_continue(ifs->getElse(), current_fn, context);
+        }
+    }
+    for (const Stmt* child : s->children()) {
+        if (child && stmt_contains_direct_continue(child, current_fn, context)) return true;
+    }
+    return false;
+}
+
+const SwitchCase* find_matching_switch_case(const SwitchStmt* s,
+                                            const llvm::APSInt& cond_val,
+                                            const ASTContext& context,
+                                            bool& all_cases_evaluable) {
+    all_cases_evaluable = true;
+    const DefaultStmt* default_case = nullptr;
+    for (const SwitchCase* sc = s->getSwitchCaseList(); sc; sc = sc->getNextSwitchCase()) {
+        if (const auto* ds = dyn_cast<DefaultStmt>(sc)) {
+            default_case = ds;
+            continue;
+        }
+        const auto* cs = dyn_cast<CaseStmt>(sc);
+        if (!cs || !cs->getLHS()) {
+            all_cases_evaluable = false;
+            return nullptr;
+        }
+        llvm::APSInt lhs_val;
+        if (!eval_const_int(cs->getLHS(), context, lhs_val)) {
+            all_cases_evaluable = false;
+            return nullptr;
+        }
+        if (const Expr* rhs = cs->getRHS()) {
+            llvm::APSInt rhs_val;
+            if (!eval_const_int(rhs, context, rhs_val)) {
+                all_cases_evaluable = false;
+                return nullptr;
+            }
+            if (llvm::APSInt::compareValues(cond_val, lhs_val) >= 0 &&
+                llvm::APSInt::compareValues(cond_val, rhs_val) <= 0) {
+                return cs;
+            }
+        } else if (llvm::APSInt::compareValues(cond_val, lhs_val) == 0) {
+            return cs;
+        }
+    }
+    return default_case;
+}
+
+bool stmt_definitely_returns(const Stmt* s,
+                             const FunctionDecl* current_fn,
+                             const ASTContext& context);
+
+bool stmt_definitely_exits(const Stmt* s,
+                           const FunctionDecl* current_fn,
+                           const ASTContext& context) {
+    if (!s) return false;
+    if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s) || isa<BreakStmt>(s) ||
+        isa<ContinueStmt>(s) || isa<GotoStmt>(s)) {
+        return true;
+    }
+    if (const auto* expr = dyn_cast<Expr>(s)) {
+        expr = expr->IgnoreImplicit()->IgnoreParens();
+        if (isa<CXXThrowExpr>(expr)) return true;
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->isNoReturn()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+        bool reachable = true;
+        for (const Stmt* child : cs->body()) {
+            if (!child) continue;
+            if (!reachable) {
+                if (!stmt_contains_jump_target(child)) continue;
+                reachable = true;
+            }
+            if (stmt_definitely_exits(child, current_fn, context)) {
+                reachable = false;
+            }
+        }
+        return !reachable;
+    }
+    if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+        const ConstBranch branch = classify_if_stmt(ifs, current_fn, context);
+        if (branch == ConstBranch::ThenOnly) {
+            return stmt_definitely_exits(ifs->getThen(), current_fn, context);
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            return ifs->getElse() && stmt_definitely_exits(ifs->getElse(), current_fn, context);
+        }
+        return ifs->getElse() && stmt_definitely_exits(ifs->getThen(), current_fn, context) &&
+               stmt_definitely_exits(ifs->getElse(), current_fn, context);
+    }
+    if (const auto* ws = dyn_cast<WhileStmt>(s)) {
+        bool cond_val = false;
+        if (eval_const_bool_cond(ws->getCond(), context, cond_val) && cond_val &&
+            !stmt_contains_direct_break(ws->getBody(), current_fn, context)) {
+            return true;
+        }
+        return false;
+    }
+    if (const auto* fs = dyn_cast<ForStmt>(s)) {
+        bool cond_val = false;
+        const bool always_true =
+            !fs->getCond() || (eval_const_bool_cond(fs->getCond(), context, cond_val) && cond_val);
+        if (always_true && !stmt_contains_direct_break(fs->getBody(), current_fn, context)) {
+            return true;
+        }
+        return false;
+    }
+    if (const auto* ds = dyn_cast<DoStmt>(s)) {
+        bool cond_val = false;
+        if (eval_const_bool_cond(ds->getCond(), context, cond_val) && cond_val &&
+            !stmt_contains_direct_break(ds->getBody(), current_fn, context)) {
+            return true;
+        }
+        if (stmt_definitely_exits(ds->getBody(), current_fn, context) &&
+            !stmt_contains_direct_break(ds->getBody(), current_fn, context) &&
+            !stmt_contains_direct_continue(ds->getBody(), current_fn, context)) {
+            return true;
+        }
+        return false;
+    }
+    if (const auto* sw = dyn_cast<SwitchStmt>(s)) {
+        llvm::APSInt cond_val;
+        bool all_eval = false;
+        if (eval_const_int(sw->getCond(), context, cond_val) &&
+            !stmt_contains_label(sw->getBody())) {
+            const SwitchCase* target =
+                find_matching_switch_case(sw, cond_val, context, all_eval);
+            if (all_eval && target) {
+                if (const auto* cs = dyn_cast_or_null<CompoundStmt>(sw->getBody())) {
+                    bool active = false;
+                    for (const Stmt* child : cs->body()) {
+                        if (!child) continue;
+                        if (!active) {
+                            const SwitchCase* cur = dyn_cast<SwitchCase>(child);
+                            while (cur && cur != target) {
+                                cur = dyn_cast_or_null<SwitchCase>(cur->getSubStmt());
+                            }
+                            if (cur != target) continue;
+                            active = true;
+                            const Stmt* sub = target->getSubStmt();
+                            if (stmt_definitely_returns(sub, current_fn, context)) return true;
+                            if (stmt_definitely_exits(sub, current_fn, context)) return false;
+                            continue;
+                        }
+                        if (stmt_definitely_returns(child, current_fn, context)) return true;
+                        if (stmt_definitely_exits(child, current_fn, context)) return false;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
+        if (!stmt_definitely_exits(ts->getTryBlock(), current_fn, context)) return false;
+        for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
+            const CXXCatchStmt* h = ts->getHandler(i);
+            if (!h || !stmt_definitely_exits(h->getHandlerBlock(), current_fn, context)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (const auto* sc = dyn_cast<SwitchCase>(s)) {
+        return stmt_definitely_exits(sc->getSubStmt(), current_fn, context);
+    }
+    if (const auto* ls = dyn_cast<LabelStmt>(s)) {
+        return stmt_definitely_exits(ls->getSubStmt(), current_fn, context);
+    }
+    return false;
+}
+
+bool stmt_definitely_returns(const Stmt* s,
+                             const FunctionDecl* current_fn,
+                             const ASTContext& context) {
+    if (!s) return false;
+    if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s)) return true;
+    if (const auto* expr = dyn_cast<Expr>(s)) {
+        expr = expr->IgnoreImplicit()->IgnoreParens();
+        if (isa<CXXThrowExpr>(expr)) return true;
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->isNoReturn()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+        bool reachable = true;
+        for (const Stmt* child : cs->body()) {
+            if (!child) continue;
+            if (!reachable) {
+                if (!stmt_contains_jump_target(child)) continue;
+                reachable = true;
+            }
+            if (stmt_definitely_returns(child, current_fn, context)) {
+                reachable = false;
+            } else if (stmt_definitely_exits(child, current_fn, context)) {
+                return false;
+            }
+        }
+        return !reachable;
+    }
+    if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+        const ConstBranch branch = classify_if_stmt(ifs, current_fn, context);
+        if (branch == ConstBranch::ThenOnly) {
+            return stmt_definitely_returns(ifs->getThen(), current_fn, context);
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            return ifs->getElse() && stmt_definitely_returns(ifs->getElse(), current_fn, context);
+        }
+        return ifs->getElse() && stmt_definitely_returns(ifs->getThen(), current_fn, context) &&
+               stmt_definitely_returns(ifs->getElse(), current_fn, context);
+    }
+    if (const auto* sc = dyn_cast<SwitchCase>(s)) {
+        return stmt_definitely_returns(sc->getSubStmt(), current_fn, context);
+    }
+    if (const auto* ls = dyn_cast<LabelStmt>(s)) {
+        return stmt_definitely_returns(ls->getSubStmt(), current_fn, context);
+    }
+    return false;
+}
+
 // Analyze a non-empty non-RAII constructor body to determine which parameter-derived
 // resources are released, escaped, or overwritten during construction.
 class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer> {
@@ -2394,6 +2783,12 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), ctor_def->getASTContext(), cond_val)) {
+                collect_expr_params(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out,
+                                    allow_addr_of);
+                return;
+            }
             collect_expr_params(cond->getTrueExpr(), out, allow_addr_of);
             collect_expr_params(cond->getFalseExpr(), out, allow_addr_of);
             return;
@@ -2541,11 +2936,76 @@ public:
                overwritten_paths.end();
     }
 
+    bool traverse_compound_stmt_reachability(CompoundStmt* cs, bool initial_reachable) {
+        if (!cs) return initial_reachable;
+        const ASTContext& ctx = ctor_def->getASTContext();
+        bool reachable = initial_reachable;
+        for (Stmt* child : cs->body()) {
+            if (!child) continue;
+            if (!reachable) {
+                if (!stmt_contains_jump_target(child)) continue;
+                if (isa<LabelStmt>(child) || isa<SwitchCase>(child)) {
+                    reachable = true;
+                } else if (auto* inner_cs = dyn_cast<CompoundStmt>(child)) {
+                    reachable = traverse_compound_stmt_reachability(inner_cs, false);
+                    continue;
+                } else {
+                    reachable = true;
+                }
+            }
+            TraverseStmt(child);
+            if (stmt_definitely_exits(child, current_fn, ctx)) {
+                reachable = false;
+            }
+        }
+        return reachable;
+    }
+
+    void traverse_unreachable_stmt(Stmt* s) {
+        if (!s || !stmt_contains_jump_target(s)) return;
+        if (auto* cs = dyn_cast<CompoundStmt>(s)) {
+            traverse_compound_stmt_reachability(cs, false);
+            return;
+        }
+        TraverseStmt(s);
+    }
+
+    bool TraverseCompoundStmt(CompoundStmt* cs) {
+        traverse_compound_stmt_reachability(cs, true);
+        return true;
+    }
+
     bool TraverseIfStmt(IfStmt* s) {
         if (!s) return true;
-        if (Stmt* init = s->getInit()) TraverseStmt(init);
-        if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
-        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (!s->isConsteval()) {
+            if (Stmt* init = s->getInit()) TraverseStmt(init);
+            if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
+            if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        }
+        const ConstBranch branch = classify_if_stmt(s, current_fn, ctx);
+        if (branch == ConstBranch::ThenOnly) {
+            if (Stmt* th = s->getThen()) TraverseStmt(th);
+            if (!s->isConstexpr() && !s->isConsteval()) {
+                if (Stmt* el = s->getElse(); el && stmt_contains_jump_target(el)) {
+                    ++branch_depth;
+                    traverse_unreachable_stmt(el);
+                    --branch_depth;
+                }
+            }
+            return true;
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            if (!s->isConstexpr() && !s->isConsteval()) {
+                if (Stmt* th = s->getThen(); th && stmt_contains_jump_target(th)) {
+                    ++branch_depth;
+                    traverse_unreachable_stmt(th);
+                    --branch_depth;
+                }
+            }
+            if (Stmt* el = s->getElse()) TraverseStmt(el);
+            return true;
+        }
         ++branch_depth;
         if (Stmt* th = s->getThen()) TraverseStmt(th);
         if (Stmt* el = s->getElse()) TraverseStmt(el);
@@ -2554,40 +3014,186 @@ public:
     }
     bool TraverseConditionalOperator(ConditionalOperator* c) {
         if (!c) return true;
-        TraverseStmt(c->getCond());
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (Expr* cond = c->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (eval_const_bool_cond(c->getCond(), ctx, cond_val)) {
+            if (Expr* taken = cond_val ? c->getTrueExpr() : c->getFalseExpr()) {
+                TraverseStmt(taken);
+            }
+            return true;
+        }
         ++branch_depth;
-        TraverseStmt(c->getTrueExpr());
-        TraverseStmt(c->getFalseExpr());
+        if (Expr* t = c->getTrueExpr()) TraverseStmt(t);
+        if (Expr* f = c->getFalseExpr()) TraverseStmt(f);
         --branch_depth;
         return true;
     }
+    bool TraverseBinaryConditionalOperator(BinaryConditionalOperator* c) {
+        if (!c) return true;
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (Expr* common = c->getCommon()) TraverseStmt(common);
+        bool cond_val = false;
+        if (eval_const_bool_cond(c->getCommon(), ctx, cond_val)) {
+            if (!cond_val) {
+                if (Expr* f = c->getFalseExpr()) TraverseStmt(f);
+            }
+            return true;
+        }
+        ++branch_depth;
+        if (Expr* f = c->getFalseExpr()) TraverseStmt(f);
+        --branch_depth;
+        return true;
+    }
+    bool TraverseBinaryOperator(BinaryOperator* bin) {
+        if (!bin) return true;
+        if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
+            const ASTContext& ctx = ctor_def->getASTContext();
+            if (Expr* lhs = bin->getLHS()) TraverseStmt(lhs);
+            bool lhs_val = false;
+            if (eval_const_bool_cond(bin->getLHS(), ctx, lhs_val)) {
+                const bool rhs_executed = (bin->getOpcode() == BO_LAnd) ? lhs_val : !lhs_val;
+                if (rhs_executed) {
+                    if (Expr* rhs = bin->getRHS()) TraverseStmt(rhs);
+                }
+                return true;
+            }
+            ++branch_depth;
+            if (Expr* rhs = bin->getRHS()) TraverseStmt(rhs);
+            --branch_depth;
+            return true;
+        }
+        return RecursiveASTVisitor::TraverseBinaryOperator(bin);
+    }
     bool TraverseWhileStmt(WhileStmt* s) {
         if (!s) return true;
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (eval_const_bool_cond(s->getCond(), ctx, cond_val) && !cond_val) {
+            if (Stmt* body = s->getBody(); body && stmt_contains_jump_target(body)) {
+                ++branch_depth;
+                traverse_unreachable_stmt(body);
+                --branch_depth;
+            }
+            return true;
+        }
         ++branch_depth;
-        const bool ok = RecursiveASTVisitor::TraverseWhileStmt(s);
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
         --branch_depth;
-        return ok;
+        return true;
     }
     bool TraverseForStmt(ForStmt* s) {
         if (!s) return true;
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (s->getCond() && eval_const_bool_cond(s->getCond(), ctx, cond_val) && !cond_val) {
+            if (Stmt* body = s->getBody(); body && stmt_contains_jump_target(body)) {
+                ++branch_depth;
+                traverse_unreachable_stmt(body);
+                --branch_depth;
+            }
+            return true;
+        }
         ++branch_depth;
-        const bool ok = RecursiveASTVisitor::TraverseForStmt(s);
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        if (Expr* inc = s->getInc()) {
+            if (!s->getBody() ||
+                !(stmt_definitely_exits(s->getBody(), current_fn, ctx) &&
+                  !stmt_contains_direct_continue(s->getBody(), current_fn, ctx))) {
+                TraverseStmt(inc);
+            }
+        }
         --branch_depth;
-        return ok;
+        return true;
     }
     bool TraverseDoStmt(DoStmt* s) {
         if (!s) return true;
+        const ASTContext& ctx = ctor_def->getASTContext();
         ++branch_depth;
-        const bool ok = RecursiveASTVisitor::TraverseDoStmt(s);
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        if (!s->getBody() ||
+            !(stmt_definitely_exits(s->getBody(), current_fn, ctx) &&
+              !stmt_contains_direct_continue(s->getBody(), current_fn, ctx))) {
+            if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        }
         --branch_depth;
-        return ok;
+        return true;
     }
     bool TraverseSwitchStmt(SwitchStmt* s) {
         if (!s) return true;
+        const ASTContext& ctx = ctor_def->getASTContext();
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        llvm::APSInt cond_val;
+        bool all_cases_eval = false;
+        if (eval_const_int(s->getCond(), ctx, cond_val) && !stmt_contains_label(s->getBody())) {
+            const SwitchCase* target =
+                find_matching_switch_case(s, cond_val, ctx, all_cases_eval);
+            if (all_cases_eval) {
+                if (!target) return true;
+                if (auto* cs = dyn_cast_or_null<CompoundStmt>(s->getBody())) {
+                    bool found = false;
+                    for (Stmt* child : cs->body()) {
+                        const SwitchCase* cur = dyn_cast_or_null<SwitchCase>(child);
+                        while (cur && cur != target) {
+                            cur = dyn_cast_or_null<SwitchCase>(cur->getSubStmt());
+                        }
+                        if (cur == target) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        bool active = false;
+                        bool bumped_branch = false;
+                        for (Stmt* child : cs->body()) {
+                            if (!child) continue;
+                            if (!active) {
+                                const SwitchCase* cur = dyn_cast<SwitchCase>(child);
+                                while (cur && cur != target) {
+                                    cur = dyn_cast_or_null<SwitchCase>(cur->getSubStmt());
+                                }
+                                if (cur != target) continue;
+                                active = true;
+                                if (Stmt* sub = const_cast<SwitchCase*>(target)->getSubStmt()) {
+                                    TraverseStmt(sub);
+                                    if (stmt_definitely_exits(sub, current_fn, ctx)) break;
+                                    if (!bumped_branch &&
+                                        stmt_contains_direct_break(sub, current_fn, ctx)) {
+                                        ++branch_depth;
+                                        bumped_branch = true;
+                                    }
+                                }
+                                continue;
+                            }
+                            TraverseStmt(child);
+                            if (stmt_definitely_exits(child, current_fn, ctx)) break;
+                            if (!bumped_branch &&
+                                stmt_contains_direct_break(child, current_fn, ctx)) {
+                                ++branch_depth;
+                                bumped_branch = true;
+                            }
+                        }
+                        if (bumped_branch) --branch_depth;
+                        return true;
+                    }
+                }
+            }
+        }
         ++branch_depth;
-        const bool ok = RecursiveASTVisitor::TraverseSwitchStmt(s);
+        if (auto* cs = dyn_cast_or_null<CompoundStmt>(s->getBody())) {
+            traverse_compound_stmt_reachability(cs, false);
+        } else if (Stmt* body = s->getBody()) {
+            TraverseStmt(body);
+        }
         --branch_depth;
-        return ok;
+        return true;
     }
 
     // Skip unevaluated operands (sizeof, decltype, noexcept, alignof, non-evaluated typeid).
@@ -3321,6 +3927,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         bool empty() const { return !root_value && overrides.empty(); }
     };
 
+    ASTContext& context;
     const FunctionDecl* current_op;
     const LambdaExpr* root_lam;
     SlotPool& slots;
@@ -3345,70 +3952,6 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     llvm::SmallPtrSet<const Slot*, 4> returned;
     llvm::SmallPtrSet<const Slot*, 4> direct_returned;
     bool has_non_direct_ret = false;
-
-    static bool stmt_definitely_exits(const Stmt* s) {
-        if (!s) return false;
-        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s) || isa<BreakStmt>(s) ||
-            isa<ContinueStmt>(s) || isa<GotoStmt>(s)) {
-            return true;
-        }
-        if (const auto* expr = dyn_cast<Expr>(s)) {
-            expr = expr->IgnoreImplicit()->IgnoreParens();
-            if (isa<CXXThrowExpr>(expr)) return true;
-            if (const auto* call = dyn_cast<CallExpr>(expr)) {
-                if (const FunctionDecl* callee = call->getDirectCallee();
-                    callee && callee->isNoReturn()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
-            for (const Stmt* child : cs->body()) {
-                if (stmt_definitely_exits(child)) return true;
-            }
-            return false;
-        }
-        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
-            return ifs->getElse() && stmt_definitely_exits(ifs->getThen()) &&
-                   stmt_definitely_exits(ifs->getElse());
-        }
-        if (const auto* sc = dyn_cast<SwitchCase>(s)) {
-            return stmt_definitely_exits(sc->getSubStmt());
-        }
-        return false;
-    }
-
-    static bool stmt_definitely_returns(const Stmt* s) {
-        if (!s) return false;
-        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s)) return true;
-        if (const auto* expr = dyn_cast<Expr>(s)) {
-            expr = expr->IgnoreImplicit()->IgnoreParens();
-            if (isa<CXXThrowExpr>(expr)) return true;
-            if (const auto* call = dyn_cast<CallExpr>(expr)) {
-                if (const FunctionDecl* callee = call->getDirectCallee();
-                    callee && callee->isNoReturn()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
-            for (const Stmt* child : cs->body()) {
-                if (stmt_definitely_returns(child)) return true;
-                if (isa<BreakStmt>(child) || isa<ContinueStmt>(child)) return false;
-            }
-            return false;
-        }
-        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
-            return ifs->getElse() && stmt_definitely_returns(ifs->getThen()) &&
-                   stmt_definitely_returns(ifs->getElse());
-        }
-        if (const auto* sc = dyn_cast<SwitchCase>(s)) {
-            return stmt_definitely_returns(sc->getSubStmt());
-        }
-        return false;
-    }
 
     const LambdaCaptureSummary* lookup_lambda_call_summary(const CallExpr* call) const {
         return lookup_lambda_call_summary_in_map(call, known_summaries);
@@ -3588,6 +4131,14 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return resolve_local_slot(op->getArg(0), depth + 1);
         }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                return resolve_local_slot(
+                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), depth + 1);
+            }
+            return nullptr;
+        }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
@@ -3666,6 +4217,14 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return snapshot_expr(op->getArg(0), depth + 1);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                return snapshot_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                     depth + 1);
+            }
+            return snap;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
@@ -3841,6 +4400,11 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (!expr) return;
         mark_releasing_lambda_type(expr->getType());
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                mark_releasing_lambda_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr());
+                return;
+            }
             mark_releasing_lambda_expr(cond->getTrueExpr());
             mark_releasing_lambda_expr(cond->getFalseExpr());
             return;
@@ -3894,6 +4458,13 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return resolve_tracked(op->getArg(0));
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                return resolve_tracked(cond_val ? cond->getTrueExpr() : cond->getFalseExpr());
+            }
+            return nullptr;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
@@ -4009,6 +4580,12 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                collect_tracked_in_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out,
+                                        allow_addr_of);
+                return;
+            }
             collect_tracked_in_expr(cond->getTrueExpr(), out, allow_addr_of);
             collect_tracked_in_expr(cond->getFalseExpr(), out, allow_addr_of);
             return;
@@ -4062,6 +4639,11 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             return false;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                return collect_direct_return_slots(
+                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out);
+            }
             const bool t_ok = collect_direct_return_slots(cond->getTrueExpr(), out);
             const bool f_ok = collect_direct_return_slots(cond->getFalseExpr(), out);
             return t_ok && f_ok;
@@ -4234,30 +4816,69 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             if (const FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
                 for (const FunctionDecl* spec : tmpl->specializations()) {
                     if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
-                    LambdaBodyEffectAnalyzer analyzer(spec, nested, slots, known_summaries,
-                                                      inner_tracked);
+                    LambdaBodyEffectAnalyzer analyzer(context, spec, nested, slots,
+                                                      known_summaries, inner_tracked);
                     analyzer.TraverseStmt(spec->getBody());
                     analyzer.collect_into(summary);
+                    auto spec_sum = std::make_unique<LambdaCaptureSummary>();
+                    analyzer.collect_into(*spec_sum);
+                    summary.spec_summaries[spec->getCanonicalDecl()] = std::move(spec_sum);
                     analyzed_spec = true;
                 }
             }
         }
         if (!analyzed_spec && nested->getBody()) {
-            LambdaBodyEffectAnalyzer analyzer(op, nested, slots, known_summaries, inner_tracked);
+            LambdaBodyEffectAnalyzer analyzer(context, op, nested, slots, known_summaries,
+                                              inner_tracked);
             analyzer.TraverseStmt(nested->getBody());
             analyzer.collect_into(summary);
         }
         known_summaries[cls] = std::move(summary);
     }
 
+    bool traverse_compound_stmt_reachability(CompoundStmt* cs, bool initial_reachable) {
+        if (!cs) return initial_reachable;
+        bool reachable = initial_reachable;
+        for (Stmt* child : cs->body()) {
+            if (!child) continue;
+            if (!reachable) {
+                if (!stmt_contains_jump_target(child)) continue;
+                if (isa<LabelStmt>(child) || isa<SwitchCase>(child)) {
+                    reachable = true;
+                } else if (auto* inner_cs = dyn_cast<CompoundStmt>(child)) {
+                    reachable = traverse_compound_stmt_reachability(inner_cs, false);
+                    continue;
+                } else {
+                    reachable = true;
+                }
+            }
+            TraverseStmt(child);
+            if (stmt_definitely_exits(child, current_op, context)) {
+                reachable = false;
+            }
+        }
+        return reachable;
+    }
+
+    void traverse_unreachable_stmt(Stmt* s) {
+        if (!s || !stmt_contains_jump_target(s)) return;
+        if (auto* cs = dyn_cast<CompoundStmt>(s)) {
+            traverse_compound_stmt_reachability(cs, false);
+            return;
+        }
+        TraverseStmt(s);
+    }
+
 public:
     LambdaBodyEffectAnalyzer(
+        ASTContext& context,
         const FunctionDecl* current_op,
         const LambdaExpr* root_lam,
         SlotPool& slots,
         llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries,
         const llvm::DenseMap<const ValueDecl*, const Slot*>& initial_tracked)
-        : current_op(current_op),
+        : context(context),
+          current_op(current_op),
           root_lam(root_lam),
           slots(slots),
           known_summaries(known_summaries) {
@@ -4331,17 +4952,58 @@ public:
         return true;
     }
 
+    bool TraverseCompoundStmt(CompoundStmt* cs) {
+        traverse_compound_stmt_reachability(cs, true);
+        return true;
+    }
+
     bool TraverseIfStmt(IfStmt* s) {
         if (!s) return true;
-        if (Stmt* init = s->getInit()) TraverseStmt(init);
-        if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
-        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        if (!s->isConsteval()) {
+            if (Stmt* init = s->getInit()) TraverseStmt(init);
+            if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
+            if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        }
+        const ConstBranch branch = classify_if_stmt(s, current_op, context);
+        if (branch == ConstBranch::ThenOnly) {
+            if (Stmt* th = s->getThen()) TraverseStmt(th);
+            if (!s->isConstexpr() && !s->isConsteval()) {
+                if (Stmt* el = s->getElse(); el && stmt_contains_jump_target(el)) {
+                    auto then_tracked = tracked_slots;
+                    auto then_ptrs = ptr_targets;
+                    traverse_unreachable_stmt(el);
+                    tracked_slots = intersect_tracked(then_tracked, tracked_slots);
+                    intersect_ref_map(ptr_targets, then_ptrs);
+                }
+            }
+            return true;
+        }
+        if (branch == ConstBranch::ElseOnly) {
+            if (!s->isConstexpr() && !s->isConsteval()) {
+                if (Stmt* th = s->getThen(); th && stmt_contains_jump_target(th)) {
+                    auto saved_tracked = tracked_slots;
+                    auto saved_ptrs = ptr_targets;
+                    traverse_unreachable_stmt(th);
+                    auto dead_tracked = std::move(tracked_slots);
+                    auto dead_ptrs = std::move(ptr_targets);
+                    tracked_slots = std::move(saved_tracked);
+                    ptr_targets = std::move(saved_ptrs);
+                    if (Stmt* el = s->getElse()) TraverseStmt(el);
+                    tracked_slots = intersect_tracked(dead_tracked, tracked_slots);
+                    intersect_ref_map(ptr_targets, dead_ptrs);
+                    return true;
+                }
+            }
+            if (Stmt* el = s->getElse()) TraverseStmt(el);
+            return true;
+        }
+
         auto saved_tracked = tracked_slots;
         auto saved_ptrs = ptr_targets;
         bool then_exits = false;
         if (Stmt* th = s->getThen()) {
             TraverseStmt(th);
-            then_exits = stmt_definitely_exits(th);
+            then_exits = stmt_definitely_exits(th, current_op, context);
         }
         auto then_tracked = std::move(tracked_slots);
         auto then_ptrs = std::move(ptr_targets);
@@ -4351,11 +5013,11 @@ public:
         bool else_exits = false;
         if (Stmt* el = s->getElse()) {
             TraverseStmt(el);
-            else_exits = stmt_definitely_exits(el);
+            else_exits = stmt_definitely_exits(el, current_op, context);
         }
         if (then_exits && else_exits) {
-            tracked_slots.clear();
-            ptr_targets.clear();
+            tracked_slots = intersect_tracked(then_tracked, tracked_slots);
+            intersect_ref_map(ptr_targets, then_ptrs);
         } else if (then_exits) {
             // Only the else branch falls through; keep current state.
         } else if (else_exits) {
@@ -4371,6 +5033,13 @@ public:
     bool TraverseConditionalOperator(ConditionalOperator* op) {
         if (!op) return true;
         if (Expr* cond = op->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (eval_const_bool_cond(op->getCond(), context, cond_val)) {
+            if (Expr* taken = cond_val ? op->getTrueExpr() : op->getFalseExpr()) {
+                TraverseStmt(taken);
+            }
+            return true;
+        }
         auto saved_tracked = tracked_slots;
         auto saved_ptrs = ptr_targets;
         if (Expr* t = op->getTrueExpr()) TraverseStmt(t);
@@ -4384,10 +5053,36 @@ public:
         return true;
     }
 
+    bool TraverseBinaryConditionalOperator(BinaryConditionalOperator* op) {
+        if (!op) return true;
+        if (Expr* common = op->getCommon()) TraverseStmt(common);
+        bool cond_val = false;
+        if (eval_const_bool_cond(op->getCommon(), context, cond_val)) {
+            if (!cond_val) {
+                if (Expr* f = op->getFalseExpr()) TraverseStmt(f);
+            }
+            return true;
+        }
+        auto saved_tracked = tracked_slots;
+        auto saved_ptrs = ptr_targets;
+        if (Expr* f = op->getFalseExpr()) TraverseStmt(f);
+        tracked_slots = intersect_tracked(saved_tracked, tracked_slots);
+        intersect_ref_map(ptr_targets, saved_ptrs);
+        return true;
+    }
+
     bool TraverseBinaryOperator(BinaryOperator* bin) {
         if (!bin) return true;
         if (bin->getOpcode() == BO_LAnd || bin->getOpcode() == BO_LOr) {
             if (Expr* lhs = bin->getLHS()) TraverseStmt(lhs);
+            bool lhs_val = false;
+            if (eval_const_bool_cond(bin->getLHS(), context, lhs_val)) {
+                const bool rhs_executed = (bin->getOpcode() == BO_LAnd) ? lhs_val : !lhs_val;
+                if (rhs_executed) {
+                    if (Expr* rhs = bin->getRHS()) TraverseStmt(rhs);
+                }
+                return true;
+            }
             auto saved_tracked = tracked_slots;
             auto saved_ptrs = ptr_targets;
             if (Expr* rhs = bin->getRHS()) TraverseStmt(rhs);
@@ -4402,6 +5097,17 @@ public:
         if (!s) return true;
         if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
         if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (eval_const_bool_cond(s->getCond(), context, cond_val) && !cond_val) {
+            if (Stmt* body = s->getBody(); body && stmt_contains_jump_target(body)) {
+                auto saved_tracked = tracked_slots;
+                auto saved_ptrs = ptr_targets;
+                traverse_unreachable_stmt(body);
+                tracked_slots = intersect_tracked(saved_tracked, tracked_slots);
+                intersect_ref_map(ptr_targets, saved_ptrs);
+            }
+            return true;
+        }
         auto pre_tracked = tracked_slots;
         auto pre_ptrs = ptr_targets;
         if (Stmt* body = s->getBody()) TraverseStmt(body);
@@ -4415,12 +5121,40 @@ public:
         if (Stmt* init = s->getInit()) TraverseStmt(init);
         if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
         if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        bool cond_val = false;
+        if (s->getCond() && eval_const_bool_cond(s->getCond(), context, cond_val) && !cond_val) {
+            if (Stmt* body = s->getBody(); body && stmt_contains_jump_target(body)) {
+                auto saved_tracked = tracked_slots;
+                auto saved_ptrs = ptr_targets;
+                traverse_unreachable_stmt(body);
+                tracked_slots = intersect_tracked(saved_tracked, tracked_slots);
+                intersect_ref_map(ptr_targets, saved_ptrs);
+            }
+            return true;
+        }
         auto pre_tracked = tracked_slots;
         auto pre_ptrs = ptr_targets;
         if (Stmt* body = s->getBody()) TraverseStmt(body);
-        if (Expr* inc = s->getInc()) TraverseStmt(inc);
+        if (Expr* inc = s->getInc()) {
+            if (!s->getBody() ||
+                !(stmt_definitely_exits(s->getBody(), current_op, context) &&
+                  !stmt_contains_direct_continue(s->getBody(), current_op, context))) {
+                TraverseStmt(inc);
+            }
+        }
         tracked_slots = intersect_tracked(pre_tracked, tracked_slots);
         intersect_ref_map(ptr_targets, pre_ptrs);
+        return true;
+    }
+
+    bool TraverseDoStmt(DoStmt* s) {
+        if (!s) return true;
+        if (Stmt* body = s->getBody()) TraverseStmt(body);
+        if (!s->getBody() ||
+            !(stmt_definitely_exits(s->getBody(), current_op, context) &&
+              !stmt_contains_direct_continue(s->getBody(), current_op, context))) {
+            if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        }
         return true;
     }
 
@@ -4446,6 +5180,84 @@ public:
         if (Stmt* init = s->getInit()) TraverseStmt(init);
         if (VarDecl* cv = s->getConditionVariable()) TraverseDecl(cv);
         if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        llvm::APSInt cond_val;
+        bool all_cases_eval = false;
+        if (eval_const_int(s->getCond(), context, cond_val) && !stmt_contains_label(s->getBody())) {
+            const SwitchCase* target =
+                find_matching_switch_case(s, cond_val, context, all_cases_eval);
+            if (all_cases_eval) {
+                if (!target) return true;
+                if (auto* cs = dyn_cast_or_null<CompoundStmt>(s->getBody())) {
+                    bool found = false;
+                    for (Stmt* child : cs->body()) {
+                        const SwitchCase* cur = dyn_cast_or_null<SwitchCase>(child);
+                        while (cur && cur != target) {
+                            cur = dyn_cast_or_null<SwitchCase>(cur->getSubStmt());
+                        }
+                        if (cur == target) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        bool active = false;
+                        bool has_early_break = false;
+                        bool exited_via_return = false;
+                        TrackedMap early_break_tracked;
+                        RefMap early_break_ptrs;
+                        auto record_early_break = [&](const TrackedMap& t, const RefMap& p) {
+                            if (!has_early_break) {
+                                early_break_tracked = t;
+                                early_break_ptrs = p;
+                                has_early_break = true;
+                            } else {
+                                early_break_tracked = intersect_tracked(early_break_tracked, t);
+                                intersect_ref_map(early_break_ptrs, p);
+                            }
+                        };
+                        for (Stmt* child : cs->body()) {
+                            if (!child) continue;
+                            Stmt* to_visit = nullptr;
+                            if (!active) {
+                                const SwitchCase* cur = dyn_cast<SwitchCase>(child);
+                                while (cur && cur != target) {
+                                    cur = dyn_cast_or_null<SwitchCase>(cur->getSubStmt());
+                                }
+                                if (cur != target) continue;
+                                active = true;
+                                to_visit = const_cast<SwitchCase*>(target)->getSubStmt();
+                                if (!to_visit) continue;
+                            } else {
+                                to_visit = child;
+                            }
+                            auto pre_st_tracked = tracked_slots;
+                            auto pre_st_ptrs = ptr_targets;
+                            TraverseStmt(to_visit);
+                            if (stmt_definitely_returns(to_visit, current_op, context)) {
+                                exited_via_return = true;
+                                break;
+                            }
+                            if (stmt_definitely_exits(to_visit, current_op, context)) {
+                                break;
+                            }
+                            if (stmt_contains_direct_break(to_visit, current_op, context)) {
+                                record_early_break(pre_st_tracked, pre_st_ptrs);
+                            }
+                        }
+                        if (has_early_break) {
+                            if (exited_via_return) {
+                                tracked_slots = std::move(early_break_tracked);
+                                ptr_targets = std::move(early_break_ptrs);
+                            } else {
+                                tracked_slots = intersect_tracked(tracked_slots, early_break_tracked);
+                                intersect_ref_map(ptr_targets, early_break_ptrs);
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
         auto pre_tracked = tracked_slots;
         auto pre_ptrs = ptr_targets;
         if (auto* cs = dyn_cast_or_null<CompoundStmt>(s->getBody())) {
@@ -4453,6 +5265,7 @@ public:
             auto exit_ptrs = pre_ptrs;
             bool prev_exited = true;
             for (Stmt* child : cs->body()) {
+                if (!child) continue;
                 if (isa<SwitchCase>(child)) {
                     if (prev_exited) {
                         tracked_slots = pre_tracked;
@@ -4461,11 +5274,21 @@ public:
                         tracked_slots = intersect_tracked(tracked_slots, pre_tracked);
                         intersect_ref_map(ptr_targets, pre_ptrs);
                     }
+                } else if (prev_exited) {
+                    if (!stmt_contains_jump_target(child)) continue;
+                    tracked_slots = pre_tracked;
+                    ptr_targets = pre_ptrs;
+                    if (auto* inner_cs = dyn_cast<CompoundStmt>(child)) {
+                        const bool fell_through =
+                            traverse_compound_stmt_reachability(inner_cs, false);
+                        prev_exited = !fell_through;
+                        continue;
+                    }
                 }
                 TraverseStmt(child);
-                if (stmt_definitely_returns(child)) {
+                if (stmt_definitely_returns(child, current_op, context)) {
                     prev_exited = true;
-                } else if (stmt_definitely_exits(child)) {
+                } else if (stmt_definitely_exits(child, current_op, context)) {
                     exit_tracked = intersect_tracked(exit_tracked, tracked_slots);
                     intersect_ref_map(exit_ptrs, ptr_targets);
                     prev_exited = true;
@@ -4586,11 +5409,28 @@ public:
                    !vd->getType()->isReferenceType();
         }();
         if (!is_local_identity_assign) {
+            const LambdaCaptureSummary* direct_lam_call_sum = lookup_lambda_call_summary(call);
+            const bool is_direct_lam_mcall =
+                direct_lam_call_sum && isa<CXXMemberCallExpr>(call);
+            const bool is_direct_lam_opcall =
+                direct_lam_call_sum && isa<CXXOperatorCallExpr>(call);
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                mark_releasing_lambda_expr(mcall->getImplicitObjectArgument());
+                if (is_direct_lam_mcall) {
+                    for (const Slot* s : direct_lam_call_sum->ref_releasing_slots) {
+                        releasing.insert(s);
+                    }
+                } else {
+                    mark_releasing_lambda_expr(mcall->getImplicitObjectArgument());
+                }
             }
-            for (const Expr* arg : call->arguments()) {
-                mark_releasing_lambda_expr(arg);
+            for (unsigned a = 0; a < call->getNumArgs(); ++a) {
+                if (a == 0 && is_direct_lam_opcall) {
+                    for (const Slot* s : direct_lam_call_sum->ref_releasing_slots) {
+                        releasing.insert(s);
+                    }
+                } else {
+                    mark_releasing_lambda_expr(call->getArg(a));
+                }
             }
         }
         const FunctionDecl* callee = call->getDirectCallee();
@@ -4751,6 +5591,7 @@ public:
 
 // Pre-collect summaries for all lambdas constructed directly inside `fn`.
 class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector> {
+    ASTContext& context;
     const FunctionDecl* fn;
     SlotPool& slots;
     llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries;
@@ -4793,15 +5634,19 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
             if (const FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
                 for (const FunctionDecl* spec : tmpl->specializations()) {
                     if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
-                    LambdaBodyEffectAnalyzer analyzer(spec, lam, slots, summaries, tracked);
+                    LambdaBodyEffectAnalyzer analyzer(context, spec, lam, slots, summaries,
+                                                      tracked);
                     analyzer.TraverseStmt(spec->getBody());
                     analyzer.collect_into(summary);
+                    auto spec_sum = std::make_unique<LambdaCaptureSummary>();
+                    analyzer.collect_into(*spec_sum);
+                    summary.spec_summaries[spec->getCanonicalDecl()] = std::move(spec_sum);
                     analyzed_spec = true;
                 }
             }
         }
         if (!analyzed_spec && lam->getBody()) {
-            LambdaBodyEffectAnalyzer analyzer(op, lam, slots, summaries, tracked);
+            LambdaBodyEffectAnalyzer analyzer(context, op, lam, slots, summaries, tracked);
             analyzer.TraverseStmt(lam->getBody());
             analyzer.collect_into(summary);
         }
@@ -4809,11 +5654,16 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
     }
 
 public:
-    LambdaSummaryCollector(const FunctionDecl* fn,
+    LambdaSummaryCollector(ASTContext& context,
+                           const FunctionDecl* fn,
                            SlotPool& slots,
                            llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries,
                            const llvm::DenseSet<const Stmt*>& unevaluated)
-        : fn(fn), slots(slots), summaries(summaries), unevaluated(unevaluated) {}
+        : context(context),
+          fn(fn),
+          slots(slots),
+          summaries(summaries),
+          unevaluated(unevaluated) {}
 
     bool TraverseLambdaExpr(LambdaExpr* lam) {
         if (!lam) return true;
@@ -5441,6 +6291,12 @@ private:
         expr = strip_wrappers(expr);
         if (!expr) return;
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                escape_lambda_releases_in_expr(
+                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), state);
+                return;
+            }
             escape_lambda_releases_in_expr(cond->getTrueExpr(), state);
             escape_lambda_releases_in_expr(cond->getFalseExpr(), state);
             return;
@@ -8016,11 +8872,23 @@ private:
             const FunctionDecl* callee = call->getDirectCallee();
             const unsigned offset = callee ? call_arg_offset(call, callee) : 0;
 
+            const LambdaCaptureSummary* direct_lam_call_sum = find_lambda_call_summary(call);
+            const bool is_direct_lam_mcall =
+                direct_lam_call_sum && isa<CXXMemberCallExpr>(call);
+            const bool is_direct_lam_opcall =
+                direct_lam_call_sum && isa<CXXOperatorCallExpr>(call);
+
             // Evaluate callee expression (for indirect calls / member receiver).
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 eval_stmt(mcall->getImplicitObjectArgument(), fn, state, diagnose, cfg_stmts,
                           unevaluated, consumed_calls, false);
-                escape_lambda_releases_in_expr(mcall->getImplicitObjectArgument(), state);
+                if (is_direct_lam_mcall) {
+                    for (const Slot* s : direct_lam_call_sum->ref_releasing_slots) {
+                        escape_slot_if_open(s, state);
+                    }
+                } else {
+                    escape_lambda_releases_in_expr(mcall->getImplicitObjectArgument(), state);
+                }
             } else if (!callee) {
                 eval_stmt(call->getCallee(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
@@ -8029,7 +8897,13 @@ private:
             // Invoking a lambda (including `cleanup()` / `[&fd]{ close(fd); }()`) or handing a
             // releasing lambda to a helper/callback/defer function may release its captured vars.
             for (unsigned a = 0; a < call->getNumArgs(); ++a) {
-                escape_lambda_releases_in_expr(call->getArg(a), state);
+                if (a == 0 && is_direct_lam_opcall) {
+                    for (const Slot* s : direct_lam_call_sum->ref_releasing_slots) {
+                        escape_slot_if_open(s, state);
+                    }
+                } else {
+                    escape_lambda_releases_in_expr(call->getArg(a), state);
+                }
             }
             if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(call)) {
                 if (const LambdaCaptureSummary* sum = find_lambda_call_summary(call)) {
@@ -8927,7 +9801,8 @@ private:
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
         EscapedCondBranchCollector(fn, slots, escaped_cond_exprs, unevaluated).TraverseStmt(body);
         llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary> lambda_summaries;
-        LambdaSummaryCollector(fn, slots, lambda_summaries, unevaluated).TraverseStmt(body);
+        LambdaSummaryCollector(context, fn, slots, lambda_summaries, unevaluated)
+            .TraverseStmt(body);
         struct EscapedCondGuard {
             const llvm::DenseSet<const Stmt*>*& slot;
             const llvm::DenseSet<const Stmt*>* prev;

@@ -8848,3 +8848,613 @@ void bad_r22_pointer_structured_binding_nested_and_inline_assign() {
         cleanup();
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+
+// ============================================================================
+// Round 23: Exclude unreachable / dead branches from lambda & ctor summaries
+// ============================================================================
+
+[[noreturn]] void abort_r23();
+
+struct CtorDeadBranchHolderR23 {
+    int fd;
+    explicit CtorDeadBranchHolderR23(int x) : fd(x) {
+        if constexpr (false) {
+            close(x);
+        }
+        if (false) {
+            close(x);
+        }
+    }
+};
+
+struct CtorLiveBranchConsumerR23 {
+    int fd;
+    explicit CtorLiveBranchConsumerR23(int x) : fd(-1) {
+        if constexpr (true) {
+            close(x);
+        }
+    }
+};
+
+void ok_r23_reachable_branches_and_side_effects(bool cond) {
+    {
+        // Taken if constexpr branches release fd.
+        int fd1 = open("a1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            if constexpr (true) close(fd1);
+        };
+        c1();
+
+        int fd2 = open("a2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            if constexpr (false) {
+                (void)fd2;
+            } else {
+                close(fd2);
+            }
+        };
+        c2();
+
+        // Init-statement in if constexpr still executes when condition is false.
+        int fd3 = open("a3", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            if constexpr (int r = close(fd3); false) {
+                (void)r;
+            }
+        };
+        c3();
+    }
+    {
+        // C++23 if consteval / if !consteval runtime-taken branches release fd.
+        int fd1 = open("b1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            if !consteval {
+                close(fd1);
+            }
+        };
+        c1();
+
+        int fd2 = open("b2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            if consteval {
+            } else {
+                close(fd2);
+            }
+        };
+        c2();
+    }
+    {
+        // Taken regular constant if, init/condition side effects, and runtime conditional release.
+        int fd1 = open("c1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            if (true) close(fd1);
+        };
+        c1();
+
+        int fd2 = open("c2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            if (false) {
+            } else {
+                close(fd2);
+            }
+        };
+        c2();
+
+        int fd3 = open("c3", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            if (int r = close(fd3); false) {
+                (void)r;
+            }
+        };
+        c3();
+
+        int fd4 = open("c4", 0);
+        if (fd4 < 0) return;
+        auto c4 = [&fd4] {
+            if ((close(fd4), false)) {
+            }
+        };
+        c4();
+
+        int fd5 = open("c5", 0);
+        if (fd5 < 0) return;
+        auto c5 = [&fd5, cond] {
+            if (cond) close(fd5);
+        };
+        c5();
+    }
+    {
+        // Dead branch overwrites do not clobber live alias tracking.
+        int fd1 = open("d1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] {
+            int copy = fd1;
+            if constexpr (false) copy = -1;
+            if (false) copy = -1;
+            (void)(false ? (copy = -1) : 0);
+            bool b = false && ((copy = -1), true);
+            (void)b;
+            close(copy);
+        };
+        c1();
+
+        int fd2 = open("d2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            int copy = true ? fd2 : -1;
+            close(copy);
+        };
+        c2();
+
+        int fd3 = open("d3", 0);
+        if (fd3 < 0) return;
+        auto get3 = [&fd3] { return true ? fd3 : -1; };
+        int out3 = get3();
+        close(out3);
+    }
+    {
+        // Live ternary, short-circuit, loops, switch fallthrough, and goto labels.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        auto c1 = [&fd1] { (void)(true ? close(fd1) : 0); };
+        c1();
+
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) return;
+        auto c2 = [&fd2] {
+            bool b = true && (close(fd2), true);
+            (void)b;
+        };
+        c2();
+
+        int fd3 = open("e3", 0);
+        if (fd3 < 0) return;
+        auto c3 = [&fd3] {
+            bool b = false || (close(fd3), true);
+            (void)b;
+        };
+        c3();
+
+        int fd4 = open("e4", 0);
+        if (fd4 < 0) return;
+        auto c4 = [&fd4] {
+            do {
+                close(fd4);
+            } while (false);
+        };
+        c4();
+
+        int fd5 = open("e5", 0);
+        if (fd5 < 0) return;
+        auto c5 = [&fd5] {
+            for (close(fd5); false;) {
+            }
+        };
+        c5();
+
+        int fd6 = open("e6", 0);
+        if (fd6 < 0) return;
+        auto c6 = [&fd6] {
+            while ((close(fd6), false)) {
+            }
+        };
+        c6();
+
+        int fd7 = open("e7", 0);
+        if (fd7 < 0) return;
+        int fd8 = open("e8", 0);
+        if (fd8 < 0) {
+            close(fd7);
+            return;
+        }
+        auto c78 = [&fd7, &fd8] {
+            switch (0) {
+                case 0:
+                    close(fd7);
+                    [[fallthrough]];
+                case 1:
+                    close(fd8);
+                    break;
+            }
+        };
+        c78();
+
+        int fd9 = open("e9", 0);
+        if (fd9 < 0) return;
+        auto c9 = [&fd9, cond] {
+            if (cond) goto done;
+            return;
+        done:
+            close(fd9);
+        };
+        c9();
+
+        int fd10 = open("e10", 0);
+        if (fd10 < 0) return;
+        auto c10 = [&fd10, cond] {
+            if (cond) {
+                return;
+            } else {
+                goto done;
+            }
+        done:
+            close(fd10);
+        };
+        c10();
+    }
+    {
+        // Generic lambda invoking both releasing specializations, and live ctor consumer.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        auto cleanup = [&fd1, &fd2](auto tag) {
+            if constexpr (sizeof(tag) == 1) {
+                close(fd1);
+            } else {
+                close(fd2);
+            }
+        };
+        cleanup(char{0});
+        cleanup(int{0});
+
+        int fd3 = open("f3", 0);
+        if (fd3 < 0) return;
+        CtorLiveBranchConsumerR23 consumer(fd3);
+        (void)consumer;
+    }
+}
+
+void bad_r23_exact_repro_if_constexpr_false() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] {
+        if constexpr (false) close(fd);
+    };
+    cleanup();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r23_if_constexpr_and_consteval_dead_branches() {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            if constexpr (true) {
+                (void)fd;
+            } else {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        ScopeGuard g([&fd] {
+            if constexpr (false) close(fd);
+        });
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            if consteval {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            if !consteval {
+                (void)fd;
+            } else {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r23_const_if_ternary_and_short_circuit(bool cond) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        constexpr bool kDoClose = false;
+        auto cleanup = [&fd] {
+            if (kDoClose) close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            if (cond && false) close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            if (cond || true) {
+                (void)fd;
+            } else {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] { (void)(false ? close(fd) : 0); };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] { (void)(true ? 0 : close(fd)); };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] { close(false ? fd : -1); };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        auto get = [&fd] { return false ? fd : -1; };
+        int r = get();
+        close(r);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("h", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            bool b = false && (close(fd), true);
+            (void)b;
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("i", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            bool b = true || (close(fd), true);
+            (void)b;
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("j", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            int copy = false ? fd : -1;
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r23_dead_loops_returns_and_switches(bool cond, int k) {
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            while (false) {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("b", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            for (; false;) {
+                close(fd);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            for (int i = 0; i < 1; close(fd)) {
+                break;
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            return;
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            throw 1;
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("f", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            abort_r23();
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("g", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            if constexpr (true) {
+                return;
+            }
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("h", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            if (cond) {
+                return;
+            } else {
+                return;
+            }
+            close(fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd1 = open("i1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("i2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        auto cleanup = [&fd1, &fd2] {
+            goto done;
+            {
+                close(fd1);
+            done:
+                close(fd2);
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("j", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            switch (0) {
+                case 0:
+                    break;
+                case 1:
+                    close(fd);
+                    break;
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("k", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, k] {
+            switch (k) {
+                case 0:
+                    break;
+                    close(fd);
+                default:
+                    break;
+            }
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("l", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd] {
+            do {
+                return;
+            } while ((close(fd), false));
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("m", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd, cond] {
+            int copy = -1;
+            switch (0) {
+                case 0:
+                    if (cond) break;
+                    copy = fd;
+                    break;
+            }
+            close(copy);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r23_generic_lambda_and_ctor_dead_branches() {
+    {
+        // Generic lambda invoked only with non-releasing specialization.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto cleanup = [&fd](auto tag) {
+            if constexpr (sizeof(tag) == 1) close(fd);
+        };
+        cleanup(int{0});
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Generic lambda with releasing specialization instantiated elsewhere in dead branch.
+        int fd1 = open("b1", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("b2", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        auto cleanup = [&fd1, &fd2](auto tag) {
+            if constexpr (sizeof(tag) == 1) {
+                close(fd1);
+            } else {
+                close(fd2);
+            }
+        };
+        if (false) cleanup(char{0});
+        cleanup(int{0});
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Nested lambda inside dead branch must not release fd.
+        int fd = open("c", 0);
+        if (fd < 0) return;
+        auto outer = [&fd] {
+            if constexpr (false) {
+                auto inner = [&fd] { close(fd); };
+                inner();
+            }
+        };
+        outer();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Constructor with dead-branch close must not suppress leak of stored fd.
+        int fd = open("d", 0);
+        if (fd < 0) return;
+        CtorDeadBranchHolderR23 holder(fd);
+        (void)holder;
+    }  // expected-warning {{resource handle leaked without release}}
+}

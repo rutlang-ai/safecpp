@@ -3762,33 +3762,89 @@ bool intervals_cover_range(llvm::ArrayRef<BitInterval> intervals,
     return covered >= range_end;
 }
 
-void collect_value_bits(ASTContext& context,
-                        const RecordDecl* rd,
-                        uint64_t base_bit_offset,
-                        llvm::SmallVectorImpl<BitInterval>& intervals,
-                        unsigned depth = 0);
-
-void collect_field_value_bits(ASTContext& context,
-                              const FieldDecl* f,
-                              uint64_t foff,
-                              llvm::SmallVectorImpl<BitInterval>& intervals,
-                              unsigned depth) {
-    if (f->isBitField()) {
-        const uint64_t bw = f->getBitWidthValue();
-        if (bw > 0) {
-            intervals.push_back({foff, foff + bw});
-        }
-        return;
+bool decompose_std_array(ASTContext& context, QualType qt, QualType& elem_ty, uint64_t& count) {
+    if (qt.isNull() || qt->isDependentType() || qt->isIncompleteType()) return false;
+    qt = qt.getCanonicalType().getUnqualifiedType();
+    const auto* rd = qt->getAsCXXRecordDecl();
+    if (!rd) return false;
+    const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+    if (!ctsd || !ctsd->isInStdNamespace() || !ctsd->getIdentifier() ||
+        ctsd->getName() != "array") {
+        return false;
     }
+    const TemplateArgumentList& targs = ctsd->getTemplateArgs();
+    if (targs.size() < 2) return false;
+    if (targs[0].getKind() != TemplateArgument::Type ||
+        targs[1].getKind() != TemplateArgument::Integral) {
+        return false;
+    }
+    const llvm::APSInt n_val = targs[1].getAsIntegral();
+    if (n_val.isNegative() || n_val.getActiveBits() > 64) return false;
+    const uint64_t n = n_val.getZExtValue();
+    if (n == 0) return false;
+    const QualType et = targs[0].getAsType().getCanonicalType();
+    if (et->isIncompleteType() || et->isDependentType()) return false;
+    const uint64_t arr_bytes =
+        static_cast<uint64_t>(context.getTypeSizeInChars(qt).getQuantity());
+    const uint64_t elem_bytes =
+        static_cast<uint64_t>(context.getTypeSizeInChars(et).getQuantity());
+    if (elem_bytes == 0 || n > std::numeric_limits<uint64_t>::max() / elem_bytes ||
+        arr_bytes != n * elem_bytes) {
+        return false;
+    }
+    elem_ty = et;
+    count = n;
+    return true;
+}
 
-    const QualType ft = f->getType().getCanonicalType();
-    if (ft->isIncompleteType() || ft->isDependentType()) return;
+void collect_record_value_bits(ASTContext& context,
+                               const RecordDecl* rd,
+                               uint64_t base_bit,
+                               uint64_t req_start_bit,
+                               uint64_t req_end_bit,
+                               llvm::SmallVectorImpl<BitInterval>& intervals,
+                               unsigned depth = 0);
+
+void collect_type_value_bits(ASTContext& context,
+                             QualType qt,
+                             uint64_t base_bit,
+                             uint64_t req_start_bit,
+                             uint64_t req_end_bit,
+                             llvm::SmallVectorImpl<BitInterval>& intervals,
+                             unsigned depth) {
+    if (req_start_bit >= req_end_bit || qt.isNull()) return;
+    qt = qt.getCanonicalType().getUnqualifiedType();
+    if (qt->isIncompleteType() || qt->isDependentType()) return;
+
+    const uint64_t total_bits = context.getTypeSize(qt);
+    if (total_bits == 0) return;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t obj_end_bit =
+        (base_bit <= max_u64 - total_bits) ? (base_bit + total_bits) : max_u64;
+    const uint64_t win_start = std::max(base_bit, req_start_bit);
+    const uint64_t win_end = std::min(obj_end_bit, req_end_bit);
+    if (win_start >= win_end) return;
 
     uint64_t count = 1;
-    QualType elem = ft;
-    while (const auto* arr = context.getAsConstantArrayType(elem)) {
-        count *= arr->getZExtSize();
-        elem = arr->getElementType().getCanonicalType();
+    QualType elem = qt;
+    while (true) {
+        if (const auto* arr = context.getAsConstantArrayType(elem)) {
+            const uint64_t n = arr->getZExtSize();
+            if (n == 0) return;
+            if (count > max_u64 / n) return;
+            count *= n;
+            elem = arr->getElementType().getCanonicalType().getUnqualifiedType();
+            continue;
+        }
+        QualType std_elem;
+        uint64_t std_n = 0;
+        if (decompose_std_array(context, elem, std_elem, std_n)) {
+            if (count > max_u64 / std_n) return;
+            count *= std_n;
+            elem = std_elem.getCanonicalType().getUnqualifiedType();
+            continue;
+        }
+        break;
     }
     if (count == 0 || elem->isIncompleteType() || elem->isDependentType()) return;
 
@@ -3796,8 +3852,7 @@ void collect_field_value_bits(ASTContext& context,
         sub_rd = sub_rd->getDefinition();
         if (!sub_rd || !sub_rd->isCompleteDefinition() || sub_rd->isInvalidDecl() ||
             sub_rd->isDependentContext()) {
-            const uint64_t fbits = context.getTypeSize(ft);
-            intervals.push_back({foff, foff + fbits});
+            intervals.push_back({win_start, win_end});
             return;
         }
         if (const auto* sub_cxx = dyn_cast<CXXRecordDecl>(sub_rd);
@@ -3805,37 +3860,84 @@ void collect_field_value_bits(ASTContext& context,
             return;
         }
         if (count == 1) {
-            collect_value_bits(context, sub_rd, foff, intervals, depth + 1);
+            collect_record_value_bits(context, sub_rd, base_bit, win_start, win_end, intervals,
+                                      depth + 1);
             return;
         }
+
         const uint64_t elem_bits = context.getTypeSize(elem);
+        if (elem_bits == 0) return;
+        const uint64_t first_elem = (win_start - base_bit) / elem_bits;
+        const uint64_t last_elem =
+            std::min<uint64_t>(count - 1, (win_end - 1 - base_bit) / elem_bits);
+        if (first_elem > last_elem) return;
+
+        if (first_elem == last_elem) {
+            const uint64_t elem_base = base_bit + first_elem * elem_bits;
+            collect_record_value_bits(context, sub_rd, elem_base, win_start, win_end, intervals,
+                                      depth + 1);
+            return;
+        }
+        if (last_elem == first_elem + 1) {
+            const uint64_t elem0_base = base_bit + first_elem * elem_bits;
+            const uint64_t elem1_base = base_bit + last_elem * elem_bits;
+            collect_record_value_bits(context, sub_rd, elem0_base, win_start, win_end, intervals,
+                                      depth + 1);
+            collect_record_value_bits(context, sub_rd, elem1_base, win_start, win_end, intervals,
+                                      depth + 1);
+            return;
+        }
+
+        // At least one complete interior element [first_elem + 1, last_elem) lies strictly
+        // inside [win_start, win_end). Evaluate one element in O(1): if it is padding-free,
+        // the whole overlapped window is covered; otherwise an interior element's padding is
+        // guaranteed to be uncovered.
         llvm::SmallVector<BitInterval, 16> elem_intervals;
-        collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1);
+        collect_record_value_bits(context, sub_rd, 0, 0, elem_bits, elem_intervals, depth + 1);
         normalize_bit_intervals(elem_intervals);
         if (intervals_cover_range(elem_intervals, 0, elem_bits)) {
-            const uint64_t fbits = context.getTypeSize(ft);
-            intervals.push_back({foff, foff + fbits});
-            return;
+            intervals.push_back({win_start, win_end});
         }
-        const uint64_t limit = std::min<uint64_t>(count, 64);
-        for (uint64_t i = 0; i < limit; ++i) {
-            const uint64_t shift = foff + i * elem_bits;
-            for (const auto& [s, e] : elem_intervals) {
-                intervals.push_back({shift + s, shift + e});
+        return;
+    }
+
+    intervals.push_back({win_start, win_end});
+}
+
+void collect_field_value_bits(ASTContext& context,
+                              const FieldDecl* f,
+                              uint64_t foff,
+                              uint64_t req_start_bit,
+                              uint64_t req_end_bit,
+                              llvm::SmallVectorImpl<BitInterval>& intervals,
+                              unsigned depth) {
+    if (req_start_bit >= req_end_bit) return;
+    if (f->isBitField()) {
+        const uint64_t bw = f->getBitWidthValue();
+        if (bw > 0) {
+            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            const uint64_t f_end = (foff <= max_u64 - bw) ? (foff + bw) : max_u64;
+            const uint64_t s = std::max(foff, req_start_bit);
+            const uint64_t e = std::min(f_end, req_end_bit);
+            if (s < e) {
+                intervals.push_back({s, e});
             }
         }
         return;
     }
 
-    const uint64_t fbits = context.getTypeSize(ft);
-    intervals.push_back({foff, foff + fbits});
+    collect_type_value_bits(context, f->getType(), foff, req_start_bit, req_end_bit, intervals,
+                            depth);
 }
 
-void collect_value_bits(ASTContext& context,
-                        const RecordDecl* rd,
-                        uint64_t base_bit_offset,
-                        llvm::SmallVectorImpl<BitInterval>& intervals,
-                        unsigned depth) {
+void collect_record_value_bits(ASTContext& context,
+                               const RecordDecl* rd,
+                               uint64_t base_bit,
+                               uint64_t req_start_bit,
+                               uint64_t req_end_bit,
+                               llvm::SmallVectorImpl<BitInterval>& intervals,
+                               unsigned depth) {
+    if (req_start_bit >= req_end_bit || !rd) return;
     rd = rd->getDefinition();
     if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
         return;
@@ -3843,10 +3945,17 @@ void collect_value_bits(ASTContext& context,
 
     const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
     const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    if (total_bits == 0) return;
+
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t obj_end_bit =
+        (base_bit <= max_u64 - total_bits) ? (base_bit + total_bits) : max_u64;
+    const uint64_t win_start = std::max(base_bit, req_start_bit);
+    const uint64_t win_end = std::min(obj_end_bit, req_end_bit);
+    if (win_start >= win_end) return;
+
     if (depth > 16) {
-        if (total_bits > 0) {
-            intervals.push_back({base_bit_offset, base_bit_offset + total_bits});
-        }
+        intervals.push_back({win_start, win_end});
         return;
     }
 
@@ -3862,8 +3971,10 @@ void collect_value_bits(ASTContext& context,
                 if (ft->isIncompleteType() || ft->isDependentType()) continue;
             }
             llvm::SmallVector<BitInterval, 16> member_intervals;
-            const uint64_t foff = layout.getFieldOffset(f->getFieldIndex());
-            collect_field_value_bits(context, f, foff, member_intervals, depth);
+            const uint64_t foff_rel = layout.getFieldOffset(f->getFieldIndex());
+            if (base_bit > max_u64 - foff_rel) continue;
+            const uint64_t foff = base_bit + foff_rel;
+            collect_field_value_bits(context, f, foff, win_start, win_end, member_intervals, depth);
             normalize_bit_intervals(member_intervals);
             if (!has_member) {
                 has_member = true;
@@ -3872,11 +3983,10 @@ void collect_value_bits(ASTContext& context,
                 intersect_bit_intervals(common, member_intervals, next_common);
                 common.swap(next_common);
             }
+            if (common.empty()) break;
         }
         if (has_member) {
-            for (const auto& [s, e] : common) {
-                intervals.push_back({base_bit_offset + s, base_bit_offset + e});
-            }
+            intervals.append(common.begin(), common.end());
         }
         return;
     }
@@ -3885,7 +3995,13 @@ void collect_value_bits(ASTContext& context,
         if (cxx->isEmpty()) return;
         if (layout.hasOwnVFPtr()) {
             const uint64_t ptr_bits = context.getTypeSize(context.VoidPtrTy);
-            intervals.push_back({base_bit_offset, base_bit_offset + ptr_bits});
+            const uint64_t vptr_end =
+                (base_bit <= max_u64 - ptr_bits) ? (base_bit + ptr_bits) : max_u64;
+            const uint64_t s = std::max(base_bit, win_start);
+            const uint64_t e = std::min(vptr_end, win_end);
+            if (s < e) {
+                intervals.push_back({s, e});
+            }
         }
         for (const CXXBaseSpecifier& base : cxx->bases()) {
             const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl();
@@ -3894,16 +4010,20 @@ void collect_value_bits(ASTContext& context,
             if (!base_rd || !base_rd->isCompleteDefinition() || base_rd->isEmpty()) continue;
             const CharUnits boff = base.isVirtual() ? layout.getVBaseClassOffset(base_rd)
                                                     : layout.getBaseClassOffset(base_rd);
-            const uint64_t base_bits =
-                base_bit_offset + static_cast<uint64_t>(context.toBits(boff));
-            collect_value_bits(context, base_rd, base_bits, intervals, depth + 1);
+            const uint64_t boff_bits = static_cast<uint64_t>(context.toBits(boff));
+            if (base_bit > max_u64 - boff_bits) continue;
+            const uint64_t base_bits = base_bit + boff_bits;
+            collect_record_value_bits(context, base_rd, base_bits, win_start, win_end, intervals,
+                                      depth + 1);
         }
     }
 
     for (const FieldDecl* f : rd->fields()) {
         if (f->isUnnamedBitField()) continue;
-        const uint64_t foff = base_bit_offset + layout.getFieldOffset(f->getFieldIndex());
-        collect_field_value_bits(context, f, foff, intervals, depth);
+        const uint64_t foff_rel = layout.getFieldOffset(f->getFieldIndex());
+        if (base_bit > max_u64 - foff_rel) continue;
+        const uint64_t foff = base_bit + foff_rel;
+        collect_field_value_bits(context, f, foff, win_start, win_end, intervals, depth);
     }
 }
 
@@ -3938,34 +4058,33 @@ bool record_has_padding_in_range(ASTContext& context,
         return false;
     }
 
-    llvm::SmallVector<BitInterval, 32> intervals;
-    collect_value_bits(context, rd, 0, intervals);
-    normalize_bit_intervals(intervals);
-
-    if (intervals_cover_range(intervals, 0, elem_bits)) {
-        return false;
-    }
+    auto range_covered_in_record = [&](uint64_t req_start, uint64_t req_end) -> bool {
+        llvm::SmallVector<BitInterval, 32> intervals;
+        collect_record_value_bits(context, rd, 0, req_start, req_end, intervals);
+        normalize_bit_intervals(intervals);
+        return intervals_cover_range(intervals, req_start, req_end);
+    };
 
     if (access.out_of_bounds || !length_bytes || access.elem_count == 0) {
-        return true;
+        return !range_covered_in_record(0, elem_bits);
     }
 
     const uint64_t char_width = context.getCharWidth();
-    if (char_width == 0) return true;
+    if (char_width == 0) return !range_covered_in_record(0, elem_bits);
     const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
     if (access.byte_offset > max_u64 / char_width || *length_bytes > max_u64 / char_width) {
-        return true;
+        return !range_covered_in_record(0, elem_bits);
     }
     const uint64_t start_bit = access.byte_offset * char_width;
     const uint64_t len_bits = (*length_bytes) * char_width;
     if (start_bit > max_u64 - len_bits) {
-        return true;
+        return !range_covered_in_record(0, elem_bits);
     }
     const uint64_t end_bit = start_bit + len_bits;
     if (access.elem_count <= max_u64 / elem_bits) {
         const uint64_t total_bits = access.elem_count * elem_bits;
         if (end_bit > total_bits) {
-            return true;
+            return !range_covered_in_record(0, elem_bits);
         }
     }
 
@@ -3975,14 +4094,15 @@ bool record_has_padding_in_range(ASTContext& context,
     const uint64_t last_end = ((end_bit - 1) % elem_bits) + 1;
 
     if (first_elem == last_elem) {
-        return !intervals_cover_range(intervals, first_off, last_end);
+        return !range_covered_in_record(first_off, last_end);
     }
     if (last_elem == first_elem + 1) {
-        return !intervals_cover_range(intervals, first_off, elem_bits) ||
-               !intervals_cover_range(intervals, 0, last_end);
+        return !range_covered_in_record(first_off, elem_bits) ||
+               !range_covered_in_record(0, last_end);
     }
-    // Spans at least one complete intermediate element, which we already know contains padding.
-    return true;
+    // Spans at least one complete intermediate top-level element: safe iff the record is
+    // completely padding-free.
+    return !range_covered_in_record(0, elem_bits);
 }
 
 bool is_single_byte_type(ASTContext& context, QualType qt) {
@@ -4004,41 +4124,6 @@ bool is_single_byte_ptr_type(ASTContext& context, QualType qt) {
     qt = qt.getCanonicalType();
     if (!qt->isPointerType()) return false;
     return is_single_byte_type(context, qt->getPointeeType());
-}
-
-bool decompose_std_array(ASTContext& context, QualType qt, QualType& elem_ty, uint64_t& count) {
-    if (qt.isNull() || qt->isDependentType() || qt->isIncompleteType()) return false;
-    qt = qt.getCanonicalType().getUnqualifiedType();
-    const auto* rd = qt->getAsCXXRecordDecl();
-    if (!rd) return false;
-    const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
-    if (!ctsd || !ctsd->isInStdNamespace() || !ctsd->getIdentifier() ||
-        ctsd->getName() != "array") {
-        return false;
-    }
-    const TemplateArgumentList& targs = ctsd->getTemplateArgs();
-    if (targs.size() < 2) return false;
-    if (targs[0].getKind() != TemplateArgument::Type ||
-        targs[1].getKind() != TemplateArgument::Integral) {
-        return false;
-    }
-    const llvm::APSInt n_val = targs[1].getAsIntegral();
-    if (n_val.isNegative() || n_val.getActiveBits() > 64) return false;
-    const uint64_t n = n_val.getZExtValue();
-    if (n == 0) return false;
-    const QualType et = targs[0].getAsType().getCanonicalType();
-    if (et->isIncompleteType() || et->isDependentType()) return false;
-    const uint64_t arr_bytes =
-        static_cast<uint64_t>(context.getTypeSizeInChars(qt).getQuantity());
-    const uint64_t elem_bytes =
-        static_cast<uint64_t>(context.getTypeSizeInChars(et).getQuantity());
-    if (elem_bytes == 0 || n > std::numeric_limits<uint64_t>::max() / elem_bytes ||
-        arr_bytes != n * elem_bytes) {
-        return false;
-    }
-    elem_ty = et;
-    count = n;
-    return true;
 }
 
 struct RecordArrayTypeInfo {
@@ -6310,8 +6395,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
     static bool is_std_cmp_cat_tag(const CXXRecordDecl* def) {
         if (!def || !def->getIdentifier()) return false;
-        if (!is_in_std_subnamespace(def, "__cmp_cat")) return false;
         const llvm::StringRef name = def->getName();
+        if (def->isInStdNamespace() && name == "_CmpUnspecifiedParam") {
+            return true;
+        }
+        if (!is_in_std_subnamespace(def, "__cmp_cat")) return false;
         return name == "__literal_zero" || name == "__unspec";
     }
 
@@ -6948,12 +7036,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const llvm::StringRef cmp_name = cmp_rd->getName();
         if (cmp_name != "less" && cmp_name != "greater") return false;
         if (!is_std_non_user_specialized(cmp_rd)) return false;
-        if (type_comparison_may_have_side_effects(targs[0].getAsType(), /*is_ordering=*/true)) {
+        const QualType key_ty = targs[0].getAsType();
+        if (type_comparison_may_have_side_effects(key_ty, /*is_ordering=*/true)) {
             return false;
         }
         for (const Expr* arg : args) {
             if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
-            if (type_comparison_may_have_side_effects(arg->getType(), /*is_ordering=*/true)) {
+            if (type_pair_comparison_may_have_side_effects(key_ty, arg->getType(),
+                                                           /*is_ordering=*/true)) {
                 return false;
             }
         }
@@ -6994,7 +7084,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         for (const Expr* arg : args) {
             if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
             if (!is_std_pure_hash_key_type(arg->getType()) ||
-                type_comparison_may_have_side_effects(arg->getType(), /*is_ordering=*/false)) {
+                type_pair_comparison_may_have_side_effects(key_ty, arg->getType(),
+                                                           /*is_ordering=*/false)) {
                 return false;
             }
         }
@@ -7228,6 +7319,298 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
+    bool is_std_ordering_or_cmp_cat_type(QualType qt) const {
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (is_std_cmp_cat_tag(def)) return true;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef name = def->getName();
+        return name == "strong_ordering" || name == "weak_ordering" ||
+               name == "partial_ordering";
+    }
+
+    QualType get_std_pure_string_char_type(QualType qt) const {
+        if (qt.isNull()) return QualType();
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return QualType();
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return QualType();
+        const llvm::StringRef name = def->getName();
+        if (name == "basic_string") {
+            if (!has_std_string_default_traits_and_allocator(def)) return QualType();
+        } else if (name == "basic_string_view") {
+            if (!has_std_string_view_default_traits(def)) return QualType();
+        } else {
+            return QualType();
+        }
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
+        if (!spec || spec->getTemplateArgs().size() < 1 ||
+            spec->getTemplateArgs()[0].getKind() != TemplateArgument::Type) {
+            return QualType();
+        }
+        return spec->getTemplateArgs()[0].getAsType().getCanonicalType().getUnqualifiedType();
+    }
+
+    QualType get_cstr_char_type(QualType qt) const {
+        if (!is_std_char_pointer_or_array_type(qt)) return QualType();
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (qt->isPointerType()) {
+            return qt->getPointeeType().getCanonicalType().getUnqualifiedType();
+        }
+        if (const auto* at = context.getAsArrayType(qt)) {
+            return at->getElementType().getCanonicalType().getUnqualifiedType();
+        }
+        return QualType();
+    }
+
+    const ClassTemplateSpecializationDecl* get_std_non_user_spec(
+        QualType qt,
+        llvm::StringRef expected_name) const {
+        if (qt.isNull()) return nullptr;
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return nullptr;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier() ||
+            def->getName() != expected_name) {
+            return nullptr;
+        }
+        if (!is_std_non_user_specialized(def)) return nullptr;
+        return dyn_cast<ClassTemplateSpecializationDecl>(def);
+    }
+
+    bool extract_std_pair_or_tuple_elements(QualType qt,
+                                            llvm::SmallVectorImpl<QualType>& out) const {
+        out.clear();
+        const CXXRecordDecl* rd = qt.getNonReferenceType()->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef name = def->getName();
+        if (name != "pair" && name != "tuple") return false;
+        if (!is_std_non_user_specialized(def)) return false;
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
+        if (!spec) return false;
+        for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
+            if (targ.getKind() == TemplateArgument::Type) {
+                out.push_back(targ.getAsType());
+            } else if (targ.getKind() == TemplateArgument::Pack) {
+                for (const TemplateArgument& pt : targ.pack_elements()) {
+                    if (pt.getKind() != TemplateArgument::Type) return false;
+                    out.push_back(pt.getAsType());
+                }
+            } else {
+                return false;
+            }
+        }
+        if (name == "pair" && out.size() != 2) return false;
+        return true;
+    }
+
+    bool type_pair_comparison_may_have_side_effects(QualType lhs,
+                                                    QualType rhs,
+                                                    bool is_ordering,
+                                                    unsigned depth = 0) {
+        if (lhs.isNull() || rhs.isNull() || depth > 8) return true;
+        lhs = lhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        rhs = rhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (lhs.isNull() || rhs.isNull()) return true;
+
+        // Homogeneous comparison: identical canonical unqualified operand types.
+        if (lhs == rhs) {
+            return type_comparison_may_have_side_effects(lhs, is_ordering, depth);
+        }
+
+        // Built-in arithmetic/pointer/nullptr_t/array-to-pointer comparisons, plus unscoped
+        // enum vs arithmetic. Scoped enums and distinct enum pairs never have safe built-in
+        // heterogeneous comparisons (any overload is user-defined).
+        auto is_builtin_non_enum_scalar_or_ptr = [](QualType qt) -> bool {
+            return qt->isArithmeticType() || qt->isNullPtrType() || qt->isPointerType() ||
+                   qt->isMemberPointerType() || qt->isArrayType();
+        };
+        auto is_unscoped_enum = [](QualType qt) -> bool {
+            return qt->isEnumeralType() && !qt->isScopedEnumeralType();
+        };
+        if ((is_builtin_non_enum_scalar_or_ptr(lhs) && is_builtin_non_enum_scalar_or_ptr(rhs)) ||
+            (is_unscoped_enum(lhs) && rhs->isArithmeticType()) ||
+            (is_unscoped_enum(rhs) && lhs->isArithmeticType())) {
+            return false;
+        }
+
+        // Standard comparison category tags (e.g., strong_ordering vs 0 / __unspec).
+        if (is_std_ordering_or_cmp_cat_type(lhs) &&
+            (is_std_ordering_or_cmp_cat_type(rhs) || rhs->isNullPtrType() ||
+             rhs->isIntegerType())) {
+            return false;
+        }
+        if (is_std_ordering_or_cmp_cat_type(rhs) &&
+            (lhs->isNullPtrType() || lhs->isIntegerType())) {
+            return false;
+        }
+
+        // Standard container iterators (e.g., iterator vs const_iterator).
+        if (is_std_iterator_type(lhs) && is_std_iterator_type(rhs)) {
+            return false;
+        }
+
+        // std::basic_string / std::basic_string_view vs each other or C-string pointers/arrays
+        // with the same character type and default std::char_traits.
+        const QualType lhs_str_char = get_std_pure_string_char_type(lhs);
+        const QualType rhs_str_char = get_std_pure_string_char_type(rhs);
+        if (!lhs_str_char.isNull() && !rhs_str_char.isNull()) {
+            return lhs_str_char != rhs_str_char;
+        }
+        if (!lhs_str_char.isNull()) {
+            const QualType rhs_cstr_char = get_cstr_char_type(rhs);
+            if (!rhs_cstr_char.isNull() && lhs_str_char == rhs_cstr_char) {
+                return false;
+            }
+        }
+        if (!rhs_str_char.isNull()) {
+            const QualType lhs_cstr_char = get_cstr_char_type(lhs);
+            if (!lhs_cstr_char.isNull() && rhs_str_char == lhs_cstr_char) {
+                return false;
+            }
+        }
+
+        // Smart pointers and nullable function wrappers.
+        auto is_pure_std_unique_ptr = [&](QualType qt) -> bool {
+            const auto* spec = get_std_non_user_spec(qt, "unique_ptr");
+            return spec && unique_ptr_has_builtin_pointer_type(spec);
+        };
+        auto is_pure_std_shared_ptr = [&](QualType qt) -> bool {
+            return get_std_non_user_spec(qt, "shared_ptr") != nullptr;
+        };
+        auto is_pure_std_function_wrapper = [&](QualType qt) -> bool {
+            return get_std_non_user_spec(qt, "function") != nullptr ||
+                   get_std_non_user_spec(qt, "move_only_function") != nullptr ||
+                   get_std_non_user_spec(qt, "copyable_function") != nullptr;
+        };
+        if (is_pure_std_unique_ptr(lhs) &&
+            (is_pure_std_unique_ptr(rhs) || rhs->isNullPtrType())) {
+            return false;
+        }
+        if (is_pure_std_unique_ptr(rhs) && lhs->isNullPtrType()) {
+            return false;
+        }
+        if (is_pure_std_shared_ptr(lhs) &&
+            (is_pure_std_shared_ptr(rhs) || rhs->isNullPtrType())) {
+            return false;
+        }
+        if (is_pure_std_shared_ptr(rhs) && lhs->isNullPtrType()) {
+            return false;
+        }
+        if ((is_pure_std_function_wrapper(lhs) && rhs->isNullPtrType()) ||
+            (is_pure_std_function_wrapper(rhs) && lhs->isNullPtrType())) {
+            return false;
+        }
+
+        auto get_targ_type = [](const ClassTemplateSpecializationDecl* spec,
+                                unsigned idx) -> QualType {
+            if (!spec) return QualType();
+            const TemplateArgumentList& targs = spec->getTemplateArgs();
+            if (targs.size() > idx && targs[idx].getKind() == TemplateArgument::Type) {
+                return targs[idx].getAsType();
+            }
+            return QualType();
+        };
+
+        // std::optional<T>:
+        // - optional<T> vs nullopt_t only inspects engagement.
+        // - optional<T> vs optional<U> or optional<T> vs U compares (T, U).
+        const auto* lhs_opt = get_std_non_user_spec(lhs, "optional");
+        const auto* rhs_opt = get_std_non_user_spec(rhs, "optional");
+        if (lhs_opt || rhs_opt) {
+            if ((lhs_opt && is_nullopt_type(rhs)) || (rhs_opt && is_nullopt_type(lhs))) {
+                return false;
+            }
+            const QualType next_lhs = lhs_opt ? get_targ_type(lhs_opt, 0) : lhs;
+            const QualType next_rhs = rhs_opt ? get_targ_type(rhs_opt, 0) : rhs;
+            return type_pair_comparison_may_have_side_effects(next_lhs, next_rhs, is_ordering,
+                                                              depth + 1);
+        }
+
+        // std::expected<T, E> and std::unexpected<E>.
+        const auto* lhs_exp = get_std_non_user_spec(lhs, "expected");
+        const auto* rhs_exp = get_std_non_user_spec(rhs, "expected");
+        const auto* lhs_unexp = get_std_non_user_spec(lhs, "unexpected");
+        const auto* rhs_unexp = get_std_non_user_spec(rhs, "unexpected");
+        if (lhs_exp || rhs_exp || lhs_unexp || rhs_unexp) {
+            if (is_ordering) return true;
+            if (lhs_exp && rhs_exp) {
+                const QualType t1 = get_targ_type(lhs_exp, 0);
+                const QualType e1 = get_targ_type(lhs_exp, 1);
+                const QualType t2 = get_targ_type(rhs_exp, 0);
+                const QualType e2 = get_targ_type(rhs_exp, 1);
+                if (t1.isNull() || e1.isNull() || t2.isNull() || e2.isNull()) return true;
+                if (t1->isVoidType() != t2->isVoidType()) return true;
+                if (!t1->isVoidType() &&
+                    type_pair_comparison_may_have_side_effects(t1, t2, is_ordering, depth + 1)) {
+                    return true;
+                }
+                return type_pair_comparison_may_have_side_effects(e1, e2, is_ordering, depth + 1);
+            }
+            if (lhs_exp && rhs_unexp) {
+                return type_pair_comparison_may_have_side_effects(
+                    get_targ_type(lhs_exp, 1), get_targ_type(rhs_unexp, 0), is_ordering, depth + 1);
+            }
+            if (rhs_exp && lhs_unexp) {
+                return type_pair_comparison_may_have_side_effects(
+                    get_targ_type(lhs_unexp, 0), get_targ_type(rhs_exp, 1), is_ordering, depth + 1);
+            }
+            if (lhs_unexp && rhs_unexp) {
+                return type_pair_comparison_may_have_side_effects(
+                    get_targ_type(lhs_unexp, 0), get_targ_type(rhs_unexp, 0), is_ordering,
+                    depth + 1);
+            }
+            if (lhs_exp) {
+                const QualType t1 = get_targ_type(lhs_exp, 0);
+                if (t1.isNull() || t1->isVoidType()) return true;
+                return type_pair_comparison_may_have_side_effects(t1, rhs, is_ordering, depth + 1);
+            }
+            if (rhs_exp) {
+                const QualType t2 = get_targ_type(rhs_exp, 0);
+                if (t2.isNull() || t2->isVoidType()) return true;
+                return type_pair_comparison_may_have_side_effects(lhs, t2, is_ordering, depth + 1);
+            }
+            return true;
+        }
+
+        // std::reference_wrapper<T> unwraps to T.
+        const auto* lhs_ref = get_std_non_user_spec(lhs, "reference_wrapper");
+        const auto* rhs_ref = get_std_non_user_spec(rhs, "reference_wrapper");
+        if (lhs_ref || rhs_ref) {
+            const QualType next_lhs = lhs_ref ? get_targ_type(lhs_ref, 0) : lhs;
+            const QualType next_rhs = rhs_ref ? get_targ_type(rhs_ref, 0) : rhs;
+            return type_pair_comparison_may_have_side_effects(next_lhs, next_rhs, is_ordering,
+                                                              depth + 1);
+        }
+
+        // std::pair / std::tuple pairwise element comparisons.
+        llvm::SmallVector<QualType, 8> lhs_elems;
+        llvm::SmallVector<QualType, 8> rhs_elems;
+        if (extract_std_pair_or_tuple_elements(lhs, lhs_elems) &&
+            extract_std_pair_or_tuple_elements(rhs, rhs_elems)) {
+            if (lhs_elems.size() != rhs_elems.size()) return true;
+            for (size_t i = 0; i < lhs_elems.size(); ++i) {
+                if (type_pair_comparison_may_have_side_effects(lhs_elems[i], rhs_elems[i],
+                                                               is_ordering, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Conservatively treat all other heterogeneous comparisons (e.g., cross-type user
+        // record overloads, error_code vs error_condition/enum) as potentially side-effecting.
+        return true;
+    }
+
     bool is_pure_const_observer_op(const CallExpr* call, const FunctionDecl* callee) {
         const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
         if (!ocall || !callee) return false;
@@ -7264,45 +7647,39 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     (isa<CXXMethodDecl>(callee) &&
                      cast<CXXMethodDecl>(callee)->getParent()->isInStdNamespace());
                 if (in_std_ns) {
-                    if (ocall->getNumArgs() == 2) {
-                        const QualType t0 = ocall->getArg(0)->getType().getNonReferenceType();
-                        const QualType t1 = ocall->getArg(1)->getType().getNonReferenceType();
-                        // Comparing std::optional with std::nullopt_t only inspects engagement.
-                        if ((is_nullopt_type(t0) && is_optional_like_type(t1)) ||
-                            (is_nullopt_type(t1) && is_optional_like_type(t0))) {
-                            return true;
-                        }
-                        // Comparing std smart pointers / function wrappers against nullptr is pure
-                        // when unique_ptr uses a built-in raw pointer type (not a fancy pointer).
-                        auto is_std_nullable_handle = [](QualType qt) -> bool {
-                            const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
-                            if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) {
-                                return false;
-                            }
-                            const llvm::StringRef n = rd->getName();
-                            if (n == "unique_ptr") {
-                                return unique_ptr_has_builtin_pointer_type(rd);
-                            }
-                            return n == "shared_ptr" || n == "function" ||
-                                   n == "move_only_function" || n == "copyable_function";
-                        };
-                        if ((t0->isNullPtrType() && is_std_nullable_handle(t1)) ||
-                            (t1->isNullPtrType() && is_std_nullable_handle(t0))) {
-                            return true;
-                        }
-                        // Cross-type std::error_code vs std::error_condition comparisons invoke
-                        // virtual std::error_category::equivalent(...), which may mutate state.
-                        if (std_comparison_may_invoke_error_category_virtual(t0, t1)) {
+                    if (ocall->getNumArgs() != 2) return false;
+                    const QualType t0 = ocall->getArg(0)->getType().getNonReferenceType();
+                    const QualType t1 = ocall->getArg(1)->getType().getNonReferenceType();
+                    // Comparing std::optional with std::nullopt_t only inspects engagement.
+                    if ((is_nullopt_type(t0) && is_optional_like_type(t1)) ||
+                        (is_nullopt_type(t1) && is_optional_like_type(t0))) {
+                        return true;
+                    }
+                    // Comparing std smart pointers / function wrappers against nullptr is pure
+                    // when unique_ptr uses a built-in raw pointer type (not a fancy pointer).
+                    auto is_std_nullable_handle = [&](QualType qt) -> bool {
+                        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+                        if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) {
                             return false;
                         }
-                    }
-                    for (const Expr* arg : ocall->arguments()) {
-                        if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
-                        if (type_comparison_may_have_side_effects(arg->getType(), is_ordering)) {
-                            return false;
+                        if (!is_std_non_user_specialized(rd)) return false;
+                        const llvm::StringRef n = rd->getName();
+                        if (n == "unique_ptr") {
+                            return unique_ptr_has_builtin_pointer_type(rd);
                         }
+                        return n == "shared_ptr" || n == "function" ||
+                               n == "move_only_function" || n == "copyable_function";
+                    };
+                    if ((t0->isNullPtrType() && is_std_nullable_handle(t1)) ||
+                        (t1->isNullPtrType() && is_std_nullable_handle(t0))) {
+                        return true;
                     }
-                    return true;
+                    // Cross-type std::error_code vs std::error_condition comparisons invoke
+                    // virtual std::error_category::equivalent(...), which may mutate state.
+                    if (std_comparison_may_invoke_error_category_virtual(t0, t1)) {
+                        return false;
+                    }
+                    return !type_pair_comparison_may_have_side_effects(t0, t1, is_ordering);
                 }
 
                 if (is_in_gnu_cxx_namespace(callee)) {

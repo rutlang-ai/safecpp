@@ -12140,4 +12140,456 @@ void bad_r33_default_param_ptr_not_followed(const R31Packet* const p = g_r33_def
     std::memcpy(buf, reinterpret_cast<const char*>(p) + sizeof(R31Packet), 1);
 }
 
+// ============================================================================
+// Round 34 regression tests: PRRT_kwDOWaTJHM7KZ38Q
+// Check heterogeneous comparison effects using both operand types so standard
+// wrappers/containers comparing differing payload types do not assume purity
+// from independent same-type checks.
+// ============================================================================
+
+static std::optional<int> g_r34_opt;
+
+struct R34X {
+    int v = 0;
+    auto operator<=>(const R34X&) const = default;
+};
+
+struct R34Y {
+    int v = 0;
+    auto operator<=>(const R34Y&) const = default;
+};
+
+bool operator==(const R34X& a, const R34Y& b) {
+    g_r34_opt.reset();
+    return a.v == b.v;
+}
+
+std::strong_ordering operator<=>(const R34X& a, const R34Y& b) {
+    g_r34_opt.reset();
+    return a.v <=> b.v;
+}
+
+struct R34Z {
+    int v = 0;
+    R34Z() = default;
+    R34Z(const R34X& x) : v(x.v) {}
+    auto operator<=>(const R34Z&) const = default;
+};
+
+bool operator==(const R34X& a, const R34Z& b) {
+    g_r34_opt.reset();
+    return a.v == b.v;
+}
+
+std::strong_ordering operator<=>(const R34X& a, const R34Z& b) {
+    g_r34_opt.reset();
+    return a.v <=> b.v;
+}
+
+bool operator==(const R34X& a, int b) {
+    g_r34_opt.reset();
+    return a.v == b;
+}
+
+struct R34ConvToInt {
+    operator int() const {
+        g_r34_opt.reset();
+        return 1;
+    }
+};
+
+struct R34BadCmp {
+    int v = 0;
+    bool operator==(const R34BadCmp& o) const {
+        g_r34_opt.reset();
+        return v == o.v;
+    }
+};
+
+enum R34UnscopedEnum { R34_UE_ZERO = 0, R34_UE_ONE = 1 };
+enum class R34ScopedEnum { A = 0, B = 1 };
+
+bool operator==(R34ScopedEnum e, int v) {
+    g_r34_opt.reset();
+    return static_cast<int>(e) == v;
+}
+
+struct R34Base {
+    virtual ~R34Base() = default;
+};
+struct R34Derived : R34Base {};
+
+// Positive cases (MUST warn): heterogeneous comparisons that may mutate global state.
+
+int bad_r34_optional_hetero_eq(std::optional<R34X> a, std::optional<R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_ne(std::optional<R34X> a, std::optional<R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a != b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_lt(std::optional<R34X> a, std::optional<R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a < b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_spaceship(std::optional<R34X> a, std::optional<R34Z> b) {
+    g_r34_opt.emplace(1);
+    (void)(a <=> b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_value_rhs(std::optional<R34X> a, R34Y b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_value_lhs(R34Y a, std::optional<R34X> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_hetero_record_vs_int(std::optional<R34X> a) {
+    g_r34_opt.emplace(1);
+    (void)(a == 1);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_int_vs_converting_record(std::optional<int> a, R34ConvToInt b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_optional_scoped_enum_vs_int(std::optional<R34ScopedEnum> a) {
+    g_r34_opt.emplace(1);
+    (void)(a == 0);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_expected_hetero_val(std::expected<R34X, int> a, std::expected<R34Y, int> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_expected_hetero_err(std::expected<int, R34X> a, std::expected<int, R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_expected_hetero_value_rhs(std::expected<R34X, int> a, R34Y b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_expected_hetero_unexpected(std::expected<int, R34X> a, std::unexpected<R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_expected_void_hetero_err(std::expected<void, R34X> a, std::expected<void, R34Y> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_tuple_hetero_eq(std::tuple<R34X, int> a, std::tuple<R34Y, int> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r34_tuple_nested_optional_hetero_lt(std::tuple<int, std::optional<R34X>> a,
+                                            std::tuple<int, std::optional<R34Y>> b) {
+    g_r34_opt.emplace(1);
+    (void)(a < b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+#if defined(__cpp_lib_tuple_like) && __cpp_lib_tuple_like >= 202207L
+int bad_r34_pair_hetero_eq(std::pair<R34X, int> a, std::pair<R34Y, int> b) {
+    g_r34_opt.emplace(1);
+    (void)(a == b);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+#endif
+
+int bad_r34_set_transparent_hetero_find(const std::set<R34X, std::less<>>& s, const R34Y& y) {
+    g_r34_opt.emplace(1);
+    (void)s.find(y);
+    return *g_r34_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn): clearly pure homogeneous and heterogeneous comparisons.
+
+int good_r34_pure_comparisons(std::optional<R34X> ox1,
+                              std::optional<R34X> ox2,
+                              R34X x,
+                              std::optional<R34BadCmp> obad,
+                              std::optional<int> oi,
+                              std::optional<long> ol,
+                              std::optional<R34UnscopedEnum> oue,
+                              std::optional<R34ScopedEnum> ose,
+                              std::optional<const char*> ocp,
+                              std::optional<int*> oip,
+                              const std::string& s,
+                              std::string_view sv,
+                              std::optional<std::string> os,
+                              std::optional<std::string_view> osv,
+                              const std::unique_ptr<R34Base>& ub,
+                              const std::unique_ptr<R34Derived>& ud,
+                              const std::shared_ptr<R34Base>& sb,
+                              const std::shared_ptr<R34Derived>& sd,
+                              const std::expected<int, int>& ei,
+                              const std::expected<long, long>& el,
+                              const std::expected<void, int>& evi,
+                              const std::expected<void, long>& evl,
+                              const std::tuple<int, std::string>& t1,
+                              const std::tuple<long, std::string_view>& t2,
+                              const std::set<std::string, std::less<>>& str_set) {
+    g_r34_opt.emplace(42);
+
+    // Same-type defaulted record comparisons remain pure.
+    (void)(ox1 == ox2);
+    (void)(ox1 != ox2);
+    (void)(ox1 < ox2);
+    (void)(ox1 <=> ox2);
+    (void)(ox1 == x);
+
+    // optional<T> vs std::nullopt_t is always pure even when T has impure comparison.
+    (void)(ox1 == std::nullopt);
+    (void)(std::nullopt != ox1);
+    (void)(obad == std::nullopt);
+    (void)(std::nullopt == obad);
+
+    // Built-in arithmetic, unscoped enum, pointer, and nullptr_t comparisons.
+    (void)(oi == 0L);
+    (void)(oi == ol);
+    (void)(oi < 10LL);
+    (void)(oue == 0);
+    (void)(ose == R34ScopedEnum::A);
+    (void)(ocp == "abc");
+    (void)(oip == nullptr);
+
+    // std::string / std::string_view / C-string with matching char type and default traits.
+    (void)(s == "abc");
+    (void)(s == sv);
+    (void)(sv == "abc");
+    (void)(os == "abc");
+    (void)(os == sv);
+    (void)(os == osv);
+    (void)(t1 == t2);
+    (void)str_set.find(sv);
+    (void)str_set.find("abc");
+
+    // Smart pointers vs each other or nullptr.
+    (void)(ub == ud);
+    (void)(ub == nullptr);
+    (void)(sb == sd);
+    (void)(sb == nullptr);
+
+    // Pure heterogeneous std::expected comparisons.
+    (void)(ei == el);
+    (void)(ei == 42L);
+    (void)(ei == std::unexpected<long>(1L));
+    (void)(evi == evl);
+
+    return *g_r34_opt;
+}
+
+// ============================================================================
+// Round 34 regression tests: PRRT_kwDOWaTJHM7KZ38V
+// Preserve value-bit coverage beyond the 64th member-array element (C arrays,
+// std::array, multi-D arrays, nested structs/bases, and unions) in O(1).
+// ============================================================================
+
+struct R34Packet {
+    char tag;
+    int value;
+};
+
+struct R34Batch65 {
+    R34Packet packets[65];
+};
+
+struct R34BatchHuge {
+    R34Packet packets[100000];
+};
+
+struct R34StdArrayBatch {
+    std::array<R34Packet, 100> packets;
+};
+
+struct R34Grid2D {
+    R34Packet cells[100][100];
+};
+
+struct R34StdGrid2D {
+    std::array<std::array<R34Packet, 100>, 100> cells;
+};
+
+struct R34NestedBatch {
+    int prefix;
+    R34Packet packets[100];
+    int suffix;
+};
+
+struct R34DerivedBatch : R34StdArrayBatch {
+    int extra;
+};
+
+union R34UnionBatch {
+    R34Batch65 batch;
+    char raw[sizeof(R34Batch65)];
+};
+
+union R34UnionShort {
+    R34Batch65 batch;
+    int small;
+};
+
+struct R34Dense {
+    int a;
+    int b;
+};
+
+struct R34DenseBatch {
+    R34Dense items[100000];
+};
+
+// Negative cases (MUST NOT warn): safe field-only copies at/beyond element 64.
+void good_r34_member_array_beyond_64(const R34Batch65& batch65,
+                                     const R34BatchHuge& huge,
+                                     const R34StdArrayBatch& sbatch,
+                                     const R34Grid2D& grid,
+                                     const R34StdGrid2D& sgrid,
+                                     const R34NestedBatch& nested,
+                                     const R34DerivedBatch& derived,
+                                     const R34UnionBatch& ubatch,
+                                     const R34DenseBatch& dense,
+                                     size_t dyn_len) {
+    char buf[32]{};
+
+    // Exact Codex repro: 1 byte from batch.packets[64].tag (no padding).
+    std::memcpy(buf, reinterpret_cast<const char*>(&batch65) + 64 * sizeof(R34Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&batch65) + 64 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int));
+
+    // Huge member array: element 99999 fields and padding-free boundary 63.value -> 64.tag.
+    std::memcpy(buf, reinterpret_cast<const char*>(&huge) + 99999 * sizeof(R34Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&huge) + 99999 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int));
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&huge) + 63 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int) + sizeof(char));
+
+    // std::array member beyond element 63.
+    std::memcpy(buf, reinterpret_cast<const char*>(&sbatch) + 64 * sizeof(R34Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&sbatch) + 99 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int));
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&sbatch) + 63 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int) + sizeof(char));
+
+    // Multi-D C array and multi-D std::array members.
+    std::memcpy(buf, reinterpret_cast<const char*>(&grid) + 8090 * sizeof(R34Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&grid) + 9999 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int));
+    std::memcpy(buf, reinterpret_cast<const char*>(&sgrid) + 8090 * sizeof(R34Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&sgrid) + 9999 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int));
+
+    // Nested struct spanning prefix -> packets[0].tag and packets[99].value -> suffix.
+    std::memcpy(buf, reinterpret_cast<const char*>(&nested), sizeof(int) + sizeof(char));
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&nested) + offsetof(R34NestedBatch, packets) +
+                    99 * sizeof(R34Packet) + offsetof(R34Packet, value),
+                sizeof(int) + sizeof(int));
+
+    // Base class containing large std::array member.
+    std::memcpy(buf, reinterpret_cast<const char*>(&derived) + 70 * sizeof(R34Packet), 1);
+
+    // Union where all members cover byte 0 of packets[64].
+    std::memcpy(buf, reinterpret_cast<const char*>(&ubatch) + 64 * sizeof(R34Packet), 1);
+
+    // Padding-free huge array member (even with dynamic length).
+    std::memcpy(buf, reinterpret_cast<const char*>(&dense), dyn_len);
+    std::memcpy(buf, reinterpret_cast<const char*>(&dense) + 99999 * sizeof(R34Dense),
+                sizeof(R34Dense));
+}
+
+// Positive cases (MUST warn): padding leaks at/beyond element 64.
+void bad_r34_member_array_beyond_64(const R34Batch65& batch65,
+                                    const R34BatchHuge& huge,
+                                    const R34StdArrayBatch& sbatch,
+                                    const R34Grid2D& grid,
+                                    const R34StdGrid2D& sgrid,
+                                    const R34UnionBatch& ubatch,
+                                    const R34UnionShort& ushort,
+                                    size_t dyn_len) {
+    char buf[64]{};
+
+    // Element 64 internal padding byte.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&batch65) + 64 * sizeof(R34Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&batch65) + 64 * sizeof(R34Packet), 2);
+    // Spanning packets[63].value across packets[64].tag into packets[64]'s padding.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&batch65) + 63 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int) + sizeof(char) + 1);
+
+    // Spanning across a full intermediate padded element (element 64) in huge array.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&huge) + 63 * sizeof(R34Packet) +
+                    offsetof(R34Packet, value),
+                sizeof(int) + sizeof(R34Packet) + sizeof(char));
+    // Out-of-bounds and dynamic length on huge padded array.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&huge) + 100000 * sizeof(R34Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&huge), dyn_len);
+
+    // std::array and multi-D array padding beyond element 63.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&sbatch) + 75 * sizeof(R34Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&grid) + 8090 * sizeof(R34Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&sgrid) + 8090 * sizeof(R34Packet) + 1, 1);
+
+    // Union padding at element 64 and union tail padding when another member is shorter.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&ubatch) + 64 * sizeof(R34Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&ushort) + 64 * sizeof(R34Packet), 1);
+}
+
 

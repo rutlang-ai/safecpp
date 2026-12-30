@@ -103,6 +103,10 @@ struct unique_ptr {
     explicit unique_ptr(T* p) : ptr(p) {}
     unique_ptr(T* p, Deleter d) : ptr(p), del(std::move(d)) {}
     unique_ptr(unique_ptr&& o) noexcept : ptr(o.ptr), del(std::move(o.del)) { o.ptr = nullptr; }
+    template <typename U>
+    unique_ptr(unique_ptr<U>&& o) noexcept : ptr(o.ptr) {
+        o.ptr = nullptr;
+    }
     ~unique_ptr() {
         if (ptr) del(ptr);
     }
@@ -114,6 +118,8 @@ struct shared_ptr {
     T* ptr = nullptr;
     shared_ptr() = default;
     explicit shared_ptr(T* p) : ptr(p) {}
+    template <typename U>
+    shared_ptr(const shared_ptr<U>& o) noexcept : ptr(o.ptr) {}
 };
 
 template <typename T>
@@ -459,6 +465,7 @@ struct jthread {
     bool joinable() const noexcept { return true; }
     void join() {}
     void detach() {}
+    bool request_stop() noexcept;
     void swap(jthread&) noexcept {}
     friend void swap(jthread&, jthread&) noexcept {}
 };
@@ -470,12 +477,83 @@ constexpr launch operator|(launch a, launch b) noexcept {
 }
 
 template <typename T>
+struct shared_future {
+    shared_future() noexcept = default;
+    ~shared_future();
+    const T& get() const;
+    void wait() const;
+    template <typename D>
+    int wait_for(const D&) const;
+    template <typename TP>
+    int wait_until(const TP&) const;
+};
+
+template <typename T>
 struct future {
+    future() noexcept = default;
+    ~future();
     T get() { return T{}; }
+    void wait() const;
+    template <typename D>
+    int wait_for(const D&) const;
+    template <typename TP>
+    int wait_until(const TP&) const;
+    shared_future<T> share() noexcept;
 };
 template <>
 struct future<void> {
+    future() noexcept = default;
+    ~future();
     void get() {}
+    void wait() const;
+    template <typename D>
+    int wait_for(const D&) const;
+    template <typename TP>
+    int wait_until(const TP&) const;
+};
+
+template <typename T>
+struct promise {
+    promise();
+    promise(promise&&) noexcept = default;
+    ~promise();
+    void set_value(const T&);
+    void set_exception(void*);
+    void set_value_at_thread_exit(const T&);
+    void set_exception_at_thread_exit(void*);
+    future<T> get_future();
+};
+
+template <typename Sig>
+struct packaged_task;
+template <typename R, typename... Args>
+struct packaged_task<R(Args...)> {
+    packaged_task() noexcept = default;
+    template <typename F>
+    explicit packaged_task(F&&);
+    ~packaged_task();
+    void operator()(Args...);
+    void make_ready_at_thread_exit(Args...);
+    void reset();
+    future<R> get_future();
+};
+
+struct any {
+    any() noexcept = default;
+    template <typename T>
+    any(T&&) {}
+};
+
+template <typename Sig>
+struct function;
+template <typename R, typename... Args>
+struct function<R(Args...)> {
+    function() noexcept = default;
+    template <typename F>
+    function(F&&) {}
+    R operator()(Args...) const {
+        if constexpr (!is_same_v<R, void>) return R{};
+    }
 };
 
 template <typename F, typename... Args>
@@ -534,6 +612,11 @@ struct atomic {
     constexpr atomic(T v) noexcept : val(v) {}
     T load(memory_order = memory_order::seq_cst) const noexcept { return val; }
     void store(T v, memory_order = memory_order::seq_cst) noexcept { val = v; }
+    T fetch_add(T v, memory_order = memory_order::seq_cst) noexcept {
+        T old = val;
+        val += v;
+        return old;
+    }
     bool compare_exchange_weak(T&, T, memory_order = memory_order::seq_cst) noexcept {
         return true;
     }
@@ -542,6 +625,16 @@ struct atomic {
         return true;
     }
     bool compare_exchange_strong(T&, T, memory_order, memory_order) noexcept { return true; }
+};
+
+struct atomic_flag {
+    bool v = false;
+    bool test_and_set(memory_order = memory_order::seq_cst) noexcept {
+        bool old = v;
+        v = true;
+        return old;
+    }
+    void clear(memory_order = memory_order::seq_cst) noexcept { v = false; }
 };
 
 // Model libstdc++'s implementation base for std::atomic_ref<T>.
@@ -561,6 +654,7 @@ struct atomic_ref : __atomic_ref<T> {
 };
 
 void atomic_thread_fence(memory_order) noexcept;
+void atomic_signal_fence(memory_order) noexcept;
 
 struct defer_lock_t {
     explicit defer_lock_t() = default;
@@ -807,6 +901,103 @@ template <typename L1, typename L2, typename... Ln>
 int try_lock(L1&, L2&, Ln&...) {
     return -1;
 }
+
+class condition_variable {
+public:
+    condition_variable() noexcept;
+    ~condition_variable() noexcept;
+    condition_variable(const condition_variable&) = delete;
+    condition_variable& operator=(const condition_variable&) = delete;
+    void notify_one() noexcept;
+    void notify_all() noexcept;
+    void wait(unique_lock<mutex>&);
+    template <typename Pred>
+    void wait(unique_lock<mutex>&, Pred);
+    template <typename Dur>
+    int wait_for(unique_lock<mutex>&, const Dur&);
+    template <typename TP>
+    int wait_until(unique_lock<mutex>&, const TP&);
+};
+
+void notify_all_at_thread_exit(condition_variable&, unique_lock<mutex>);
+
+class condition_variable_any {
+public:
+    condition_variable_any();
+    ~condition_variable_any() noexcept;
+    condition_variable_any(const condition_variable_any&) = delete;
+    condition_variable_any& operator=(const condition_variable_any&) = delete;
+    void notify_one() noexcept;
+    void notify_all() noexcept;
+    template <typename Lock>
+    void wait(Lock&);
+    template <typename Lock, typename Dur>
+    int wait_for(Lock&, const Dur&);
+    template <typename Lock, typename TP>
+    int wait_until(Lock&, const TP&);
+};
+
+template <long LeastMaxValue = 1>
+class counting_semaphore {
+public:
+    constexpr explicit counting_semaphore(long) noexcept {}
+    void release(long = 1) noexcept;
+    void acquire() noexcept;
+    bool try_acquire() noexcept;
+    template <typename Dur>
+    bool try_acquire_for(const Dur&);
+    template <typename TP>
+    bool try_acquire_until(const TP&);
+};
+using binary_semaphore = counting_semaphore<1>;
+
+class latch {
+public:
+    constexpr explicit latch(long) noexcept {}
+    void count_down(long = 1);
+    bool try_wait() const noexcept { return true; }
+    void wait() const;
+    void arrive_and_wait(long = 1);
+};
+
+class barrier {
+public:
+    struct arrival_token {};
+    constexpr explicit barrier(long) noexcept {}
+    arrival_token arrive(long = 1);
+    void wait(arrival_token&&) const;
+    void arrive_and_wait();
+    void arrive_and_drop();
+};
+
+struct once_flag {
+    constexpr once_flag() noexcept = default;
+};
+
+template <typename Callable, typename... Args>
+void call_once(once_flag&, Callable&&, Args&&...) {}
+
+struct nostopstate_t {
+    explicit nostopstate_t() = default;
+};
+inline constexpr nostopstate_t nostopstate{};
+
+class stop_source {
+public:
+    stop_source();
+    explicit stop_source(nostopstate_t) noexcept {}
+    ~stop_source();
+    bool request_stop() noexcept;
+    bool stop_requested() const noexcept { return false; }
+};
+
+template <typename Callback>
+class stop_callback {
+public:
+    template <typename C>
+    stop_callback(const stop_source&, C&&);
+    ~stop_callback();
+};
 
 }  // namespace std
 
@@ -14834,6 +15025,376 @@ void test_r41_exchange_clean_ok(std::mutex& m, std::mutex& m2, std::shared_mutex
         auto t2 = std::exchange(t, std::thread{});
         t.detach();
         t2.join();
+    }
+}
+
+// ===========================================================================
+// Round 42 regressions:
+//   (1) PRRT_kwDOWaTJHM7KhktO: apply Send/Sync transfer checks to converted
+//       target argument type in std::invoke / std::invoke_r, retaining source
+//       provenance only when the conversion can preserve a borrow or payload.
+//   (2) PRRT_kwDOWaTJHM7KhktU: directly recognize out-of-line standard
+//       condition-variable and concurrency primitive operations in signal
+//       handlers without depending on visible library definitions.
+// ===========================================================================
+
+// --- Issue 1: Send/Sync checks on converted argument types ---
+
+struct SAFECPP_NOT_SEND R42LocalOnly {
+    int x = 0;
+    operator int() const { return x; }
+    operator bool() const { return x != 0; }
+};
+
+struct SAFECPP_NOT_SEND R42LocalOnlyPtrMember {
+    int x = 0;
+    operator int*() { return &x; }
+};
+
+struct SAFECPP_NOT_SEND R42LocalOnlyPtrHolder {
+    int* p = nullptr;
+    operator int*() const { return p; }
+};
+
+struct SAFECPP_NOT_SEND R42LocalOnlyView {
+    int x = 0;
+    operator std::basic_string_view<char>() const { return {}; }
+    operator std::span<int>() const { return {}; }
+};
+
+struct SAFECPP_NOT_SYNC R42NotSync {
+    int x = 0;
+    operator int() const { return x; }
+};
+
+struct SAFECPP_NOT_SEND R42LocalOnlyToNotSyncPtr {
+    R42NotSync* p = nullptr;
+    operator R42NotSync*() const { return p; }
+};
+
+struct R42SendTarget {
+    int v = 0;
+    R42SendTarget(const R42LocalOnly& h) : v(h.x) {}
+};
+
+struct SAFECPP_NOT_SEND R42BadTarget {
+    int fd = 0;
+    R42BadTarget(int x) : fd(x) {}
+};
+
+struct R42BorrowRef {
+    const int& r;
+    R42BorrowRef(const R42LocalOnly& h) : r(h.x) {}
+};
+
+struct R42BorrowPtr {
+    const int* p;
+    R42BorrowPtr(const R42LocalOnly& h) : p(&h.x) {}
+};
+
+struct R42BaseSend {
+    int x = 0;
+};
+
+struct SAFECPP_NOT_SEND R42DerivedNotSend : R42BaseSend {
+    int* p = nullptr;
+};
+
+struct R42BaseWithPtr {
+    int* bp = nullptr;
+};
+
+struct SAFECPP_NOT_SEND R42DerivedNotSendWithPtr : R42BaseWithPtr {
+    int fd = 0;
+};
+
+SAFECPP_SPAWN_THREAD void r42_spawn_int(int) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_bool(bool) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_local_val(R42LocalOnly) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_local_cref(const R42LocalOnly&) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_ns_cref(const R42NotSync&) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_target(R42SendTarget) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_bad_target(R42BadTarget) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_int_ptr(int*) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_ns_ptr(R42NotSync*) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_void_ptr(void*) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_sv(std::basic_string_view<char>) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_span(std::span<int>) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_borrow_ref(R42BorrowRef) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_borrow_ptr(R42BorrowPtr) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_base(R42BaseSend) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_base_ptr(R42BaseWithPtr) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_any(std::any) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_fn(std::function<void()>) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_sp_base(std::shared_ptr<R42BaseSend>) {}
+SAFECPP_SPAWN_THREAD void r42_spawn_up_base(std::unique_ptr<R42BaseSend>) {}
+
+static int g_r42_int = 7;
+static R42LocalOnly g_r42_local{};
+static R42LocalOnlyPtrMember g_r42_ptr_member{};
+static R42LocalOnlyView g_r42_view{};
+static R42NotSync g_r42_ns{};
+
+void test_r42_converted_arg_ok() {
+    int local = 0;
+    R42LocalOnly h{};
+    R42NotSync ns{};
+    R42DerivedNotSend d{};
+    d.p = &local;
+
+    // Only the converted scalar/value crosses the thread boundary -> no NotSend.
+    r42_spawn_int(h);
+    std::invoke(&r42_spawn_int, h);
+    std::invoke_r<void>(&r42_spawn_int, h);
+    std::invoke(&r42_spawn_bool, h);
+    std::invoke(&r42_spawn_int, ns);
+    std::invoke(&r42_spawn_bool, &local);
+    std::invoke(&r42_spawn_bool, &g_r42_ns);
+
+    // Converting constructor to Send value type.
+    r42_spawn_target(h);
+    std::invoke(&r42_spawn_target, h);
+
+    // Slicing DerivedNotSend to non-borrowing BaseSend drops non-Send & pointer field.
+    r42_spawn_base(d);
+    std::invoke(&r42_spawn_base, d);
+    std::invoke(&r42_spawn_base, std::ref(d));
+    auto rw_d = std::ref(d);
+    std::invoke(&r42_spawn_base, rw_d);
+
+    // Global LocalOnly converting to pointer / view / borrow struct.
+    r42_spawn_int_ptr(g_r42_ptr_member);
+    std::invoke(&r42_spawn_int_ptr, g_r42_ptr_member);
+    std::invoke(&r42_spawn_sv, g_r42_view);
+    std::invoke(&r42_spawn_span, g_r42_view);
+    r42_spawn_borrow_ref(g_r42_local);
+    std::invoke(&r42_spawn_borrow_ref, g_r42_local);
+    r42_spawn_borrow_ptr(g_r42_local);
+    std::invoke(&r42_spawn_borrow_ptr, g_r42_local);
+
+    // Local pointer-holder pointing to global (direct and flow-sensitively overwritten).
+    R42LocalOnlyPtrHolder ok_holder{&g_r42_int};
+    r42_spawn_int_ptr(ok_holder);
+    std::invoke(&r42_spawn_int_ptr, ok_holder);
+    R42LocalOnlyPtrHolder flow_holder{&local};
+    flow_holder.p = &g_r42_int;
+    r42_spawn_int_ptr(flow_holder);
+    std::invoke(&r42_spawn_int_ptr, flow_holder);
+
+    // Global NotSend shared by const ref is Sync; nullptr shares nothing.
+    std::invoke(&r42_spawn_local_cref, g_r42_local);
+    std::invoke(&r42_spawn_local_cref, std::cref(g_r42_local));
+    std::invoke(&r42_spawn_ns_ptr, nullptr);
+}
+
+void test_r42_converted_arg_bad() {
+    int local = 0;
+    R42LocalOnly h{};
+
+    // Unconverted NotSend argument still diagnosed.
+    std::invoke(&r42_spawn_local_val, h); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&r42_spawn_local_val, std::ref(h)); // expected-warning {{non-Send type transferred across thread boundary}}
+    auto rw_h = std::ref(h);
+    std::invoke(&r42_spawn_local_val, rw_h); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // std::thread / std::async decay-copy LocalOnly across the boundary before conversion.
+    {
+        std::thread t(r42_spawn_int, h); // expected-warning {{non-Send type transferred across thread boundary}}
+        t.join();
+    }
+    (void)std::async(std::launch::async, r42_spawn_int, h); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Converted target itself is NotSend.
+    r42_spawn_bad_target(42); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&r42_spawn_bad_target, 42); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    // Reference binding to local LocalOnly or global NotSync.
+    std::invoke(&r42_spawn_local_cref, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_ns_cref, g_r42_ns); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // LocalOnly converting to pointer borrowing local storage (StackAddr, not NotSend).
+    R42LocalOnlyPtrMember local_pm{};
+    r42_spawn_int_ptr(local_pm); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_int_ptr, local_pm); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R42LocalOnlyPtrHolder bad_holder{&local};
+    r42_spawn_int_ptr(bad_holder); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_int_ptr, bad_holder); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // LocalOnly converting to NotSync* -> NotSync (not NotSend).
+    R42LocalOnlyToNotSyncPtr ns_ptr_conv{&g_r42_ns};
+    std::invoke(&r42_spawn_ns_ptr, ns_ptr_conv); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // LocalOnly converting to view / borrowing struct from local -> StackAddr (not NotSend).
+    R42LocalOnlyView local_vc{};
+    std::invoke(&r42_spawn_sv, local_vc); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_span, local_vc); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r42_spawn_borrow_ref(h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_borrow_ref, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r42_spawn_borrow_ptr(h); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_borrow_ptr, h); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Slicing DerivedNotSendWithPtr into borrowing BaseWithPtr preserves StackAddr (not NotSend).
+    R42DerivedNotSendWithPtr dp{};
+    dp.bp = &local;
+    std::invoke(&r42_spawn_base_ptr, dp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Pointer type-erasure preserves NotSync pointee borrow.
+    std::invoke(&r42_spawn_void_ptr, &g_r42_ns); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // Type-erasing std::any / std::function / shared_ptr / unique_ptr upcast preserves payload checks.
+    std::invoke(&r42_spawn_any, h); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&r42_spawn_fn, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r42_spawn_fn, [h] { (void)h; }); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::shared_ptr<R42DerivedNotSend> sp_d{};
+    std::invoke(&r42_spawn_sp_base, sp_d); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::unique_ptr<R42DerivedNotSend> up_d{};
+    std::invoke(&r42_spawn_up_base, std::move(up_d)); // expected-warning {{non-Send type transferred across thread boundary}}
+}
+
+// --- Issue 2: Condition-variable and standard concurrency ops in signal handlers ---
+
+static std::mutex g_r42_mtx;
+static std::condition_variable g_r42_cv;
+static std::condition_variable_any g_r42_cva;
+static std::counting_semaphore<4> g_r42_sem{0};
+static std::binary_semaphore g_r42_bsem{0};
+static std::latch g_r42_latch{1};
+static std::barrier g_r42_barrier{1};
+static std::once_flag g_r42_once;
+static std::thread g_r42_thr;
+static std::jthread g_r42_jthr;
+static std::stop_source g_r42_stop{std::nostopstate};
+static std::promise<int> g_r42_prom;
+static std::future<int> g_r42_fut;
+static std::shared_future<int> g_r42_sfut;
+static std::packaged_task<void()> g_r42_ptask;
+static std::atomic<int> g_r42_atom{0};
+static std::atomic_flag g_r42_aflag{};
+static volatile int g_r42_flag = 0;
+
+struct R42CvHolder {
+    std::condition_variable cv;
+};
+
+void r42_helper_notify_cv() { g_r42_cv.notify_one(); }
+
+void r42_registered_cv_handler(int) {
+    g_r42_cv.notify_all(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void test_r42_register_cv_signal_handler() {
+    (void)signal(2, &r42_registered_cv_handler);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r42_signal_concurrency_bad(int) {
+    // std::condition_variable (out-of-line decls, direct / PMF / std::invoke / helper)
+    g_r42_cv.notify_one(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_cv.notify_all(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    constexpr auto kNotifyOne = &std::condition_variable::notify_one;
+    ((&g_r42_cv)->*kNotifyOne)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(&std::condition_variable::notify_all, g_r42_cv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r42_helper_notify_cv(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::condition_variable_any
+    g_r42_cva.notify_one(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_cva.notify_all(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Condition-variable construction, destruction, wrapper member, placement-new, explicit dtor
+    {
+        std::condition_variable local_cv; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)local_cv;
+    }
+    {
+        std::condition_variable local_cv2{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)local_cv2;
+    }
+    {
+        R42CvHolder holder; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)holder;
+    }
+    alignas(std::condition_variable) char cv_buf[sizeof(std::condition_variable)]{};
+    auto* pcv = new (static_cast<void*>(cv_buf)) std::condition_variable(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    pcv->~condition_variable(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::counting_semaphore / std::binary_semaphore
+    g_r42_sem.release(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_sem.acquire(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sem.try_acquire(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sem.try_acquire_for(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sem.try_acquire_until(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_bsem.release(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_bsem.acquire(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::latch
+    g_r42_latch.count_down(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_latch.wait(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_latch.arrive_and_wait(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::barrier
+    auto tok = g_r42_barrier.arrive(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_barrier.wait(std::move(tok)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_barrier.arrive_and_wait(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_barrier.arrive_and_drop(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::call_once
+    std::call_once(g_r42_once, [] {}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::thread / std::jthread / std::stop_source / std::stop_callback
+    g_r42_thr.join(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_thr.detach(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_jthr.join(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_jthr.detach(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_jthr.request_stop(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_stop.request_stop(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    {
+        std::stop_callback<void (*)()> cb(g_r42_stop, +[] {}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)cb;
+    }
+
+    // std::promise / std::future / std::shared_future / std::packaged_task / std::async
+    g_r42_prom.set_value(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_prom.set_exception(nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_fut.get(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_fut.wait(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_fut.wait_for(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_fut.wait_until(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sfut.get(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_sfut.wait(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sfut.wait_for(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_sfut.wait_until(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_ptask(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r42_signal_wait_and_exit_bad(int) {
+    std::unique_lock<std::mutex> lk(g_r42_mtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_cv.wait(lk); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_cv.wait_for(lk, 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_cv.wait_until(lk, 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r42_cva.wait(lk); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_cva.wait_for(lk, 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r42_cva.wait_until(lk, 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::notify_all_at_thread_exit(g_r42_cv, std::move(lk)); // expected-warning 2 {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r42_signal_async_safe_ok(int sig) {
+    g_r42_flag = sig;
+    g_r42_atom.store(sig, std::memory_order_release);
+    int cur = g_r42_atom.load(std::memory_order_acquire);
+    (void)g_r42_atom.fetch_add(1, std::memory_order_relaxed);
+    (void)g_r42_atom.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                           std::memory_order_acquire);
+    (void)g_r42_atom.compare_exchange_strong(cur, cur + 1, std::memory_order_acq_rel,
+                                             std::memory_order_acquire);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    (void)g_r42_aflag.test_and_set(std::memory_order_acq_rel);
+    g_r42_aflag.clear(std::memory_order_release);
+    (void)g_r42_latch.try_wait();
+    (void)g_r42_stop.stop_requested();
+    const char ch = 'x';
+    (void)write(2, &ch, 1);
+    if (sig == 0) {
+        _exit(1);
     }
 }
 

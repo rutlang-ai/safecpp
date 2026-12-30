@@ -471,6 +471,7 @@ public:
     using const_iterator = TestIterator<const T>;
 
     vector() = default;
+    vector(size_t n, const T&) : sz_(n) {}
     ~vector() {}
     vector(const vector&) {}
     vector(vector&& o) noexcept : buf_(o.buf_), sz_(o.sz_) {
@@ -1356,7 +1357,16 @@ public:
         o.ptr_ = nullptr;
         return *this;
     }
+    unique_ptr& operator=(decltype(nullptr)) noexcept {
+        ptr_ = nullptr;
+        return *this;
+    }
     void reset(T* p = nullptr) noexcept { ptr_ = p; }
+    T* release() noexcept {
+        T* p = ptr_;
+        ptr_ = nullptr;
+        return p;
+    }
     void swap(unique_ptr& o) noexcept {
         T* p = ptr_;
         ptr_ = o.ptr_;
@@ -1368,8 +1378,240 @@ public:
     explicit operator bool() const { return ptr_ != nullptr; }
 };
 
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] unique_ptr<T[]> {
+    T* ptr_ = nullptr;
+
+public:
+    unique_ptr() = default;
+    explicit unique_ptr(T* p) : ptr_(p) {}
+    ~unique_ptr() {}
+    unique_ptr(const unique_ptr&) = delete;
+    unique_ptr& operator=(const unique_ptr&) = delete;
+    unique_ptr(unique_ptr&& o) noexcept : ptr_(o.ptr_) { o.ptr_ = nullptr; }
+    unique_ptr& operator=(unique_ptr&& o) noexcept {
+        ptr_ = o.ptr_;
+        o.ptr_ = nullptr;
+        return *this;
+    }
+    unique_ptr& operator=(decltype(nullptr)) noexcept {
+        ptr_ = nullptr;
+        return *this;
+    }
+    void reset(T* p = nullptr) noexcept { ptr_ = p; }
+    T* release() noexcept {
+        T* p = ptr_;
+        ptr_ = nullptr;
+        return p;
+    }
+    T& operator[](size_t i) const { return ptr_[i]; }
+    T* get() const { return ptr_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+};
+
 template <typename T, typename... Args>
 unique_ptr<T> make_unique(Args&&...);
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] __shared_ptr {
+protected:
+    T* ptr_ = nullptr;
+
+public:
+    __shared_ptr() = default;
+    explicit __shared_ptr(T* p) : ptr_(p) {}
+    void reset() noexcept { ptr_ = nullptr; }
+    template <typename Y>
+    void reset(Y* p) {
+        ptr_ = p;
+    }
+    T& operator*() const noexcept { return *ptr_; }
+    T* operator->() const noexcept { return ptr_; }
+    T* get() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] shared_ptr : public __shared_ptr<T> {
+public:
+    shared_ptr() = default;
+    explicit shared_ptr(T* p) : __shared_ptr<T>(p) {}
+    shared_ptr(const shared_ptr&) = default;
+    shared_ptr(shared_ptr&&) noexcept = default;
+    shared_ptr& operator=(const shared_ptr&) = default;
+    shared_ptr& operator=(shared_ptr&&) noexcept = default;
+    shared_ptr& operator=(decltype(nullptr)) noexcept {
+        this->ptr_ = nullptr;
+        return *this;
+    }
+    void swap(shared_ptr& o) noexcept {
+        T* p = this->ptr_;
+        this->ptr_ = o.ptr_;
+        o.ptr_ = p;
+    }
+};
+
+template <typename T, typename... Args>
+shared_ptr<T> make_shared(Args&&...);
+
+struct nullopt_t {
+    explicit constexpr nullopt_t(int) {}
+};
+inline constexpr nullopt_t nullopt{0};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] __optional_destruct_base {
+protected:
+    T val_{};
+    bool engaged_ = false;
+
+public:
+    constexpr __optional_destruct_base() = default;
+    constexpr void reset() noexcept { engaged_ = false; }
+};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] __optional_storage_base
+    : public __optional_destruct_base<T> {
+public:
+    constexpr T& operator*() & noexcept { return this->val_; }
+    constexpr const T& operator*() const& noexcept { return this->val_; }
+    constexpr T* operator->() noexcept { return &this->val_; }
+    constexpr const T* operator->() const noexcept { return &this->val_; }
+    constexpr T& value() & { return this->val_; }
+    constexpr const T& value() const& { return this->val_; }
+    constexpr bool has_value() const noexcept { return this->engaged_; }
+};
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] optional
+    : public __optional_storage_base<T> {
+public:
+    constexpr optional() = default;
+    constexpr optional(nullopt_t) noexcept {}
+    constexpr optional(const T& v) {
+        this->val_ = v;
+        this->engaged_ = true;
+    }
+    constexpr optional(T&& v) {
+        this->val_ = std::move(v);
+        this->engaged_ = true;
+    }
+    optional& operator=(nullopt_t) noexcept {
+        this->engaged_ = false;
+        return *this;
+    }
+    optional& operator=(const optional& o) {
+        this->engaged_ = o.engaged_;
+        return *this;
+    }
+    optional& operator=(optional&& o) noexcept {
+        this->engaged_ = o.engaged_;
+        return *this;
+    }
+    template <typename... Args>
+    T& emplace(Args&&... args) {
+        this->val_ = T(std::forward<Args>(args)...);
+        this->engaged_ = true;
+        return this->val_;
+    }
+    template <typename U>
+    T value_or(U&& default_val) const& {
+        return this->engaged_ ? this->val_ : static_cast<T>(std::forward<U>(default_val));
+    }
+    void swap(optional& o) noexcept {
+        bool e = this->engaged_;
+        this->engaged_ = o.engaged_;
+        o.engaged_ = e;
+    }
+};
+
+class [[clang::annotate("safecpp.allow_view_field")]] any {
+public:
+    any() = default;
+    template <typename T>
+    any(T&&) {}
+    void reset() noexcept {}
+    template <typename T, typename... Args>
+    T& emplace(Args&&...);
+    void swap(any&) noexcept {}
+};
+
+template <typename T>
+T any_cast(any&);
+template <typename T>
+T any_cast(const any&);
+template <typename T>
+T* any_cast(any*) noexcept;
+template <typename T>
+const T* any_cast(const any*) noexcept;
+
+template <typename... Ts>
+class [[clang::annotate("safecpp.allow_view_field")]] variant {
+public:
+    variant() = default;
+    template <typename T>
+    variant(T&&) {}
+    template <typename T>
+    variant& operator=(T&&) {
+        return *this;
+    }
+    template <typename T, typename... Args>
+    T& emplace(Args&&...);
+    void swap(variant&) noexcept {}
+};
+
+template <size_t I, typename... Ts>
+struct variant_alternative;
+template <size_t I, typename Head, typename... Tail>
+struct variant_alternative<I, Head, Tail...> {
+    using type = typename variant_alternative<I - 1, Tail...>::type;
+};
+template <typename Head, typename... Tail>
+struct variant_alternative<0, Head, Tail...> {
+    using type = Head;
+};
+
+template <size_t I, typename... Ts>
+typename variant_alternative<I, Ts...>::type& get(variant<Ts...>&);
+template <typename T, typename... Ts>
+T& get(variant<Ts...>&);
+template <size_t I, typename... Ts>
+typename variant_alternative<I, Ts...>::type* get_if(variant<Ts...>*) noexcept;
+template <typename T, typename... Ts>
+T* get_if(variant<Ts...>*) noexcept;
+
+template <typename E>
+struct unexpected {
+    E err_;
+    explicit unexpected(E e) : err_(std::move(e)) {}
+};
+
+template <typename T, typename E>
+class [[clang::annotate("safecpp.allow_view_field")]] expected {
+    T val_{};
+    E err_{};
+
+public:
+    expected() = default;
+    expected& operator=(const unexpected<E>& u) {
+        err_ = u.err_;
+        return *this;
+    }
+    template <typename... Args>
+    T& emplace(Args&&... args) noexcept {
+        val_ = T(std::forward<Args>(args)...);
+        return val_;
+    }
+    T& operator*() & noexcept { return val_; }
+    const T& operator*() const& noexcept { return val_; }
+    T* operator->() noexcept { return &val_; }
+    const T* operator->() const noexcept { return &val_; }
+    T& value() & { return val_; }
+    const T& value() const& { return val_; }
+    E& error() & noexcept { return err_; }
+    void swap(expected&) noexcept {}
+};
 
 template <typename Sig>
 class function;
@@ -15516,6 +15758,263 @@ int ok_r35_uninitialized_move_n_disjoint_origins() {
     auto res2_par = std::uninitialized_move_n(std::execution::par, src2.begin(), 1, dst2.begin());
     dst2.clear();
     acc += *res2.first + *std::get<0>(res2) + *in2 + *res2_par.first;
+
+    return acc;
+}
+
+// ============================================================================
+// Round 36: destructive reset / emplace / assignment invalidation on standard
+// owning wrappers (std::optional, std::unique_ptr, std::shared_ptr, std::any,
+// std::variant, std::expected) without false positives on std::bitset::reset()
+// or unrelated / re-emplaced values.
+// ============================================================================
+
+int bad_r36_optional_emplace_iter_reset() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto it = v.begin();
+    o.reset();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r36_optional_direct_refs_and_ptrs_reset() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto& r1 = *o;
+    auto& r2 = o.value();
+    auto* p = &*o;
+    auto it1 = o->begin();
+    auto it2 = (*o).begin();
+    auto it3 = o.value().begin();
+    o.reset();
+    use_int(v[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r1[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r2[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int((*p)[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r36_optional_string_view_and_assign_reset(std::optional<std::vector<int>>& other) {
+    std::optional<std::string> os;
+    os.emplace("hello");
+    std::string_view sv1 = *os;
+    std::string_view sv2 = os.value();
+    os.reset();
+    use_sv(sv1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::optional<std::vector<int>> o1;
+    auto& v1 = o1.emplace(1, 42);
+    auto it1 = v1.begin();
+    o1.emplace(1, 7);
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::optional<std::vector<int>> o2;
+    auto& v2 = o2.emplace(1, 42);
+    auto it2 = v2.begin();
+    o2 = std::nullopt;
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::optional<std::vector<int>> o3;
+    auto& v3 = o3.emplace(1, 42);
+    auto it3 = v3.begin();
+    o3 = {};
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::optional<std::vector<int>> o4;
+    auto& v4 = o4.emplace(1, 42);
+    auto it4 = v4.begin();
+    o4 = other;
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r36_optional_via_ptr_and_nested_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto* po = &o;
+    auto it_p = po->value().begin();
+    po->reset();
+    use_int(*it_p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::optional<std::optional<std::vector<int>>> oo;
+    auto& inner = oo.emplace();
+    auto& v = inner.emplace(1, 42);
+    auto it1 = v.begin();
+    auto it2 = (*(*oo)).begin();
+    auto it3 = oo->value().begin();
+    oo.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return inner.has_value() ? 1 : 0; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r36_nested_optional_inner_reset() {
+    std::optional<std::optional<std::vector<int>>> oo;
+    auto& inner = oo.emplace();
+    auto& v = inner.emplace(1, 42);
+    auto it = v.begin();
+    oo->reset();
+    use_int(inner.has_value() ? 1 : 0);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r36_unique_and_shared_ptr_reset() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = u->begin();
+    auto it2 = (*u).begin();
+    auto* p = u.get();
+    auto it3 = p->begin();
+    auto& r = *u;
+    u.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int((*p)[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(r[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto u2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it_u2 = u2->begin();
+    u2 = nullptr;
+    use_int(*it_u2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::unique_ptr<int[]> arr;
+    int& elem = arr[0];
+    arr.reset();
+    use_int(elem); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto s = std::make_shared<std::vector<int>>(1, 42);
+    auto sit1 = s->begin();
+    auto* sp = s.get();
+    auto sit2 = sp->begin();
+    auto& sr = *s;
+    s.reset();
+    use_int(*sit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*sit2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int((*sp)[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(sr[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_r36_any_variant_expected_reset_and_emplace() {
+    std::any a;
+    auto& av = a.emplace<std::vector<int>>(1, 42);
+    auto ait1 = av.begin();
+    auto& av2 = std::any_cast<std::vector<int>&>(a);
+    auto ait2 = av2.begin();
+    auto* ap = std::any_cast<std::vector<int>>(&a);
+    auto ait3 = ap->begin();
+    a.reset();
+    use_int(*ait1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ait2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*ait3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(av[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::variant<int, std::vector<int>> var;
+    auto& vv = var.emplace<std::vector<int>>(1, 42);
+    auto vit1 = vv.begin();
+    auto& vv2 = std::get<std::vector<int>>(var);
+    auto vit2 = vv2.begin();
+    auto* vp = std::get_if<std::vector<int>>(&var);
+    auto vit3 = vp->begin();
+    var.emplace<int>(7);
+    use_int(*vit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*vit2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*vit3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(vv[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::expected<std::vector<int>, int> ex;
+    auto& ev = ex.emplace(1, 42);
+    auto eit1 = ev.begin();
+    auto eit2 = ex->begin();
+    auto& ev2 = ex.value();
+    ex.emplace(1, 7);
+    use_int(*eit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*eit2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(ev2[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::expected<std::vector<int>, int> ex2;
+    auto& ev3 = ex2.emplace(1, 42);
+    auto eit3 = ev3.begin();
+    ex2 = std::unexpected<int>(1);
+    use_int(*eit3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+struct R36CustomCounter {
+    std::vector<int> items;
+    void reset() noexcept {}
+};
+
+int ok_r36_wrapper_safe_patterns(int& external_val) {
+    // std::bitset::reset() does NOT invalidate anything.
+    std::bitset<8> bs;
+    auto bref = bs[0];
+    bs.reset();
+    int acc = bref ? 1 : 0;
+
+    // Fresh iterator/reference after o.reset() + o.emplace(...) is SAFE.
+    std::optional<std::vector<int>> o;
+    auto& v1 = o.emplace(1, 42);
+    (void)v1;
+    o.reset();
+    auto& v2 = o.emplace(1, 7);
+    auto it2 = v2.begin();
+    acc += *it2;
+
+    // Inner container mutation does not invalidate outer wrapper reference/pointer.
+    auto* p = &*o;
+    v2.push_back(99);
+    acc += static_cast<int>(v2.size() + p->size());
+
+    // Unrelated optional/vector variables remain unaffected.
+    std::optional<std::vector<int>> o_other;
+    auto it_still_valid = o->begin();
+    std::vector<int> unrelated_vec;
+    auto it_vec = unrelated_vec.begin();
+    o_other.reset();
+    acc += *it_still_valid + *it_vec;
+
+    // Non-owning value reads from optional/any stay valid after reset.
+    std::optional<int*> opt_ptr(&external_val);
+    int* copied_ptr = *opt_ptr;
+    opt_ptr.reset();
+    acc += *copied_ptr;
+
+    std::optional<int> opt_int(5);
+    int copied_val = opt_int.value_or(0);
+    opt_int.reset();
+    acc += copied_val;
+
+    std::any a_int(42);
+    int copied_any = std::any_cast<int>(a_int);
+    a_int.reset();
+    acc += copied_any;
+
+    // Moving or releasing a unique_ptr transfers ownership without destroying the heap pointee.
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto u_it = u->begin();
+    auto u_moved = std::move(u);
+    acc += *u_it;
+
+    auto u_rel = std::make_unique<std::vector<int>>(1, 42);
+    auto u_rel_it = u_rel->begin();
+    auto* raw_vec = u_rel.release();
+    acc += *u_rel_it + static_cast<int>(raw_vec->size());
+
+    // Fresh iterator after unique_ptr::reset(new_ptr) is safe; inner push_back keeps ref/ptr valid.
+    u_moved.reset(raw_vec);
+    auto& u_ref = *u_moved;
+    auto* u_ptr = u_moved.get();
+    u_ref.push_back(1);
+    acc += static_cast<int>(u_ref.size() + u_ptr->size());
+
+    // Custom non-wrapper .reset() does not invalidate unrelated members.
+    R36CustomCounter counter;
+    auto cit = counter.items.begin();
+    counter.reset();
+    acc += *cit;
 
     return acc;
 }

@@ -1966,6 +1966,385 @@ int ok_umn_disjoint_and_valid() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_owning_wrapper_reset_and_emplace(self):
+        src = self.root / 'lifetime_ext_owning_wrappers.cc'
+        src.write_text('''#include <any>
+#include <bitset>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+#include <version>
+#if defined(__cpp_lib_expected)
+#include <expected>
+#endif
+
+#ifdef TEST_OPT_EMPLACE_ITER_RESET_BAD
+int bad_opt_emplace_iter_reset() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto it = v.begin();
+    o.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_ARROW_ITER_RESET_BAD
+int bad_opt_arrow_iter_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto it = o->begin();
+    o.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_DEREF_ITER_RESET_BAD
+int bad_opt_deref_iter_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto it = (*o).begin();
+    o.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_VALUE_ITER_RESET_BAD
+int bad_opt_value_iter_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto it = o.value().begin();
+    o.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_DIRECT_REF_RESET_BAD
+int bad_opt_direct_ref_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto& r = *o;
+    o.reset();
+    return r[0];
+}
+#endif
+
+#ifdef TEST_OPT_DIRECT_PTR_RESET_BAD
+int bad_opt_direct_ptr_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto* p = &*o;
+    o.reset();
+    return (*p)[0];
+}
+#endif
+
+#ifdef TEST_OPT_STRING_VIEW_RESET_BAD
+char bad_opt_sv_reset() {
+    std::optional<std::string> o;
+    o.emplace("hello");
+    std::string_view sv = *o;
+    o.reset();
+    return sv[0];
+}
+#endif
+
+#ifdef TEST_OPT_REEMPLACE_BAD
+int bad_opt_reemplace() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto it = v.begin();
+    o.emplace(1, 7);
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_ASSIGN_NULLOPT_BAD
+int bad_opt_assign_nullopt() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto it = v.begin();
+    o = std::nullopt;
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_ASSIGN_EMPTY_BRACE_BAD
+int bad_opt_assign_empty_brace() {
+    std::optional<std::vector<int>> o;
+    auto& v = o.emplace(1, 42);
+    auto it = v.begin();
+    o = {};
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_NESTED_RESET_BAD
+int bad_opt_nested_reset() {
+    std::optional<std::optional<std::vector<int>>> oo;
+    auto& inner = oo.emplace();
+    auto& v = inner.emplace(1, 42);
+    auto it = v.begin();
+    oo.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPT_PTR_RESET_BAD
+int bad_opt_ptr_reset() {
+    std::optional<std::vector<int>> o;
+    o.emplace(1, 42);
+    auto* po = &o;
+    auto it = po->value().begin();
+    po->reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_ARROW_RESET_BAD
+int bad_uptr_arrow_reset() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = u->begin();
+    u.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_GET_ITER_RESET_BAD
+int bad_uptr_get_iter_reset() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto* p = u.get();
+    auto it = p->begin();
+    u.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_UPTR_DEREF_REF_RESET_BAD
+int bad_uptr_deref_ref_reset() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto& r = *u;
+    u.reset();
+    return r[0];
+}
+#endif
+
+#ifdef TEST_UPTR_ASSIGN_NULLPTR_BAD
+int bad_uptr_assign_nullptr() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = u->begin();
+    u = nullptr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_ARROW_RESET_BAD
+int bad_sptr_arrow_reset() {
+    auto s = std::make_shared<std::vector<int>>(1, 42);
+    auto it = s->begin();
+    s.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_GET_RESET_BAD
+int bad_sptr_get_reset() {
+    auto s = std::make_shared<std::vector<int>>(1, 42);
+    auto* p = s.get();
+    s.reset();
+    return (*p)[0];
+}
+#endif
+
+#ifdef TEST_ANY_EMPLACE_RESET_BAD
+int bad_any_emplace_reset() {
+    std::any a;
+    auto& v = a.emplace<std::vector<int>>(1, 42);
+    auto it = v.begin();
+    a.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ANY_CAST_RESET_BAD
+int bad_any_cast_reset() {
+    std::any a;
+    a.emplace<std::vector<int>>(1, 42);
+    auto& v = std::any_cast<std::vector<int>&>(a);
+    auto it = v.begin();
+    a.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VARIANT_EMPLACE_BAD
+int bad_variant_emplace() {
+    std::variant<int, std::vector<int>> var;
+    auto& v = var.emplace<std::vector<int>>(1, 42);
+    auto it = v.begin();
+    var.emplace<int>(7);
+    return *it;
+}
+#endif
+
+#ifdef TEST_VARIANT_GET_IF_EMPLACE_BAD
+int bad_variant_get_if_emplace() {
+    std::variant<int, std::vector<int>> var;
+    var.emplace<std::vector<int>>(1, 42);
+    auto* p = std::get_if<std::vector<int>>(&var);
+    auto it = p->begin();
+    var.emplace<int>(7);
+    return *it;
+}
+#endif
+
+#if defined(TEST_EXPECTED_EMPLACE_BAD) && defined(__cpp_lib_expected)
+int bad_expected_emplace() {
+    std::expected<std::vector<int>, int> ex;
+    auto& v = ex.emplace(std::vector<int>{42});
+    auto it = v.begin();
+    ex.emplace();
+    return *it;
+}
+#endif
+
+#if defined(TEST_EXPECTED_VALUE_ASSIGN_BAD) && defined(__cpp_lib_expected)
+int bad_expected_value_assign() {
+    std::expected<std::vector<int>, int> ex;
+    ex.emplace(std::vector<int>{42});
+    auto& v = ex.value();
+    ex = std::unexpected(1);
+    return v[0];
+}
+#endif
+
+int ok_owning_wrapper_safe_patterns(int& ext) {
+    // std::bitset::reset() does NOT invalidate anything.
+    std::bitset<8> bs;
+    auto bref = bs[0];
+    bs.reset();
+    int acc = bref ? 1 : 0;
+
+    // Fresh iterator/reference after o.reset(); o.emplace(...) is SAFE.
+    std::optional<std::vector<int>> o;
+    auto& v1 = o.emplace(1, 42);
+    (void)v1;
+    o.reset();
+    auto& v2 = o.emplace(1, 7);
+    auto it2 = v2.begin();
+    acc += *it2;
+
+    // Inner push_back does not invalidate outer reference/pointer.
+    auto* p = &*o;
+    v2.push_back(99);
+    acc += static_cast<int>(v2.size() + p->size());
+
+    // Unrelated optional and vector variables stay unaffected.
+    std::optional<std::vector<int>> o_other;
+    auto it_o = o->begin();
+    std::vector<int> vec{3, 4};
+    auto it_v = vec.begin();
+    o_other.reset();
+    acc += *it_o + *it_v;
+
+    // Non-owning copies from optional / any stay valid across reset().
+    std::optional<int*> opt_ptr(&ext);
+    int* copied_ptr = *opt_ptr;
+    opt_ptr.reset();
+    acc += *copied_ptr;
+
+    std::any a_int(11);
+    int copied_any = std::any_cast<int>(a_int);
+    a_int.reset();
+    acc += copied_any;
+
+    // Moving a unique_ptr transfers ownership without destroying the pointee.
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto u_it = u->begin();
+    auto u2 = std::move(u);
+    acc += *u_it;
+
+    // Fresh iterator after unique_ptr/shared_ptr reset is safe.
+    u2.reset(new std::vector<int>{5});
+    auto u2_it = u2->begin();
+    acc += *u2_it;
+
+    auto s = std::make_shared<std::vector<int>>(1, 42);
+    s.reset(new std::vector<int>{6});
+    auto s_it = s->begin();
+    acc += *s_it;
+
+#if defined(__cpp_lib_expected)
+    std::expected<std::vector<int>, int> ex;
+    ex.emplace();
+    auto& ev = ex.emplace(std::vector<int>{9});
+    auto eit = ev.begin();
+    acc += *eit;
+#endif
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <optional>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        common_cases = [
+            '-DTEST_OPT_EMPLACE_ITER_RESET_BAD',
+            '-DTEST_OPT_ARROW_ITER_RESET_BAD',
+            '-DTEST_OPT_DEREF_ITER_RESET_BAD',
+            '-DTEST_OPT_VALUE_ITER_RESET_BAD',
+            '-DTEST_OPT_DIRECT_REF_RESET_BAD',
+            '-DTEST_OPT_DIRECT_PTR_RESET_BAD',
+            '-DTEST_OPT_STRING_VIEW_RESET_BAD',
+            '-DTEST_OPT_REEMPLACE_BAD',
+            '-DTEST_OPT_ASSIGN_NULLOPT_BAD',
+            '-DTEST_OPT_ASSIGN_EMPTY_BRACE_BAD',
+            '-DTEST_OPT_NESTED_RESET_BAD',
+            '-DTEST_OPT_PTR_RESET_BAD',
+            '-DTEST_UPTR_ARROW_RESET_BAD',
+            '-DTEST_UPTR_GET_ITER_RESET_BAD',
+            '-DTEST_UPTR_DEREF_REF_RESET_BAD',
+            '-DTEST_UPTR_ASSIGN_NULLPTR_BAD',
+            '-DTEST_SPTR_ARROW_RESET_BAD',
+            '-DTEST_SPTR_GET_RESET_BAD',
+            '-DTEST_ANY_EMPLACE_RESET_BAD',
+            '-DTEST_ANY_CAST_RESET_BAD',
+            '-DTEST_VARIANT_EMPLACE_BAD',
+            '-DTEST_VARIANT_GET_IF_EMPLACE_BAD',
+        ]
+
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            exp_probe = subprocess.run(
+                ['clang++', '-std=c++23', *stdlib_flags, '-fsyntax-only', '-x', 'c++', '-'],
+                input='#include <version>\n#if !defined(__cpp_lib_expected)\n#error no expected\n#endif\n',
+                text=True,
+                capture_output=True,
+            )
+            cases = list(common_cases)
+            if exp_probe.returncode == 0:
+                cases.extend(['-DTEST_EXPECTED_EMPLACE_BAD', '-DTEST_EXPECTED_VALUE_ASSIGN_BAD'])
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -793,6 +793,94 @@ enum class ContainerFamily : uint8_t {
     Deque = 5,
 };
 
+bool is_std_inline_owning_wrapper_record_direct(const CXXRecordDecl* rd) {
+    if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    if (name == "any" || name == "variant") return true;
+    if (name == "optional" || name == "expected") {
+        // Non-owning reference specializations (`std::optional<T&>`, `std::expected<T&, E>`)
+        // do not own or destroy their referent.
+        if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+            const TemplateArgumentList& targs = cts->getTemplateArgs();
+            if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                targs[0].getAsType()->isReferenceType()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool is_std_inline_owning_wrapper_record(const CXXRecordDecl* rd) {
+    if (!rd) return false;
+    if (is_std_inline_owning_wrapper_record_direct(rd)) return true;
+    if (!rd->hasDefinition()) return false;
+    bool found = false;
+    rd->forallBases([&](const CXXRecordDecl* base) {
+        if (is_std_inline_owning_wrapper_record_direct(base)) {
+            found = true;
+            return false;
+        }
+        return true;
+    });
+    return found;
+}
+
+bool is_std_owning_smart_ptr_record_direct(const CXXRecordDecl* rd) {
+    if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "unique_ptr" || name == "shared_ptr";
+}
+
+bool is_std_owning_smart_ptr_record(const CXXRecordDecl* rd) {
+    if (!rd) return false;
+    if (is_std_owning_smart_ptr_record_direct(rd)) return true;
+    if (!rd->hasDefinition()) return false;
+    bool found = false;
+    rd->forallBases([&](const CXXRecordDecl* base) {
+        if (is_std_owning_smart_ptr_record_direct(base)) {
+            found = true;
+            return false;
+        }
+        return true;
+    });
+    return found;
+}
+
+bool is_std_owning_wrapper_record(const CXXRecordDecl* rd) {
+    return is_std_inline_owning_wrapper_record(rd) || is_std_owning_smart_ptr_record(rd);
+}
+
+bool is_std_named_record_or_base(const CXXRecordDecl* rd, llvm::StringRef target_name) {
+    if (!rd) return false;
+    if (rd->isInStdNamespace() && rd->getIdentifier() && rd->getName() == target_name) {
+        return true;
+    }
+    if (!rd->hasDefinition()) return false;
+    bool found = false;
+    rd->forallBases([&](const CXXRecordDecl* base) {
+        if (base->isInStdNamespace() && base->getIdentifier() && base->getName() == target_name) {
+            found = true;
+            return false;
+        }
+        return true;
+    });
+    return found;
+}
+
+bool is_std_variant_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_std_named_record_or_base(qt->getAsCXXRecordDecl(), "variant");
+}
+
+bool is_std_any_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_std_named_record_or_base(qt->getAsCXXRecordDecl(), "any");
+}
+
 ContainerFamily classify_container_family(const CXXRecordDecl* parent) {
     if (!parent || !parent->getIdentifier()) return ContainerFamily::Other;
     const llvm::StringRef name = parent->getName();
@@ -908,7 +996,8 @@ unsigned std_array_fill_descendant_depth(const CXXMethodDecl* md) {
     return depth;
 }
 
-InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
+InvalidationKind container_invalidation_kind(const CXXMethodDecl* md,
+                                             const CXXRecordDecl* recv_rd = nullptr) {
     if (!md) return InvalidationKind::None;
     if (decl_has_annotation_any_redecl(md, "safecpp.invalidates")) {
         return InvalidationKind::All;
@@ -918,6 +1007,7 @@ InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
     const OverloadedOperatorKind ook = md->getOverloadedOperator();
     if (ook == OO_Equal || ook == OO_PlusEqual) return InvalidationKind::All;
 
+    const CXXRecordDecl* owner_rd = recv_rd ? recv_rd : md->getParent();
     const ContainerFamily family = classify_container_family(md->getParent());
     if (ook == OO_Subscript) {
         if (family == ContainerFamily::UnorderedNode) return InvalidationKind::IteratorsOnly;
@@ -930,6 +1020,10 @@ InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
         return InvalidationKind::DescendantsOnly;
     }
     const llvm::StringRef name = md->getName();
+
+    if (name == "reset" && is_std_owning_wrapper_record(owner_rd)) {
+        return InvalidationKind::All;
+    }
 
     if (const std::optional<ContainerFamily> adapter_family =
             underlying_adapter_container_family(md->getParent())) {
@@ -1178,6 +1272,75 @@ const Expr* strip_place_casts(const Expr* e) {
         break;
     }
     return e;
+}
+
+const CXXRecordDecl* unwrapped_receiver_record(const Expr* obj, bool is_arrow = false) {
+    if (!obj) return nullptr;
+    const Expr* stripped = strip_place_casts(obj);
+    if (!stripped) return nullptr;
+    QualType ty = stripped->getType().getNonReferenceType().getCanonicalType();
+    if (is_arrow && !ty.isNull() && ty->isPointerType()) {
+        ty = ty->getPointeeType().getNonReferenceType().getCanonicalType();
+    }
+    return ty.isNull() ? nullptr : ty->getAsCXXRecordDecl();
+}
+
+bool is_std_variant_get_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+        callee->getName() != "get" || !callee->getReturnType()->isReferenceType()) {
+        return false;
+    }
+    const Expr* arg0 = strip_place_casts(call->getArg(0));
+    return arg0 && is_std_variant_type(arg0->getType());
+}
+
+bool is_std_variant_get_if_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+        callee->getName() != "get_if") {
+        return false;
+    }
+    const QualType ret_ty = call->getType().getNonReferenceType().getCanonicalType();
+    if (ret_ty.isNull() || !ret_ty->isPointerType() || ret_ty->isFunctionPointerType()) {
+        return false;
+    }
+    const Expr* arg0 = strip_place_casts(call->getArg(0));
+    if (!arg0) return false;
+    const QualType arg_ty = arg0->getType().getNonReferenceType().getCanonicalType();
+    return !arg_ty.isNull() && arg_ty->isPointerType() &&
+           is_std_variant_type(arg_ty->getPointeeType());
+}
+
+bool is_std_any_cast_ref_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+        callee->getName() != "any_cast" || !callee->getReturnType()->isReferenceType()) {
+        return false;
+    }
+    const Expr* arg0 = strip_place_casts(call->getArg(0));
+    return arg0 && is_std_any_type(arg0->getType());
+}
+
+bool is_std_any_cast_ptr_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+        callee->getName() != "any_cast") {
+        return false;
+    }
+    const QualType ret_ty = call->getType().getNonReferenceType().getCanonicalType();
+    if (ret_ty.isNull() || !ret_ty->isPointerType() || ret_ty->isFunctionPointerType()) {
+        return false;
+    }
+    const Expr* arg0 = strip_place_casts(call->getArg(0));
+    if (!arg0) return false;
+    const QualType arg_ty = arg0->getType().getNonReferenceType().getCanonicalType();
+    return !arg_ty.isNull() && arg_ty->isPointerType() &&
+           is_std_any_type(arg_ty->getPointeeType());
 }
 
 struct StdAlgorithmCall {
@@ -3187,9 +3350,20 @@ private:
             }
             const OverloadedOperatorKind ook = ocall->getOperator();
             if (ook == OO_Subscript && ocall->getNumArgs() >= 2) {
+                const Expr* recv = ocall->getArg(0);
                 ContainerKeyList base_keys;
-                extract_subscript_base_keys(ocall->getArg(0), st, base_keys);
+                extract_subscript_base_keys(recv, st, base_keys);
                 const QualType elem_ty = ocall->getType().getNonReferenceType().getCanonicalType();
+                if (is_std_owning_smart_ptr_record(unwrapped_receiver_record(recv, false))) {
+                    ContainerKeyList pointee_keys;
+                    append_container_step(base_keys, ContainerStep::make_wildcard(/*indirect=*/true),
+                                          pointee_keys);
+                    append_container_step(pointee_keys,
+                                          extract_subscript_step(ocall->getArg(1),
+                                                                 elem_ty->isPointerType()),
+                                          out);
+                    return;
+                }
                 append_container_step(base_keys,
                                       extract_subscript_step(ocall->getArg(1),
                                                              elem_ty->isPointerType()),
@@ -3198,13 +3372,33 @@ private:
             }
             if ((ook == OO_Star || ook == OO_Arrow) && ocall->getNumArgs() == 1) {
                 const Expr* recv = ocall->getArg(0);
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(recv, false);
+                QualType elem_ty = ocall->getType().getNonReferenceType().getCanonicalType();
+                if (ook == OO_Arrow && elem_ty->isPointerType()) {
+                    elem_ty = elem_ty->getPointeeType().getCanonicalType();
+                }
+                if (is_std_inline_owning_wrapper_record(recv_rd)) {
+                    ContainerKeyList base_keys;
+                    extract_container_keys(recv, st, base_keys);
+                    append_container_step(base_keys,
+                                          ContainerStep::make_wildcard(elem_ty->isPointerType()),
+                                          out);
+                    return;
+                }
+                if (is_std_owning_smart_ptr_record(recv_rd)) {
+                    ContainerKeyList base_keys;
+                    extract_container_keys(recv, st, base_keys);
+                    ContainerKeyList pointee_keys;
+                    append_container_step(base_keys, ContainerStep::make_wildcard(/*indirect=*/true),
+                                          pointee_keys);
+                    append_container_step(pointee_keys,
+                                          ContainerStep::make_wildcard(elem_ty->isPointerType()),
+                                          out);
+                    return;
+                }
                 ContainerKeyList origins;
                 extract_alias_origins(recv, st, origins, false);
                 if (!origins.empty()) {
-                    QualType elem_ty = ocall->getType().getNonReferenceType().getCanonicalType();
-                    if (ook == OO_Arrow && elem_ty->isPointerType()) {
-                        elem_ty = elem_ty->getPointeeType().getCanonicalType();
-                    }
                     const bool is_iter_recv =
                         recv && (is_iterator_like_type(recv->getType()) ||
                                  expr_produces_iterator(recv, st));
@@ -3222,14 +3416,55 @@ private:
             const CXXMethodDecl* md = mcall->getMethodDecl();
             const Expr* obj = mcall->getImplicitObjectArgument();
             if (md && obj) {
+                const auto* me =
+                    dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                const bool is_arrow = me && me->isArrow();
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(obj, is_arrow);
                 const QualType elem_ty = mcall->getType().getNonReferenceType().getCanonicalType();
                 const bool indirect = elem_ty->isPointerType();
-                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                const OverloadedOperatorKind ook = md->getOverloadedOperator();
+                if (ook == OO_Subscript && mcall->getNumArgs() >= 1) {
                     ContainerKeyList base_keys;
                     extract_subscript_base_keys(obj, st, base_keys);
+                    if (is_std_owning_smart_ptr_record(recv_rd)) {
+                        ContainerKeyList pointee_keys;
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/true),
+                                              pointee_keys);
+                        append_container_step(pointee_keys,
+                                              extract_subscript_step(mcall->getArg(0), indirect),
+                                              out);
+                        return;
+                    }
                     append_container_step(base_keys,
                                           extract_subscript_step(mcall->getArg(0), indirect), out);
                     return;
+                }
+                if ((ook == OO_Star || ook == OO_Arrow) && mcall->getNumArgs() == 0) {
+                    QualType deref_ty = elem_ty;
+                    if (ook == OO_Arrow && deref_ty->isPointerType()) {
+                        deref_ty = deref_ty->getPointeeType().getCanonicalType();
+                    }
+                    if (is_std_inline_owning_wrapper_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(
+                            base_keys, ContainerStep::make_wildcard(deref_ty->isPointerType()),
+                            out);
+                        return;
+                    }
+                    if (is_std_owning_smart_ptr_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        ContainerKeyList pointee_keys;
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/true),
+                                              pointee_keys);
+                        append_container_step(
+                            pointee_keys, ContainerStep::make_wildcard(deref_ty->isPointerType()),
+                            out);
+                        return;
+                    }
                 }
                 if (md->getIdentifier()) {
                     const llvm::StringRef name = md->getName();
@@ -3262,6 +3497,33 @@ private:
                         append_container_step(base_keys, ContainerStep::make_wildcard(indirect),
                                               out);
                         return;
+                    }
+                    if ((name == "value" || name == "error") && mcall->getNumArgs() == 0 &&
+                        md->getReturnType()->isReferenceType() &&
+                        is_std_inline_owning_wrapper_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_subscript_base_keys(obj, st, base_keys);
+                        append_container_step(base_keys, ContainerStep::make_wildcard(indirect),
+                                              out);
+                        return;
+                    }
+                    if (name == "get" && mcall->getNumArgs() == 0 &&
+                        is_std_owning_smart_ptr_record(recv_rd)) {
+                        if (const auto* pt = elem_ty->getAs<PointerType>()) {
+                            const QualType pointee = pt->getPointeeType().getCanonicalType();
+                            if (is_container_record_type(pointee)) {
+                                ContainerKeyList base_keys;
+                                extract_subscript_base_keys(obj, st, base_keys);
+                                ContainerKeyList pointee_keys;
+                                append_container_step(
+                                    base_keys, ContainerStep::make_wildcard(/*indirect=*/true),
+                                    pointee_keys);
+                                append_container_step(
+                                    pointee_keys, ContainerStep::make_wildcard(/*indirect=*/false),
+                                    out);
+                                return;
+                            }
+                        }
                     }
                     if (const auto* pt = elem_ty->getAs<PointerType>()) {
                         const QualType pointee = pt->getPointeeType().getCanonicalType();
@@ -3325,6 +3587,30 @@ private:
                         }
                         return;
                     }
+                }
+                if (is_std_variant_get_call(call) || is_std_any_cast_ref_call(call)) {
+                    const QualType elem_ty =
+                        call->getType().getNonReferenceType().getCanonicalType();
+                    ContainerKeyList base_keys;
+                    extract_container_keys(call->getArg(0), st, base_keys);
+                    append_container_step(base_keys,
+                                          ContainerStep::make_wildcard(elem_ty->isPointerType()),
+                                          out);
+                    return;
+                }
+                if (is_std_variant_get_if_call(call) || is_std_any_cast_ptr_call(call)) {
+                    const QualType ret_ty =
+                        call->getType().getNonReferenceType().getCanonicalType();
+                    if (const auto* pt = ret_ty->getAs<PointerType>()) {
+                        const QualType pointee = pt->getPointeeType().getCanonicalType();
+                        if (is_container_record_type(pointee)) {
+                            ContainerKeyList base_keys;
+                            extract_container_keys(call->getArg(0), st, base_keys);
+                            append_container_step(base_keys, ContainerStep::make_wildcard(false),
+                                                  out);
+                        }
+                    }
+                    return;
                 }
                 if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                     TupleElementContainerRefList crefs;
@@ -3788,6 +4074,92 @@ private:
             return;
         }
 
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && mcall->getNumArgs() == 0) {
+                const auto* me =
+                    dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                const bool is_arrow = me && me->isArrow();
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(obj, is_arrow);
+                const QualType ret_ty =
+                    mcall->getType().getNonReferenceType().getCanonicalType();
+                const auto* pt = ret_ty->getAs<PointerType>();
+                if (pt && is_container_record_type(pt->getPointeeType().getCanonicalType())) {
+                    const OverloadedOperatorKind ook = md->getOverloadedOperator();
+                    if (is_std_owning_smart_ptr_record(recv_rd) &&
+                        ((md->getIdentifier() && md->getName() == "get") || ook == OO_Arrow)) {
+                        ContainerKeyList base_keys;
+                        extract_container_keys(obj, st, base_keys);
+                        if (base_keys.empty() || expr_container_may_be_unknown(obj, st)) {
+                            out.may_be_unknown = true;
+                        }
+                        ContainerKeyList pointee_keys;
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/true),
+                                              pointee_keys);
+                        append_container_step(pointee_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/false),
+                                              out.keys);
+                        return;
+                    }
+                    if (is_std_inline_owning_wrapper_record(recv_rd) && ook == OO_Arrow) {
+                        ContainerKeyList base_keys;
+                        extract_container_keys(obj, st, base_keys);
+                        if (base_keys.empty() || expr_container_may_be_unknown(obj, st)) {
+                            out.may_be_unknown = true;
+                        }
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/false),
+                                              out.keys);
+                        return;
+                    }
+                }
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (ocall->getOperator() == OO_Arrow && ocall->getNumArgs() == 1) {
+                const Expr* recv = ocall->getArg(0);
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(recv, false);
+                const QualType ret_ty =
+                    ocall->getType().getNonReferenceType().getCanonicalType();
+                const auto* pt = ret_ty->getAs<PointerType>();
+                if (pt && is_container_record_type(pt->getPointeeType().getCanonicalType())) {
+                    if (is_std_inline_owning_wrapper_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_container_keys(recv, st, base_keys);
+                        if (base_keys.empty() || expr_container_may_be_unknown(recv, st)) {
+                            out.may_be_unknown = true;
+                        }
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/false),
+                                              out.keys);
+                        return;
+                    }
+                    if (is_std_owning_smart_ptr_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_container_keys(recv, st, base_keys);
+                        if (base_keys.empty() || expr_container_may_be_unknown(recv, st)) {
+                            out.may_be_unknown = true;
+                        }
+                        ContainerKeyList pointee_keys;
+                        append_container_step(base_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/true),
+                                              pointee_keys);
+                        append_container_step(pointee_keys,
+                                              ContainerStep::make_wildcard(/*indirect=*/false),
+                                              out.keys);
+                        return;
+                    }
+                }
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             const auto expit = st.exchange_ptr_aliases.find(call);
             if (expit != st.exchange_ptr_aliases.end()) {
@@ -3829,6 +4201,25 @@ private:
                         extract_addr_of_record_keys(call->getArg(0), st, out);
                         return;
                     }
+                }
+                if (is_std_variant_get_if_call(call) || is_std_any_cast_ptr_call(call)) {
+                    const QualType ret_ty =
+                        call->getType().getNonReferenceType().getCanonicalType();
+                    if (const auto* pt = ret_ty->getAs<PointerType>()) {
+                        if (is_container_record_type(pt->getPointeeType().getCanonicalType())) {
+                            TrackedKeySet arg_ptr;
+                            extract_container_ptr_keys(call->getArg(0), st, arg_ptr);
+                            if (arg_ptr.keys.empty() || arg_ptr.may_be_unknown) {
+                                out.may_be_unknown = true;
+                            }
+                            append_container_step(arg_ptr.keys,
+                                                  ContainerStep::make_wildcard(/*indirect=*/false),
+                                                  out.keys);
+                            return;
+                        }
+                    }
+                    out.may_be_unknown = true;
+                    return;
                 }
                 if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                     TupleElementAliasRefList arefs;
@@ -4940,16 +5331,57 @@ private:
                 }
                 return;
             }
-            if (md && is_container_alias_method(md)) {
+            if (md) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                const auto* me =
+                    dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                const bool is_arrow = me && me->isArrow();
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(obj, is_arrow);
                 const QualType ret_ty = md->getReturnType();
-                if (!lvalue_address && ret_ty->isReferenceType()) {
-                    const QualType elem_ty = ret_ty.getNonReferenceType().getCanonicalType();
-                    if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
-                        return;
+                const OverloadedOperatorKind ook = md->getOverloadedOperator();
+
+                const bool is_inline_wrapper_accessor =
+                    obj && is_std_inline_owning_wrapper_record(recv_rd) &&
+                    mcall->getNumArgs() == 0 &&
+                    ((md->getIdentifier() &&
+                      (md->getName() == "value" || md->getName() == "error") &&
+                      ret_ty->isReferenceType()) ||
+                     ook == OO_Star || ook == OO_Arrow);
+                const bool is_smart_ptr_accessor =
+                    obj && is_std_owning_smart_ptr_record(recv_rd) &&
+                    ((mcall->getNumArgs() == 0 &&
+                      ((md->getIdentifier() && md->getName() == "get" &&
+                        !ret_ty.isNull() &&
+                        ret_ty.getNonReferenceType().getCanonicalType()->isPointerType() &&
+                        !ret_ty.getNonReferenceType().getCanonicalType()->isFunctionPointerType()) ||
+                       ook == OO_Star || ook == OO_Arrow)) ||
+                     (ook == OO_Subscript && mcall->getNumArgs() >= 1));
+
+                if (is_smart_ptr_accessor) {
+                    if (!lvalue_address && ret_ty->isReferenceType()) {
+                        const QualType elem_ty =
+                            ret_ty.getNonReferenceType().getCanonicalType();
+                        if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
+                            return;
+                        }
                     }
+                    ContainerKeyList base_keys;
+                    extract_container_receiver_origins(obj, st, base_keys);
+                    append_container_step(base_keys,
+                                          ContainerStep::make_wildcard(/*indirect=*/true), out);
+                    return;
                 }
-                if (const Expr* obj = mcall->getImplicitObjectArgument()) {
-                    extract_container_receiver_origins(obj, st, out);
+                if (is_inline_wrapper_accessor || is_container_alias_method(md)) {
+                    if (!lvalue_address && ret_ty->isReferenceType()) {
+                        const QualType elem_ty =
+                            ret_ty.getNonReferenceType().getCanonicalType();
+                        if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
+                            return;
+                        }
+                    }
+                    if (obj) {
+                        extract_container_receiver_origins(obj, st, out);
+                    }
                 }
             }
             return;
@@ -4985,14 +5417,34 @@ private:
                     (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty))) {
                     return;
                 }
-                extract_container_receiver_origins(ocall->getArg(0), st, out);
+                const Expr* recv = ocall->getArg(0);
+                if (is_std_owning_smart_ptr_record(unwrapped_receiver_record(recv, false))) {
+                    ContainerKeyList base_keys;
+                    extract_container_receiver_origins(recv, st, base_keys);
+                    append_container_step(base_keys,
+                                          ContainerStep::make_wildcard(/*indirect=*/true), out);
+                    return;
+                }
+                extract_container_receiver_origins(recv, st, out);
                 return;
             }
             if (ook == OO_Arrow && ocall->getNumArgs() >= 1) {
                 const Expr* recv = ocall->getArg(0);
-                if (recv && (is_iterator_like_type(recv->getType()) ||
-                             expr_produces_iterator(recv, st))) {
-                    extract_alias_origins(recv, st, out, false, false);
+                if (recv) {
+                    if (is_iterator_like_type(recv->getType()) ||
+                        expr_produces_iterator(recv, st)) {
+                        extract_alias_origins(recv, st, out, false, false);
+                    } else {
+                        const CXXRecordDecl* recv_rd = unwrapped_receiver_record(recv, false);
+                        if (is_std_inline_owning_wrapper_record(recv_rd)) {
+                            extract_container_receiver_origins(recv, st, out);
+                        } else if (is_std_owning_smart_ptr_record(recv_rd)) {
+                            ContainerKeyList base_keys;
+                            extract_container_receiver_origins(recv, st, base_keys);
+                            append_container_step(
+                                base_keys, ContainerStep::make_wildcard(/*indirect=*/true), out);
+                        }
+                    }
                 }
                 return;
             }
@@ -5009,6 +5461,21 @@ private:
                     const QualType elem_ty =
                         ocall->getType().getNonReferenceType().getCanonicalType();
                     if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
+                        return;
+                    }
+                }
+                if (ook == OO_Star) {
+                    const Expr* recv = ocall->getArg(0);
+                    const CXXRecordDecl* recv_rd = unwrapped_receiver_record(recv, false);
+                    if (is_std_inline_owning_wrapper_record(recv_rd)) {
+                        extract_container_receiver_origins(recv, st, out);
+                        return;
+                    }
+                    if (is_std_owning_smart_ptr_record(recv_rd)) {
+                        ContainerKeyList base_keys;
+                        extract_container_receiver_origins(recv, st, base_keys);
+                        append_container_step(
+                            base_keys, ContainerStep::make_wildcard(/*indirect=*/true), out);
                         return;
                     }
                 }
@@ -5053,6 +5520,26 @@ private:
                         extract_alias_origins(call->getArg(0), st, out, false, false);
                         return;
                     }
+                }
+                if (is_std_variant_get_call(call) || is_std_any_cast_ref_call(call)) {
+                    if (allow_direct_container_var && is_container_record_type(call->getType())) {
+                        const size_t before = out.size();
+                        extract_container_keys(call, st, out);
+                        if (out.size() > before) return;
+                    }
+                    if (!lvalue_address && callee->getReturnType()->isReferenceType()) {
+                        const QualType elem_ty =
+                            callee->getReturnType().getNonReferenceType().getCanonicalType();
+                        if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
+                            return;
+                        }
+                    }
+                    extract_container_receiver_origins(call->getArg(0), st, out);
+                    return;
+                }
+                if (is_std_variant_get_if_call(call) || is_std_any_cast_ptr_call(call)) {
+                    extract_container_receiver_origins(call->getArg(0), st, out);
+                    return;
                 }
                 if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                     TupleElementAliasList pair_elems;
@@ -5724,6 +6211,9 @@ private:
         } else if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped)) {
             if (uo->getOpcode() == UO_Deref) {
                 extract_container_ptr_keys(uo->getSubExpr(), st, ref_keys);
+                if (ref_keys.keys.empty()) {
+                    extract_container_keys(uo, st, ref_keys.keys);
+                }
             }
         } else if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(unwrapped)) {
             if (!unwrap_array_decay(ase->getBase())) {
@@ -13171,6 +13661,12 @@ private:
             ContainerKeyList lhs_cks;
             extract_container_keys(lhs, st, lhs_cks);
             st.invalidate_containers(lhs_cks);
+            if (is_std_owning_smart_ptr_record(unwrapped_receiver_record(lhs, is_arrow_lhs))) {
+                ContainerKeyList pointee_cks;
+                append_container_step(lhs_cks, ContainerStep::make_wildcard(/*indirect=*/true),
+                                      pointee_cks);
+                st.invalidate_containers(pointee_cks);
+            }
         }
 
         // Reassigning a movable local variable (directly or via a must-alias reference/pointer)
@@ -13303,14 +13799,20 @@ private:
         if (!target_ty.isNull() && target_ty->isRecordType() &&
             !is_non_owning_view_type(target_ty) && !is_non_owning_element_proxy_type(target_ty) &&
             !is_iterator_like_type(target_ty)) {
+            ContainerKeyList out_cks;
             if (param_is_ptr) {
                 TrackedKeySet ptr_keys;
                 extract_container_ptr_keys(arg, st, ptr_keys);
-                st.invalidate_containers(ptr_keys.keys);
+                out_cks = std::move(ptr_keys.keys);
             } else {
-                ContainerKeyList out_cks;
                 extract_container_keys(arg, st, out_cks);
-                st.invalidate_containers(out_cks);
+            }
+            st.invalidate_containers(out_cks);
+            if (is_std_owning_smart_ptr_record(target_ty->getAsCXXRecordDecl())) {
+                ContainerKeyList pointee_cks;
+                append_container_step(out_cks, ContainerStep::make_wildcard(/*indirect=*/true),
+                                      pointee_cks);
+                st.invalidate_containers(pointee_cks);
             }
         }
     }
@@ -13798,8 +14300,11 @@ private:
             }
 
             // Check (b): mutating operator like `s += "abc"` or `unordered_map::operator[]`.
+            const CXXRecordDecl* ocall_recv_rd =
+                ocall->getNumArgs() >= 1 ? unwrapped_receiver_record(ocall->getArg(0), false)
+                                         : nullptr;
             const InvalidationKind inv_kind =
-                md ? container_invalidation_kind(md)
+                md ? container_invalidation_kind(md, ocall_recv_rd)
                    : (ook == OO_PlusEqual ? InvalidationKind::All : InvalidationKind::None);
             if (inv_kind != InvalidationKind::None && ocall->getNumArgs() >= 1) {
                 ContainerKeyList cks;
@@ -14023,7 +14528,8 @@ private:
             // extract nodes from `source` and relocate element reference/pointer/sub-container
             // origins into the destination container.
             if (md && obj) {
-                const InvalidationKind inv_kind = container_invalidation_kind(md);
+                const CXXRecordDecl* recv_rd = unwrapped_receiver_record(obj, is_arrow);
+                const InvalidationKind inv_kind = container_invalidation_kind(md, recv_rd);
                 const unsigned min_descendant_depth =
                     (inv_kind == InvalidationKind::DescendantsOnly)
                         ? std_array_fill_descendant_depth(md)
@@ -14032,6 +14538,14 @@ private:
                 if (inv_kind != InvalidationKind::None) {
                     extract_container_keys(obj, st, obj_cks);
                     st.invalidate_containers(obj_cks, inv_kind, min_descendant_depth);
+                    if (is_std_owning_smart_ptr_record(recv_rd) && md->getIdentifier() &&
+                        md->getName() == "reset") {
+                        ContainerKeyList pointee_cks;
+                        append_container_step(obj_cks,
+                                              ContainerStep::make_wildcard(/*indirect=*/true),
+                                              pointee_cks);
+                        st.invalidate_containers(pointee_cks, inv_kind);
+                    }
                     if (md->getIdentifier() && md->getName() == "swap" &&
                         mcall->getNumArgs() == 1) {
                         ContainerKeyList arg_cks;

@@ -13,6 +13,7 @@
 #include "clang/AST/Type.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -194,6 +195,18 @@ bool is_std_atomic_record(const CXXRecordDecl* rd) {
     const llvm::StringRef name = rd->getName();
     return name == "atomic" || name == "atomic_ref" || name == "__atomic_base" ||
            name == "__atomic_ref" || name == "__atomic_ref_base" || name == "__atomic_float";
+}
+
+bool is_std_atomic_ref_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    if (!is_in_std_namespace(rd->getDeclContext())) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "atomic_ref" || name == "__atomic_ref" || name == "__atomic_ref_base";
+}
+
+bool is_std_atomic_flag_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "atomic_flag") ||
+           is_std_record_named(rd, "__atomic_flag_base");
 }
 
 bool is_lock_tag_type(QualType ty, bool& is_adopt, bool& is_defer, bool& is_try) {
@@ -7761,6 +7774,463 @@ bool is_signal_unsafe_std_method(const CXXMethodDecl* md) {
     return false;
 }
 
+enum class AtomicSignalSafety {
+    NotAtomicOp,
+    Safe,
+    Unsafe,
+};
+
+std::optional<bool> eval_record_static_bool_member(
+    const ASTContext& ctx,
+    const CXXRecordDecl* rd,
+    llvm::StringRef member_name,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited) {
+    if (!rd) return std::nullopt;
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def || !visited.insert(def).second) return std::nullopt;
+
+    const IdentifierInfo& ii = ctx.Idents.get(member_name);
+    for (const NamedDecl* nd : def->lookup(&ii)) {
+        const auto* vd = dyn_cast<VarDecl>(nd);
+        if (!vd || !vd->isStaticDataMember()) continue;
+        if (const APValue* apv = vd->getEvaluatedValue()) {
+            if (apv->isInt()) {
+                return apv->getInt().getBoolValue();
+            }
+        }
+        if (const Expr* init = vd->getAnyInitializer()) {
+            if (!init->isTypeDependent() && !init->isValueDependent() && !init->containsErrors()) {
+                bool val = false;
+                if (init->EvaluateAsBooleanCondition(val, ctx)) {
+                    return val;
+                }
+            }
+        }
+    }
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+            if (auto res = eval_record_static_bool_member(ctx, base_rd, member_name, visited)) {
+                return res;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> eval_record_static_uint_member(
+    const ASTContext& ctx,
+    const CXXRecordDecl* rd,
+    llvm::StringRef member_name,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited) {
+    if (!rd) return std::nullopt;
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def || !visited.insert(def).second) return std::nullopt;
+
+    const IdentifierInfo& ii = ctx.Idents.get(member_name);
+    for (const NamedDecl* nd : def->lookup(&ii)) {
+        const auto* vd = dyn_cast<VarDecl>(nd);
+        if (!vd || !vd->isStaticDataMember()) continue;
+        if (const APValue* apv = vd->getEvaluatedValue()) {
+            if (apv->isInt() && apv->getInt().isNonNegative()) {
+                return apv->getInt().getZExtValue();
+            }
+        }
+        if (const Expr* init = vd->getAnyInitializer()) {
+            if (!init->isTypeDependent() && !init->isValueDependent() && !init->containsErrors()) {
+                Expr::EvalResult eval;
+                if (init->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects &&
+                    eval.Val.isInt() && eval.Val.getInt().isNonNegative()) {
+                    return eval.Val.getInt().getZExtValue();
+                }
+            }
+        }
+    }
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+            if (auto res = eval_record_static_uint_member(ctx, base_rd, member_name, visited)) {
+                return res;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+QualType find_underlying_atomic_field_type(
+    const CXXRecordDecl* rd,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited) {
+    if (!rd) return QualType();
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def || !visited.insert(def).second) return QualType();
+
+    for (const FieldDecl* fd : def->fields()) {
+        const QualType fty = fd->getType();
+        if (fty.isNull() || fty->isDependentType()) continue;
+        if (fty->isAtomicType()) return fty;
+        if (const CXXRecordDecl* frd = fty->getAsCXXRecordDecl()) {
+            if (const QualType inner = find_underlying_atomic_field_type(frd, visited);
+                !inner.isNull()) {
+                return inner;
+            }
+        }
+    }
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+            if (const QualType inner = find_underlying_atomic_field_type(base_rd, visited);
+                !inner.isNull()) {
+                return inner;
+            }
+        }
+    }
+    return QualType();
+}
+
+QualType extract_std_atomic_value_type(
+    const CXXRecordDecl* rd,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited) {
+    if (!rd || !visited.insert(rd->getCanonicalDecl()).second) return QualType();
+    if (const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+        const TemplateArgumentList& args = ctsd->getTemplateArgs();
+        if (args.size() >= 1 && args[0].getKind() == TemplateArgument::Type) {
+            return args[0].getAsType();
+        }
+    }
+    if (const CXXRecordDecl* def = rd->getDefinition()) {
+        for (const CXXBaseSpecifier& base : def->bases()) {
+            if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl();
+                base_rd && is_std_atomic_record(base_rd)) {
+                if (const QualType inner = extract_std_atomic_value_type(base_rd, visited);
+                    !inner.isNull()) {
+                    return inner;
+                }
+            }
+        }
+    }
+    return QualType();
+}
+
+std::optional<bool> is_type_atomic_lock_free(const ASTContext& ctx,
+                                             QualType ty,
+                                             uint64_t override_align_bits = 0) {
+    if (ty.isNull() || ty->isDependentType() || ty->isIncompleteType()) {
+        return std::nullopt;
+    }
+    const TypeInfoChars ti = ctx.getTypeInfoInChars(ty);
+    const uint64_t size_bits = ctx.toBits(ti.Width);
+    if (size_bits == 0) return std::nullopt;
+    const uint64_t align_bits = override_align_bits ? override_align_bits : ctx.toBits(ti.Align);
+    return ctx.getTargetInfo().hasBuiltinAtomic(size_bits, align_bits);
+}
+
+std::optional<bool> is_atomic_ptr_expr_lock_free(const ASTContext& ctx,
+                                                 const Expr* ptr_expr,
+                                                 QualType fallback_ptr_ty = QualType()) {
+    QualType ptr_ty;
+    if (ptr_expr && !ptr_expr->isTypeDependent()) {
+        ptr_ty = ptr_expr->getType();
+    } else if (!fallback_ptr_ty.isNull() && !fallback_ptr_ty->isDependentType()) {
+        ptr_ty = fallback_ptr_ty;
+    }
+    if (ptr_ty.isNull()) return std::nullopt;
+    ptr_ty = ptr_ty.getNonReferenceType();
+    if (!ptr_ty->isPointerType()) return std::nullopt;
+    const QualType pointee_ty = ptr_ty->getPointeeType();
+    if (pointee_ty.isNull() || pointee_ty->isDependentType() || pointee_ty->isIncompleteType()) {
+        return std::nullopt;
+    }
+    const TypeInfoChars ti = ctx.getTypeInfoInChars(pointee_ty);
+    const uint64_t size_bits = ctx.toBits(ti.Width);
+    if (size_bits == 0) return std::nullopt;
+    uint64_t align_bits = ctx.toBits(ti.Align);
+
+    if (ptr_expr && !ptr_expr->isTypeDependent()) {
+        const Expr* pe = ptr_expr;
+        while (pe) {
+            if (const auto* p = dyn_cast<ParenExpr>(pe)) {
+                pe = p->getSubExpr();
+            } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(pe)) {
+                pe = ewc->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(pe);
+                       ice && ice->getCastKind() == CK_NoOp) {
+                pe = ice->getSubExpr();
+            } else if (const auto* cc = dyn_cast<CXXConstCastExpr>(pe)) {
+                pe = cc->getSubExpr();
+            } else {
+                break;
+            }
+        }
+        const Expr* target_lval = nullptr;
+        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(pe);
+            uo && uo->getOpcode() == UO_AddrOf) {
+            target_lval = uo->getSubExpr();
+        } else if (const auto* c = dyn_cast_or_null<CallExpr>(pe)) {
+            if (const FunctionDecl* fn = c->getDirectCallee();
+                fn && fn->getIdentifier() &&
+                (fn->getName() == "addressof" || fn->getName() == "__addressof") &&
+                is_in_std_namespace(fn->getDeclContext()) && c->getNumArgs() == 1) {
+                target_lval = c->getArg(0);
+            }
+        }
+        if (target_lval) {
+            target_lval = strip_wrappers(target_lval);
+            const CanQualType canon_pointee =
+                ctx.getCanonicalType(pointee_ty).getUnqualifiedType();
+            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(target_lval)) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                    vd && !vd->getType()->isReferenceType() &&
+                    ctx.getCanonicalType(vd->getType()).getUnqualifiedType() == canon_pointee) {
+                    align_bits = ctx.toBits(ctx.getDeclAlign(vd, /*ForAlignof=*/true));
+                }
+            } else if (const auto* me = dyn_cast_or_null<MemberExpr>(target_lval)) {
+                if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                    fd && !fd->getType()->isReferenceType() &&
+                    ctx.getCanonicalType(fd->getType()).getUnqualifiedType() == canon_pointee) {
+                    align_bits = ctx.toBits(ctx.getDeclAlign(fd, /*ForAlignof=*/true));
+                    const Expr* base = strip_wrappers(me->getBase());
+                    while (const auto* bme = dyn_cast_or_null<MemberExpr>(base)) {
+                        if (const auto* bfd = dyn_cast<FieldDecl>(bme->getMemberDecl())) {
+                            if (bfd->hasAttr<PackedAttr>() ||
+                                (bfd->getParent() && bfd->getParent()->hasAttr<PackedAttr>())) {
+                                align_bits = std::min(
+                                    align_bits,
+                                    static_cast<uint64_t>(
+                                        ctx.toBits(ctx.getDeclAlign(bfd, /*ForAlignof=*/true))));
+                            }
+                        }
+                        base = strip_wrappers(bme->getBase());
+                    }
+                }
+            }
+        }
+    }
+
+    return ctx.getTargetInfo().hasBuiltinAtomic(size_bits, align_bits);
+}
+
+std::optional<bool> is_std_atomic_record_lock_free(const ASTContext& ctx,
+                                                   const CXXRecordDecl* rd) {
+    if (!rd) return std::nullopt;
+    {
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+        if (auto lf = eval_record_static_bool_member(ctx, rd, "is_always_lock_free", visited)) {
+            return lf;
+        }
+    }
+
+    QualType elem_ty;
+    {
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+        elem_ty = extract_std_atomic_value_type(rd, visited);
+    }
+    if (elem_ty.isNull() || elem_ty->isDependentType() || elem_ty->isIncompleteType()) {
+        return std::nullopt;
+    }
+    if (get_std_template_first_type_arg(elem_ty, "shared_ptr") ||
+        get_std_template_first_type_arg(elem_ty, "weak_ptr")) {
+        return false;
+    }
+
+    const bool is_ref = is_std_atomic_ref_record(rd);
+    if (!is_ref) {
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+        if (const QualType atomic_field_ty = find_underlying_atomic_field_type(rd, visited);
+            !atomic_field_ty.isNull()) {
+            return is_type_atomic_lock_free(ctx, atomic_field_ty);
+        }
+    }
+
+    const TypeInfoChars elem_ti = ctx.getTypeInfoInChars(elem_ty);
+    const uint64_t elem_size_bits = ctx.toBits(elem_ti.Width);
+    if (elem_size_bits == 0) return std::nullopt;
+    uint64_t align_bits = ctx.toBits(elem_ti.Align);
+
+    if (is_ref) {
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+        if (auto req_align =
+                eval_record_static_uint_member(ctx, rd, "required_alignment", visited)) {
+            align_bits = std::max(align_bits, *req_align * ctx.getCharWidth());
+        } else {
+            align_bits = std::max(align_bits, elem_size_bits);
+        }
+    } else {
+        if (rd->isCompleteDefinition()) {
+            const TypeInfoChars rd_ti = ctx.getTypeInfoInChars(ctx.getCanonicalTagType(rd));
+            align_bits = std::max(align_bits, static_cast<uint64_t>(ctx.toBits(rd_ti.Align)));
+        }
+        align_bits = std::max(align_bits, elem_size_bits);
+    }
+
+    return ctx.getTargetInfo().hasBuiltinAtomic(elem_size_bits, align_bits);
+}
+
+bool is_std_atomic_lock_free_dependent_method_name(llvm::StringRef mname) {
+    return mname == "load" || mname == "store" || mname == "exchange" ||
+           mname == "compare_exchange_weak" || mname == "compare_exchange_strong" ||
+           mname == "fetch_add" || mname == "fetch_sub" || mname == "fetch_and" ||
+           mname == "fetch_or" || mname == "fetch_xor" || mname == "fetch_max" ||
+           mname == "fetch_min";
+}
+
+bool is_std_atomic_lock_free_dependent_operator(OverloadedOperatorKind op) {
+    return op == OO_Equal || op == OO_PlusPlus || op == OO_MinusMinus || op == OO_PlusEqual ||
+           op == OO_MinusEqual || op == OO_AmpEqual || op == OO_PipeEqual || op == OO_CaretEqual;
+}
+
+AtomicSignalSafety classify_std_atomic_method_signal_safety(const ASTContext& ctx,
+                                                            const CXXMethodDecl* md,
+                                                            const CXXRecordDecl* receiver_rd) {
+    if (!md || isa<CXXConstructorDecl>(md) || isa<CXXDestructorDecl>(md)) {
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+    const CXXRecordDecl* parent = md->getParent();
+    if (!parent) return AtomicSignalSafety::NotAtomicOp;
+
+    if (is_std_atomic_flag_record(parent) || is_std_atomic_flag_record(receiver_rd)) {
+        if (!md->getIdentifier()) return AtomicSignalSafety::NotAtomicOp;
+        const llvm::StringRef mname = md->getName();
+        if (mname == "wait" || mname == "notify_one" || mname == "notify_all") {
+            return AtomicSignalSafety::Unsafe;
+        }
+        if (mname == "test_and_set" || mname == "clear" || mname == "test") {
+            return AtomicSignalSafety::Safe;
+        }
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    const CXXRecordDecl* atomic_rd =
+        (receiver_rd && is_std_atomic_record(receiver_rd))
+            ? receiver_rd
+            : (is_std_atomic_record(parent) ? parent : nullptr);
+    if (!atomic_rd) return AtomicSignalSafety::NotAtomicOp;
+
+    bool needs_lock_free = false;
+    if (md->getIdentifier()) {
+        const llvm::StringRef mname = md->getName();
+        if (mname == "wait" || mname == "notify_one" || mname == "notify_all") {
+            return AtomicSignalSafety::Unsafe;
+        }
+        if (mname == "is_lock_free") {
+            return AtomicSignalSafety::Safe;
+        }
+        needs_lock_free = is_std_atomic_lock_free_dependent_method_name(mname);
+    } else if (isa<CXXConversionDecl>(md)) {
+        needs_lock_free = true;
+    } else {
+        needs_lock_free = is_std_atomic_lock_free_dependent_operator(md->getOverloadedOperator());
+    }
+
+    if (!needs_lock_free) return AtomicSignalSafety::NotAtomicOp;
+
+    std::optional<bool> lf = is_std_atomic_record_lock_free(ctx, atomic_rd);
+    if (!lf && atomic_rd != parent && is_std_atomic_record(parent)) {
+        lf = is_std_atomic_record_lock_free(ctx, parent);
+    }
+    if (!lf) return AtomicSignalSafety::NotAtomicOp;
+    return *lf ? AtomicSignalSafety::Safe : AtomicSignalSafety::Unsafe;
+}
+
+bool is_std_atomic_lock_free_dependent_free_fn_name(llvm::StringRef fname) {
+    return fname == "atomic_load" || fname == "atomic_load_explicit" || fname == "atomic_store" ||
+           fname == "atomic_store_explicit" || fname == "atomic_exchange" ||
+           fname == "atomic_exchange_explicit" || fname == "atomic_compare_exchange_weak" ||
+           fname == "atomic_compare_exchange_weak_explicit" ||
+           fname == "atomic_compare_exchange_strong" ||
+           fname == "atomic_compare_exchange_strong_explicit" || fname == "atomic_fetch_add" ||
+           fname == "atomic_fetch_add_explicit" || fname == "atomic_fetch_sub" ||
+           fname == "atomic_fetch_sub_explicit" || fname == "atomic_fetch_and" ||
+           fname == "atomic_fetch_and_explicit" || fname == "atomic_fetch_or" ||
+           fname == "atomic_fetch_or_explicit" || fname == "atomic_fetch_xor" ||
+           fname == "atomic_fetch_xor_explicit" || fname == "atomic_fetch_max" ||
+           fname == "atomic_fetch_max_explicit" || fname == "atomic_fetch_min" ||
+           fname == "atomic_fetch_min_explicit";
+}
+
+AtomicSignalSafety classify_std_atomic_free_fn_signal_safety(const ASTContext& ctx,
+                                                             const FunctionDecl* fn,
+                                                             const CallExpr* call,
+                                                             unsigned arg_offset) {
+    if (!fn || !fn->getIdentifier()) return AtomicSignalSafety::NotAtomicOp;
+    const llvm::StringRef fname = fn->getName();
+
+    if (fn->getBuiltinID() != 0 && fname.starts_with("__sync_")) {
+        if (fname == "__sync_synchronize") return AtomicSignalSafety::Safe;
+        const Expr* arg0 =
+            (call && arg_offset < call->getNumArgs()) ? call->getArg(arg_offset) : nullptr;
+        const QualType param0_ty =
+            fn->getNumParams() > 0 ? fn->getParamDecl(0)->getType() : QualType();
+        if (auto lf = is_atomic_ptr_expr_lock_free(ctx, arg0, param0_ty)) {
+            return *lf ? AtomicSignalSafety::Safe : AtomicSignalSafety::Unsafe;
+        }
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    if (!is_global_or_std_context(fn->getDeclContext())) {
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    if (is_in_std_namespace(fn->getDeclContext()) &&
+        (fname == "atomic_wait" || fname == "atomic_wait_explicit" ||
+         fname == "atomic_notify_one" || fname == "atomic_notify_all" ||
+         fname == "atomic_flag_wait" || fname == "atomic_flag_wait_explicit" ||
+         fname == "atomic_flag_notify_one" || fname == "atomic_flag_notify_all")) {
+        return AtomicSignalSafety::Unsafe;
+    }
+
+    if (fname == "atomic_is_lock_free" || fname == "atomic_thread_fence" ||
+        fname == "atomic_signal_fence" || fname == "atomic_init" ||
+        fname == "atomic_flag_test_and_set" || fname == "atomic_flag_test_and_set_explicit" ||
+        fname == "atomic_flag_clear" || fname == "atomic_flag_clear_explicit" ||
+        fname == "atomic_flag_test" || fname == "atomic_flag_test_explicit") {
+        return AtomicSignalSafety::Safe;
+    }
+
+    if (!is_std_atomic_lock_free_dependent_free_fn_name(fname)) {
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    QualType target_ty;
+    if (call && arg_offset < call->getNumArgs()) {
+        if (const Expr* arg0 = strip_wrappers(call->getArg(arg_offset));
+            arg0 && !arg0->isTypeDependent()) {
+            target_ty = arg0->getType();
+        }
+    }
+    if ((target_ty.isNull() || target_ty->isNullPtrType()) && fn->getNumParams() > 0) {
+        target_ty = fn->getParamDecl(0)->getType();
+    }
+    if (target_ty.isNull() || target_ty->isDependentType()) {
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    target_ty = target_ty.getNonReferenceType();
+    if (target_ty->isPointerType()) {
+        target_ty = target_ty->getPointeeType();
+    }
+    if (target_ty.isNull() || target_ty->isDependentType()) {
+        return AtomicSignalSafety::NotAtomicOp;
+    }
+
+    if (const CXXRecordDecl* rd = target_ty->getAsCXXRecordDecl()) {
+        if (is_std_atomic_record(rd)) {
+            if (auto lf = is_std_atomic_record_lock_free(ctx, rd)) {
+                return *lf ? AtomicSignalSafety::Safe : AtomicSignalSafety::Unsafe;
+            }
+            return AtomicSignalSafety::NotAtomicOp;
+        }
+        if (is_std_record_named(rd, "shared_ptr") || is_std_record_named(rd, "weak_ptr")) {
+            return AtomicSignalSafety::Unsafe;
+        }
+        if (is_std_atomic_flag_record(rd)) {
+            return AtomicSignalSafety::Safe;
+        }
+    }
+    if (target_ty->isAtomicType()) {
+        if (auto lf = is_type_atomic_lock_free(ctx, target_ty)) {
+            return *lf ? AtomicSignalSafety::Safe : AtomicSignalSafety::Unsafe;
+        }
+    }
+    return AtomicSignalSafety::NotAtomicOp;
+}
+
 bool is_effectively_final_method(const CXXMethodDecl* md) {
     if (!md) return false;
     if (md->hasAttr<FinalAttr>()) return true;
@@ -15072,10 +15542,62 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return true;
             }
 
+            bool VisitAtomicExpr(const AtomicExpr* ae) {
+                if (!ae || ae->isTypeDependent() || ae->isValueDependent()) return true;
+                const AtomicExpr::AtomicOp op = ae->getOp();
+                if (op == AtomicExpr::AO__c11_atomic_init ||
+                    op == AtomicExpr::AO__opencl_atomic_init ||
+                    op == AtomicExpr::AO__atomic_test_and_set ||
+                    op == AtomicExpr::AO__atomic_clear) {
+                    return true;
+                }
+                if (auto lf = is_atomic_ptr_expr_lock_free(owner.context, ae->getPtr());
+                    lf && !*lf) {
+                    return report_unsafe(ae->getBeginLoc(), ae->getSourceRange());
+                }
+                return true;
+            }
+
+            bool VisitImplicitCastExpr(const ImplicitCastExpr* ice) {
+                if (!ice || ice->getCastKind() != CK_AtomicToNonAtomic) return true;
+                const Expr* sub = ice->getSubExpr();
+                if (!sub || sub->isTypeDependent()) return true;
+                if (auto lf = is_type_atomic_lock_free(owner.context, sub->getType());
+                    lf && !*lf) {
+                    return report_unsafe(ice->getBeginLoc(), ice->getSourceRange());
+                }
+                return true;
+            }
+
+            bool VisitBinaryOperator(const BinaryOperator* bo) {
+                if (!bo || !bo->isAssignmentOp() || !bo->getLHS()) return true;
+                const QualType lhs_ty = bo->getLHS()->getType();
+                if (!lhs_ty.isNull() && !lhs_ty->isDependentType() && lhs_ty->isAtomicType()) {
+                    if (auto lf = is_type_atomic_lock_free(owner.context, lhs_ty); lf && !*lf) {
+                        return report_unsafe(bo->getOperatorLoc(), bo->getSourceRange());
+                    }
+                }
+                return true;
+            }
+
+            bool VisitUnaryOperator(const UnaryOperator* uo) {
+                if (!uo || !uo->isIncrementDecrementOp() || !uo->getSubExpr()) return true;
+                const QualType sub_ty = uo->getSubExpr()->getType();
+                if (!sub_ty.isNull() && !sub_ty->isDependentType() && sub_ty->isAtomicType()) {
+                    if (auto lf = is_type_atomic_lock_free(owner.context, sub_ty); lf && !*lf) {
+                        return report_unsafe(uo->getOperatorLoc(), uo->getSourceRange());
+                    }
+                }
+                return true;
+            }
+
             bool check_callee(const FunctionDecl* callee,
                               SourceLocation call_loc,
                               SourceRange call_range,
-                              bool& flagged_this_call) {
+                              bool& flagged_this_call,
+                              const CallExpr* call = nullptr,
+                              unsigned arg_offset = 0,
+                              const CXXRecordDecl* receiver_rd = nullptr) {
                 if (!callee) return true;
 
                 // Explicit destructor call (e.g. `p->~T()`): inspect both body and subobjects.
@@ -15100,23 +15622,45 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return report_unsafe(call_loc, call_range);
                 }
 
-                // Check std::*mutex*, std::unique_lock/shared_lock, std::allocator,
+                // Check std::atomic / std::atomic_ref / std::atomic_flag operations,
+                // std::*mutex*, std::unique_lock/shared_lock, std::allocator,
                 // std::condition_variable*, C++20 semaphore/latch/barrier, thread/jthread,
                 // stop_source, promise/future/shared_future/packaged_task methods.
                 if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+                    const AtomicSignalSafety atomic_safety =
+                        classify_std_atomic_method_signal_safety(owner.context, md, receiver_rd);
+                    if (atomic_safety == AtomicSignalSafety::Unsafe) {
+                        flagged_this_call = true;
+                        return report_unsafe(call_loc, call_range);
+                    }
+                    if (atomic_safety == AtomicSignalSafety::Safe) {
+                        return true;
+                    }
                     if (is_signal_unsafe_std_method(md)) {
                         flagged_this_call = true;
                         return report_unsafe(call_loc, call_range);
                     }
-                } else if (callee->getIdentifier() &&
-                           is_global_or_std_context(callee->getDeclContext())) {
-                    const llvm::StringRef fname = callee->getName();
-                    if (is_non_async_signal_safe_fn(fname) ||
-                        (is_in_std_namespace(callee->getDeclContext()) &&
-                         (fname == "lock" || fname == "try_lock" || fname == "call_once" ||
-                          fname == "notify_all_at_thread_exit" || fname == "async"))) {
+                } else {
+                    const AtomicSignalSafety atomic_safety =
+                        classify_std_atomic_free_fn_signal_safety(owner.context, callee, call,
+                                                                  arg_offset);
+                    if (atomic_safety == AtomicSignalSafety::Unsafe) {
                         flagged_this_call = true;
                         return report_unsafe(call_loc, call_range);
+                    }
+                    if (atomic_safety == AtomicSignalSafety::Safe) {
+                        return true;
+                    }
+                    if (callee->getIdentifier() &&
+                        is_global_or_std_context(callee->getDeclContext())) {
+                        const llvm::StringRef fname = callee->getName();
+                        if (is_non_async_signal_safe_fn(fname) ||
+                            (is_in_std_namespace(callee->getDeclContext()) &&
+                             (fname == "lock" || fname == "try_lock" || fname == "call_once" ||
+                              fname == "notify_all_at_thread_exit" || fname == "async"))) {
+                            flagged_this_call = true;
+                            return report_unsafe(call_loc, call_range);
+                        }
                     }
                 }
 
@@ -15138,10 +15682,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const SourceRange call_range = call->getSourceRange();
                 const FunctionDecl* callee = call->getDirectCallee();
                 if (!callee) {
+                    const CXXRecordDecl* pmf_recv_rd = nullptr;
+                    if (const auto* bo = dyn_cast_or_null<BinaryOperator>(
+                            strip_wrappers(call->getCallee()));
+                        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                        pmf_recv_rd = get_receiver_record(bo->getLHS());
+                    }
                     for (const FunctionDecl* target :
                          extract_handler_functions(owner.context, call->getCallee())) {
                         bool flagged = false;
-                        if (!check_callee(target, call_loc, call_range, flagged)) {
+                        if (!check_callee(target, call_loc, call_range, flagged, call,
+                                          /*arg_offset=*/0, pmf_recv_rd)) {
                             return false;
                         }
                         if (flagged) break;
@@ -15178,16 +15729,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                     for (const FunctionDecl* target : targets) {
+                        const CXXRecordDecl* inv_recv_rd =
+                            (isa<CXXMethodDecl>(target) && call->getNumArgs() >= 2)
+                                ? get_receiver_record(call->getArg(1))
+                                : nullptr;
                         bool flagged = false;
-                        if (!check_callee(target, call_loc, call_range, flagged)) {
+                        if (!check_callee(target, call_loc, call_range, flagged, call,
+                                          /*arg_offset=*/1, inv_recv_rd)) {
                             return false;
                         }
                         if (flagged) return true;
                     }
                 }
 
+                const CXXRecordDecl* recv_rd = nullptr;
+                if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                    recv_rd = get_member_call_receiver_record(mce);
+                } else if (isa<CXXOperatorCallExpr>(call) && isa<CXXMethodDecl>(callee) &&
+                           call->getNumArgs() >= 1) {
+                    recv_rd = get_receiver_record(call->getArg(0));
+                }
+
                 bool flagged = false;
-                return check_callee(callee, call_loc, call_range, flagged);
+                return check_callee(callee, call_loc, call_range, flagged, call, /*arg_offset=*/0,
+                                    recv_rd);
             }
         };
 

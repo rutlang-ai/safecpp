@@ -678,8 +678,19 @@ struct atomic {
     T val{};
     atomic() noexcept = default;
     constexpr atomic(T v) noexcept : val(v) {}
+    bool is_lock_free() const noexcept { return sizeof(T) <= sizeof(void*); }
     T load(memory_order = memory_order::seq_cst) const noexcept { return val; }
     void store(T v, memory_order = memory_order::seq_cst) noexcept { val = v; }
+    T exchange(T v, memory_order = memory_order::seq_cst) noexcept {
+        T old = val;
+        val = v;
+        return old;
+    }
+    T operator=(T v) noexcept {
+        store(v);
+        return v;
+    }
+    operator T() const noexcept { return load(); }
     T fetch_add(T v, memory_order = memory_order::seq_cst) noexcept {
         T old = val;
         val += v;
@@ -693,16 +704,23 @@ struct atomic {
         return true;
     }
     bool compare_exchange_strong(T&, T, memory_order, memory_order) noexcept { return true; }
+    void wait(T, memory_order = memory_order::seq_cst) const noexcept {}
+    void notify_one() noexcept {}
+    void notify_all() noexcept {}
 };
 
 struct atomic_flag {
     bool v = false;
+    bool test(memory_order = memory_order::seq_cst) const noexcept { return v; }
     bool test_and_set(memory_order = memory_order::seq_cst) noexcept {
         bool old = v;
         v = true;
         return old;
     }
     void clear(memory_order = memory_order::seq_cst) noexcept { v = false; }
+    void wait(bool, memory_order = memory_order::seq_cst) const noexcept {}
+    void notify_one() noexcept {}
+    void notify_all() noexcept {}
 };
 
 // Model libstdc++'s implementation base for std::atomic_ref<T>.
@@ -710,15 +728,30 @@ template <typename T>
 struct __atomic_ref {
     T* ptr;
     explicit __atomic_ref(T& v) noexcept : ptr(&v) {}
+    bool is_lock_free() const noexcept { return sizeof(T) <= sizeof(void*); }
     T load(memory_order = memory_order::seq_cst) const noexcept { return *ptr; }
     void store(T v, memory_order = memory_order::seq_cst) const noexcept { *ptr = v; }
+    T exchange(T v, memory_order = memory_order::seq_cst) const noexcept {
+        T old = *ptr;
+        *ptr = v;
+        return old;
+    }
+    T operator=(T v) const noexcept {
+        store(v);
+        return v;
+    }
+    operator T() const noexcept { return load(); }
     bool compare_exchange_weak(T&, T, memory_order, memory_order) const noexcept { return true; }
     bool compare_exchange_strong(T&, T, memory_order, memory_order) const noexcept { return true; }
+    void wait(T, memory_order = memory_order::seq_cst) const noexcept {}
+    void notify_one() const noexcept {}
+    void notify_all() const noexcept {}
 };
 
 template <typename T>
 struct atomic_ref : __atomic_ref<T> {
     using __atomic_ref<T>::__atomic_ref;
+    using __atomic_ref<T>::operator=;
 };
 
 void atomic_thread_fence(memory_order) noexcept;
@@ -17868,6 +17901,327 @@ void r47_thread_rw_direct_rebind_join_clean() {
     rw.get().join();
     t1.detach();
     t2.join();
+}
+
+// ===========================================================================
+// Round 48: Non-lock-free atomic operations and atomic wait/notify in signal handlers
+// ===========================================================================
+
+namespace std {
+template <typename T>
+bool atomic_is_lock_free(const atomic<T>* a) noexcept {
+    return a->is_lock_free();
+}
+template <typename T>
+T atomic_load(const atomic<T>* a) noexcept {
+    return a->load();
+}
+template <typename T>
+T atomic_load_explicit(const atomic<T>* a, memory_order mo) noexcept {
+    return a->load(mo);
+}
+template <typename T>
+void atomic_store(atomic<T>* a, T v) noexcept {
+    a->store(v);
+}
+template <typename T>
+void atomic_store_explicit(atomic<T>* a, T v, memory_order mo) noexcept {
+    a->store(v, mo);
+}
+template <typename T>
+T atomic_exchange(atomic<T>* a, T v) noexcept {
+    return a->exchange(v);
+}
+template <typename T>
+bool atomic_compare_exchange_weak(atomic<T>* a, T* expected, T desired) noexcept {
+    return a->compare_exchange_weak(*expected, desired);
+}
+template <typename T>
+bool atomic_compare_exchange_strong(atomic<T>* a, T* expected, T desired) noexcept {
+    return a->compare_exchange_strong(*expected, desired);
+}
+template <typename T>
+void atomic_wait(const atomic<T>* a, T old) noexcept {
+    a->wait(old);
+}
+template <typename T>
+void atomic_notify_one(atomic<T>* a) noexcept {
+    a->notify_one();
+}
+template <typename T>
+void atomic_notify_all(atomic<T>* a) noexcept {
+    a->notify_all();
+}
+inline bool atomic_flag_test(const atomic_flag* f) noexcept { return f->test(); }
+inline bool atomic_flag_test_and_set(atomic_flag* f) noexcept { return f->test_and_set(); }
+inline void atomic_flag_clear(atomic_flag* f) noexcept { f->clear(); }
+inline void atomic_flag_wait(const atomic_flag* f, bool old) noexcept { f->wait(old); }
+inline void atomic_flag_notify_one(atomic_flag* f) noexcept { f->notify_one(); }
+inline void atomic_flag_notify_all(atomic_flag* f) noexcept { f->notify_all(); }
+template <typename T>
+shared_ptr<T> atomic_load(const shared_ptr<T>*) noexcept;
+}  // namespace std
+
+struct R48Large {
+    long words[8];
+};
+
+struct R48S3 {
+    char a[3];
+};
+
+struct R48S4 {
+    char a[4];
+};
+
+struct R48CustomNonLockFree {
+    int x;
+};
+
+struct R48CustomLockFree {
+    long words[8];
+};
+
+namespace std {
+template <>
+struct atomic<R48CustomNonLockFree> {
+    static constexpr bool is_always_lock_free = false;
+    R48CustomNonLockFree val{};
+    R48CustomNonLockFree load(memory_order = memory_order::seq_cst) const noexcept { return val; }
+    bool is_lock_free() const noexcept { return false; }
+};
+
+template <>
+struct atomic<R48CustomLockFree> {
+    static constexpr bool is_always_lock_free = true;
+    R48CustomLockFree val{};
+    R48CustomLockFree load(memory_order = memory_order::seq_cst) const noexcept { return val; }
+    bool is_lock_free() const noexcept { return true; }
+};
+}  // namespace std
+
+struct __attribute__((packed)) R48PackedInt {
+    char c;
+    int x;
+};
+
+struct R48InnerInt {
+    int x;
+};
+
+struct __attribute__((packed)) R48PackedOuter {
+    char c;
+    R48InnerInt in;
+};
+
+static std::atomic<int> g_r48_ai{0};
+static std::atomic<long> g_r48_al{0};
+static std::atomic<void*> g_r48_aptr{nullptr};
+static std::atomic<R48Large*> g_r48_alarge_ptr{nullptr};
+static std::atomic<bool> g_r48_abool{false};
+static std::atomic<R48S4> g_r48_as4{};
+static std::atomic<R48Large> g_r48_alarge{};
+static std::atomic<R48S3> g_r48_as3{};
+static std::atomic<R48CustomNonLockFree> g_r48_acustom_nlf{};
+static std::atomic<R48CustomLockFree> g_r48_acustom_lf{};
+static std::atomic<std::shared_ptr<int>> g_r48_ashared{};
+static std::atomic_flag g_r48_aflag{};
+static std::shared_ptr<int> g_r48_sp{};
+static R48Large g_r48_raw_large{};
+static R48S3 g_r48_raw_s3{};
+static R48S4 g_r48_raw_s4{};
+alignas(4) static R48S4 g_r48_aligned_s4{};
+static int g_r48_raw_int = 0;
+static R48PackedInt g_r48_packed{};
+static R48PackedOuter g_r48_packed_outer{};
+static _Atomic(R48Large) g_r48_c11_large;
+static _Atomic(int) g_r48_c11_int;
+#if defined(__SIZEOF_INT128__) && !defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+static _Atomic(__int128) g_r48_c11_128;
+#endif
+
+static void r48_helper_load_large() {
+    (void)g_r48_alarge.load();
+}
+
+static void r48_helper_builtin_large() {
+    R48Large out{};
+    __atomic_load(&g_r48_raw_large, &out, __ATOMIC_SEQ_CST);
+}
+
+static void r48_helper_lock_free_ok() {
+    (void)g_r48_ai.load(std::memory_order_relaxed);
+    g_r48_ai.store(1, std::memory_order_release);
+    (void)g_r48_as4.load();
+}
+
+template <typename T>
+void r48_tmpl_atomic_helper(std::atomic<T>& a) {
+    (void)a.load();
+}
+
+static void r48_registered_large_handler(int) {
+    (void)g_r48_alarge.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void r48_register_signal_handler() {
+    (void)signal(2, &r48_registered_large_handler);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Waddress-of-packed-member"
+
+SAFECPP_SIGNAL_HANDLER void test_r48_signal_atomic_non_lock_free_bad(int) {
+    // Direct std::atomic<R48Large> member operations
+    (void)g_r48_alarge.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_alarge.store(g_r48_raw_large); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r48_alarge.exchange(g_r48_raw_large); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R48Large exp{};
+    (void)g_r48_alarge.compare_exchange_weak(exp, g_r48_raw_large); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r48_alarge.compare_exchange_strong(exp, g_r48_raw_large); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R48Large conv = g_r48_alarge; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_alarge = conv; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Odd non-power-of-two size, explicit is_always_lock_free = false, and atomic<shared_ptr>
+    (void)g_r48_as3.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r48_acustom_nlf.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)g_r48_ashared.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::atomic_ref on non-lock-free types
+    std::atomic_ref<R48Large> ar_large(g_r48_raw_large);
+    (void)ar_large.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ar_large.store(conv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R48Large conv_ref = ar_large; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ar_large = conv_ref; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_ref<R48S3> ar_s3(g_r48_raw_s3);
+    (void)ar_s3.load(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Free std::atomic_* functions on non-lock-free atomics and shared_ptr
+    (void)std::atomic_load(&g_r48_alarge); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::atomic_load_explicit(&g_r48_alarge, std::memory_order_relaxed); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_store(&g_r48_alarge, conv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::atomic_exchange(&g_r48_alarge, conv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::atomic_compare_exchange_weak(&g_r48_alarge, &exp, conv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::atomic_compare_exchange_strong(&g_r48_alarge, &exp, conv); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::atomic_load(&g_r48_sp); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // PMF, std::invoke, helper recursion, and template helper instantiation
+    constexpr auto kLoad = &std::atomic<R48Large>::load;
+    (void)(g_r48_alarge.*kLoad)(std::memory_order_relaxed); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke(kLoad, g_r48_alarge, std::memory_order_relaxed); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r48_helper_load_large(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r48_helper_builtin_large(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r48_tmpl_atomic_helper(g_r48_alarge); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Blocking wait / notify are NEVER async-signal-safe, even on lock-free atomics/atomic_flag
+    g_r48_ai.wait(0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_ai.notify_one(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_ai.notify_all(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_aflag.wait(false); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_aflag.notify_one(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_aflag.notify_all(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_ref<int> ar_int(g_r48_raw_int);
+    ar_int.wait(0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ar_int.notify_one(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_wait(&g_r48_ai, 0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_notify_one(&g_r48_ai); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_notify_all(&g_r48_ai); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_flag_wait(&g_r48_aflag, false); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_flag_notify_one(&g_r48_aflag); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::atomic_flag_notify_all(&g_r48_aflag); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Direct compiler atomic builtins and C11 _Atomic on non-lock-free / misaligned targets
+    R48Large out{};
+    __atomic_load(&g_r48_raw_large, &out, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    __atomic_store(&g_r48_raw_large, &out, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R48S4 s4_out{};
+    __atomic_load(&g_r48_raw_s4, &s4_out, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__atomic_load_n(&g_r48_packed.x, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)__atomic_load_n(&g_r48_packed_outer.in.x, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R48Large c11_out = __c11_atomic_load(&g_r48_c11_large, __ATOMIC_SEQ_CST); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)c11_out;
+#if defined(__SIZEOF_INT128__) && !defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+    __int128 v128 = g_r48_c11_128; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_c11_128 = v128; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ++g_r48_c11_128; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r48_c11_128 += 1; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    __int128 raw128 = 0;
+    (void)__sync_fetch_and_add(&raw128, 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+#endif
+}
+
+#pragma clang diagnostic pop
+
+SAFECPP_SIGNAL_HANDLER void test_r48_signal_atomic_lock_free_clean(int) {
+    // Plain lock-free std::atomic<T> operations
+    (void)g_r48_ai.load(std::memory_order_relaxed);
+    g_r48_ai.store(1, std::memory_order_release);
+    (void)g_r48_ai.exchange(2);
+    int exp = 2;
+    (void)g_r48_ai.compare_exchange_weak(exp, 3);
+    (void)g_r48_ai.compare_exchange_strong(exp, 4);
+    (void)g_r48_ai.fetch_add(1, std::memory_order_relaxed);
+    int v = g_r48_ai;
+    g_r48_ai = v;
+
+    (void)g_r48_al.load();
+    (void)g_r48_aptr.load();
+    (void)g_r48_alarge_ptr.load();
+    (void)g_r48_abool.load();
+    (void)g_r48_as4.load();
+    (void)g_r48_acustom_lf.load();
+    (void)std::atomic_load(&g_r48_ai);
+    (void)std::atomic_load(&g_r48_as4);
+    std::atomic_store(&g_r48_ai, 5);
+
+    // std::atomic_ref on lock-free types, and constructing atomic_ref<Large> without atomic op
+    std::atomic_ref<int> ar_int(g_r48_raw_int);
+    (void)ar_int.load(std::memory_order_relaxed);
+    ar_int.store(1, std::memory_order_release);
+    (void)ar_int.is_lock_free();
+    std::atomic_ref<R48Large> ar_large_unused(g_r48_raw_large);
+    (void)ar_large_unused.is_lock_free();
+    std::atomic<R48Large> local_large{};
+    (void)local_large.is_lock_free();
+
+    // Metadata queries, fences, and guaranteed lock-free atomic_flag operations
+    (void)g_r48_ai.is_lock_free();
+    (void)g_r48_alarge.is_lock_free();
+    (void)std::atomic_is_lock_free(&g_r48_alarge);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    (void)g_r48_aflag.test(std::memory_order_relaxed);
+    (void)g_r48_aflag.test_and_set(std::memory_order_acquire);
+    g_r48_aflag.clear(std::memory_order_release);
+    (void)std::atomic_flag_test(&g_r48_aflag);
+    (void)std::atomic_flag_test_and_set(&g_r48_aflag);
+    std::atomic_flag_clear(&g_r48_aflag);
+
+    // Discarded if constexpr branch must not warn
+    if constexpr (std::atomic<R48CustomNonLockFree>::is_always_lock_free) {
+        (void)g_r48_acustom_nlf.load();
+    }
+
+    // Lock-free direct builtins, C11 _Atomic(int), and helpers
+    (void)__atomic_load_n(&g_r48_raw_int, __ATOMIC_SEQ_CST);
+    R48S4 s4_out{};
+    __atomic_load(&g_r48_aligned_s4, &s4_out, __ATOMIC_SEQ_CST);
+    int c11_v = g_r48_c11_int;
+    g_r48_c11_int = c11_v + 1;
+    ++g_r48_c11_int;
+    (void)__c11_atomic_load(&g_r48_c11_int, __ATOMIC_SEQ_CST);
+    (void)__sync_fetch_and_add(&g_r48_raw_int, 1);
+    __sync_synchronize();
+    r48_helper_lock_free_ok();
+    r48_tmpl_atomic_helper(g_r48_ai);
+}
+
+// Non-signal-handler using non-lock-free atomics must never warn
+void test_r48_non_signal_handler_large_atomic_clean() {
+    (void)g_r48_alarge.load();
+    g_r48_ai.wait(0);
+    R48Large out{};
+    __atomic_load(&g_r48_raw_large, &out, __ATOMIC_SEQ_CST);
 }
 
 #pragma clang diagnostic pop

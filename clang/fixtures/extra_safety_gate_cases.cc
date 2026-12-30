@@ -20590,6 +20590,347 @@ int good_r54_plain_std_iterator_smart_ptr_and_wrapper_swaps() {
     return sum;
 }
 
+// ============================================================================
+// Round 55: Explicit std::swap specializations (and non-system std::swap
+//           overloads / explicit std::operator== specializations)
+//           (PRRT_kwDOWaTJHM7KkeVW)
+// ============================================================================
+
+namespace r55_model {
+
+inline std::optional<int> g;
+
+struct X {
+    int v;
+};
+
+struct OutOfLineX {
+    int v;
+};
+
+struct FwdX {
+    int v;
+};
+
+enum class E { A, B };
+enum PlainEnum { PE_A, PE_B };
+
+struct Tag {
+    int v;
+};
+
+struct ArrElem {
+    int v;
+};
+
+struct OptSpecX {
+    int v;
+};
+
+struct NonTmpl {
+    int v;
+};
+
+struct Plain {
+    int v;
+};
+
+struct CmpX {
+    int v;
+    bool operator==(const CmpX&) const = default;
+};
+
+struct PlainCmp {
+    int v;
+    bool operator==(const PlainCmp&) const = default;
+};
+
+}  // namespace r55_model
+
+namespace std {
+
+template <>
+void swap<r55_model::X>(r55_model::X&, r55_model::X&) noexcept {
+    r55_model::g.reset();
+}
+
+template <>
+void swap<r55_model::FwdX>(r55_model::FwdX&, r55_model::FwdX&) noexcept;
+
+template <>
+void swap<r55_model::E>(r55_model::E&, r55_model::E&) noexcept {
+    r55_model::g.reset();
+}
+
+template <>
+void swap<std::vector<r55_model::Tag>::iterator>(
+    std::vector<r55_model::Tag>::iterator&,
+    std::vector<r55_model::Tag>::iterator&) noexcept {
+    r55_model::g.reset();
+}
+
+template <>
+void swap<r55_model::ArrElem, 2>(r55_model::ArrElem (&)[2],
+                                 r55_model::ArrElem (&)[2]) noexcept {
+    r55_model::g.reset();
+}
+
+template <>
+void swap<r55_model::OptSpecX>(std::optional<r55_model::OptSpecX>&,
+                               std::optional<r55_model::OptSpecX>&) noexcept {
+    r55_model::g.reset();
+}
+
+void swap(r55_model::NonTmpl&, r55_model::NonTmpl&) noexcept {
+    r55_model::g.reset();
+}
+
+template <>
+constexpr bool operator==<r55_model::CmpX, r55_model::CmpX>(
+    const std::optional<r55_model::CmpX>&,
+    const std::optional<r55_model::CmpX>&) {
+    r55_model::g.reset();
+    return true;
+}
+
+}  // namespace std
+
+template <>
+void std::swap<r55_model::OutOfLineX>(r55_model::OutOfLineX&, r55_model::OutOfLineX&) noexcept {
+    r55_model::g.reset();
+}
+
+// Positive cases (MUST warn on unchecked *r55_model::g):
+
+int bad_r55_codex_repro_explicit_std_swap() {
+    std::optional<r55_model::X> a(r55_model::X{1}), b(r55_model::X{2});
+    r55_model::g.emplace(1);
+    a.swap(b);
+    return *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r55_explicit_std_swap_variants() {
+    int sum = 0;
+    {
+        // Direct std::swap(x1, x2) calling explicit std::swap<r55_model::X>.
+        r55_model::X x1{1}, x2{2};
+        r55_model::g.emplace(1);
+        std::swap(x1, x2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::swap(a, b) on std::optional<r55_model::X>.
+        std::optional<r55_model::X> a(r55_model::X{1}), b(r55_model::X{2});
+        r55_model::g.emplace(1);
+        std::swap(a, b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Out-of-line explicit specialization `template<> void std::swap<OutOfLineX>(...)`.
+        std::optional<r55_model::OutOfLineX> a(r55_model::OutOfLineX{1}),
+            b(r55_model::OutOfLineX{2});
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Forward-declared explicit specialization (body in another TU).
+        std::optional<r55_model::FwdX> a(r55_model::FwdX{1}), b(r55_model::FwdX{2});
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::expected<r55_model::X, int>::swap and std::swap.
+        std::expected<r55_model::X, int> a(r55_model::X{1}), b(r55_model::X{2});
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r55_model::g.emplace(1);
+        std::swap(a, b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::pair<r55_model::X, int>::swap, std::swap, and wrapped in std::optional.
+        std::pair<r55_model::X, int> p1(r55_model::X{1}, 1), p2(r55_model::X{2}, 2);
+        r55_model::g.emplace(1);
+        p1.swap(p2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r55_model::g.emplace(1);
+        std::swap(p1, p2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::pair<r55_model::X, int>> op1(p1), op2(p2);
+        r55_model::g.emplace(1);
+        op1.swap(op2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::array<r55_model::X, 1>::swap, std::swap, and wrapped in std::optional.
+        std::array<r55_model::X, 1> a1{r55_model::X{1}}, a2{r55_model::X{2}};
+        r55_model::g.emplace(1);
+        a1.swap(a2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r55_model::g.emplace(1);
+        std::swap(a1, a2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::array<r55_model::X, 1>> oa1(a1), oa2(a2);
+        r55_model::g.emplace(1);
+        oa1.swap(oa2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::variant<r55_model::X>::swap, std::swap, and wrapped in std::optional.
+        std::variant<r55_model::X> v1(r55_model::X{1}), v2(r55_model::X{2});
+        r55_model::g.emplace(1);
+        v1.swap(v2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r55_model::g.emplace(1);
+        std::swap(v1, v2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::variant<r55_model::X>> ov1(v1), ov2(v2);
+        r55_model::g.emplace(1);
+        ov1.swap(ov2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::tuple<r55_model::X> via std::swap and wrapped in std::optional.
+        std::tuple<r55_model::X> t1(r55_model::X{1}), t2(r55_model::X{2});
+        r55_model::g.emplace(1);
+        std::swap(t1, t2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::tuple<r55_model::X>> ot1(t1), ot2(t2);
+        r55_model::g.emplace(1);
+        ot1.swap(ot2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r55_enum_iter_array_wrapper_and_cmp_explicit_specs() {
+    int sum = 0;
+    {
+        // Explicit std::swap<r55_model::E> for enum.
+        std::optional<r55_model::E> a(r55_model::E::A), b(r55_model::E::B);
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        r55_model::g.emplace(1);
+        std::swap(a, b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Explicit std::swap<std::vector<r55_model::Tag>::iterator> (direct & via reverse_iterator).
+        std::vector<r55_model::Tag> v(2);
+        std::optional<std::vector<r55_model::Tag>::iterator> a(v.begin()), b(v.end());
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::reverse_iterator<std::vector<r55_model::Tag>::iterator>> ra(v.rbegin()),
+            rb(v.rend());
+        r55_model::g.emplace(1);
+        ra.swap(rb);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Explicit std::swap<r55_model::ArrElem, 2> for array type.
+        std::array<r55_model::ArrElem[2], 1> a1{}, a2{};
+        r55_model::g.emplace(1);
+        std::swap(a1, a2);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Explicit std::swap<r55_model::OptSpecX>(std::optional<OptSpecX>&, ...).
+        std::optional<r55_model::OptSpecX> a(r55_model::OptSpecX{1}), b(r55_model::OptSpecX{2});
+        r55_model::g.emplace(1);
+        std::swap(a, b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::optional<std::optional<r55_model::OptSpecX>> oa(a), ob(b);
+        r55_model::g.emplace(1);
+        oa.swap(ob);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Non-template user overload `namespace std { void swap(NonTmpl&, NonTmpl&); }`.
+        std::optional<r55_model::NonTmpl> a(r55_model::NonTmpl{1}), b(r55_model::NonTmpl{2});
+        r55_model::g.emplace(1);
+        a.swap(b);
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Explicit std::operator== specialization on std::optional<r55_model::CmpX>.
+        std::optional<r55_model::CmpX> a(r55_model::CmpX{1}), b(r55_model::CmpX{2});
+        r55_model::g.emplace(1);
+        if (a == b) sum += 1;
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+        std::pair<std::optional<r55_model::CmpX>, int> p1(a, 1), p2(b, 2);
+        r55_model::g.emplace(1);
+        if (p1 == p2) sum += 1;
+        sum += *r55_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// Negative cases (MUST remain 100% warning-free under libstdc++ and libc++):
+
+int good_r55_unrelated_plain_types_unaffected_by_std_swap_specs() {
+    int sum = 0;
+    {
+        std::optional<r55_model::Plain> a(r55_model::Plain{1}), b(r55_model::Plain{2});
+        r55_model::g.emplace(1);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r55_model::g;
+    }
+    {
+        std::optional<int> a(1), b(2);
+        r55_model::g.emplace(2);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r55_model::g;
+    }
+    {
+        std::optional<r55_model::PlainEnum> a(r55_model::PE_A), b(r55_model::PE_B);
+        r55_model::g.emplace(3);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r55_model::g;
+    }
+    {
+        std::vector<int> v = {1, 2};
+        std::optional<std::vector<int>::iterator> a(v.begin()), b(v.end());
+        r55_model::g.emplace(4);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r55_model::g;
+    }
+    {
+        // Only iterator (not const_iterator) of std::vector<r55_model::Tag> was specialized.
+        std::vector<r55_model::Tag> v(2);
+        std::optional<std::vector<r55_model::Tag>::const_iterator> a(v.cbegin()), b(v.cend());
+        r55_model::g.emplace(5);
+        a.swap(b);
+        std::swap(a, b);
+        sum += *r55_model::g;
+    }
+    {
+        // Only ArrElem[2] (not ArrElem[3]) was specialized.
+        std::array<r55_model::ArrElem[3], 1> a1{}, a2{};
+        r55_model::g.emplace(6);
+        std::swap(a1, a2);
+        sum += *r55_model::g;
+    }
+    {
+        // PlainCmp is unaffected by explicit std::operator==<CmpX, CmpX>.
+        std::pair<std::optional<r55_model::PlainCmp>, int> p1(r55_model::PlainCmp{1}, 1),
+            p2(r55_model::PlainCmp{2}, 2);
+        r55_model::g.emplace(7);
+        if (p1 == p2) sum += 1;
+        sum += *r55_model::g;
+    }
+    return sum;
+}
+
+
 
 
 

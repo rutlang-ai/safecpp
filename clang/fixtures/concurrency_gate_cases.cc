@@ -42,6 +42,11 @@ constexpr T&& forward(typename remove_reference<T>::type&& t) noexcept {
     return static_cast<T&&>(t);
 }
 
+template <typename T>
+constexpr const T& as_const(T& t) noexcept {
+    return t;
+}
+
 template <typename T, typename U>
 inline constexpr bool is_same_v = false;
 template <typename T>
@@ -15904,6 +15909,287 @@ void test_r43_ref_conversion_bad() {
 
     r43_spawn_const_int_ref(g_r43_ns_val_proxy); // expected-warning {{stack address or local reference passed across thread boundary}}
     std::invoke(&r43_spawn_const_int_ref, g_r43_ns_val_proxy); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// ===========================================================================
+// Round 44 regressions:
+//   Select the actual conversion operator overload (via instantiated
+//   std::invoke AST inspection and C++ overload resolution ranking, including
+//   implicit-object cv/ref-qualification, second standard conversion rank,
+//   and template vs non-template tie-breaking) before applying provenance or
+//   Sync checks.
+// ===========================================================================
+
+static int g_r44_int = 99;
+static int g_r44_arr[2] = {10, 20};
+static std::span<int> g_r44_span{g_r44_arr, 2};
+
+struct R44Base {
+    int x = 0;
+};
+struct SAFECPP_NOT_SYNC R44DerivedNotSync : R44Base {};
+static R44Base g_r44_base{};
+static R44DerivedNotSync g_r44_derived_ns{};
+
+struct R44Proxy {
+    int member = 0;
+    operator int&() { return g_r44_int; }
+    operator const int&() const { return member; }
+};
+
+struct R44RevProxy {
+    int member = 0;
+    operator int&() { return member; }
+    operator const int&() const { return g_r44_int; }
+};
+
+struct R44NotSyncConstProxy {
+    operator R44Base&() { return g_r44_base; }
+    operator const R44DerivedNotSync&() const { return g_r44_derived_ns; }
+};
+
+struct R44PtrProxy {
+    int member = 0;
+    operator int*() { return &g_r44_int; }
+    operator const int*() const { return &member; }
+};
+
+struct R44RevPtrProxy {
+    int member = 0;
+    operator int*() { return &member; }
+    operator const int*() const { return &g_r44_int; }
+};
+
+struct R44PtrMemberProxy {
+    int* ptr = nullptr;
+    operator int*() { return &g_r44_int; }
+    operator const int*() const { return ptr; }
+};
+
+struct R44SameConstPtrProxy {
+    int member = 0;
+    operator int*() const { return const_cast<int*>(&member); }
+    operator const int*() const { return &g_r44_int; }
+};
+
+struct R44SameConstPtrProxyBad {
+    int member = 0;
+    operator int*() const { return &g_r44_int; }
+    operator const int*() const { return &member; }
+};
+
+struct R44RefQualProxy {
+    int member = 0;
+    operator int&() & { return g_r44_int; }
+    operator int&() && { return member; }
+};
+
+struct R44ConstRefQualProxy {
+    int member = 0;
+    operator const int&() const& { return member; }
+    operator const int&() const&& { return g_r44_int; }
+};
+
+struct R44BaseConv {
+    operator int&() { return g_r44_int; }
+};
+struct R44DerivedConv : R44BaseConv {
+    int member = 0;
+    operator const int&() const { return member; }
+};
+
+struct R44ExactBaseVsDerived {
+    R44DerivedNotSync member{};
+    operator const R44Base&() const { return g_r44_base; }
+    operator const R44DerivedNotSync&() const { return member; }
+};
+
+struct R44SpanRefProxy {
+    std::span<int> ms;
+    operator std::span<int>&() { return g_r44_span; }
+    operator const std::span<int>&() const { return ms; }
+};
+
+struct R44VolProxy {
+    int member = 0;
+    operator int&() { return g_r44_int; }
+    operator const int&() volatile { return const_cast<const int&>(member); }
+};
+
+struct R44TmplVsNonTmplProxy {
+    int member = 0;
+    operator int&() const { return g_r44_int; }
+    template <class T>
+    operator T&() const {
+        return member;
+    }
+};
+
+SAFECPP_SPAWN_THREAD void r44_spawn_cref(const int&) {}
+SAFECPP_SPAWN_THREAD void r44_spawn_cbase_ref(const R44Base&) {}
+SAFECPP_SPAWN_THREAD void r44_spawn_cptr(const int*) {}
+SAFECPP_SPAWN_THREAD void r44_spawn_span_val(std::span<int>) {}
+
+struct R44Executor {
+    SAFECPP_SPAWN_THREAD void spawn_cref(const int&) {}
+};
+struct R44Functor {
+    SAFECPP_SPAWN_THREAD void operator()(const int&) const {}
+};
+
+void test_r44_conversion_overload_selection_ok() {
+    int local = 0;
+    int local_arr[2] = {3, 4};
+
+    // Non-const proxy selects non-const operator int&() (global), not const operator const int&() const (member).
+    R44Proxy p{};
+    r44_spawn_cref(p);
+    std::invoke(&r44_spawn_cref, p);
+    std::invoke_r<void>(&r44_spawn_cref, p);
+    std::invoke(std::ref(r44_spawn_cref), p);
+
+    R44Executor exec{};
+    std::invoke(&R44Executor::spawn_cref, exec, p);
+    R44Functor fn{};
+    std::invoke(fn, p);
+
+    // Reversed: const proxy selects const overload (global).
+    const R44RevProxy crp{};
+    r44_spawn_cref(crp);
+    std::invoke(&r44_spawn_cref, crp);
+
+    // Non-const proxy selects Sync base ref overload, not const NotSync derived ref overload.
+    R44NotSyncConstProxy nsp{};
+    r44_spawn_cbase_ref(nsp);
+    std::invoke(&r44_spawn_cbase_ref, nsp);
+
+    // By-value pointer conversion overloads (non-const beats const; exact pointee cv beats qual conv).
+    R44PtrProxy pp{};
+    r44_spawn_cptr(pp);
+    std::invoke(&r44_spawn_cptr, pp);
+
+    const R44RevPtrProxy crpp{};
+    r44_spawn_cptr(crpp);
+    std::invoke(&r44_spawn_cptr, crpp);
+
+    R44PtrMemberProxy pmp{&local};
+    r44_spawn_cptr(pmp);
+    std::invoke(&r44_spawn_cptr, pmp);
+
+    const R44SameConstPtrProxy scpp{};
+    r44_spawn_cptr(scpp);
+    std::invoke(&r44_spawn_cptr, scpp);
+
+    // Ref-qualified conversion overloads (& vs && and const& vs const&&).
+    R44RefQualProxy rqp{};
+    r44_spawn_cref(rqp);
+    std::invoke(&r44_spawn_cref, rqp);
+
+    const R44ConstRefQualProxy crqp{};
+    r44_spawn_cref(std::move(crqp));
+    std::invoke(&r44_spawn_cref, std::move(crqp));
+
+    // Inherited non-const base conversion op beats derived const conversion op on non-const receiver.
+    R44DerivedConv dc{};
+    r44_spawn_cref(dc);
+    std::invoke(&r44_spawn_cref, dc);
+
+    // Exact Base& beats Derived& when implicit-object cv matches.
+    R44ExactBaseVsDerived ebd{};
+    r44_spawn_cbase_ref(ebd);
+    std::invoke(&r44_spawn_cbase_ref, ebd);
+
+    // Reference-returning view conversion: non-const selects global span.
+    R44SpanRefProxy srp{std::span<int>{local_arr, 2}};
+    r44_spawn_span_val(srp);
+    std::invoke(&r44_spawn_span_val, srp);
+
+    // Non-volatile beats volatile on non-volatile receiver.
+    R44VolProxy vp{};
+    r44_spawn_cref(vp);
+    std::invoke(&r44_spawn_cref, vp);
+
+    // Non-template conversion op beats template conversion op.
+    R44TmplVsNonTmplProxy tvnt{};
+    r44_spawn_cref(tvnt);
+    std::invoke(&r44_spawn_cref, tvnt);
+}
+
+void test_r44_conversion_overload_selection_bad() {
+    int local = 0;
+    int local_arr[2] = {3, 4};
+
+    // Const proxy selects const operator const int&() const (member) -> StackAddr.
+    const R44Proxy cp{};
+    r44_spawn_cref(cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke_r<void>(&r44_spawn_cref, cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(std::ref(r44_spawn_cref), cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R44Proxy p{};
+    const R44Proxy& p_cref = p;
+    r44_spawn_cref(p_cref); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, p_cref); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r44_spawn_cref(std::as_const(p)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, std::as_const(p)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R44Executor exec{};
+    std::invoke(&R44Executor::spawn_cref, exec, cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R44Functor fn{};
+    std::invoke(fn, cp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Reversed: non-const proxy selects non-const overload (member) -> StackAddr.
+    R44RevProxy rp{};
+    r44_spawn_cref(rp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, rp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Const proxy selects const NotSync derived ref overload -> NotSync.
+    const R44NotSyncConstProxy cnsp{};
+    r44_spawn_cbase_ref(cnsp); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&r44_spawn_cbase_ref, cnsp); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // Pointer conversion overloads selecting member/local-forwarding overload -> StackAddr.
+    const R44PtrProxy cpp{};
+    r44_spawn_cptr(cpp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cptr, cpp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    R44RevPtrProxy rpp{};
+    r44_spawn_cptr(rpp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cptr, rpp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const R44PtrMemberProxy cpmp{&local};
+    r44_spawn_cptr(cpmp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cptr, cpmp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const R44SameConstPtrProxyBad scppb{};
+    r44_spawn_cptr(scppb); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cptr, scppb); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Ref-qualified conversion overloads selecting member overload -> StackAddr.
+    R44RefQualProxy rqp{};
+    r44_spawn_cref(std::move(rqp)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, std::move(rqp)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r44_spawn_cref(R44RefQualProxy{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, R44RefQualProxy{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const R44ConstRefQualProxy crqp{};
+    r44_spawn_cref(crqp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, crqp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Const derived proxy selects derived const conversion op (member) -> StackAddr.
+    const R44DerivedConv cdc{};
+    r44_spawn_cref(cdc); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, cdc); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Const span-ref proxy selects local-backed span member -> StackAddr.
+    const R44SpanRefProxy csrp{std::span<int>{local_arr, 2}};
+    r44_spawn_span_val(csrp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_span_val, csrp); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Volatile receiver selects volatile overload (member) -> StackAddr.
+    volatile R44VolProxy vvp{};
+    r44_spawn_cref(vvp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r44_spawn_cref, vvp); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
 #pragma clang diagnostic pop

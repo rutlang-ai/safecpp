@@ -162,6 +162,13 @@ NUMERIC_MESSAGE_GATE = {
 NUMERIC_MESSAGE_PREFIXES = (
     ('32-bit unsigned parameter requires a named ABI or protocol type', 'u32-parameters'),
 )
+RESOURCE_MESSAGES = frozenset((
+    'resource handle leaked without release',
+    'overwriting open resource handle leaks previous resource',
+    'double release/close of resource handle',
+    'resource handle released with mismatched releaser',
+    'use of resource handle after close/release',
+))
 
 
 def findings(result):
@@ -184,9 +191,11 @@ def findings(result):
                     break
         if message in PTR_ARITH_MESSAGES:
             gate = 'ptr-arith'
+        elif message in RESOURCE_MESSAGES:
+            gate = 'resource'
         elif message.startswith(("read before definite initialization of '",
-                               "constructor may leave field '",
-                               "incomplete definite initialization analysis")):
+                                 "constructor may leave field '",
+                                 "incomplete definite initialization analysis")):
             gate = 'init'
         elif message.startswith('[reset] '):
             gate = 'reset'

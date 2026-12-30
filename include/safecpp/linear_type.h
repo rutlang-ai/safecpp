@@ -59,6 +59,10 @@
 #define SAFECPP_MAY_REENTER_ALL [[clang::annotate("safecpp.may_reenter.all")]]
 #define SAFECPP_NO_REENTER [[clang::annotate("safecpp.no_reenter")]]
 #define SAFECPP_STABLE_LEASE [[clang::annotate("safecpp.stable_lease")]]
+// Generic resource lifecycle contracts for safecpp-resource-leak-gate.
+#define SAFECPP_ACQUIRE_RESOURCE(kind) [[clang::annotate("safecpp.acquire_resource:" kind)]]
+#define SAFECPP_RELEASE_RESOURCE(kind) [[clang::annotate("safecpp.release_resource:" kind)]]
+#define SAFECPP_ESCAPE_RESOURCE(kind) [[clang::annotate("safecpp.escape_resource:" kind)]]
 #else
 #define SAFECPP_LIFETIMEBOUND
 #define SAFECPP_NOESCAPE
@@ -76,6 +80,9 @@
 #define SAFECPP_MAY_REENTER_ALL
 #define SAFECPP_NO_REENTER
 #define SAFECPP_STABLE_LEASE
+#define SAFECPP_ACQUIRE_RESOURCE(kind)
+#define SAFECPP_RELEASE_RESOURCE(kind)
+#define SAFECPP_ESCAPE_RESOURCE(kind)
 #endif
 
 // The CFG plugin recognizes the guard independently of Clang's support

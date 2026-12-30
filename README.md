@@ -53,6 +53,7 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
 | `ptr-arith` *(opt-in)* | Raw pointer arithmetic (`p + n`, `p - n`, `p += n`, `p -= n`), raw pointer increment/decrement (`++p`, `p++`, `--p`, `p--`), unchecked raw pointer subscripting (`p[i]`, `i[p]`, decayed array parameters), and constant-array out-of-bounds indexing (plus `-Werror=array-bounds`), while allowing pointer difference (`p1 - p2`), in-bounds constant-array indexing and end pointers (`arr + N`), range-based `for` over arrays, and `std::span`/`std::array`. Enable explicitly via `--checks ptr-arith` (combinable with other checks). |
+| `resource` *(opt-in)* | Intraprocedural CFG resource leak, overwrite leak, double close/release, mismatched releaser, and use-after-close checks for POSIX/C handles (`open`/`close`, `fopen`/`fclose`, `popen`/`pclose`, `opendir`/`closedir`, `dlopen`/`dlclose`) and custom `SAFECPP_ACQUIRE_RESOURCE(kind)` / `SAFECPP_RELEASE_RESOURCE(kind)` / `SAFECPP_ESCAPE_RESOURCE(kind)` contracts. Enable with `--checks resource` (combinable with other checks). |
 | `u64-to-i64` | Opt-in: range proofs for `u64` / non-`i64` to `i64` conversions and integer/enum bit casts (`safecpp-u64-to-i64`). |
 | `overflow-result` | Opt-in: checked arithmetic status `[[nodiscard]]` and explicit return contracts (`safecpp-overflow-result`). |
 | `integer-arithmetic` | Opt-in: integer arithmetic range proofs, `range_int` indexing/narrowing, and destination fit (`safecpp-integer-arithmetic`). |
@@ -66,7 +67,7 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `mixed-sign-compare` | Opt-in: mixed signed/unsigned integer comparisons (`safecpp-mixed-sign-compare`). |
 | `default` | Group shorthand for the 14 default checks (`cfg,pointer,heap,allocator,init,reset,lifetime,shard,sensitive,cstring,null,crypto,stack,type`). |
 | `numeric` | Group shorthand for the 11 opt-in numeric and style gates (`u64-to-i64,overflow-result,integer-arithmetic,nodiscard,address-addition,cast-style,str-bound,numeric-accumulator,signed-buffer,u32-parameters,mixed-sign-compare`). |
-| `all` | Group shorthand enabling all 26 checks (`default` + `ptr-arith` + `numeric`). |
+| `all` | Group shorthand enabling all 27 checks (`default` + `ptr-arith` + `resource` + `numeric`). |
 
 The existing `safecpp-cfg` command runs the same checks as
 `safecpp check --checks cfg`.
@@ -191,7 +192,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `integer_conversion_base.h` / `integer_conversion.h`: `try_u64_to_i64`, `try_signed_magnitude`.
 - `modular_int.h`: Typed wrapping domains (`ModularBits`, `WrapSeq<Tag, T>`, `TelemetryCounter`) isolated from lengths and buffer offsets.
 - `checked_index_range.h`: Checked half-open `[0, Cap)` loop iterator.
-- `linear_type.h`: Clang `-Wconsumed` linear typestate, region-level storage invalidation (`SAFECPP_VIEW_REGION`, `SAFECPP_INVALIDATES_REGION`, `SAFECPP_REBINDS`), and reentrant callback / stable-lease contracts (`SAFECPP_OWNER_KIND`, `SAFECPP_MAY_REENTER`, `SAFECPP_NO_REENTER`, `SAFECPP_STABLE_LEASE`).
+- `linear_type.h`: Clang `-Wconsumed` linear typestate, region-level storage invalidation (`SAFECPP_VIEW_REGION`, `SAFECPP_INVALIDATES_REGION`, `SAFECPP_REBINDS`), reentrant callback / stable-lease contracts (`SAFECPP_OWNER_KIND`, `SAFECPP_MAY_REENTER`, `SAFECPP_NO_REENTER`, `SAFECPP_STABLE_LEASE`), and generic resource lifecycle contracts (`SAFECPP_ACQUIRE_RESOURCE`, `SAFECPP_RELEASE_RESOURCE`, `SAFECPP_ESCAPE_RESOURCE`).
 - `complete_reset.h`: Reusable object reset contracts (`SAFECPP_REUSABLE`, `SAFECPP_RESET_FIELD`, `SAFECPP_PRESERVE`, `SAFECPP_GENERATION`, `SAFECPP_RETIRE_FIELD`, `SAFECPP_RESET_CALLBACK`, `SAFECPP_ACQUIRE`, `SAFECPP_PUBLISH`).
 - `byte_span.h`: Overflow-safe byte-span containment and interval helpers.
 - `object_lifetime.h`: Type/alignment-checked byte loads/stores (`try_load_bytes`, `try_store_bytes`, `try_start_lifetime_as`) and construction-state-tracked inline storage (`typed_slot<T>`).
@@ -213,7 +214,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
   - `safecpp-integer-arithmetic` / `safecpp-overflow-result` / `safecpp-mixed-sign-compare`
   - `safecpp-explicit-cast-style` / `safecpp-nodiscard` / `safecpp-u32-parameters`
   - `safecpp-signed-buffer-arithmetic` / `safecpp-address-addition` / `safecpp-numeric-accumulator` / `safecpp-str-bound`
-  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, and raw pointer arithmetic & bounds gates
+  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate` / `safecpp-resource-leak-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, raw pointer arithmetic & bounds, and resource-leak gates
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 

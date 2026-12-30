@@ -1966,6 +1966,10 @@ template <typename C>
 auto data(C& c) {
     return c.data();
 }
+template <typename T, size_t N>
+constexpr T* data(T (&a)[N]) noexcept {
+    return a;
+}
 template <typename It>
 It next(It it, long n = 1) {
     return it + n;
@@ -22148,6 +22152,527 @@ void bad_r49_provably_empty_range_controls(std::vector<std::function<int()>>& es
         (void)std::merge(empty_src.begin(), empty_src.end(), nonempty_src.begin(),
                          nonempty_src.end(), std::back_inserter(dst));
         use_int(*dst_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+// ---- Round 50: lifetime-extended temporary storage invalidation at scope exit ----
+
+struct R50Holder {
+    std::vector<int> v;
+    int x = 0;
+};
+R50Holder r50_make_holder();
+
+struct R50Inner {
+    std::vector<int> v;
+    int x = 0;
+};
+struct R50Outer {
+    R50Inner inner;
+};
+R50Outer r50_make_outer();
+
+struct R50Base {
+    std::vector<int> v;
+};
+struct R50Derived : R50Base {};
+R50Derived r50_make_derived();
+
+struct R50ArrHolder {
+    std::vector<int> arr[2];
+};
+R50ArrHolder r50_make_arr_holder();
+
+struct R50SpHolder {
+    std::unique_ptr<int> up;
+    std::shared_ptr<int> sp;
+};
+R50SpHolder r50_make_sp_holder();
+
+struct R50PairHolder {
+    std::pair<std::vector<int>, int> p;
+};
+R50PairHolder r50_make_pair_holder();
+
+struct R50SpPairHolder {
+    std::pair<std::unique_ptr<int>, int> p;
+};
+R50SpPairHolder r50_make_sp_pair_holder();
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R50RefHolder {
+    std::vector<int>& ref;
+};
+R50RefHolder r50_make_ref_holder(std::vector<int>& o);
+
+extern std::vector<int> r50_global_vec;
+void r50_side_effect();
+
+void bad_r50_lifetime_extended_temp_storage(std::vector<int>& outer,
+                                            std::string& outer_str,
+                                            std::pair<std::vector<int>, int>& outer_pair,
+                                            R50Inner& outer_inner,
+                                            bool cond) {
+    // Direct lvalue reference lifetime-extending a vector temporary (data/begin/subscript/span).
+    {
+        const int* p = nullptr;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            p = v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::vector<int>::const_iterator it;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            it = v.begin();
+        }
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            p = &v[0];
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::span<const int> sp;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            sp = std::span<const int>(v);
+        }
+        use_int(sp[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Rvalue reference lifetime extension.
+    {
+        const int* p = nullptr;
+        {
+            auto&& v = std::vector<int>(1, 42);
+            p = v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // String temporary extended by reference (string_view, c_str, data).
+    {
+        std::string_view sv;
+        {
+            const auto& s = std::string("hello world long string");
+            sv = s;
+        }
+        use_int(sv[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const char* p = nullptr;
+        {
+            const auto& s = std::string("hello world long string");
+            p = s.c_str();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // std::array and C-array lifetime-extended temporaries.
+    {
+        const int* p = nullptr;
+        {
+            const auto& arr = std::array<int, 2>{1, 2};
+            p = arr.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const int (&arr)[2] = {1, 2};
+            p = std::data(arr);
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Struct-with-vector, member subobject, derived-to-base, array-element, comma, and conditional
+    // lifetime extension.
+    {
+        const int* p = nullptr;
+        {
+            const auto& obj = R50Holder{std::vector<int>(1, 42), 1};
+            p = obj.v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sub = r50_make_holder().v;
+            p = sub.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const R50Base& b = r50_make_derived();
+            p = b.v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& elem = r50_make_arr_holder().arr[0];
+            p = elem.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sub = (r50_side_effect(), r50_make_holder().v);
+            p = sub.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sub = cond ? r50_make_holder().v : r50_make_holder().v;
+            p = sub.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            auto&& v = cond ? std::move(outer) : r50_make_holder().v;
+            p = v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Reference chained to lifetime-extended temporary.
+    {
+        const int* p = nullptr;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            const auto& v2 = v;
+            p = v2.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Smart-pointer temporary & subobject smart-pointer temporary.
+    {
+        const int* p = nullptr;
+        {
+            const auto& sp = std::make_unique<int>(42);
+            p = sp.get();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sp = std::make_shared<int>(42);
+            p = sp.get();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& up = r50_make_sp_holder().up;
+            p = up.get();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Structured binding lifetime-extending pair, struct, and member subobject temporaries.
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = std::pair<std::vector<int>, int>{std::vector<int>(1, 42), 1};
+            p = a.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = r50_make_outer().inner;
+            p = a.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Partial conditional lifetime-extended structured bindings (pair and aggregate struct + callbacks).
+    {
+        const int* p = nullptr;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : r50_make_pair_holder().p;
+            p = a.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const int* p = nullptr;
+        {
+            auto&& [v, x] = cond ? std::move(outer_inner) : r50_make_outer().inner;
+            p = v.data();
+        }
+        use_int(*p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::function<int()> cb;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : r50_make_pair_holder().p;
+            cb = [&a]() { return a[0]; };
+        }
+        use_int(cb()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> cb;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : r50_make_pair_holder().p;
+            cb = [p = a.data()]() { return *p; };
+        }
+        use_int(cb()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    // Callbacks capturing lifetime-extended temporaries (by-ref, init-capture, scalar ref).
+    {
+        std::function<int()> cb;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            cb = [&]() { return v[0]; };
+        }
+        use_int(cb()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> cb;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            cb = [p = v.data()]() { return *p; };
+        }
+        use_int(cb()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    {
+        std::function<int()> cb;
+        {
+            const int& r = 42;
+            cb = [&r]() { return r; };
+        }
+        use_int(cb()); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    // Non-owning view temporary still tracks outer string mutation, and pair-of-iterator temporary
+    // still tracks outer vector mutation.
+    {
+        const auto& sv = std::string_view(outer_str);
+        outer_str.push_back('x');
+        use_int(sv[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        const auto& pr = std::pair<std::vector<int>::iterator, int>{outer.begin(), 1};
+        outer.push_back(99);
+        use_int(*pr.first); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+void ok_r50_lifetime_extended_temp_negative_controls(std::vector<int>& outer,
+                                                     const std::string& outer_str,
+                                                     const R50Holder& outer_holder,
+                                                     const R50Outer& outer_nested,
+                                                     std::pair<std::vector<int>, int>& outer_pair,
+                                                     R50Inner& outer_inner,
+                                                     std::pair<std::unique_ptr<int>, int>& outer_sp_pair,
+                                                     std::unique_ptr<int>& outer_up,
+                                                     bool cond) {
+    // Reference to existing local, parameter, rvalue-ref to existing, and global.
+    {
+        std::vector<int> local_outer(1, 42);
+        const int* p = nullptr;
+        {
+            const auto& ref = local_outer;
+            p = ref.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = outer;
+            p = ref.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            auto&& ref = std::move(outer);
+            p = ref.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = r50_global_vec;
+            p = ref.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = outer_holder.v;
+            p = ref.data();
+        }
+        use_int(*p);
+    }
+    // Using pointer inside the same scope while lifetime-extended temporary is still alive.
+    {
+        const auto& v = std::vector<int>(1, 42);
+        const int* p = v.data();
+        use_int(*p);
+    }
+    // Lifetime-extended non-owning view / span / iterator / pointer to outer object.
+    {
+        const char* p = nullptr;
+        {
+            const auto& sv = std::string_view(outer_str);
+            p = sv.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sp = std::span<const int>(outer);
+            p = sp.data();
+        }
+        use_int(*p);
+    }
+    {
+        std::vector<int>::iterator q;
+        {
+            const auto& it = outer.begin();
+            q = it;
+        }
+        use_int(*q);
+    }
+    // Reference member inside extended temporary or reference field on temporary does not
+    // invalidate the referenced outer container.
+    {
+        const int* p = nullptr;
+        {
+            const auto& h = R50RefHolder{outer};
+            p = h.ref.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& hr = r50_make_ref_holder(outer).ref;
+            p = hr.data();
+        }
+        use_int(*p);
+    }
+    // Reference structured bindings to existing object or pair holding reference element.
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = outer_nested.inner;
+            p = a.data();
+        }
+        use_int(*p);
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = std::pair<std::vector<int>&, int>{outer, 1};
+            p = a.data();
+        }
+        use_int(*p);
+    }
+    {
+        const char* p = nullptr;
+        {
+            const auto& [sv, n] = std::pair<std::string_view, int>{outer_str, 1};
+            p = sv.data();
+        }
+        use_int(*p);
+    }
+    // Shared_ptr temporary with surviving co-owner.
+    {
+        std::shared_ptr<int> keep;
+        const int* p = nullptr;
+        {
+            const auto& sp = std::make_shared<int>(42);
+            keep = sp;
+            p = sp.get();
+        }
+        use_int(*p);
+    }
+    // Partial conditional extension must not invalidate unrelated aliases of outer objects.
+    {
+        const int* q = outer.data();
+        {
+            auto&& v = cond ? std::move(outer) : r50_make_holder().v;
+            (void)v;
+        }
+        use_int(*q);
+    }
+    {
+        const int* q = outer_up.get();
+        {
+            auto&& up = cond ? std::move(outer_up) : r50_make_sp_holder().up;
+            (void)up;
+        }
+        use_int(*q);
+    }
+    {
+        const int* q = outer_pair.first.data();
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : r50_make_pair_holder().p;
+            (void)a;
+        }
+        use_int(*q);
+    }
+    {
+        const int* q = outer_inner.v.data();
+        {
+            auto&& [v, x] = cond ? std::move(outer_inner) : r50_make_outer().inner;
+            (void)v;
+        }
+        use_int(*q);
+    }
+    {
+        const int* q = outer_sp_pair.first.get();
+        {
+            auto&& [sp, n] = cond ? std::move(outer_sp_pair) : r50_make_sp_pair_holder().p;
+            (void)sp;
+        }
+        use_int(*q);
+    }
+    {
+        std::function<int()> cb;
+        {
+            auto& [a, b] = outer_pair;
+            cb = [&a]() { return a[0]; };
+        }
+        use_int(cb());
+    }
+    // Reassigned pointer after scope exit.
+    {
+        const int* p = nullptr;
+        {
+            const auto& v = std::vector<int>(1, 42);
+            p = v.data();
+        }
+        p = outer.data();
+        use_int(*p);
+    }
+    // Callback capturing reference to outer parameter.
+    {
+        std::function<int()> cb;
+        {
+            const auto& ref = outer;
+            cb = [&]() { return ref[0]; };
+        }
+        use_int(cb());
     }
 }
 

@@ -8136,6 +8136,515 @@ int ok_cases(bool cond,
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_r50_lifetime_extended_temp_storage(self) -> None:
+        src = self.root / 'r50_lifetime_extended_temp_storage.cc'
+        src.write_text(r'''
+#include <array>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+struct Holder {
+    std::vector<int> v;
+    int x = 0;
+};
+Holder make_holder();
+
+struct Inner {
+    std::vector<int> v;
+    int x = 0;
+};
+struct Outer {
+    Inner inner;
+};
+Outer make_outer();
+
+struct Base {
+    std::vector<int> v;
+};
+struct Derived : Base {};
+Derived make_derived();
+
+struct ArrHolder {
+    std::vector<int> arr[2];
+};
+ArrHolder make_arr_holder();
+
+struct SpHolder {
+    std::unique_ptr<int> up;
+    std::shared_ptr<int> sp;
+};
+SpHolder make_sp_holder();
+
+struct PairHolder {
+    std::pair<std::vector<int>, int> p;
+};
+PairHolder make_pair_holder();
+
+struct SpPairHolder {
+    std::pair<std::unique_ptr<int>, int> p;
+};
+SpPairHolder make_sp_pair_holder();
+
+struct [[clang::annotate("safecpp.allow_view_field")]] RefHolder {
+    std::vector<int>& ref;
+};
+RefHolder make_ref_holder(std::vector<int>& o);
+
+extern std::vector<int> g_vec;
+void side_effect();
+
+int run_cases(std::vector<int>& outer,
+              std::string& outer_str,
+              const Holder& outer_holder,
+              const Outer& outer_nested,
+              std::pair<std::vector<int>, int>& outer_pair,
+              Inner& outer_inner,
+              std::pair<std::unique_ptr<int>, int>& outer_sp_pair,
+              std::unique_ptr<int>& outer_up,
+              bool cond) {
+    int acc = 0;
+
+#ifdef TEST_VEC_LREF_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& v = std::vector<int>{42};
+            p = v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_VEC_RREF_BAD
+    {
+        const int* p = nullptr;
+        {
+            auto&& v = std::vector<int>{42};
+            p = v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_VEC_BEGIN_BAD
+    {
+        std::vector<int>::const_iterator it;
+        {
+            const auto& v = std::vector<int>{42};
+            it = v.begin();
+        }
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_VEC_SPAN_BAD
+    {
+        std::span<const int> sp;
+        {
+            const auto& v = std::vector<int>{42};
+            sp = std::span(v);
+        }
+        acc += sp[0];
+    }
+#endif
+
+#ifdef TEST_STR_SV_BAD
+    {
+        std::string_view sv;
+        {
+            const auto& s = std::string("hello world long string");
+            sv = s;
+        }
+        acc += sv[0];
+    }
+#endif
+
+#ifdef TEST_STD_ARRAY_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& arr = std::array<int, 2>{1, 2};
+            p = arr.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_C_ARRAY_STD_DATA_BAD
+    {
+        const int* p = nullptr;
+        {
+            const int (&arr)[2] = {1, 2};
+            p = std::data(arr);
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_STRUCT_MEMBER_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& obj = Holder{{42}, 1};
+            p = obj.v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_SUBOBJECT_MEMBER_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& sub = make_holder().v;
+            p = sub.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_DERIVED_TO_BASE_BAD
+    {
+        const int* p = nullptr;
+        {
+            const Base& b = make_derived();
+            p = b.v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_SUBOBJECT_ARRAY_ELEM_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& elem = make_arr_holder().arr[0];
+            p = elem.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_SUBOBJECT_UNIQUE_PTR_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& up = make_sp_holder().up;
+            p = up.get();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_DECOMP_SUBOBJECT_BAD
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = make_outer().inner;
+            p = a.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_PARTIAL_COND_EXT_BAD
+    {
+        const int* p = nullptr;
+        {
+            auto&& v = cond ? std::move(outer) : make_holder().v;
+            p = v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_PARTIAL_COND_DECOMP_PAIR_BAD
+    {
+        const int* p = nullptr;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : make_pair_holder().p;
+            p = a.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_PARTIAL_COND_DECOMP_STRUCT_BAD
+    {
+        const int* p = nullptr;
+        {
+            auto&& [v, x] = cond ? std::move(outer_inner) : make_outer().inner;
+            p = v.data();
+        }
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_PARTIAL_COND_DECOMP_CB_BAD
+    {
+        std::function<int()> cb;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : make_pair_holder().p;
+            cb = [&a]() { return a[0]; };
+        }
+        acc += cb();
+    }
+#endif
+
+#ifdef TEST_PARTIAL_COND_DECOMP_INIT_CB_BAD
+    {
+        std::function<int()> cb;
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : make_pair_holder().p;
+            cb = [p = a.data()]() { return *p; };
+        }
+        acc += cb();
+    }
+#endif
+
+#ifdef TEST_CB_CAP_EXT_TEMP_BAD
+    {
+        std::function<int()> cb;
+        {
+            const auto& v = std::vector<int>{42};
+            cb = [p = v.data()]() { return *p; };
+        }
+        acc += cb();
+    }
+#endif
+
+#ifdef TEST_EXT_PAIR_ITER_MUTATED_BAD
+    {
+        const auto& pr = std::pair<std::vector<int>::iterator, int>{outer.begin(), 1};
+        outer.push_back(99);
+        acc += *pr.first;
+    }
+#endif
+
+    // Negative controls (all must remain clean).
+    {
+        std::vector<int> local_outer{42};
+        const int* p = nullptr;
+        {
+            const auto& ref = local_outer;
+            p = ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = outer;
+            p = ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            auto&& ref = std::move(outer);
+            p = ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = g_vec;
+            p = ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& ref = outer_holder.v;
+            p = ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const auto& v = std::vector<int>{42};
+        const int* p = v.data();
+        acc += *p;
+    }
+    {
+        const char* p = nullptr;
+        {
+            const auto& sv = std::string_view(outer_str);
+            p = sv.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& sp = std::span(outer);
+            p = sp.data();
+        }
+        acc += *p;
+    }
+    {
+        const auto& v_copy = std::vector<int>(outer.begin(), outer.end());
+        outer.push_back(99);
+        acc += v_copy[0];
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& h = RefHolder{outer};
+            p = h.ref.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& hr = make_ref_holder(outer).ref;
+            p = hr.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = outer_nested.inner;
+            p = a.data();
+        }
+        acc += *p;
+    }
+    {
+        const int* p = nullptr;
+        {
+            const auto& [a, b] = std::pair<std::vector<int>&, int>{outer, 1};
+            p = a.data();
+        }
+        acc += *p;
+    }
+    {
+        std::shared_ptr<int> keep;
+        const int* p = nullptr;
+        {
+            const auto& sp = std::make_shared<int>(42);
+            keep = sp;
+            p = sp.get();
+        }
+        acc += *p;
+    }
+    {
+        const int* q = outer.data();
+        {
+            auto&& v = cond ? std::move(outer) : make_holder().v;
+            (void)v;
+        }
+        acc += *q;
+    }
+    {
+        const int* q = outer_up.get();
+        {
+            auto&& up = cond ? std::move(outer_up) : make_sp_holder().up;
+            (void)up;
+        }
+        acc += *q;
+    }
+    {
+        const int* q = outer_pair.first.data();
+        {
+            auto&& [a, b] = cond ? std::move(outer_pair) : make_pair_holder().p;
+            (void)a;
+        }
+        acc += *q;
+    }
+    {
+        const int* q = outer_inner.v.data();
+        {
+            auto&& [v, x] = cond ? std::move(outer_inner) : make_outer().inner;
+            (void)v;
+        }
+        acc += *q;
+    }
+    {
+        const int* q = outer_sp_pair.first.get();
+        {
+            auto&& [sp, n] = cond ? std::move(outer_sp_pair) : make_sp_pair_holder().p;
+            (void)sp;
+        }
+        acc += *q;
+    }
+    {
+        std::function<int()> cb;
+        {
+            auto& [a, b] = outer_pair;
+            cb = [&a]() { return a[0]; };
+        }
+        acc += cb();
+    }
+    {
+        std::function<int()> cb;
+        {
+            const auto& ref = outer;
+            cb = [&]() { return ref[0]; };
+        }
+        acc += cb();
+    }
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <array>\n#include <memory>\n#include <span>\n#include <string_view>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        cases = [
+            ('-DTEST_VEC_LREF_BAD', inv_msg),
+            ('-DTEST_VEC_RREF_BAD', inv_msg),
+            ('-DTEST_VEC_BEGIN_BAD', inv_msg),
+            ('-DTEST_VEC_SPAN_BAD', inv_msg),
+            ('-DTEST_STR_SV_BAD', inv_msg),
+            ('-DTEST_STD_ARRAY_BAD', inv_msg),
+            ('-DTEST_C_ARRAY_STD_DATA_BAD', inv_msg),
+            ('-DTEST_STRUCT_MEMBER_BAD', inv_msg),
+            ('-DTEST_SUBOBJECT_MEMBER_BAD', inv_msg),
+            ('-DTEST_DERIVED_TO_BASE_BAD', inv_msg),
+            ('-DTEST_SUBOBJECT_ARRAY_ELEM_BAD', inv_msg),
+            ('-DTEST_SUBOBJECT_UNIQUE_PTR_BAD', inv_msg),
+            ('-DTEST_DECOMP_SUBOBJECT_BAD', inv_msg),
+            ('-DTEST_PARTIAL_COND_EXT_BAD', inv_msg),
+            ('-DTEST_PARTIAL_COND_DECOMP_PAIR_BAD', inv_msg),
+            ('-DTEST_PARTIAL_COND_DECOMP_STRUCT_BAD', inv_msg),
+            ('-DTEST_PARTIAL_COND_DECOMP_CB_BAD', esc_msg),
+            ('-DTEST_PARTIAL_COND_DECOMP_INIT_CB_BAD', esc_msg),
+            ('-DTEST_CB_CAP_EXT_TEMP_BAD', esc_msg),
+            ('-DTEST_EXT_PAIR_ITER_MUTATED_BAD', inv_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

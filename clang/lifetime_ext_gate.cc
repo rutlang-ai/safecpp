@@ -193,38 +193,130 @@ struct ContainerKey {
     }
 };
 
+const ValueDecl* canonical_value_decl(const ValueDecl* d) {
+    if (!d) return nullptr;
+    return dyn_cast<ValueDecl>(d->getCanonicalDecl());
+}
+
+const VarDecl* canonical_var_decl(const VarDecl* d) {
+    if (!d) return nullptr;
+    return dyn_cast<VarDecl>(d->getCanonicalDecl());
+}
+
+enum class TempExtensionKind : uint8_t {
+    None = 0,
+    Partial = 1,
+    AllPaths = 2,
+};
+
+TempExtensionKind classify_temp_extension_for_decl(const Expr* e,
+                                                   const ValueDecl* decl,
+                                                   unsigned depth = 0) {
+    if (!e || !decl || depth > 16) return TempExtensionKind::None;
+    const ValueDecl* cdecl = canonical_value_decl(decl);
+    while (e) {
+        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+            const ValueDecl* ext = canonical_value_decl(mte->getExtendingDecl());
+            return (ext && ext == cdecl) ? TempExtensionKind::AllPaths
+                                         : TempExtensionKind::None;
+        }
+        if (const auto* c = dyn_cast<ExprWithCleanups>(e)) {
+            e = c->getSubExpr();
+        } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            switch (cast->getCastKind()) {
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_ArrayToPointerDecay:
+                    e = cast->getSubExpr();
+                    continue;
+                default:
+                    return TempExtensionKind::None;
+            }
+        } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (me->isArrow()) return TempExtensionKind::None;
+            const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+            if (!fd || fd->getType()->isReferenceType()) return TempExtensionKind::None;
+            e = me->getBase();
+        } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            e = ase->getBase();
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                e = bo->getRHS();
+            } else if (bo->getOpcode() == BO_PtrMemD) {
+                e = bo->getLHS();
+            } else {
+                return TempExtensionKind::None;
+            }
+        } else if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            const TempExtensionKind tk =
+                classify_temp_extension_for_decl(cond->getTrueExpr(), cdecl, depth + 1);
+            const TempExtensionKind fk =
+                classify_temp_extension_for_decl(cond->getFalseExpr(), cdecl, depth + 1);
+            if (tk == TempExtensionKind::AllPaths && fk == TempExtensionKind::AllPaths) {
+                return TempExtensionKind::AllPaths;
+            }
+            if (tk != TempExtensionKind::None || fk != TempExtensionKind::None) {
+                return TempExtensionKind::Partial;
+            }
+            return TempExtensionKind::None;
+        } else {
+            return TempExtensionKind::None;
+        }
+    }
+    return TempExtensionKind::None;
+}
+
+bool is_lifetime_extended_temp_ref(const VarDecl* vd, bool include_partial = false) {
+    if (!vd || !vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
+    if (!vd->getType()->isReferenceType()) return false;
+    const TempExtensionKind kind = classify_temp_extension_for_decl(vd->getInit(), vd);
+    return include_partial ? (kind != TempExtensionKind::None)
+                           : (kind == TempExtensionKind::AllPaths);
+}
+
+bool is_lifetime_extended_decomp(const DecompositionDecl* dd, bool include_partial = false) {
+    if (!dd || !dd->hasLocalStorage() || !dd->getType()->isReferenceType()) return false;
+    const TempExtensionKind kind = classify_temp_extension_for_decl(dd->getInit(), dd);
+    return include_partial ? (kind != TempExtensionKind::None)
+                           : (kind == TempExtensionKind::AllPaths);
+}
+
 bool is_reference_to_existing_object(const DecompositionDecl* dd) {
     if (!dd || !dd->getType()->isReferenceType()) return false;
     const Expr* init = dd->getInit();
-    while (init) {
-        if (const auto* c = dyn_cast<ExprWithCleanups>(init)) {
-            init = c->getSubExpr();
-        } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
-            init = p->getSubExpr();
-        } else {
-            break;
-        }
-    }
-    return init && !isa<MaterializeTemporaryExpr>(init);
+    return init && classify_temp_extension_for_decl(init, dd) != TempExtensionKind::AllPaths;
 }
 
 // True iff `ck` represents function-local storage (a local variable, owning
-// structured binding, or by-value parameter, or a direct value subobject/element
-// thereof) destroyed when the current function returns. A `ContainerKey` whose
-// `base` is a pointer or reference `VarDecl` represents that pointer's pointee
-// (`*p`) or reference's referent — i.e., caller-owned or external storage, not
-// the stack slot of the pointer/reference variable itself. Crossing a
+// structured binding, lifetime-extended temporary reference, or by-value
+// parameter, or a direct value subobject/element thereof) destroyed when the
+// current function returns. A `ContainerKey` whose `base` is a pointer or
+// non-extending reference `VarDecl` represents that pointer's pointee (`*p`)
+// or reference's referent — i.e., caller-owned or external storage, not the
+// stack slot of the pointer/reference variable itself. Crossing a
 // pointer/reference field or an indirect (pointer-valued) element likewise
 // leaves the local object's storage.
 bool is_local_storage_container_key(const ContainerKey& ck) {
     QualType vty;
     if (const auto* bd = dyn_cast_or_null<BindingDecl>(ck.base)) {
         const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
-        if (!dd || !dd->hasLocalStorage() || is_reference_to_existing_object(dd)) return false;
+        if (!dd || !dd->hasLocalStorage()) return false;
+        if (dd->getType()->isReferenceType() &&
+            !is_lifetime_extended_decomp(dd, /*include_partial=*/true)) {
+            return false;
+        }
         vty = bd->getType();
     } else if (const auto* vd = dyn_cast_or_null<VarDecl>(ck.base)) {
         if (!vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
         vty = vd->getType();
+        if (!vty.isNull() && vty->isReferenceType()) {
+            if (!is_lifetime_extended_temp_ref(vd, /*include_partial=*/true)) return false;
+            vty = vty.getNonReferenceType();
+        }
     } else {
         return false;
     }
@@ -248,16 +340,6 @@ enum class InvalidationKind : uint8_t {
     DescendantsOnly = 2,
     All = 3,
 };
-
-const ValueDecl* canonical_value_decl(const ValueDecl* d) {
-    if (!d) return nullptr;
-    return dyn_cast<ValueDecl>(d->getCanonicalDecl());
-}
-
-const VarDecl* canonical_var_decl(const VarDecl* d) {
-    if (!d) return nullptr;
-    return dyn_cast<VarDecl>(d->getCanonicalDecl());
-}
 
 const FieldDecl* canonical_field_decl(const FieldDecl* f) {
     if (!f) return nullptr;
@@ -7897,23 +7979,6 @@ private:
         }
     }
 
-    static bool is_lifetime_extended_temp_ref(const VarDecl* vd) {
-        if (!vd || !vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
-        if (!vd->getType()->isReferenceType()) return false;
-        const Expr* init = vd->getInit();
-        while (init) {
-            if (const auto* c = dyn_cast<ExprWithCleanups>(init)) {
-                init = c->getSubExpr();
-            } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
-                init = p->getSubExpr();
-            } else {
-                break;
-            }
-        }
-        const auto* mte = dyn_cast_or_null<MaterializeTemporaryExpr>(init);
-        return mte && mte->getExtendingDecl() == vd;
-    }
-
     struct InsertedSmartPtrCollection {
         llvm::SmallVector<SmartPtrPointeeState, 4> states;
         llvm::SmallVector<std::pair<ContainerKey, bool>, 4> composite_detach_keys;
@@ -9648,10 +9713,58 @@ private:
         if (!vd) return;
         const VarDecl* cvd = canonical_var_decl(vd);
         if (!cvd || !cvd->hasLocalStorage()) return;
-        const bool is_ext_temp = is_lifetime_extended_temp_ref(cvd);
+        const TempExtensionKind temp_ext =
+            cvd->getType()->isReferenceType()
+                ? classify_temp_extension_for_decl(cvd->getInit(), cvd)
+                : TempExtensionKind::None;
+        const bool is_ext_temp = (temp_ext == TempExtensionKind::AllPaths);
+        const bool is_partial_ext_temp = (temp_ext == TempExtensionKind::Partial);
         if (const auto* dd = dyn_cast<DecompositionDecl>(cvd)) {
-            if (is_reference_to_existing_object(dd)) return;
+            if (is_reference_to_existing_object(dd)) {
+                if (!is_partial_ext_temp) return;
+                llvm::SmallVector<const ValueDecl*, 4> partial_bases;
+                partial_bases.push_back(cvd);
+                for (const BindingDecl* bd : dd->flat_bindings()) {
+                    if (bd) {
+                        partial_bases.push_back(canonical_value_decl(bd));
+                    }
+                }
+                for (auto& entry : st.callback_lifetimes) {
+                    if (llvm::is_contained(partial_bases, entry.first.base)) continue;
+                    for (const ValueDecl* dying : partial_bases) {
+                        if (llvm::is_contained(entry.second.captured_locals, dying)) {
+                            entry.second.has_expired_local = true;
+                            break;
+                        }
+                    }
+                }
+                const QualType dd_ty = dd->getType().getNonReferenceType().getCanonicalType();
+                if (!is_non_owning_local_storage_type(dd_ty)) {
+                    st.invalidate_container(ContainerKey{cvd, {}});
+                }
+                unsigned idx = 0;
+                for (const BindingDecl* bd : dd->flat_bindings()) {
+                    const unsigned cur_idx = idx++;
+                    if (!bd) continue;
+                    if (tuple_type_element_is_reference(dd_ty, cur_idx) ||
+                        is_non_owning_local_storage_type(bd->getType())) {
+                        continue;
+                    }
+                    st.invalidate_container(ContainerKey{canonical_value_decl(bd), {}});
+                }
+                return;
+            }
         } else if (cvd->getType()->isReferenceType() && !is_ext_temp) {
+            if (!is_partial_ext_temp) return;
+            for (auto& entry : st.callback_lifetimes) {
+                if (entry.first.base == cvd) continue;
+                if (llvm::is_contained(entry.second.captured_locals, cvd)) {
+                    entry.second.has_expired_local = true;
+                }
+            }
+            if (!is_non_owning_local_storage_type(cvd->getType().getNonReferenceType())) {
+                st.invalidate_container(ContainerKey{cvd, {}});
+            }
             return;
         }
 
@@ -9735,7 +9848,7 @@ private:
         // pointer/reference fields or indirect smart-pointer/element steps).
         if (const auto* dd = dyn_cast<DecompositionDecl>(cvd)) {
             const QualType dd_ty = dd->getType().getNonReferenceType().getCanonicalType();
-            if (!is_non_owning_local_storage_type(dd->getType())) {
+            if (!is_non_owning_local_storage_type(dd_ty)) {
                 st.invalidate_container(ContainerKey{cvd, {}});
             }
             unsigned idx = 0;
@@ -9748,8 +9861,12 @@ private:
                 }
                 st.invalidate_container(ContainerKey{canonical_value_decl(bd), {}});
             }
-        } else if (!is_non_owning_local_storage_type(cvd->getType())) {
-            st.invalidate_container(ContainerKey{cvd, {}});
+        } else {
+            const QualType storage_ty =
+                is_ext_temp ? cvd->getType().getNonReferenceType() : cvd->getType();
+            if (!is_non_owning_local_storage_type(storage_ty)) {
+                st.invalidate_container(ContainerKey{cvd, {}});
+            }
         }
     }
 
@@ -11519,8 +11636,11 @@ private:
             const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
             if (!cvd) return res;
             if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
-                if (vd->hasLocalStorage() && !vd->getType()->isReferenceType() &&
-                    !vd->getType()->isPointerType()) {
+                const QualType vty = vd->getType();
+                const bool is_ext_temp = is_lifetime_extended_temp_ref(vd);
+                const QualType storage_ty = is_ext_temp ? vty.getNonReferenceType() : vty;
+                if (vd->hasLocalStorage() && (!vty->isReferenceType() || is_ext_temp) &&
+                    !storage_ty->isPointerType()) {
                     res.vars.push_back(cvd);
                     res.is_must_alias = true;
                     return res;
@@ -13770,10 +13890,31 @@ private:
         if (!e) return false;
 
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* bd = dyn_cast_or_null<BindingDecl>(dre->getDecl())) {
+                const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+                if (!dd || !dd->hasLocalStorage()) return false;
+                if (!dd->getType()->isReferenceType() ||
+                    is_lifetime_extended_decomp(dd, /*include_partial=*/true)) {
+                    if (!bd->getType()->isReferenceType()) return true;
+                }
+                if (allow_state) {
+                    const ValueDecl* cbd = canonical_value_decl(bd);
+                    const auto rit = st.container_refs.find(cbd);
+                    if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
+                        return origin_list_has_local_storage(rit->second.keys);
+                    }
+                    const auto ait = st.aliases.find(cbd);
+                    if (ait != st.aliases.end() && !ait->second.origins.empty()) {
+                        return origin_list_has_local_storage(ait->second.origins);
+                    }
+                }
+                return false;
+            }
             const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl());
             if (!vd || !vd->hasLocalStorage()) return false;
             if (!vd->getType()->isReferenceType()) return true;
             if (isa<ParmVarDecl>(vd)) return false;
+            if (is_lifetime_extended_temp_ref(vd, /*include_partial=*/true)) return true;
             if (allow_state) {
                 const ValueDecl* cvd = canonical_value_decl(vd);
                 const auto rit = st.container_refs.find(cvd);
@@ -13864,7 +14005,8 @@ private:
         const auto* vd = dyn_cast<VarDecl>(cvd);
         if (!vd || !vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
         const QualType qt = vd->getType();
-        if (qt.isNull() || qt->isReferenceType()) return false;
+        if (qt.isNull()) return false;
+        if (qt->isReferenceType() && !is_lifetime_extended_temp_ref(vd)) return false;
         return true;
     }
 
@@ -14114,9 +14256,25 @@ private:
         auto add_local_var = [&](const ValueDecl* d) {
             if (!d) return;
             const ValueDecl* cvd = canonical_value_decl(d);
+            if (const auto* bd = dyn_cast_or_null<BindingDecl>(cvd)) {
+                const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+                if (!dd || !dd->hasLocalStorage()) return;
+                if (dd->getType()->isReferenceType() &&
+                    !is_lifetime_extended_decomp(dd, /*include_partial=*/true)) {
+                    return;
+                }
+                if (bd->getType()->isReferenceType()) return;
+                if (!llvm::is_contained(out.captured_locals, cvd)) {
+                    out.captured_locals.push_back(cvd);
+                }
+                return;
+            }
             const auto* vd = dyn_cast_or_null<VarDecl>(cvd);
             if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd)) return;
-            if (vd->getType()->isReferenceType()) return;
+            if (vd->getType()->isReferenceType() &&
+                !is_lifetime_extended_temp_ref(vd, /*include_partial=*/true)) {
+                return;
+            }
             if (!llvm::is_contained(out.captured_locals, cvd)) {
                 out.captured_locals.push_back(cvd);
             }
@@ -14153,16 +14311,69 @@ private:
         auto add_local_var = [&](const ValueDecl* d) {
             if (!d) return;
             const ValueDecl* cvd = canonical_value_decl(d);
+            if (const auto* bd = dyn_cast_or_null<BindingDecl>(cvd)) {
+                const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+                if (!dd || !dd->hasLocalStorage()) return;
+                const TempExtensionKind temp_ext =
+                    dd->getType()->isReferenceType()
+                        ? classify_temp_extension_for_decl(dd->getInit(), dd)
+                        : TempExtensionKind::AllPaths;
+                if (temp_ext != TempExtensionKind::None && !bd->getType()->isReferenceType()) {
+                    if (!llvm::is_contained(out.captured_locals, cvd)) {
+                        out.captured_locals.push_back(cvd);
+                    }
+                    if (temp_ext == TempExtensionKind::AllPaths) return;
+                }
+                if (const auto rit = st.container_refs.find(cvd);
+                    rit != st.container_refs.end()) {
+                    for (const ContainerKey& ck : rit->second.keys) {
+                        if (is_local_storage_container_key(ck) && ck.base) {
+                            if (const auto* bbd = dyn_cast<BindingDecl>(ck.base)) {
+                                if (!bbd->getType()->isReferenceType() &&
+                                    !llvm::is_contained(out.captured_locals, ck.base)) {
+                                    out.captured_locals.push_back(ck.base);
+                                }
+                            } else if (const auto* bvd = dyn_cast<VarDecl>(ck.base)) {
+                                if (bvd->hasLocalStorage() && !isa<ParmVarDecl>(bvd) &&
+                                    (!bvd->getType()->isReferenceType() ||
+                                     is_lifetime_extended_temp_ref(bvd,
+                                                                   /*include_partial=*/true)) &&
+                                    !llvm::is_contained(out.captured_locals, ck.base)) {
+                                    out.captured_locals.push_back(ck.base);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (const auto crit = st.callback_refs.find(cvd);
+                    crit != st.callback_refs.end()) {
+                    for (const CallbackSlotTarget& slot : crit->second.targets) {
+                        if (slot.base && !llvm::is_contained(out.captured_locals, slot.base)) {
+                            out.captured_locals.push_back(slot.base);
+                        }
+                    }
+                }
+                return;
+            }
             const auto* vd = dyn_cast_or_null<VarDecl>(cvd);
             if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd)) return;
             if (vd->getType()->isReferenceType()) {
+                const TempExtensionKind temp_ext =
+                    classify_temp_extension_for_decl(vd->getInit(), vd);
+                if (temp_ext != TempExtensionKind::None) {
+                    if (!llvm::is_contained(out.captured_locals, cvd)) {
+                        out.captured_locals.push_back(cvd);
+                    }
+                    if (temp_ext == TempExtensionKind::AllPaths) return;
+                }
                 if (const auto rit = st.container_refs.find(cvd);
                     rit != st.container_refs.end()) {
                     for (const ContainerKey& ck : rit->second.keys) {
                         if (is_local_storage_container_key(ck) && ck.base) {
                             const auto* bvd = dyn_cast_or_null<VarDecl>(ck.base);
                             if (bvd && bvd->hasLocalStorage() && !isa<ParmVarDecl>(bvd) &&
-                                !bvd->getType()->isReferenceType() &&
+                                (!bvd->getType()->isReferenceType() ||
+                                 is_lifetime_extended_temp_ref(bvd, /*include_partial=*/true)) &&
                                 !llvm::is_contained(out.captured_locals, ck.base)) {
                                 out.captured_locals.push_back(ck.base);
                             }
@@ -18647,6 +18858,69 @@ private:
         //   (2) element references (`auto& elem = vec[0];`),
         //   (3) container/object references (`auto& r = vec;`, range-for `__range1`).
         if (vty->isReferenceType()) {
+            const TempExtensionKind temp_ext = classify_temp_extension_for_decl(rhs, cvd);
+            const QualType non_ref_vty = vty.getNonReferenceType();
+            if (temp_ext == TempExtensionKind::AllPaths &&
+                !is_non_owning_local_storage_type(non_ref_vty)) {
+                st.alias_refs.erase(cvd);
+                st.alias_ptrs.erase(cvd);
+                st.aliases.erase(cvd);
+                st.ptr_aliases.erase(cvd);
+                st.container_refs.erase(cvd);
+
+                TupleElementAliasRefList raw_alias_refs;
+                extract_tuple_elem_alias_refs(rhs, st, raw_alias_refs);
+                TupleElementAliasRefList filtered_alias_refs;
+                for (TupleElementAliasRef& entry : raw_alias_refs) {
+                    if (tuple_type_element_is_reference(non_ref_vty, entry.index)) {
+                        filtered_alias_refs.push_back(std::move(entry));
+                    }
+                }
+                if (!filtered_alias_refs.empty()) {
+                    st.tuple_elem_alias_refs[cvd] = filtered_alias_refs;
+                } else {
+                    st.tuple_elem_alias_refs.erase(cvd);
+                }
+
+                TupleElementContainerRefList raw_container_refs;
+                extract_tuple_elem_container_refs(rhs, st, raw_container_refs);
+                TupleElementContainerRefList filtered_container_refs;
+                for (TupleElementContainerRef& entry : raw_container_refs) {
+                    if (tuple_type_element_is_reference(non_ref_vty, entry.index)) {
+                        filtered_container_refs.push_back(std::move(entry));
+                    }
+                }
+                if (!filtered_container_refs.empty()) {
+                    st.tuple_elem_container_refs[cvd] = std::move(filtered_container_refs);
+                } else {
+                    st.tuple_elem_container_refs.erase(cvd);
+                }
+
+                TupleElementAliasList tuple_elems;
+                extract_tuple_elem_aliases(rhs, st, tuple_elems);
+                if (!filtered_alias_refs.empty()) {
+                    tuple_elems.erase(
+                        std::remove_if(tuple_elems.begin(), tuple_elems.end(),
+                                       [&](const TupleElementAlias& elem) {
+                                           for (const TupleElementAliasRef& ref :
+                                                filtered_alias_refs) {
+                                               if (ref.index == elem.index &&
+                                                   !ref.targets.may_be_unknown) {
+                                                   return true;
+                                               }
+                                           }
+                                           return false;
+                                       }),
+                        tuple_elems.end());
+                }
+                if (!tuple_elems.empty()) {
+                    st.tuple_elem_aliases[cvd] = std::move(tuple_elems);
+                } else {
+                    st.tuple_elem_aliases.erase(cvd);
+                }
+                return;
+            }
+
             st.ptr_aliases.erase(cvd);
             st.alias_ptrs.erase(cvd);
             st.tuple_elem_aliases.erase(cvd);
@@ -18669,18 +18943,23 @@ private:
                 AliasInfo info;
                 info.origins = std::move(origins);
                 info.invalidated = expr_has_invalidated_alias(rhs, st);
-                info.is_iterator = false;
-                if (const std::optional<TupleElemAccess> tea = extract_tuple_elem_access(rhs, st)) {
-                    for (const ValueDecl* tvd : tea->targets.vars) {
-                        const auto tit = st.tuple_elem_aliases.find(tvd);
-                        if (tit == st.tuple_elem_aliases.end()) continue;
-                        for (const TupleElementAlias& elem : tit->second) {
-                            if (elem.index == tea->index && elem.info.is_iterator) {
-                                info.is_iterator = true;
-                                break;
+                info.is_iterator =
+                    (temp_ext == TempExtensionKind::AllPaths) &&
+                    (is_iterator_like_type(non_ref_vty) || expr_produces_iterator(rhs, st));
+                if (!info.is_iterator) {
+                    if (const std::optional<TupleElemAccess> tea =
+                            extract_tuple_elem_access(rhs, st)) {
+                        for (const ValueDecl* tvd : tea->targets.vars) {
+                            const auto tit = st.tuple_elem_aliases.find(tvd);
+                            if (tit == st.tuple_elem_aliases.end()) continue;
+                            for (const TupleElementAlias& elem : tit->second) {
+                                if (elem.index == tea->index && elem.info.is_iterator) {
+                                    info.is_iterator = true;
+                                    break;
+                                }
                             }
+                            if (info.is_iterator) break;
                         }
-                        if (info.is_iterator) break;
                     }
                 }
                 st.aliases[cvd] = std::move(info);
@@ -18690,8 +18969,12 @@ private:
 
             TrackedKeySet ref_keys;
             if (is_container_record_type(vty) ||
-                vty.getNonReferenceType().getCanonicalType()->isArrayType()) {
+                non_ref_vty.getCanonicalType()->isArrayType()) {
                 extract_container_ref_keys(rhs, st, ref_keys);
+                if (temp_ext == TempExtensionKind::Partial &&
+                    !is_non_owning_local_storage_type(non_ref_vty)) {
+                    add_unique_container_key(ref_keys.keys, ContainerKey{cvd, {}});
+                }
             }
             if (!ref_keys.keys.empty()) {
                 st.container_refs[cvd] = std::move(ref_keys);
@@ -18820,6 +19103,9 @@ private:
         st.ptr_aliases.erase(cdd);
         st.erase_capture_state(cdd);
 
+        const TempExtensionKind dd_temp_ext =
+            dd->getType()->isReferenceType() ? classify_temp_extension_for_decl(init, dd)
+                                             : TempExtensionKind::None;
         const bool is_ref_to_obj = is_reference_to_existing_object(dd);
         ContainerKeyList elem_origins;
         TrackedKeySet dd_ref_keys;
@@ -18944,6 +19230,10 @@ private:
                 TrackedKeySet ref_keys;
                 ref_keys.may_be_unknown = dd_ref_keys.may_be_unknown;
                 append_container_step(dd_ref_keys.keys, step, ref_keys.keys);
+                if (dd_temp_ext == TempExtensionKind::Partial &&
+                    !is_non_owning_local_storage_type(bty)) {
+                    add_unique_container_key(ref_keys.keys, ContainerKey{cbd, {}});
+                }
                 if (!ref_keys.keys.empty()) {
                     st.container_refs[cbd] = std::move(ref_keys);
                 }
@@ -19115,7 +19405,8 @@ private:
         if (!rhs) return;
 
         if (vd->getType()->isReferenceType()) {
-            if (!is_materialized_temporary_expr(rhs)) {
+            const bool is_ext_temp = is_lifetime_extended_temp_ref(vd);
+            if (!is_ext_temp && !is_materialized_temporary_expr(rhs)) {
                 CallbackSlotTargetSet ref_targets = resolve_callback_targets(rhs, st);
                 if (!ref_targets.targets.empty() || ref_targets.may_escape) {
                     st.callback_refs[cvd] = std::move(ref_targets);
@@ -19125,6 +19416,10 @@ private:
             CaptureStateTree tree = extract_expr_capture_tree(rhs, st);
             tree.has_root_local_borrow = false;
             store_decl_capture_tree(cvd, tree, st);
+            if (is_ext_temp && tree.any_ref_lambda()) {
+                const CallbackLocalLifetime lt = extract_expr_callback_lifetime(rhs, st);
+                overwrite_slot_callback_lifetime(CallbackSlotTarget{cvd, {}}, lt, st);
+            }
             return;
         }
 

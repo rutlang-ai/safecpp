@@ -171,7 +171,7 @@ public:
 
 using string_view = basic_string_view<char>;
 
-template <typename T>
+template <typename T, size_t Extent = static_cast<size_t>(-1)>
 class [[clang::annotate("safecpp.allow_view_field")]] span {
     T* ptr_ = nullptr;
     size_t len_ = 0;
@@ -1965,6 +1965,14 @@ auto crend(const C& c) {
 template <typename C>
 auto data(C& c) {
     return c.data();
+}
+template <typename It>
+It next(It it, long n = 1) {
+    return it + n;
+}
+template <typename It>
+It prev(It it, long n = 1) {
+    return it - n;
 }
 
 template <typename It>
@@ -20225,6 +20233,7 @@ void bad_r46_assigning_algorithms_nested_storage(std::vector<std::unique_ptr<int
     use_int(*dit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 
     std::list<std::vector<int>> ls1;
+    ls1.push_back(std::vector<int>(1, 42));
     auto lit1 = ls1.front().begin();
     std::fill(ls1.begin(), ls1.end(), std::vector<int>{});
     use_int(*lit1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
@@ -20526,6 +20535,7 @@ std::function<int()> bad_r47_vector_back_inserter() {
 std::function<int()> bad_r47_deque_fill() {
     int x = 42;
     std::deque<std::function<int()>> dq;
+    dq.push_back(std::function<int()>{});
     std::fill(dq.begin(), dq.end(), [&x] { return x; });
     return dq.back(); // expected-warning {{escaping lambda captures local variable or this by reference}}
 }
@@ -21564,6 +21574,580 @@ void bad_r48_shared_ptr_non_moving_algorithms_soundness(bool cond, std::size_t r
         (void)std::copy(src.begin(), src.begin() + 1, dst.begin());
         src.clear();
         use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+// ============================================================================
+// Round 49:
+// 1. CFG join of ContainerSizeInfo preserves member/element ContainerKey steps
+//    when all entries are retained across incoming paths.
+// 2. Self-referential shared-pointer fills/copies/assigns preserve pointees
+//    provably retained by the incoming value/slice (while still diagnosing
+//    null/other-pointee overwrites and subsequent owner clears/resets).
+// 3. Provably empty iterator/range operations skip storage invalidation,
+//    smart-pointer destruction, and callback-capture propagation.
+// ============================================================================
+
+struct R49Holder {
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+};
+
+struct R49DualHolder {
+    std::vector<std::shared_ptr<std::vector<int>>> a;
+    std::vector<std::shared_ptr<std::vector<int>>> b;
+};
+
+extern std::size_t r49_get_idx();
+
+// --- Finding 1: member/element ContainerSizeInfo across CFG join ---
+
+void ok_r49_member_container_size_join_preserved(bool cond) {
+    // Member container nonempty on both arms of an if/else join (same retained entry count).
+    {
+        R49Holder h;
+        if (cond) {
+            h.owners.push_back(std::shared_ptr<std::vector<int>>{});
+        } else {
+            h.owners.push_back(std::shared_ptr<std::vector<int>>{});
+            h.owners.push_back(std::shared_ptr<std::vector<int>>{});
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::fill(h.owners.begin(), h.owners.end(), p);
+        p.reset();
+        use_int(*it);
+    }
+    // Member container already nonempty before a no-op if/else join (exact same size entries).
+    {
+        R49Holder h;
+        h.owners.resize(2);
+        int dummy = 0;
+        if (cond) {
+            dummy = 1;
+        } else {
+            dummy = 2;
+        }
+        use_int(dummy);
+        auto p = std::make_shared<std::vector<int>>(1, 43);
+        auto it = p->begin();
+        std::fill(h.owners.begin(), h.owners.end(), p);
+        p.reset();
+        use_int(*it);
+    }
+    // Two distinct member containers both retained across CFG join.
+    {
+        R49DualHolder h;
+        h.a.resize(1);
+        h.b.resize(2);
+        if (cond) {
+            h.a.push_back(std::shared_ptr<std::vector<int>>{});
+        } else {
+            h.b.push_back(std::shared_ptr<std::vector<int>>{});
+        }
+        auto p1 = std::make_shared<std::vector<int>>(1, 1);
+        auto p2 = std::make_shared<std::vector<int>>(1, 2);
+        auto it1 = p1->begin();
+        auto it2 = p2->begin();
+        std::fill(h.a.begin(), h.a.end(), p1);
+        std::fill(h.b.begin(), h.b.end(), p2);
+        p1.reset();
+        p2.reset();
+        use_int(*it1);
+        use_int(*it2);
+    }
+    // Element container (std::array of vectors) nonempty on both arms of an if/else join.
+    {
+        std::array<std::vector<std::shared_ptr<std::vector<int>>>, 2> buckets;
+        if (cond) {
+            buckets[0].resize(1);
+        } else {
+            buckets[0].resize(2);
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 44);
+        auto it = p->begin();
+        std::fill(buckets[0].begin(), buckets[0].end(), p);
+        p.reset();
+        use_int(*it);
+    }
+}
+
+void bad_r49_member_container_size_join_controls(bool cond) {
+    // Member container nonempty on only one arm -> must still diagnose.
+    {
+        R49Holder h;
+        if (cond) {
+            h.owners.push_back(std::shared_ptr<std::vector<int>>{});
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 1);
+        auto it = p->begin();
+        std::fill(h.owners.begin(), h.owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Sibling member `h.a` nonempty on both arms must NOT leak to `h.b` (empty on one arm).
+    {
+        R49DualHolder h;
+        h.a.resize(1);
+        if (cond) {
+            h.b.resize(1);
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 2);
+        auto it = p->begin();
+        std::fill(h.b.begin(), h.b.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Member container cleared after fill -> must diagnose.
+    {
+        R49Holder h;
+        if (cond) {
+            h.owners.resize(1);
+        } else {
+            h.owners.resize(2);
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 3);
+        auto it = p->begin();
+        std::fill(h.owners.begin(), h.owners.end(), p);
+        p.reset();
+        h.owners.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+// --- Finding 2: self-referential shared-pointer fills, copies, and assigns ---
+
+void ok_r49_self_referential_shared_ptr_fills(
+    std::array<std::shared_ptr<std::vector<int>>, 1>& param_arr,
+    std::vector<std::shared_ptr<std::vector<int>>>& param_vec) {
+    // Exact Codex repro: std::array<shared_ptr<vector<int>>, 1> + std::fill(..., owners[0]).
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        use_int(*it);
+    }
+    // std::fill_n, std::ranges::fill, std::ranges::fill_n, std::array::fill.
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 1)};
+        auto it = owners[0]->begin();
+        (void)std::fill_n(owners.begin(), 1, owners[0]);
+        use_int(*it);
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 2)};
+        auto it = owners[0]->begin();
+        (void)std::ranges::fill(owners, owners[0]);
+        use_int(*it);
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 3)};
+        auto it = owners[0]->begin();
+        (void)std::ranges::fill_n(owners.begin(), 1, owners[0]);
+        use_int(*it);
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 4)};
+        auto it = owners[0]->begin();
+        owners.fill(owners[0]);
+        use_int(*it);
+    }
+    // Parameter array & vector self-referential fills.
+    {
+        auto it = param_arr[0]->begin();
+        param_arr.fill(param_arr[0]);
+        use_int(*it);
+    }
+    {
+        auto it = param_vec[0]->begin();
+        std::fill(param_vec.begin(), param_vec.end(), param_vec[0]);
+        use_int(*it);
+    }
+    // Vector sole owner + std::fill(..., owners[0] / *owners.begin() / front() / back()).
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(
+            1, std::make_shared<std::vector<int>>(1, 5));
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        use_int(*it);
+    }
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(
+            1, std::make_shared<std::vector<int>>(1, 6));
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), *owners.begin());
+        use_int(*it);
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 7)};
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), *owners.begin());
+        use_int(*it);
+    }
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(
+            1, std::make_shared<std::vector<int>>(1, 8));
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners.front());
+        use_int(*it);
+    }
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(
+            1, std::make_shared<std::vector<int>>(1, 9));
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners.back());
+        use_int(*it);
+    }
+    // Size-2 vector where owners[0] is sole live owner: fill spreads ownership to owners[1].
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 10);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[0] = p;
+        p.reset();
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        owners[0].reset();
+        use_int(*it);
+    }
+    // Size-2 array where owners[1] is sole live owner: fill with owners.back() preserves it.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 11);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        p.reset();
+        auto it = owners[1]->begin();
+        std::fill(owners.begin(), owners.end(), owners.back());
+        owners[1].reset();
+        use_int(*it);
+    }
+    // Self-referential vector::assign(count >= 1, owners[0]).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 12);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1, p);
+        p.reset();
+        auto it = owners[0]->begin();
+        owners.assign(1, owners[0]);
+        use_int(*it);
+    }
+    // Partial same-container self-copy where owners[0] IS the sole owner and IS in the source slice.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 14);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            p, std::shared_ptr<std::vector<int>>{}};
+        p.reset();
+        auto it = owners[0]->begin();
+        (void)std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+        use_int(*it);
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 15);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            p, std::shared_ptr<std::vector<int>>{}};
+        p.reset();
+        auto it = owners[0]->begin();
+        (void)std::copy(owners.begin(), owners.begin() + 1, owners.begin());
+        use_int(*it);
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 16);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[0] = p;
+        p.reset();
+        auto it = owners[0]->begin();
+        (void)std::copy_n(owners.begin(), 1, owners.begin() + 1);
+        use_int(*it);
+    }
+}
+
+void bad_r49_self_referential_shared_ptr_controls(
+    std::vector<std::shared_ptr<std::vector<int>>>& param_vec,
+    std::size_t runtime_n) {
+    // Overwriting sole owner owners[1] with null owners[0] -> UAF.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 1);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        p.reset();
+        auto it = owners[1]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 2);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[1] = p;
+        owners[0] = std::shared_ptr<std::vector<int>>{};
+        p.reset();
+        auto it = owners[1]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 3);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        p.reset();
+        auto it = owners[1]->begin();
+        owners.fill(owners[0]);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Overwriting owners[1] (q) with owners[0] (p) destroys q -> UAF on q's iterator.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 4);
+        auto q = std::make_shared<std::vector<int>>(1, 5);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{p, q};
+        p.reset();
+        q.reset();
+        auto it_q = owners[1]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        use_int(*it_q); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Overwriting owners[0] (p) with owners.back() (owners[1] == null) -> UAF.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 6);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            p, std::shared_ptr<std::vector<int>>{}};
+        p.reset();
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners.back());
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Self-fill followed by clear() or reset() of sole remaining owner -> UAF.
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(
+            1, std::make_shared<std::vector<int>>(1, 7));
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        owners.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 8)};
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        owners[0].reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto it = param_vec[0]->begin();
+        std::fill(param_vec.begin(), param_vec.end(), param_vec[0]);
+        param_vec.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // assign(0, owners[0]) and assign(runtime_n, owners[0]) can empty owners -> UAF.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 9);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1, p);
+        p.reset();
+        auto it = owners[0]->begin();
+        owners.assign(0, owners[0]);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 10);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1, p);
+        p.reset();
+        auto it = owners[0]->begin();
+        owners.assign(runtime_n, owners[0]);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Partial self-copy overwriting owners[1] (sole owner) with null owners[0] -> UAF.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 11);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        p.reset();
+        auto it = owners[1]->begin();
+        (void)std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
+// --- Finding 3: provably empty iterator ranges and zero-length ranges ---
+
+void ok_r49_provably_empty_ranges(std::vector<std::function<int()>>& escaping_cbs) {
+    // Exact Codex repro: std::fill(v.begin(), v.begin(), ...).
+    {
+        std::vector<std::vector<int>> v(1, std::vector<int>(1, 42));
+        auto it = v[0].begin();
+        std::fill(v.begin(), v.begin(), std::vector<int>{});
+        use_int(*it);
+    }
+    // Identical pure iterator endpoints: end/end, cbegin/cbegin, rbegin/rbegin, data/data,
+    // same local iterator var, equal constant offsets, std::next, C array, &v[0].
+    {
+        std::vector<std::vector<int>> v(2, std::vector<int>(1, 1));
+        auto it = v[0].begin();
+        auto vit = v.begin();
+        std::fill(v.end(), v.end(), std::vector<int>{});
+        std::fill(v.rbegin(), v.rbegin(), std::vector<int>{});
+        std::fill(v.data(), v.data(), std::vector<int>{});
+        std::fill(vit, vit, std::vector<int>{});
+        std::fill(v.begin() + 1, v.begin() + 1, std::vector<int>{});
+        std::fill(std::next(v.begin(), 1), std::next(v.begin(), 1), std::vector<int>{});
+        std::fill(v.begin(), v.begin() + 0, std::vector<int>{});
+        std::fill(&v[0], &v[0], std::vector<int>{});
+        (void)std::ranges::fill(v.begin(), v.begin(), std::vector<int>{});
+        use_int(*it);
+    }
+    // C array identical pure endpoints.
+    {
+        std::vector<int> arr[2];
+        arr[0].push_back(42);
+        auto it = arr[0].begin();
+        std::fill(arr, arr, std::vector<int>{});
+        std::fill(arr + 1, &arr[1], std::vector<int>{});
+        use_int(*it);
+    }
+    // Zero-length std::array<T, 0>, std::span<T, 0>, and empty local std::vector.
+    {
+        int x = 1;
+        std::function<int()> cb;
+        cb = [&x] { return x; };
+        std::array<std::function<int()>, 0> a0;
+        std::fill(a0.begin(), a0.end(), [&x] { return x; });
+        (void)std::ranges::fill(a0, [&x] { return x; });
+        a0.fill(cb);
+
+        std::span<std::function<int()>, 0> sp0;
+        std::fill(sp0.begin(), sp0.end(), [&x] { return x; });
+        (void)std::ranges::fill(sp0, [&x] { return x; });
+
+        std::vector<std::function<int()>> empty_v;
+        std::fill(empty_v.begin(), empty_v.end(), [&x] { return x; });
+        (void)std::ranges::fill(empty_v, [&x] { return x; });
+    }
+    // Empty destination ranges across generate, replace, remove, unique, shift, destroy.
+    {
+        std::vector<std::vector<int>> v(1, std::vector<int>(1, 7));
+        auto it = v[0].begin();
+        std::generate(v.begin(), v.begin(), [] { return std::vector<int>{}; });
+        std::replace(v.begin(), v.begin(), std::vector<int>{}, std::vector<int>{});
+        std::replace_if(v.begin(), v.begin(), [](const std::vector<int>&) { return true; },
+                        std::vector<int>{});
+        (void)std::remove(v.begin(), v.begin(), std::vector<int>{});
+        (void)std::remove_if(v.begin(), v.begin(), [](const std::vector<int>&) { return true; });
+        (void)std::unique(v.begin(), v.begin());
+        (void)std::shift_left(v.begin(), v.begin(), 1);
+        (void)std::shift_right(v.begin(), v.begin(), 1);
+        std::destroy(v.begin(), v.begin());
+        (void)std::destroy_n(v.begin(), 0);
+        std::uninitialized_fill(v.begin(), v.begin(), std::vector<int>{});
+        use_int(*it);
+    }
+    // Source-range algorithms with provably empty source range: dst & src stay valid,
+    // including back_inserter!
+    {
+        std::vector<std::vector<int>> src(1, std::vector<int>(1, 1));
+        std::vector<std::vector<int>> dst(1, std::vector<int>(1, 2));
+        auto src_it = src[0].begin();
+        auto dst_it = dst[0].begin();
+        auto dst_outer = dst.begin();
+        (void)std::copy(src.begin(), src.begin(), dst.begin());
+        (void)std::copy(src.cbegin(), src.cbegin(), std::back_inserter(dst));
+        (void)std::copy_backward(src.begin(), src.begin(), dst.end());
+        (void)std::move(src.begin(), src.begin(), dst.begin());
+        (void)std::move_backward(src.begin(), src.begin(), dst.end());
+        (void)std::transform(src.begin(), src.begin(), dst.begin(),
+                             [](const std::vector<int>& x) { return x; });
+        (void)std::replace_copy(src.begin(), src.begin(), dst.begin(), std::vector<int>{},
+                                std::vector<int>{});
+        (void)std::remove_copy(src.begin(), src.begin(), dst.begin(), std::vector<int>{});
+        (void)std::unique_copy(src.begin(), src.begin(), dst.begin());
+        (void)std::reverse_copy(src.begin(), src.begin(), dst.begin());
+        (void)std::rotate_copy(src.begin(), src.begin(), src.begin(), dst.begin());
+        (void)std::uninitialized_copy(src.begin(), src.begin(), dst.begin());
+        (void)std::uninitialized_move(src.begin(), src.begin(), dst.begin());
+
+        std::vector<std::vector<int>> empty_src;
+        (void)std::copy(empty_src.begin(), empty_src.end(), std::back_inserter(dst));
+        std::array<std::vector<int>, 0> empty_arr;
+        (void)std::ranges::copy(empty_arr, std::back_inserter(dst));
+        std::span<std::vector<int>, 0> empty_span;
+        (void)std::ranges::copy(empty_span, std::back_inserter(dst));
+
+        use_int(*src_it);
+        use_int(*dst_it);
+        use_int((*dst_outer)[0]);
+    }
+    // Escaping destination with provably empty range does not store any callback.
+    {
+        int x = 42;
+        std::fill(escaping_cbs.begin(), escaping_cbs.begin(), [&x] { return x; });
+        std::vector<std::function<int()>> local_cbs(1);
+        std::fill(local_cbs.begin(), local_cbs.end(), [&x] { return x; });
+        (void)std::copy(local_cbs.begin(), local_cbs.begin(), escaping_cbs.begin());
+    }
+}
+
+void bad_r49_provably_empty_range_controls(std::vector<std::function<int()>>& escaping_cbs) {
+    // Two distinct iterator variables (it1, it2) must NEVER be treated as provably empty.
+    {
+        std::vector<std::vector<int>> v(1, std::vector<int>(1, 1));
+        auto it = v[0].begin();
+        auto it1 = v.begin();
+        auto it2 = v.begin();
+        std::fill(it1, it2, std::vector<int>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Nonempty [begin, end) must still invalidate.
+    {
+        std::vector<std::vector<int>> v(1, std::vector<int>(1, 2));
+        auto it = v[0].begin();
+        std::fill(v.begin(), v.end(), std::vector<int>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Distinct constant offsets [begin, begin + 1) must still invalidate.
+    {
+        std::vector<std::vector<int>> v(1, std::vector<int>(1, 3));
+        auto it = v[0].begin();
+        std::fill(v.begin(), v.begin() + 1, std::vector<int>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Function-call endpoints with potential side effects must NEVER be treated as provably empty.
+    {
+        std::vector<std::vector<int>> v(2, std::vector<int>(1, 4));
+        auto it = v[0].begin();
+        std::fill(v.begin() + r49_get_idx(), v.begin() + r49_get_idx(), std::vector<int>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Side-effecting increment endpoint must NEVER be treated as provably empty.
+    {
+        std::vector<std::vector<int>> v(2, std::vector<int>(1, 5));
+        auto it = v[0].begin();
+        auto vit = v.begin();
+        std::fill(vit, ++vit, std::vector<int>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Escaping destination with non-empty/unknown [begin, end) must still diagnose escaping lambda.
+    {
+        int x = 42;
+        std::fill(escaping_cbs.begin(), escaping_cbs.end(),
+                  [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    // Nonempty source into back_inserter must still invalidate dst iterators.
+    {
+        std::vector<int> src(1, 1);
+        std::vector<int> dst(1, 2);
+        auto dst_it = dst.begin();
+        (void)std::copy(src.begin(), src.end(), std::back_inserter(dst));
+        use_int(*dst_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Two-range merge where only one range is empty still writes the second range.
+    {
+        std::vector<int> empty_src;
+        std::vector<int> nonempty_src(1, 1);
+        std::vector<int> dst(1, 2);
+        auto dst_it = dst.begin();
+        (void)std::merge(empty_src.begin(), empty_src.end(), nonempty_src.begin(),
+                         nonempty_src.end(), std::back_inserter(dst));
+        use_int(*dst_it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     }
 }
 

@@ -7754,6 +7754,388 @@ int ok_codex_repro_and_valid_cases(bool cond) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_r49_join_self_fill_and_empty_ranges(self) -> None:
+        src = self.root / 'r49_join_self_fill_empty.cc'
+        src.write_text(r'''
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <numeric>
+#include <ranges>
+#include <span>
+#include <vector>
+
+struct Holder {
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+};
+
+struct DualHolder {
+    std::vector<std::shared_ptr<std::vector<int>>> a;
+    std::vector<std::shared_ptr<std::vector<int>>> b;
+};
+
+extern std::size_t ext_get_idx();
+
+#ifdef TEST_MEMBER_JOIN_ONE_ARM_BAD
+int test_member_join_one_arm_bad(bool cond) {
+    Holder h;
+    if (cond) h.owners.push_back(nullptr);
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::fill(h.owners.begin(), h.owners.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DUAL_MEMBER_JOIN_SIBLING_BAD
+int test_dual_member_join_sibling_bad(bool cond) {
+    DualHolder h;
+    h.a.resize(1);
+    if (cond) h.b.resize(1);
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::fill(h.b.begin(), h.b.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SELF_FILL_NULL_OVERWRITE_BAD
+int test_self_fill_null_overwrite_bad() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::array<std::shared_ptr<std::vector<int>>, 2> owners{nullptr, p};
+    p.reset();
+    auto it = owners[1]->begin();
+    std::fill(owners.begin(), owners.end(), owners[0]);
+    return *it;
+}
+#endif
+
+#ifdef TEST_ARRAY_SELF_FILL_NULL_BAD
+int test_array_self_fill_null_bad() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::array<std::shared_ptr<std::vector<int>>, 2> owners{nullptr, p};
+    p.reset();
+    auto it = owners[1]->begin();
+    owners.fill(owners[0]);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SELF_FILL_THEN_RESET_BAD
+int test_self_fill_then_reset_bad() {
+    std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    std::fill(owners.begin(), owners.end(), owners[0]);
+    owners[0].reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SELF_FILL_THEN_CLEAR_BAD
+int test_self_fill_then_clear_bad() {
+    std::vector<std::shared_ptr<std::vector<int>>> owners = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    std::fill(owners.begin(), owners.end(), owners[0]);
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SELF_ASSIGN_ZERO_BAD
+int test_self_assign_zero_bad() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners = {p};
+    p.reset();
+    auto it = owners[0]->begin();
+    owners.assign(0, owners[0]);
+    return *it;
+}
+#endif
+
+#ifdef TEST_SELF_ASSIGN_RUNTIME_BAD
+int test_self_assign_runtime_bad(std::size_t n) {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners = {p};
+    p.reset();
+    auto it = owners[0]->begin();
+    owners.assign(n, owners[0]);
+    return *it;
+}
+#endif
+
+#ifdef TEST_DISTINCT_IT_VARS_BAD
+int test_distinct_it_vars_bad() {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    auto it1 = v.begin();
+    auto it2 = v.begin();
+    std::fill(it1, it2, std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_SIDE_EFFECT_IT_BAD
+int test_side_effect_it_bad() {
+    std::vector<std::vector<int>> v{{42}, {43}};
+    auto it = v[0].begin();
+    std::fill(v.begin() + ext_get_idx(), v.begin() + ext_get_idx(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_NONEMPTY_ESCAPING_FILL_BAD
+void test_nonempty_escaping_fill_bad(std::vector<std::function<int()>>& out) {
+    int x = 42;
+    std::fill(out.begin(), out.end(), [&x] { return x; });
+}
+#endif
+
+#ifdef TEST_NONEMPTY_BACK_INSERTER_COPY_BAD
+int test_nonempty_back_inserter_copy_bad() {
+    std::vector<int> src{1};
+    std::vector<int> dst{2};
+    auto it = dst.begin();
+    std::copy(src.begin(), src.end(), std::back_inserter(dst));
+    return *it;
+}
+#endif
+
+int ok_cases(bool cond,
+             std::array<std::shared_ptr<std::vector<int>>, 1>& param_arr,
+             std::vector<std::shared_ptr<std::vector<int>>>& param_vec,
+             std::vector<std::function<int()>>& escaping_cbs) {
+    int acc = 0;
+
+    // 1. Member & element container size facts retained across CFG join.
+    {
+        Holder h;
+        if (cond) {
+            h.owners.push_back(nullptr);
+        } else {
+            h.owners.push_back(nullptr);
+            h.owners.push_back(nullptr);
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 1);
+        auto it = p->begin();
+        std::fill(h.owners.begin(), h.owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        DualHolder h;
+        h.a.resize(1);
+        h.b.resize(2);
+        if (cond) {
+            h.a.push_back(nullptr);
+        } else {
+            h.b.push_back(nullptr);
+        }
+        auto p1 = std::make_shared<std::vector<int>>(1, 2);
+        auto p2 = std::make_shared<std::vector<int>>(1, 3);
+        auto it1 = p1->begin();
+        auto it2 = p2->begin();
+        std::fill(h.a.begin(), h.a.end(), p1);
+        std::fill(h.b.begin(), h.b.end(), p2);
+        p1.reset();
+        p2.reset();
+        acc += *it1 + *it2;
+    }
+    {
+        std::array<std::vector<std::shared_ptr<std::vector<int>>>, 2> buckets;
+        if (cond) {
+            buckets[0].resize(1);
+        } else {
+            buckets[0].resize(2);
+        }
+        auto p = std::make_shared<std::vector<int>>(1, 4);
+        auto it = p->begin();
+        std::fill(buckets[0].begin(), buckets[0].end(), p);
+        p.reset();
+        acc += *it;
+    }
+
+    // 2. Self-referential shared-pointer fills, assigns, and partial self-copies.
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 10)};
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 11)};
+        auto it = owners[0]->begin();
+        std::fill_n(owners.begin(), 1, owners[0]);
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 12)};
+        auto it = owners[0]->begin();
+        std::ranges::fill(owners, owners[0]);
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 13)};
+        auto it = owners[0]->begin();
+        owners.fill(owners[0]);
+        acc += *it;
+    }
+    {
+        auto it = param_arr[0]->begin();
+        param_arr.fill(param_arr[0]);
+        acc += *it;
+    }
+    {
+        auto it = param_vec[0]->begin();
+        std::fill(param_vec.begin(), param_vec.end(), param_vec[0]);
+        acc += *it;
+    }
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners = {
+            std::make_shared<std::vector<int>>(1, 14)};
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        std::fill(owners.begin(), owners.end(), *owners.begin());
+        std::fill(owners.begin(), owners.end(), owners.front());
+        std::fill(owners.begin(), owners.end(), owners.back());
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 15);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[0] = p;
+        p.reset();
+        auto it = owners[0]->begin();
+        std::fill(owners.begin(), owners.end(), owners[0]);
+        owners[0].reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 16);
+        std::vector<std::shared_ptr<std::vector<int>>> owners = {p};
+        p.reset();
+        auto it = owners[0]->begin();
+        owners.assign(1, owners[0]);
+        owners.assign({owners[0]});
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 17);
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{p, nullptr};
+        p.reset();
+        auto it = owners[0]->begin();
+        std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+        acc += *it;
+    }
+
+    // 3. Provably empty iterator/range no-ops across algorithms and capture propagation.
+    {
+        std::vector<std::vector<int>> v{{42}};
+        auto it = v[0].begin();
+        auto vit = v.begin();
+        std::fill(v.begin(), v.begin(), std::vector<int>{});
+        std::fill(v.end(), v.end(), std::vector<int>{});
+        std::fill(v.rbegin(), v.rbegin(), std::vector<int>{});
+        std::fill(v.data(), v.data(), std::vector<int>{});
+        std::fill(vit, vit, std::vector<int>{});
+        std::fill(v.begin() + 1, std::next(v.begin(), 1), std::vector<int>{});
+        std::fill(v.begin(), v.begin() + 0, std::vector<int>{});
+        std::fill(&v[0], &v[0], std::vector<int>{});
+        std::ranges::fill(v.begin(), v.begin(), std::vector<int>{});
+        std::generate(v.begin(), v.begin(), [] { return std::vector<int>{}; });
+        std::replace(v.begin(), v.begin(), std::vector<int>{}, std::vector<int>{});
+        (void)std::remove(v.begin(), v.begin(), std::vector<int>{});
+        std::destroy(v.begin(), v.begin());
+        std::destroy_n(v.begin(), 0);
+        acc += *it;
+    }
+    {
+        std::vector<std::vector<int>> src{{1}};
+        std::vector<std::vector<int>> dst{{2}};
+        auto sit = src[0].begin();
+        auto dit = dst[0].begin();
+        auto d_outer = dst.begin();
+        std::copy(src.begin(), src.begin(), dst.begin());
+        std::copy(src.begin(), src.begin(), std::back_inserter(dst));
+        std::move(src.begin(), src.begin(), dst.begin());
+        std::transform(src.begin(), src.begin(), dst.begin(),
+                       [](const std::vector<int>& x) { return x; });
+
+        std::vector<std::vector<int>> empty_src;
+        std::copy(empty_src.begin(), empty_src.end(), std::back_inserter(dst));
+        std::array<std::vector<int>, 0> empty_arr{};
+        std::ranges::copy(empty_arr, std::back_inserter(dst));
+        std::span<std::vector<int>, 0> empty_span{};
+        std::ranges::copy(empty_span, std::back_inserter(dst));
+
+        acc += *sit + *dit + (*d_outer)[0];
+    }
+    {
+        int x = 99;
+        std::function<int()> cb;
+        cb = [&x] { return x; };
+        std::fill(escaping_cbs.begin(), escaping_cbs.begin(), [&x] { return x; });
+        std::array<std::function<int()>, 0> a0{};
+        a0.fill(cb);
+        std::ranges::fill(a0, [&x] { return x; });
+        std::span<std::function<int()>, 0> sp0{};
+        std::ranges::fill(sp0, [&x] { return x; });
+        std::vector<std::function<int()>> empty_v;
+        std::fill(empty_v.begin(), empty_v.end(), [&x] { return x; });
+    }
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <memory>\n#include <ranges>\n#include <span>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        cases = [
+            ('-DTEST_MEMBER_JOIN_ONE_ARM_BAD', inv_msg),
+            ('-DTEST_DUAL_MEMBER_JOIN_SIBLING_BAD', inv_msg),
+            ('-DTEST_SELF_FILL_NULL_OVERWRITE_BAD', inv_msg),
+            ('-DTEST_ARRAY_SELF_FILL_NULL_BAD', inv_msg),
+            ('-DTEST_SELF_FILL_THEN_RESET_BAD', inv_msg),
+            ('-DTEST_SELF_FILL_THEN_CLEAR_BAD', inv_msg),
+            ('-DTEST_SELF_ASSIGN_ZERO_BAD', inv_msg),
+            ('-DTEST_SELF_ASSIGN_RUNTIME_BAD', inv_msg),
+            ('-DTEST_DISTINCT_IT_VARS_BAD', inv_msg),
+            ('-DTEST_SIDE_EFFECT_IT_BAD', inv_msg),
+            ('-DTEST_NONEMPTY_ESCAPING_FILL_BAD', esc_msg),
+            ('-DTEST_NONEMPTY_BACK_INSERTER_COPY_BAD', inv_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

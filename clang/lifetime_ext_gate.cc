@@ -5595,13 +5595,198 @@ private:
         apply_bool_set_swap(st.local_borrows, b0, b1);
     }
 
+    struct SwapPtrSlot {
+        llvm::SmallVector<const ValueDecl*, 2> vars;
+        bool is_must_alias = false;
+        TrackedKeySet ptr_keys;
+        AliasVarTargetSet alias_ptrs;
+
+        bool has_vars() const { return !vars.empty(); }
+    };
+
+    SwapPtrSlot resolve_swap_ptr_slot(const Expr* e, const CfgState& st) const {
+        SwapPtrSlot slot;
+        e = strip_place_casts(e);
+        if (!e) return slot;
+        const QualType ty = e->getType().getNonReferenceType().getCanonicalType();
+        if (!ty->isPointerType() || ty->isFunctionPointerType()) return slot;
+
+        bool may_be_unknown_slot = false;
+        auto add_var = [&](const ValueDecl* cvd) {
+            for (const ValueDecl* existing : slot.vars) {
+                if (existing == cvd) return;
+            }
+            slot.vars.push_back(cvd);
+        };
+        auto collect_vars = [&](auto&& self, const Expr* expr) -> void {
+            expr = strip_place_casts(expr);
+            if (!expr) {
+                may_be_unknown_slot = true;
+                return;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(expr)) {
+                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                    self(self, call->getArg(0));
+                    return;
+                }
+                may_be_unknown_slot = true;
+                return;
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+                self(self, cond->getTrueExpr());
+                self(self, cond->getFalseExpr());
+                return;
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
+                const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
+                if (cvd && !cvd->isImplicit()) {
+                    if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
+                        const QualType vty = vd->getType();
+                        if (vd->hasLocalStorage() && !isa<DecompositionDecl>(vd) &&
+                            !vty.isNull() && !vty->isReferenceType() &&
+                            vty.getCanonicalType()->isPointerType() &&
+                            !vty.getCanonicalType()->isFunctionPointerType()) {
+                            add_var(cvd);
+                            return;
+                        }
+                    } else if (const auto* bd = dyn_cast<BindingDecl>(cvd)) {
+                        const auto* dd =
+                            dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+                        const QualType bty = bd->getType();
+                        if (dd && dd->hasLocalStorage() && !is_reference_to_existing_object(dd) &&
+                            !bty.isNull() && !bty->isReferenceType() &&
+                            bty.getCanonicalType()->isPointerType() &&
+                            !bty.getCanonicalType()->isFunctionPointerType()) {
+                            add_var(cvd);
+                            return;
+                        }
+                    }
+                }
+            }
+            may_be_unknown_slot = true;
+        };
+        collect_vars(collect_vars, e);
+        slot.is_must_alias = (!may_be_unknown_slot && slot.vars.size() == 1);
+
+        if (may_be_unknown_slot) {
+            slot.ptr_keys.may_be_unknown = true;
+            slot.alias_ptrs.may_be_unknown = true;
+        }
+        for (const ValueDecl* cvd : slot.vars) {
+            const auto pit = st.ptr_aliases.find(cvd);
+            if (pit != st.ptr_aliases.end() && !pit->second.keys.empty()) {
+                slot.ptr_keys.join_from(pit->second);
+            } else {
+                slot.ptr_keys.may_be_unknown = true;
+            }
+            const auto ait = st.alias_ptrs.find(cvd);
+            if (ait != st.alias_ptrs.end() && !ait->second.targets.empty()) {
+                slot.alias_ptrs.join_from(ait->second);
+            } else {
+                slot.alias_ptrs.may_be_unknown = true;
+            }
+        }
+        return slot;
+    }
+
+    void transfer_swap_ptr_slots(const SwapPtrSlot& lhs,
+                                 const SwapPtrSlot& rhs,
+                                 CfgState& st) const {
+        if (!lhs.has_vars() && !rhs.has_vars()) return;
+
+        auto apply_ptr_slot = [&](const SwapPtrSlot& dst, const SwapPtrSlot& src) {
+            if (dst.vars.empty()) return;
+            if (dst.is_must_alias && dst.vars.size() == 1) {
+                const ValueDecl* vd = dst.vars[0];
+                if (!src.ptr_keys.keys.empty()) {
+                    st.ptr_aliases[vd] = src.ptr_keys;
+                } else {
+                    st.ptr_aliases.erase(vd);
+                }
+                if (!src.alias_ptrs.targets.empty()) {
+                    st.alias_ptrs[vd] = src.alias_ptrs;
+                } else {
+                    st.alias_ptrs.erase(vd);
+                }
+                return;
+            }
+
+            // May-alias destination: weak-join incoming pointer bindings so we never erase
+            // a binding on a variable that may not have been selected.
+            for (const ValueDecl* vd : dst.vars) {
+                auto pit = st.ptr_aliases.find(vd);
+                if (!src.ptr_keys.keys.empty()) {
+                    if (pit == st.ptr_aliases.end()) {
+                        TrackedKeySet joined = src.ptr_keys;
+                        joined.may_be_unknown = true;
+                        st.ptr_aliases[vd] = std::move(joined);
+                    } else {
+                        pit->second.join_from(src.ptr_keys);
+                    }
+                } else if (pit != st.ptr_aliases.end()) {
+                    pit->second.may_be_unknown = true;
+                }
+
+                auto ait = st.alias_ptrs.find(vd);
+                if (!src.alias_ptrs.targets.empty()) {
+                    if (ait == st.alias_ptrs.end()) {
+                        AliasVarTargetSet joined = src.alias_ptrs;
+                        joined.may_be_unknown = true;
+                        st.alias_ptrs[vd] = std::move(joined);
+                    } else {
+                        ait->second.join_from(src.alias_ptrs);
+                    }
+                } else if (ait != st.alias_ptrs.end()) {
+                    ait->second.may_be_unknown = true;
+                }
+            }
+        };
+
+        if (rhs.is_must_alias && !lhs.is_must_alias) {
+            apply_ptr_slot(rhs, lhs);
+            apply_ptr_slot(lhs, rhs);
+        } else {
+            apply_ptr_slot(lhs, rhs);
+            apply_ptr_slot(rhs, lhs);
+        }
+    }
+
     void transfer_free_swap_effects(const Expr* e0,
                                     const Expr* e1,
                                     CfgState& st,
-                                    bool emit_diags) {
+                                    bool emit_diags,
+                                    const SwapPtrSlot& ptr_slot0,
+                                    const SwapPtrSlot& ptr_slot1) {
         const MovableTargets a0 = resolve_movable_targets(e0, st);
         const MovableTargets a1 = resolve_movable_targets(e1, st);
         transfer_swap_move_states(a0, a1, st);
+
+        // Temporarily clear tracked pointer bindings for swapped local pointer variables before
+        // `resolve_swap_alias_slot`, so `is_trackable_alias_decl` can still exchange `st.aliases`
+        // between pointers that hold both element-alias and pointed-to-container state (e.g.
+        // `&vv[0]` vs `&b`, including through conditional lvalues). Restore any surviving
+        // entries (for may-alias targets not cleared by `invalidate_mut_ptr_ref_arg`) before
+        // `transfer_swap_ptr_slots` weak-joins them.
+        llvm::SmallVector<std::pair<const ValueDecl*, TrackedKeySet>, 4> saved_ptr_aliases;
+        llvm::SmallVector<std::pair<const ValueDecl*, AliasVarTargetSet>, 4> saved_alias_ptrs;
+        auto temporarily_clear_ptr_slot = [&](const SwapPtrSlot& slot) {
+            for (const ValueDecl* vd : slot.vars) {
+                if (auto pit = st.ptr_aliases.find(vd); pit != st.ptr_aliases.end()) {
+                    if (!slot.is_must_alias) {
+                        saved_ptr_aliases.emplace_back(vd, std::move(pit->second));
+                    }
+                    st.ptr_aliases.erase(pit);
+                }
+                if (auto ait = st.alias_ptrs.find(vd); ait != st.alias_ptrs.end()) {
+                    if (!slot.is_must_alias) {
+                        saved_alias_ptrs.emplace_back(vd, std::move(ait->second));
+                    }
+                    st.alias_ptrs.erase(ait);
+                }
+            }
+        };
+        temporarily_clear_ptr_slot(ptr_slot0);
+        temporarily_clear_ptr_slot(ptr_slot1);
 
         const SwapAliasSlot slot0 = resolve_swap_alias_slot(e0, st, false);
         const SwapAliasSlot slot1 = resolve_swap_alias_slot(e1, st, false);
@@ -5613,11 +5798,25 @@ private:
 
         transfer_swap_ref_lambdas(e0, e1, false, st, emit_diags);
 
+        for (auto& entry : saved_ptr_aliases) {
+            st.ptr_aliases[entry.first] = std::move(entry.second);
+        }
+        for (auto& entry : saved_alias_ptrs) {
+            st.alias_ptrs[entry.first] = std::move(entry.second);
+        }
+        transfer_swap_ptr_slots(ptr_slot0, ptr_slot1, st);
+
         const Expr* args[2] = {e0, e1};
         for (const Expr* arg : args) {
-            ContainerKeyList cks;
-            extract_container_keys(arg, st, cks);
-            st.invalidate_containers(cks);
+            if (!arg) continue;
+            const QualType arg_ty = arg->getType().getNonReferenceType().getCanonicalType();
+            if ((arg_ty->isRecordType() && !is_non_owning_view_type(arg_ty) &&
+                 !is_iterator_like_type(arg_ty)) ||
+                arg_ty->isArrayType()) {
+                ContainerKeyList cks;
+                extract_container_keys(arg, st, cks);
+                st.invalidate_containers(cks);
+            }
         }
     }
 
@@ -6598,6 +6797,16 @@ private:
                 st.invalidate_containers(cks, inv_kind);
             }
 
+            // Snapshot pointer-target bindings before `invalidate_mut_ptr_ref_arg` clears them.
+            SwapPtrSlot ranges_swap_ptr0;
+            SwapPtrSlot ranges_swap_ptr1;
+            if (is_ranges_swap) {
+                ranges_swap_ptr0 =
+                    resolve_swap_ptr_slot(ocall->getArg(ranges_alg->first_arg), st);
+                ranges_swap_ptr1 =
+                    resolve_swap_ptr_slot(ocall->getArg(ranges_alg->first_arg + 1), st);
+            }
+
             // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
             // Check (b)/(e): non-const T&& parameter consumes std::move(x), and SAFECPP_OUT_PARAM
             // restores MoveState::Valid / invalidates container aliases.
@@ -6625,7 +6834,7 @@ private:
             if (is_ranges_swap) {
                 transfer_free_swap_effects(ocall->getArg(ranges_alg->first_arg),
                                            ocall->getArg(ranges_alg->first_arg + 1),
-                                           st, emit_diags);
+                                           st, emit_diags, ranges_swap_ptr0, ranges_swap_ptr1);
             }
 
             if (is_noreturn_call(ocall)) st.terminated = true;
@@ -6945,6 +7154,14 @@ private:
                 }
             }
 
+            // Snapshot pointer-target bindings before `invalidate_mut_ptr_ref_arg` clears them.
+            SwapPtrSlot free_swap_ptr0;
+            SwapPtrSlot free_swap_ptr1;
+            if (is_free_swap) {
+                free_swap_ptr0 = resolve_swap_ptr_slot(call->getArg(0), st);
+                free_swap_ptr1 = resolve_swap_ptr_slot(call->getArg(1), st);
+            }
+
             // Check (b)/(e): non-const T&& parameters consume std::move(x) (except std::move/forward).
             if (callee && !is_std_move_or_forward_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
@@ -7031,7 +7248,8 @@ private:
             // `swap(a, b)` (including `std::swap`, free `std::ranges::swap`, and ADL `swap`)
             // exchanges move/alias/callback states and mutates both containers.
             if (is_free_swap) {
-                transfer_free_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags);
+                transfer_free_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags,
+                                           free_swap_ptr0, free_swap_ptr1);
             }
 
             // C++20 `std::erase(c, val)` / `std::erase_if(c, pred)` mutate container `c`.

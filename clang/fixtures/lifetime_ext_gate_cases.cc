@@ -9914,4 +9914,195 @@ int ok_ranges_iter_swap_other_container_clear_safe(std::vector<int>& a, std::vec
     return *it1;
 }
 
+// =========================================================================
+// Round-22 tests: preserve pointer-to-container/alias bindings across swap
+// =========================================================================
+
+// --- Positive (MUST warn) ---
+
+int bad_swap_container_ptrs_vector_invalidated() {
+    std::vector<int> a, b;
+    auto* p = &a;
+    auto* q = &b;
+    std::swap(p, q);
+    auto it = p->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_swap_container_ptrs_vector_invalidated() {
+    std::vector<int> a, b;
+    auto* p = &a;
+    auto* q = &b;
+    std::ranges::swap(p, q);
+    auto it = p->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_swap_container_ptrs_string_invalidated() {
+    std::string a = "hello";
+    std::string b = "world";
+    auto* p = &a;
+    auto* q = &b;
+    std::swap(p, q);
+    std::string_view sv = *p;
+    b.push_back('!');
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_container_ptrs_map_invalidated() {
+    std::map<int, int> a, b;
+    auto* p = &a;
+    auto* q = &b;
+    std::swap(p, q);
+    auto it = p->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_container_ptr_with_null_transfers_to_other() {
+    std::vector<int> a;
+    std::vector<int>* p = &a;
+    std::vector<int>* q = nullptr;
+    std::swap(p, q);
+    auto it = q->begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_self_swap_container_ptr_preserved() {
+    std::vector<int> a;
+    auto* p = &a;
+    std::swap(p, p);
+    auto it = p->begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_nested_container_ptr_preserves_inner() {
+    std::vector<std::vector<int>> vv;
+    std::vector<int> b;
+    auto* p = &vv[0];
+    auto* q = &b;
+    std::swap(p, q);
+    auto it = q->begin();
+    vv[0].clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_nested_container_ptr_preserves_outer_alias() {
+    std::vector<std::vector<int>> vv;
+    std::vector<int> b;
+    auto* p = &vv[0];
+    auto* q = &b;
+    std::swap(p, q);
+    vv.clear();
+    return (*q)[0]; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_iterator_ptrs_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto* pit1 = &it1;
+    auto* pit2 = &it2;
+    std::swap(pit1, pit2);
+    b.clear();
+    return **pit1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_ranges_swap_iterator_ptrs_invalidated(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto* pit1 = &it1;
+    auto* pit2 = &it2;
+    std::ranges::swap(pit1, pit2);
+    b.clear();
+    return **pit1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_swap_conditional_container_ptrs_invalidated(bool cond) {
+    std::vector<int> a, b, c;
+    auto* p = &a;
+    auto* q = &b;
+    auto* r = &c;
+    std::swap(cond ? p : q, r);
+    auto it = p->begin();
+    c.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Negative (must NOT warn) ---
+
+int ok_swap_container_ptrs_other_cleared_safe() {
+    std::vector<int> a, b;
+    auto* p = &a;
+    auto* q = &b;
+    std::swap(p, q);
+    auto it = p->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_ranges_swap_container_ptrs_other_cleared_safe() {
+    std::vector<int> a, b;
+    auto* p = &a;
+    auto* q = &b;
+    std::ranges::swap(p, q);
+    auto it = p->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_swap_container_ptrs_does_not_invalidate_containers() {
+    std::vector<int> a, b;
+    auto it_a = a.begin();
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* q = &b;
+    std::swap(p, q);
+    std::ranges::swap(p, q);
+    return *it_a + *it_b;
+}
+
+int ok_swap_container_ptr_with_untracked_erases_old_binding(std::vector<int>*& ext) {
+    std::vector<int> a;
+    auto* p = &a;
+    std::swap(p, ext);
+    auto it = p->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_swap_container_ptr_with_null_erases_old_binding() {
+    std::vector<int> a;
+    std::vector<int>* p = &a;
+    std::vector<int>* q = nullptr;
+    std::swap(p, q);
+    auto it = p->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_swap_iterator_ptrs_other_cleared_safe(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto* pit1 = &it1;
+    auto* pit2 = &it2;
+    std::swap(pit1, pit2);
+    a.clear();
+    return **pit1;
+}
+
+int ok_swap_nested_container_ptr_other_cleared_safe() {
+    std::vector<std::vector<int>> vv;
+    std::vector<int> b;
+    auto* p = &vv[0];
+    auto* q = &b;
+    std::swap(p, q);
+    auto it = p->begin();
+    vv.clear();
+    return *it;
+}
+
 }  // namespace lifetime_ext_tests

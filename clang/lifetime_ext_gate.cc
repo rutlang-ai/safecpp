@@ -458,20 +458,50 @@ bool is_std_thread_record(const CXXRecordDecl* rd) {
     return name == "thread" || name == "jthread";
 }
 
-bool is_std_move_call(const CallExpr* call) {
-    if (!call || call->getNumArgs() != 1) return false;
-    const FunctionDecl* callee = call->getDirectCallee();
-    if (!callee || !callee->getIdentifier()) return false;
-    return callee->isInStdNamespace() && callee->getName() == "move";
-}
-
 bool is_std_move_or_forward_call(const CallExpr* call) {
     if (!call || call->getNumArgs() != 1) return false;
     const FunctionDecl* callee = call->getDirectCallee();
     if (!callee || !callee->getIdentifier()) return false;
     if (!callee->isInStdNamespace()) return false;
     const llvm::StringRef name = callee->getName();
-    return name == "move" || name == "forward";
+    return name == "move" || name == "forward" ||
+           name == "move_if_noexcept" || name == "forward_like";
+}
+
+bool is_rvalue_move_or_forward_call(const CallExpr* call) {
+    if (!is_std_move_or_forward_call(call)) return false;
+    // Recognize only rvalue-producing calls (xvalues of non-const type, i.e., `T&&`),
+    // preserving non-consuming lvalue forwarding (`std::forward<T&>`, `std::forward_like<T&>`,
+    // throwing `std::move_if_noexcept`).
+    return call->isXValue() && !call->getType().isConstQualified();
+}
+
+const Expr* unwrap_glvalue_ref_cast(const Expr* e) {
+    const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(e);
+    if (!cast || !cast->isGLValue()) return nullptr;
+    switch (cast->getCastKind()) {
+        case CK_NoOp:
+        case CK_DerivedToBase:
+        case CK_UncheckedDerivedToBase:
+        case CK_BaseToDerived:
+            return cast->getSubExpr();
+        default:
+            return nullptr;
+    }
+}
+
+const Expr* unwrap_rvalue_ref_cast(const Expr* e) {
+    const auto* cast = dyn_cast_or_null<ExplicitCastExpr>(e);
+    if (!cast || !cast->isXValue() || cast->getType().isConstQualified()) return nullptr;
+    return unwrap_glvalue_ref_cast(cast);
+}
+
+const Expr* unwrap_consuming_move_expr(const Expr* e) {
+    if (!e) return nullptr;
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        return is_rvalue_move_or_forward_call(call) ? call->getArg(0) : nullptr;
+    }
+    return unwrap_rvalue_ref_cast(e);
 }
 
 bool is_iterator_like_record(const CXXRecordDecl* rd) {
@@ -1914,8 +1944,25 @@ private:
         if (!vd || vd->isImplicit() || isa<DecompositionDecl>(vd)) return false;
         if (!vd->hasLocalStorage()) return false;
         const QualType qt = vd->getType();
-        if (qt.isNull() || qt->isReferenceType()) return false;
-        const QualType canon = qt.getCanonicalType();
+        if (qt.isNull()) return false;
+        QualType base_ty = qt;
+        if (qt->isReferenceType()) {
+            // Also track non-const rvalue-reference parameters (e.g. forwarding templates
+            // `template <class T> void sink(T&& x)` instantiated with an rvalue `T`), except
+            // the source parameter of a class's own move constructor / move assignment operator
+            // where moving a base subobject (`Base(std::move(o))`) before `o.field_` is valid.
+            if (!isa<ParmVarDecl>(vd) || !qt->isRValueReferenceType() ||
+                qt.getNonReferenceType().isConstQualified()) {
+                return false;
+            }
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructorDecl>(vd->getDeclContext())) {
+                if (ctor->isMoveConstructor()) return false;
+            } else if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(vd->getDeclContext())) {
+                if (md->isMoveAssignmentOperator()) return false;
+            }
+            base_ty = qt.getNonReferenceType();
+        }
+        const QualType canon = base_ty.getCanonicalType();
         const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
         if (!rd || rd->isLambda() || !rd->hasDefinition()) return false;
         if (canon.isTriviallyCopyableType(context)) return false;
@@ -3466,13 +3513,10 @@ private:
                                               /*lvalue_address=*/true);
                         return;
                     }
-                    if (callee->isInStdNamespace() && callee->getIdentifier()) {
-                        const llvm::StringRef name = callee->getName();
-                        if (name == "move" || name == "forward") {
-                            extract_alias_origins(call->getArg(0), st, out,
-                                                  allow_direct_container_var, lvalue_address);
-                            return;
-                        }
+                    if (is_std_move_or_forward_call(call)) {
+                        extract_alias_origins(call->getArg(0), st, out,
+                                              allow_direct_container_var, lvalue_address);
+                        return;
                     }
                 }
                 if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
@@ -4095,6 +4139,9 @@ private:
                     unwrapped = strip_place_casts(call->getArg(0));
                     continue;
                 }
+            } else if (const Expr* cast_sub = unwrap_glvalue_ref_cast(unwrapped)) {
+                unwrapped = strip_place_casts(cast_sub);
+                continue;
             } else if (const auto* bo = dyn_cast<BinaryOperator>(unwrapped)) {
                 if (bo->getOpcode() == BO_Comma) {
                     unwrapped = strip_place_casts(bo->getRHS());
@@ -6626,9 +6673,54 @@ private:
         }
     }
 
-    // If `arg` is `std::move(c)` (including through comma or conditional expressions) where `c` is
-    // a container-like record object, populate `out` with its possible ContainerKey(s) so derived
-    // aliases are invalidated when `c` is consumed.
+    void extract_moved_container_target_keys(const Expr* inner,
+                                             const CfgState& st,
+                                             ContainerKeyList& out) const {
+        while (inner) {
+            inner = strip_place_casts(inner);
+            if (!inner) return;
+            if (const auto* bo = dyn_cast<BinaryOperator>(inner)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    inner = bo->getRHS();
+                    continue;
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(inner)) {
+                if (is_std_move_or_forward_call(call)) {
+                    inner = call->getArg(0);
+                    continue;
+                }
+            }
+            if (const Expr* cast_sub = unwrap_glvalue_ref_cast(inner)) {
+                inner = cast_sub;
+                continue;
+            }
+            break;
+        }
+        if (!inner) return;
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(inner)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    extract_moved_container_target_keys(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), st, out);
+                    return;
+                }
+            }
+            extract_moved_container_target_keys(cond->getTrueExpr(), st, out);
+            extract_moved_container_target_keys(cond->getFalseExpr(), st, out);
+            return;
+        }
+        const QualType inner_ty = inner->getType().getNonReferenceType().getCanonicalType();
+        if (!inner_ty->isRecordType() || is_non_owning_view_type(inner_ty) ||
+            is_iterator_like_type(inner_ty)) {
+            return;
+        }
+        extract_container_keys(inner, st, out);
+    }
+
+    // If `arg` is an rvalue-producing move/forward/cast expression (including through comma or
+    // conditional expressions) where the moved object is a container-like record object, populate
+    // `out` with its possible ContainerKey(s) so derived aliases are invalidated when consumed.
     void extract_std_moved_container_keys(const Expr* arg,
                                           const CfgState& st,
                                           ContainerKeyList& out) const {
@@ -6650,16 +6742,74 @@ private:
             extract_std_moved_container_keys(cond->getFalseExpr(), st, out);
             return;
         }
-        const auto* call = dyn_cast<CallExpr>(arg);
-        if (!is_std_move_call(call)) return;
-        const Expr* inner = strip_place_casts(call->getArg(0));
+        if (const Expr* inner = unwrap_consuming_move_expr(arg)) {
+            extract_moved_container_target_keys(inner, st, out);
+        }
+    }
+
+    void collect_consumed_move_target_states(
+        const Expr* inner,
+        const CfgState& st,
+        llvm::SmallDenseMap<const VarDecl*, MoveState, 4>& out) const {
+        while (inner) {
+            inner = strip_place_casts(inner);
+            if (!inner) return;
+            if (const auto* bo = dyn_cast<BinaryOperator>(inner)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    inner = bo->getRHS();
+                    continue;
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(inner)) {
+                if (is_std_move_or_forward_call(call)) {
+                    inner = call->getArg(0);
+                    continue;
+                }
+            }
+            if (const Expr* cast_sub = unwrap_glvalue_ref_cast(inner)) {
+                inner = cast_sub;
+                continue;
+            }
+            break;
+        }
         if (!inner) return;
-        const QualType inner_ty = inner->getType().getNonReferenceType().getCanonicalType();
-        if (!inner_ty->isRecordType() || is_non_owning_view_type(inner_ty) ||
-            is_iterator_like_type(inner_ty)) {
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(inner)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    collect_consumed_move_target_states(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), st, out);
+                    return;
+                }
+            }
+            llvm::SmallDenseMap<const VarDecl*, MoveState, 4> t_vars;
+            llvm::SmallDenseMap<const VarDecl*, MoveState, 4> f_vars;
+            collect_consumed_move_target_states(cond->getTrueExpr(), st, t_vars);
+            collect_consumed_move_target_states(cond->getFalseExpr(), st, f_vars);
+            auto merge_var = [&](const VarDecl* v) {
+                MoveState base_s = st.lookup_move(v);
+                if (base_s == MoveState::Unknown) base_s = MoveState::Valid;
+                const auto tit = t_vars.find(v);
+                const auto fit = f_vars.find(v);
+                const MoveState t_s = tit != t_vars.end() ? tit->second : base_s;
+                const MoveState f_s = fit != f_vars.end() ? fit->second : base_s;
+                out[v] = join_move(t_s, f_s);
+            };
+            for (const auto& entry : t_vars) merge_var(entry.first);
+            for (const auto& entry : f_vars) {
+                if (!t_vars.count(entry.first)) merge_var(entry.first);
+            }
             return;
         }
-        extract_container_keys(inner, st, out);
+        const MovableTargets targets = resolve_movable_targets(inner, st);
+        for (const VarDecl* moved : targets.vars) {
+            if (targets.is_must_alias) {
+                out[moved] = MoveState::Moved;
+            } else {
+                MoveState old_s = st.lookup_move(moved);
+                if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+                out[moved] = join_move(old_s, MoveState::Moved);
+            }
+        }
     }
 
     void collect_consumed_move_states(
@@ -6699,19 +6849,8 @@ private:
             }
             return;
         }
-        if (const auto* call = dyn_cast<CallExpr>(arg)) {
-            if (is_std_move_call(call)) {
-                const MovableTargets targets = resolve_movable_targets(call->getArg(0), st);
-                for (const VarDecl* moved : targets.vars) {
-                    if (targets.is_must_alias) {
-                        out[moved] = MoveState::Moved;
-                    } else {
-                        MoveState old_s = st.lookup_move(moved);
-                        if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
-                        out[moved] = join_move(old_s, MoveState::Moved);
-                    }
-                }
-            }
+        if (const Expr* inner = unwrap_consuming_move_expr(arg)) {
+            collect_consumed_move_target_states(inner, st, out);
         }
     }
 
@@ -8384,12 +8523,17 @@ private:
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
 
-        // Check (b)/(e): move-assignment consumes std::move(x) on RHS.
+        // Check (b)/(e): move-assignment consumes rvalue move/forward expressions on RHS.
+        const unsigned assign_rhs_pidx =
+            (assign_md && assign_md->isExplicitObjectMemberFunction()) ? 1u : 0u;
         if (assign_md &&
             (assign_md->isMoveAssignmentOperator() ||
-             (assign_md->getNumParams() >= 1 &&
-              assign_md->getParamDecl(0)->getType()->isRValueReferenceType() &&
-              !assign_md->getParamDecl(0)->getType().getNonReferenceType().isConstQualified()))) {
+             (assign_md->getNumParams() > assign_rhs_pidx &&
+              assign_md->getParamDecl(assign_rhs_pidx)->getType()->isRValueReferenceType() &&
+              !assign_md->getParamDecl(assign_rhs_pidx)
+                   ->getType()
+                   .getNonReferenceType()
+                   .isConstQualified()))) {
             consume_moved_expr(rhs, st);
         }
 
@@ -9286,6 +9430,9 @@ private:
                             new_val = strip_place_casts(inner_call->getArg(0));
                             continue;
                         }
+                    } else if (const Expr* cast_sub = unwrap_glvalue_ref_cast(new_val)) {
+                        new_val = strip_place_casts(cast_sub);
+                        continue;
                     } else if (const auto* bo = dyn_cast<BinaryOperator>(new_val)) {
                         if (bo->getOpcode() == BO_Comma) {
                             new_val = strip_place_casts(bo->getRHS());

@@ -39,6 +39,65 @@ constexpr T&& forward(typename remove_reference<T>::type& t) noexcept {
 }
 
 template <typename T>
+constexpr T&& forward(typename remove_reference<T>::type&& t) noexcept {
+    return static_cast<T&&>(t);
+}
+
+template <bool B, typename T, typename F>
+struct conditional {
+    using type = T;
+};
+template <typename T, typename F>
+struct conditional<false, T, F> {
+    using type = F;
+};
+
+template <typename T>
+struct is_lvalue_reference {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_lvalue_reference<T&> {
+    static constexpr bool value = true;
+};
+
+template <typename T>
+struct is_const {
+    static constexpr bool value = false;
+};
+template <typename T>
+struct is_const<const T> {
+    static constexpr bool value = true;
+};
+
+template <typename T>
+constexpr typename conditional<
+    !__is_nothrow_constructible(T, T&&) && __is_constructible(T, const T&),
+    const T&,
+    T&&>::type
+move_if_noexcept(T& x) noexcept {
+    return std::move(x);
+}
+
+template <typename T, typename U>
+struct forward_like_type {
+    using UBase = typename remove_reference<U>::type;
+    using MaybeConst = typename conditional<
+        is_const<typename remove_reference<T>::type>::value,
+        const UBase,
+        UBase>::type;
+    using type = typename conditional<
+        is_lvalue_reference<T&&>::value,
+        MaybeConst&,
+        MaybeConst&&>::type;
+};
+
+template <typename T, typename U>
+constexpr typename forward_like_type<T, U>::type forward_like(U&& x) noexcept {
+    return static_cast<typename forward_like_type<T, U>::type>(x);
+}
+
+template <typename T>
 constexpr T* addressof(T& arg) noexcept {
     return __builtin_addressof(arg);
 }
@@ -11716,6 +11775,327 @@ void bad_queue_string_view_pop_dangling() {
     std::string_view sv = q.front();
     q.pop();
     use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ===========================================================================
+// Round 26 (PRRT_kwDOWaTJHM7KTqUE): Track consuming moves through std::forward,
+// std::move_if_noexcept, std::forward_like, and rvalue static_cast<T&&>
+// ===========================================================================
+
+void consume_uptr_by_val(std::unique_ptr<int>);
+void observe_uptr_const_ref(const std::unique_ptr<int>&);
+void observe_uptr_const_rref(const std::unique_ptr<int>&&);
+
+struct ThrowingMoveBox {
+    int val = 1;
+    ThrowingMoveBox() = default;
+    ThrowingMoveBox(const ThrowingMoveBox& o) : val(o.val) {}
+    ThrowingMoveBox(ThrowingMoveBox&& o) : val(o.val) { o.val = 0; }
+};
+
+struct BaseForwardBox {
+    std::unique_ptr<int> b;
+    BaseForwardBox() = default;
+    BaseForwardBox(BaseForwardBox&& o) noexcept : b(std::move(o.b)) {}
+    BaseForwardBox& operator=(BaseForwardBox&& o) noexcept {
+        b = std::move(o.b);
+        return *this;
+    }
+};
+
+struct DerivedForwardBox : BaseForwardBox {
+    std::unique_ptr<int> d;
+    DerivedForwardBox() = default;
+    DerivedForwardBox(DerivedForwardBox&& o) noexcept
+        : BaseForwardBox(std::move(o)), d(std::move(o.d)) {}
+    DerivedForwardBox& operator=(DerivedForwardBox&& o) noexcept {
+        BaseForwardBox::operator=(std::move(o));
+        d = std::move(o.d);
+        return *this;
+    }
+};
+
+// --- Positive tests (must warn) ---
+
+int bad_forward_move_ctor_exact_repro() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::forward<decltype(p)>(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_rref_arg_move_ctor() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::forward<std::unique_ptr<int>&&>(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_move_assign() {
+    auto p = std::make_unique<int>(1);
+    std::unique_ptr<int> q;
+    q = std::forward<decltype(p)>(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_rvalue_and_by_value_calls() {
+    auto p1 = std::make_unique<int>(1);
+    consume_uptr_rvalue(std::forward<decltype(p1)>(p1));
+    auto p2 = std::make_unique<int>(2);
+    consume_uptr_by_val(std::forward<decltype(p2)>(p2));
+    return *p1 + *p2; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_forward_cond_both_branches(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = flag ? std::forward<decltype(p)>(p) : std::forward<decltype(r)>(r);
+    (void)q;
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_forward_cond_inside_forward(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = std::forward<decltype(p)>(flag ? p : r);
+    (void)q;
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_forward_comma_expr() {
+    auto p = std::make_unique<int>(1);
+    auto q = (comma_log_event(), std::forward<decltype(p)>(p));
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_nested_move() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::forward<decltype(p)>(std::move(p));
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_via_rvalue_ref_alias() {
+    auto p = std::make_unique<int>(1);
+    auto&& r = std::forward<decltype(p)>(p);
+    auto q = std::forward<decltype(r)>(r);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_forward_container_move_ctor_invalidates_iter() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    std::vector<int> v2 = std::forward<std::vector<int>>(v);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_forward_container_move_assign_invalidates_iter() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    std::vector<int> v2;
+    v2 = std::forward<std::vector<int>>(v);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_forward_container_cond_invalidates_both(bool flag) {
+    std::vector<int> v1, v2;
+    auto it1 = v1.begin();
+    auto it2 = v2.begin();
+    auto v3 = flag ? std::forward<std::vector<int>>(v1) : std::forward<std::vector<int>>(v2);
+    (void)v3;
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_static_cast_rref_move_ctor() {
+    auto p = std::make_unique<int>(1);
+    auto q = static_cast<std::unique_ptr<int>&&>(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_static_cast_rref_container_invalidates_iter() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    std::vector<int> v2 = static_cast<std::vector<int>&&>(v);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_move_if_noexcept_nothrow_uam_and_container() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::move_if_noexcept(p);
+    (void)q;
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    std::vector<int> v2 = std::move_if_noexcept(v);
+    (void)v2;
+    return *p + *it; // expected-warning {{use of object after std::move}} expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_forward_like_rvalue_uam() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::forward_like<int>(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+template <class T>
+int bad_generic_forward_uptr_sink(T&& x) {
+    auto q = std::forward<T>(x);
+    (void)q;
+    return *x; // expected-warning {{use of object after std::move}}
+}
+
+int trigger_bad_generic_forward_uptr_sink() {
+    auto p = std::make_unique<int>(7);
+    return bad_generic_forward_uptr_sink(std::move(p));
+}
+
+template <class T>
+int bad_generic_forward_vec_sink(T&& v) {
+    auto it = v.begin();
+    auto v2 = std::forward<T>(v);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int trigger_bad_generic_forward_vec_sink() {
+    std::vector<int> v;
+    v.push_back(1);
+    return bad_generic_forward_vec_sink(std::move(v));
+}
+
+// --- Negative tests (must NOT warn) ---
+
+void ok_forward_lvalue_ref_copy_ctor() {
+    std::string s("hello");
+    std::string copy1 = std::forward<std::string&>(s);
+    std::string copy2 = std::forward<const std::string&>(s);
+    (void)copy1;
+    (void)copy2;
+    use_cstr(s.c_str());
+}
+
+int ok_forward_lvalue_ref_container_preserves_iter() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    std::vector<int> copy = std::forward<std::vector<int>&>(v);
+    (void)copy;
+    return *it;
+}
+
+int ok_forward_standalone_unused() {
+    auto p = std::make_unique<int>(1);
+    (void)std::forward<decltype(p)>(p);
+    return *p;
+}
+
+int ok_forward_const_observers_do_not_consume() {
+    auto p = std::make_unique<int>(1);
+    observe_uptr_const_ref(std::forward<decltype(p)>(p));
+    observe_uptr_const_rref(std::forward<decltype(p)>(p));
+    return *p;
+}
+
+int ok_forward_rvalue_ref_binding_not_consumed() {
+    auto p = std::make_unique<int>(1);
+    auto&& r = std::forward<decltype(p)>(p);
+    (void)r;
+    return *p;
+}
+
+void ok_static_cast_standalone_and_lvalue_copy() {
+    std::string s("hello");
+    (void)static_cast<std::string&&>(s);
+    std::string copy = static_cast<std::string&>(s);
+    (void)copy;
+    use_cstr(s.c_str());
+}
+
+int ok_move_if_noexcept_throwing_move_copies() {
+    ThrowingMoveBox b;
+    ThrowingMoveBox c = std::move_if_noexcept(b);
+    (void)c;
+    return b.val;
+}
+
+void ok_forward_like_lvalue_and_const_do_not_consume() {
+    std::string s("hello");
+    std::string c1 = std::forward_like<int&>(s);
+    std::string c2 = std::forward_like<const int>(s);
+    (void)c1;
+    (void)c2;
+    use_cstr(s.c_str());
+}
+
+template <class T>
+int ok_generic_forward_str_lvalue_only(T&& s) {
+    auto q = std::forward<T>(s);
+    (void)q;
+    return static_cast<int>(s.size());
+}
+
+int trigger_ok_generic_forward_str_lvalue_only() {
+    std::string s("hello");
+    return ok_generic_forward_str_lvalue_only(s);
+}
+
+template <class T>
+int ok_generic_forward_vec_lvalue_only(T&& v) {
+    auto it = v.begin();
+    auto v2 = std::forward<T>(v);
+    (void)v2;
+    return *it;
+}
+
+int trigger_ok_generic_forward_vec_lvalue_only() {
+    std::vector<int> v;
+    v.push_back(1);
+    return ok_generic_forward_vec_lvalue_only(v);
+}
+
+int ok_forward_cond_const_true_untouched_branch() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = true ? std::forward<decltype(p)>(p) : std::forward<decltype(r)>(r);
+    (void)q;
+    return *r;
+}
+
+int ok_forward_reassigned_before_use() {
+    auto p = std::make_unique<int>(1);
+    auto q = std::forward<decltype(p)>(p);
+    (void)q;
+    p = std::make_unique<int>(2);
+    return *p;
+}
+
+int ok_forward_mixed_cond_lvalue_branch_stays_valid(bool flag) {
+    std::string a("a");
+    std::string b("b");
+    std::string c = flag ? std::forward<std::string>(a) : std::forward<std::string&>(b);
+    (void)c;
+    return static_cast<int>(b.size());
+}
+
+int ok_derived_move_ctor_and_assign_valid() {
+    DerivedForwardBox a;
+    a.b = std::make_unique<int>(1);
+    a.d = std::make_unique<int>(2);
+    DerivedForwardBox b(std::move(a));
+    DerivedForwardBox c;
+    c = std::move(b);
+    return *c.b + *c.d;
 }
 
 }  // namespace lifetime_ext_tests

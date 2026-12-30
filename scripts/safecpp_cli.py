@@ -13,13 +13,46 @@ import sys
 from safecpp_results import Result, SuccessCache, write_sarif
 
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
-GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard', 'sensitive',
-         'cstring', 'null', 'crypto', 'stack', 'type')
+DEFAULT_GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard',
+                 'sensitive', 'cstring', 'null', 'crypto', 'stack', 'type')
 OPT_IN_GATES = ('ptr-arith',)
-ALL_GATES = (*GATES, *OPT_IN_GATES)
+NUMERIC_GATES = (
+    'u64-to-i64',
+    'overflow-result',
+    'integer-arithmetic',
+    'nodiscard',
+    'address-addition',
+    'cast-style',
+    'str-bound',
+    'numeric-accumulator',
+    'signed-buffer',
+    'u32-parameters',
+    'mixed-sign-compare',
+)
+ALL_GATES = (*DEFAULT_GATES, *OPT_IN_GATES, *NUMERIC_GATES)
+GATES = DEFAULT_GATES
+CHECK_GROUPS = {
+    'default': DEFAULT_GATES,
+    'numeric': NUMERIC_GATES,
+    'all': ALL_GATES,
+}
+NUMERIC_PLUGINS = {
+    'u64-to-i64': 'safecpp-u64-to-i64',
+    'overflow-result': 'safecpp-overflow-result',
+    'integer-arithmetic': 'safecpp-integer-arithmetic',
+    'nodiscard': 'safecpp-nodiscard',
+    'address-addition': 'safecpp-address-addition',
+    'cast-style': 'safecpp-explicit-cast-style',
+    'str-bound': 'safecpp-str-bound',
+    'numeric-accumulator': 'safecpp-numeric-accumulator',
+    'signed-buffer': 'safecpp-signed-buffer-arithmetic',
+    'u32-parameters': 'safecpp-u32-parameters',
+    'mixed-sign-compare': 'safecpp-mixed-sign-compare',
+}
 GATE_PLUGINS = {
-    **{gate: f'safecpp-uaf-{gate}-gate' for gate in GATES},
+    **{gate: f'safecpp-uaf-{gate}-gate' for gate in DEFAULT_GATES},
     'ptr-arith': 'safecpp-ptr-arith-gate',
+    **NUMERIC_PLUGINS,
 }
 BUILTIN_WARNING_GATES = frozenset({'cfg', 'ptr-arith'})
 COMPLETION = 'safecpp-uaf-complete: '
@@ -27,16 +60,18 @@ COMPLETION = 'safecpp-uaf-complete: '
 
 def selected_gates(value):
     names = value.split(',')
-    if value == 'all':
-        return GATES
+    selected = set()
     for name in names:
-        if name not in (*ALL_GATES, 'borrow'):
-            raise argparse.ArgumentTypeError(
-                f'unknown check {name!r}, use cfg, borrow, pointer, heap, allocator, init, reset, '
-                'lifetime, shard, sensitive, cstring, null, crypto, stack, type or ptr-arith')
-    if 'borrow' in names:
-        names.append('cfg')
-    return tuple(gate for gate in ALL_GATES if gate in names)
+        if name in CHECK_GROUPS:
+            selected.update(CHECK_GROUPS[name])
+        elif name == 'borrow':
+            selected.add('cfg')
+        elif name in ALL_GATES:
+            selected.add(name)
+        else:
+            valid = ', '.join((*DEFAULT_GATES, 'borrow', *OPT_IN_GATES, *NUMERIC_GATES, *CHECK_GROUPS))
+            raise argparse.ArgumentTypeError(f'unknown check {name!r}, use {valid}')
+    return tuple(gate for gate in ALL_GATES if gate in selected)
 
 
 def gate_flags(gates, checkout):
@@ -47,9 +82,18 @@ def gate_flags(gates, checkout):
         flags.append('-Werror=array-bounds')
     for gate in gates:
         plugin = GATE_PLUGINS[gate]
-        flags.extend(['-Xclang', '-add-plugin', '-Xclang', plugin,
-                      '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', checkout,
-                      '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
+        flags.extend(['-Xclang', '-add-plugin', '-Xclang', plugin])
+        if gate == 'signed-buffer':
+            # Any non-empty argument other than report-completion is treated as a
+            # strict function name, so never forward checkout here.
+            flags.extend(['-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
+        elif gate in NUMERIC_PLUGINS:
+            if checkout:
+                flags.extend(['-Xclang', f'-plugin-arg-{plugin}', '-Xclang', checkout])
+            flags.extend(['-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
+        else:
+            flags.extend(['-Xclang', f'-plugin-arg-{plugin}', '-Xclang', checkout,
+                          '-Xclang', f'-plugin-arg-{plugin}', '-Xclang', 'report-completion'])
     return flags
 
 
@@ -239,10 +283,14 @@ def main(argv, *, cfg_only=False):
         commands_parser = parser.add_subparsers(required=True)
         parser = commands_parser.add_parser('check', help='check C++ lifetimes and initialization',
                                             description='Check C++ lifetimes and initialization with Clang.')
-        parser.add_argument('--checks', type=selected_gates, default=GATES, metavar='LIST',
-                            help='comma-separated cfg, borrow, pointer, heap, allocator, init, '
-                                 'reset, lifetime, shard, sensitive, cstring, null, crypto, stack, '
-                                 'type (default: all 14), plus opt-in ptr-arith. '
+        parser.add_argument('--checks', type=selected_gates, default=DEFAULT_GATES, metavar='LIST',
+                            help='comma-separated checks or groups: default (cfg, borrow, pointer, '
+                                 'heap, allocator, init, reset, lifetime, shard, sensitive, '
+                                 'cstring, null, crypto, stack, type), opt-in ptr-arith, '
+                                 'numeric (u64-to-i64, overflow-result, integer-arithmetic, '
+                                 'nodiscard, address-addition, cast-style, str-bound, '
+                                 'numeric-accumulator, signed-buffer, u32-parameters, '
+                                 'mixed-sign-compare), or all (default: default). '
                                  'CFG and borrow always run together.')
     parser.usage = '%(prog)s [options] [FILE ...] [-- CLANG_FLAGS ...]'
     parser.add_argument('files', nargs='*', metavar='FILE', help='C++ source files')

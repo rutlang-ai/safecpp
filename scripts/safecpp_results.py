@@ -103,6 +103,66 @@ PTR_ARITH_MESSAGES = frozenset((
 ))
 ARRAY_BOUNDS_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)array-bounds\b')
 
+NUMERIC_GATES = {
+    'u64-to-i64': (
+        'explicit non-i64 to i64 conversion requires a range proof',
+        'use a value conversion for integer or enum bit casts',
+        'u64 to i64 conversion requires a range proof',
+    ),
+    'overflow-result': (
+        'checked arithmetic status requires [[nodiscard]]',
+        'checked arithmetic requires an explicit return from a nodiscard function',
+    ),
+    'integer-arithmetic': (
+        'integer arithmetic needs a range proof',
+        'use range_int::index() or at() for array indexing',
+        'narrow a range_int with a range-checked conversion',
+        'integer arithmetic result may not fit the destination',
+    ),
+    'nodiscard': (
+        'void cast discards a [[nodiscard]] result',
+        'use a pointer for a mutable scalar parameter',
+        'non-void functions require [[nodiscard]]',
+    ),
+    'address-addition': (
+        'use bounded offsets for address arithmetic or validate a raw span explicitly',
+    ),
+    'cast-style': (
+        'narrowing numeric functional casts are prohibited',
+        'widening runtime integer functional casts are prohibited',
+        'integer static_cast is prohibited',
+        'static_cast is prohibited',
+        'C-style casts are prohibited',
+    ),
+    'str-bound': (
+        'Str length bounds must use signed or checked range integers',
+        'Str length narrowing requires checked conversion',
+    ),
+    'numeric-accumulator': (
+        'Narrow radix accumulator requires checked range storage',
+    ),
+    'signed-buffer': (
+        'narrow buffer extent in strict signed function',
+        'use i64 or range_int for buffer size and offset arithmetic',
+    ),
+    'u32-parameters': (
+        '32-bit integer field requires a named ABI or protocol type',
+        'type source introduces an unmarked 32-bit unsigned parameter',
+        'type source introduces an unmarked 32-bit integer field',
+    ),
+    'mixed-sign-compare': (
+        'mixed signed and unsigned integer comparison; align operand types or widen via range_int',
+    ),
+}
+NUMERIC_MESSAGE_GATE = {
+    message: gate
+    for gate, messages in NUMERIC_GATES.items()
+    for message in messages
+}
+NUMERIC_MESSAGE_PREFIXES = (
+    ('32-bit unsigned parameter requires a named ABI or protocol type', 'u32-parameters'),
+)
+
 
 def findings(result):
     # Share the exact messages used by the repository inventory. Never treat
@@ -116,7 +176,12 @@ def findings(result):
         if not match:
             continue
         filename, row, column, severity, message = match.groups()
-        gate = UAF_MESSAGE_GATE.get(message)
+        gate = UAF_MESSAGE_GATE.get(message) or NUMERIC_MESSAGE_GATE.get(message)
+        if not gate:
+            for prefix, prefix_gate in NUMERIC_MESSAGE_PREFIXES:
+                if message.startswith(prefix):
+                    gate = prefix_gate
+                    break
         if message in PTR_ARITH_MESSAGES:
             gate = 'ptr-arith'
         elif message.startswith(("read before definite initialization of '",

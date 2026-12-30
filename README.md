@@ -4,7 +4,7 @@
 
 ## Supported C++ Standards
 
-- **`safecpp check` / Clang plugin gates (all 13 checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
+- **`safecpp check` / Clang plugin gates (14 default checks + 12 opt-in checks: `ptr-arith` and 11 numeric/style checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
 - **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`, `stack_safety.h`, `tagged_union.h`.
 - **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
@@ -27,12 +27,16 @@ flags after `--`.
 build/safecpp/safecpp check example.cc -- -Iinclude -DDEBUG
 build/safecpp/safecpp check --std c++17 example.cc
 build/safecpp/safecpp check --checks cfg,heap example.cc
+build/safecpp/safecpp check --checks numeric example.cc
+build/safecpp/safecpp check --checks all example.cc
 ```
 
-By default all thirteen Clang visitors run in one compiler invocation per
-command. Use `--checks` to select a comma-separated subset.
+By default all fourteen lifetime, initialization, and memory-safety visitors
+(`default`) run in one compiler invocation per command. Use `--checks` to select
+a comma-separated list of individual checks and/or group shorthands (`default`,
+`numeric`, `all`).
 
-| Check | What it covers |
+| Check / Group | What it covers |
 | --- | --- |
 | `cfg`, `borrow` | Resource lifetime, view sources, region-level storage invalidation, reentrant callback summaries and stable leases, borrow escapes, initialized byte ranges and Clang typestate diagnostics. These share one visitor and always run together. |
 | `init` | Reads of uninitialized scalar locals and fields, plus missing constructor writes. |
@@ -49,6 +53,20 @@ command. Use `--checks` to select a comma-separated subset.
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
 | `ptr-arith` *(opt-in)* | Raw pointer arithmetic (`p + n`, `p - n`, `p += n`, `p -= n`), raw pointer increment/decrement (`++p`, `p++`, `--p`, `p--`), unchecked raw pointer subscripting (`p[i]`, `i[p]`, decayed array parameters), and constant-array out-of-bounds indexing (plus `-Werror=array-bounds`), while allowing pointer difference (`p1 - p2`), in-bounds constant-array indexing and end pointers (`arr + N`), range-based `for` over arrays, and `std::span`/`std::array`. Enable explicitly via `--checks ptr-arith` (combinable with other checks). |
+| `u64-to-i64` | Opt-in: range proofs for `u64` / non-`i64` to `i64` conversions and integer/enum bit casts (`safecpp-u64-to-i64`). |
+| `overflow-result` | Opt-in: checked arithmetic status `[[nodiscard]]` and explicit return contracts (`safecpp-overflow-result`). |
+| `integer-arithmetic` | Opt-in: integer arithmetic range proofs, `range_int` indexing/narrowing, and destination fit (`safecpp-integer-arithmetic`). |
+| `nodiscard` | Opt-in: non-void `[[nodiscard]]`, `(void)` discard of nodiscard results, and mutable scalar reference parameters (`safecpp-nodiscard`). |
+| `address-addition` | Opt-in: bounded offsets for address arithmetic (`safecpp-address-addition`). |
+| `cast-style` | Opt-in: prohibited C-style casts, `static_cast`, and narrowing/widening functional numeric casts (`safecpp-explicit-cast-style`). |
+| `str-bound` | Opt-in: signed/checked range integers for `Str` length bounds and narrowing (`safecpp-str-bound`). |
+| `numeric-accumulator` | Opt-in: checked range storage for narrow radix accumulators (`safecpp-numeric-accumulator`). |
+| `signed-buffer` | Opt-in: `i64`/`range_int` for buffer size and offset arithmetic (`safecpp-signed-buffer-arithmetic`). |
+| `u32-parameters` | Opt-in: named ABI/protocol types for 32-bit unsigned parameters and 32-bit integer fields (`safecpp-u32-parameters`). |
+| `mixed-sign-compare` | Opt-in: mixed signed/unsigned integer comparisons (`safecpp-mixed-sign-compare`). |
+| `default` | Group shorthand for the 14 default checks (`cfg,pointer,heap,allocator,init,reset,lifetime,shard,sensitive,cstring,null,crypto,stack,type`). |
+| `numeric` | Group shorthand for the 11 opt-in numeric and style gates (`u64-to-i64,overflow-result,integer-arithmetic,nodiscard,address-addition,cast-style,str-bound,numeric-accumulator,signed-buffer,u32-parameters,mixed-sign-compare`). |
+| `all` | Group shorthand enabling all 26 checks (`default` + `ptr-arith` + `numeric`). |
 
 The existing `safecpp-cfg` command runs the same checks as
 `safecpp check --checks cfg`.

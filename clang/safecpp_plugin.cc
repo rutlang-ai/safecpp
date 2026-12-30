@@ -37,6 +37,24 @@
 using namespace clang;
 
 namespace {
+void emit_gate_completion(ASTContext& context,
+                          llvm::StringRef gate_name,
+                          int64_t warning_count) {
+    const auto& source = context.getSourceManager();
+    const auto file = source.getFileEntryRefForID(source.getMainFileID());
+    if (file) {
+        llvm::errs() << "safecpp-uaf-complete: " << gate_name << " " << warning_count << " "
+                     << file->getName() << "\n";
+    }
+}
+
+bool has_report_completion_arg(const std::vector<std::string>& args) {
+    for (const auto& arg : args) {
+        if (arg == "report-completion") return true;
+    }
+    return false;
+}
+
 const VarDecl* variable(const Expr* expr) {
     const auto* ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts());
     return ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
@@ -224,6 +242,7 @@ class SignedConversionVisitor : public RecursiveASTVisitor<SignedConversionVisit
     void report_explicit(const Expr* expr) {
         const auto loc = context.getSourceManager().getExpansionLoc(expr->getExprLoc());
         if (!explicit_reports.insert(loc.getRawEncoding()).second) return;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning,
@@ -236,6 +255,8 @@ class SignedConversionVisitor : public RecursiveASTVisitor<SignedConversionVisit
     llvm::DenseMap<const VarDecl*, bool> eligible;
 
 public:
+    int64_t warning_count = 0;
+
     explicit SignedConversionVisitor(ASTContext& context) : context(context) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
@@ -247,6 +268,7 @@ public:
             !cast->getSubExpr()->getType()->isIntegralOrEnumerationType() ||
             !cast->getType()->isIntegralOrEnumerationType())
             return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning, "use a value conversion for integer or enum bit casts");
@@ -335,6 +357,7 @@ public:
             parent_expr = parent;
         }
         if (fits_i64(context, original_input) || prove_local_cast(*cast)) return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "u64 to i64 conversion requires a range proof");
@@ -429,17 +452,28 @@ private:
 };
 
 class SignedConversionConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit SignedConversionConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        SignedConversionVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        SignedConversionVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion) emit_gate_completion(context, "u64-to-i64", visitor.warning_count);
     }
 };
 
 class SignedConversionAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<SignedConversionConsumer>();
+        return std::make_unique<SignedConversionConsumer>(report_completion);
     }
 
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -448,6 +482,8 @@ class OverflowResultVisitor : public RecursiveASTVisitor<OverflowResultVisitor> 
     const FunctionDecl* function = nullptr;
 
 public:
+    int64_t warning_count = 0;
+
     explicit OverflowResultVisitor(ASTContext& context) : context(context) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
@@ -480,6 +516,7 @@ public:
             return true;
         if (function && returns_status(*call)) {
             if (!function->hasAttr<WarnUnusedResultAttr>()) {
+                ++warning_count;
                 auto& diagnostics = context.getDiagnostics();
                 const auto id = diagnostics.getCustomDiagID(
                     DiagnosticsEngine::Warning, "checked arithmetic status requires [[nodiscard]]");
@@ -487,6 +524,7 @@ public:
             }
             return true;
         }
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning,
@@ -553,17 +591,29 @@ private:
 };
 
 class OverflowResultConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit OverflowResultConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        OverflowResultVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        OverflowResultVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "overflow-result", visitor.warning_count);
     }
 };
 
 class OverflowResultAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<OverflowResultConsumer>();
+        return std::make_unique<OverflowResultConsumer>(report_completion);
     }
 
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -594,6 +644,8 @@ class AddressAdditionVisitor : public RecursiveASTVisitor<AddressAdditionVisitor
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit AddressAdditionVisitor(ASTContext& context) : context(context) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
@@ -612,6 +664,7 @@ public:
         if (const auto* function = enclosing_function(context, *call);
             function && (function->getQualifiedNameAsString() == "rut::raw_byte_span_address_end" || function->getQualifiedNameAsString() == "safecpp::raw_byte_span_address_end"))
             return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning,
@@ -622,17 +675,29 @@ public:
 };
 
 class AddressAdditionConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit AddressAdditionConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        AddressAdditionVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        AddressAdditionVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "address-addition", visitor.warning_count);
     }
 };
 
 class AddressAdditionAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<AddressAdditionConsumer>();
+        return std::make_unique<AddressAdditionConsumer>(report_completion);
     }
 
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -842,6 +907,7 @@ class IntegerArithmeticVisitor : public RecursiveASTVisitor<IntegerArithmeticVis
 
     void report(SourceLocation loc) const {
         if (context.getSourceManager().isInSystemHeader(loc)) return;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "integer arithmetic needs a range proof");
@@ -892,6 +958,7 @@ class IntegerArithmeticVisitor : public RecursiveASTVisitor<IntegerArithmeticVis
             context.getSourceManager().isInSystemHeader(index.getExprLoc()) ||
             !uses_range_value(&index))
             return;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning, "use range_int::index() or at() for array indexing");
@@ -1986,6 +2053,7 @@ public:
         if (operand->getType()->isIntegerType() && cast->getType()->isIntegerType() &&
             !fits(type_range(operand->getType()), type_range(cast->getType())) &&
             uses_range_value(operand)) {
+            ++warning_count;
             auto& diagnostics = context.getDiagnostics();
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Warning, "narrow a range_int with a range-checked conversion");
@@ -2004,6 +2072,7 @@ public:
             !cast->getType()->isIntegerType())
             return true;
         if (!fits(expr_range(op, op->getType()), type_range(cast->getType()))) {
+            ++warning_count;
             auto& diagnostics = context.getDiagnostics();
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Warning,
@@ -2012,6 +2081,8 @@ public:
         }
         return true;
     }
+
+    mutable int64_t warning_count = 0;
 
     bool VisitUnaryOperator(const UnaryOperator* op) {
         if (!op->getType()->isIntegerType() || op->isTypeDependent() || op->isValueDependent() ||
@@ -2031,17 +2102,29 @@ public:
 };
 
 class IntegerArithmeticConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit IntegerArithmeticConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        IntegerArithmeticVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        IntegerArithmeticVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "integer-arithmetic", visitor.warning_count);
     }
 };
 
 class IntegerArithmeticAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<IntegerArithmeticConsumer>();
+        return std::make_unique<IntegerArithmeticConsumer>(report_completion);
     }
 
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -2078,6 +2161,8 @@ class NodiscardVisitor : public RecursiveASTVisitor<NodiscardVisitor> {
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit NodiscardVisitor(ASTContext& context) : context(context) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
@@ -2089,6 +2174,7 @@ public:
             !discards_nodiscard(cast->getSubExprAsWritten()) ||
             !reported.insert(loc.getRawEncoding()).second)
             return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "void cast discards a [[nodiscard]] result");
@@ -2111,6 +2197,7 @@ public:
         const auto value = reference->getPointeeType();
         if (value.isConstQualified() || !value->isScalarType()) return true;
         if (!reported.insert(loc.getRawEncoding()).second) return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "use a pointer for a mutable scalar parameter");
@@ -2162,6 +2249,7 @@ public:
                     end = result_end;
             }
         }
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "non-void functions require [[nodiscard]]");
@@ -2171,17 +2259,28 @@ public:
 };
 
 class NodiscardConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit NodiscardConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        NodiscardVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        NodiscardVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion) emit_gate_completion(context, "nodiscard", visitor.warning_count);
     }
 };
 
 class NodiscardAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<NodiscardConsumer>();
+        return std::make_unique<NodiscardConsumer>(report_completion);
     }
 
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -2381,6 +2480,7 @@ class StrBoundVisitor : public RecursiveASTVisitor<StrBoundVisitor> {
             const auto begin = source.getExpansionLoc(op->getBeginLoc());
             const auto end = source.getExpansionLoc(op->getEndLoc());
             if (!reported.insert({begin.getRawEncoding(), end.getRawEncoding()}).second) return;
+            ++warning_count;
             auto& diagnostics = context.getDiagnostics();
             const auto id = diagnostics.getCustomDiagID(
                 DiagnosticsEngine::Warning,
@@ -2390,6 +2490,8 @@ class StrBoundVisitor : public RecursiveASTVisitor<StrBoundVisitor> {
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit StrBoundVisitor(ASTContext& context) : context(context) {}
     bool shouldVisitTemplateInstantiations() const { return true; }
     bool VisitCastExpr(const CastExpr* cast) {
@@ -2408,6 +2510,7 @@ public:
         const auto end = source.getExpansionLoc(cast->getEndLoc());
         if (!reported_narrowing.insert({begin.getRawEncoding(), end.getRawEncoding()}).second)
             return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning, "Str length narrowing requires checked conversion");
@@ -2434,16 +2537,27 @@ public:
 };
 
 class StrBoundConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit StrBoundConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        StrBoundVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        StrBoundVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion) emit_gate_completion(context, "str-bound", visitor.warning_count);
     }
 };
 
 class StrBoundAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<StrBoundConsumer>();
+        return std::make_unique<StrBoundConsumer>(report_completion);
     }
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -2815,6 +2929,7 @@ class NumericAccumulatorVisitor : public RecursiveASTVisitor<NumericAccumulatorV
         if (!sources.reads || !sources.radix || !sources.range) return;
         const auto loc = context.getSourceManager().getExpansionLoc(site->getExprLoc());
         if (!reported.insert(loc.getRawEncoding()).second) return;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning, "Narrow radix accumulator requires checked range storage");
@@ -2826,6 +2941,8 @@ class NumericAccumulatorVisitor : public RecursiveASTVisitor<NumericAccumulatorV
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit NumericAccumulatorVisitor(ASTContext& context) : context(context) {}
     bool shouldVisitTemplateInstantiations() const { return true; }
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
@@ -2854,15 +2971,27 @@ public:
     }
 };
 class NumericAccumulatorConsumer : public ASTConsumer {
+    bool report_completion = false;
+
+public:
+    explicit NumericAccumulatorConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        NumericAccumulatorVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        NumericAccumulatorVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "numeric-accumulator", visitor.warning_count);
     }
 };
 class NumericAccumulatorAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<NumericAccumulatorConsumer>();
+        return std::make_unique<NumericAccumulatorConsumer>(report_completion);
     }
-    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>&) override {
+    bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_completion = has_report_completion_arg(args);
         return true;
     }
 };
@@ -2959,6 +3088,7 @@ class SignedBufferArithmeticVisitor : public RecursiveASTVisitor<SignedBufferAri
                 break;
             }
         }
+        ++warning_count;
         const auto id =
             strict ? diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                  "narrow buffer extent in strict signed function")
@@ -3003,6 +3133,8 @@ class SignedBufferArithmeticVisitor : public RecursiveASTVisitor<SignedBufferAri
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit SignedBufferArithmeticVisitor(ASTContext& context,
                                            const std::vector<std::string>& strict_functions)
         : context(context), strict_functions(strict_functions) {}
@@ -3269,27 +3401,41 @@ public:
 
 class SignedBufferArithmeticConsumer : public ASTConsumer {
     const std::vector<std::string> strict_functions;
+    bool report_completion = false;
 
 public:
-    explicit SignedBufferArithmeticConsumer(std::vector<std::string> names)
-        : strict_functions(std::move(names)) {}
+    explicit SignedBufferArithmeticConsumer(std::vector<std::string> names,
+                                            bool report_completion = false)
+        : strict_functions(std::move(names)), report_completion(report_completion) {}
 
 private:
     void HandleTranslationUnit(ASTContext& context) override {
         SignedBufferArithmeticVisitor visitor(context, strict_functions);
-        visitor.TraverseDecl(context.getTranslationUnitDecl());
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
         visitor.finish();
+        if (report_completion)
+            emit_gate_completion(context, "signed-buffer", visitor.warning_count);
     }
 };
 
 class SignedBufferArithmeticAction : public PluginASTAction {
     std::vector<std::string> strict_functions;
+    bool report_completion = false;
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<SignedBufferArithmeticConsumer>(strict_functions);
+        return std::make_unique<SignedBufferArithmeticConsumer>(strict_functions,
+                                                                report_completion);
     }
 
     bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        strict_functions = args;
+        strict_functions.clear();
+        report_completion = false;
+        for (const auto& arg : args) {
+            if (arg == "report-completion") {
+                report_completion = true;
+            } else if (!arg.empty()) {
+                strict_functions.push_back(arg);
+            }
+        }
         return true;
     }
 };
@@ -3299,6 +3445,8 @@ class ExplicitCastStyleVisitor : public RecursiveASTVisitor<ExplicitCastStyleVis
     bool report_integer_static_cast = false;
 
 public:
+    int64_t warning_count = 0;
+
     explicit ExplicitCastStyleVisitor(ASTContext& context, bool report_integer_static_cast = false)
         : context(context), report_integer_static_cast(report_integer_static_cast) {}
 
@@ -3382,6 +3530,7 @@ public:
             loc = source.getExpansionLoc(cast->getBeginLoc());
         if (loc.isInvalid() || source.isInSystemHeader(loc)) return true;
 
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning, "%0");
         const auto end = source.getSpellingLoc(cast->getEndLoc());
@@ -3396,27 +3545,38 @@ public:
 
 class ExplicitCastStyleConsumer : public ASTConsumer {
     bool report_integer_static_cast = false;
+    bool report_completion = false;
 
 public:
-    explicit ExplicitCastStyleConsumer(bool report_integer_static_cast = false)
-        : report_integer_static_cast(report_integer_static_cast) {}
+    explicit ExplicitCastStyleConsumer(bool report_integer_static_cast = false,
+                                       bool report_completion = false)
+        : report_integer_static_cast(report_integer_static_cast),
+          report_completion(report_completion) {}
 
     void HandleTranslationUnit(ASTContext& context) override {
-        ExplicitCastStyleVisitor(context, report_integer_static_cast)
-            .TraverseDecl(context.getTranslationUnitDecl());
+        ExplicitCastStyleVisitor visitor(context, report_integer_static_cast);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion) emit_gate_completion(context, "cast-style", visitor.warning_count);
     }
 };
 
 class ExplicitCastStyleAction : public PluginASTAction {
     bool report_integer_static_cast = false;
+    bool report_completion = false;
 
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<ExplicitCastStyleConsumer>(report_integer_static_cast);
+        return std::make_unique<ExplicitCastStyleConsumer>(report_integer_static_cast,
+                                                           report_completion);
     }
 
     bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
+        report_integer_static_cast = false;
+        report_completion = false;
         for (const auto& arg : args) {
-            if (arg == "integer-static-cast") report_integer_static_cast = true;
+            if (arg == "integer-static-cast")
+                report_integer_static_cast = true;
+            else if (arg == "report-completion")
+                report_completion = true;
         }
         return true;
     }
@@ -3807,6 +3967,7 @@ class IntegerWidthVisitor : public RecursiveASTVisitor<IntegerWidthVisitor> {
     void report_origin(SourceLocation loc, CharSourceRange range, Site site) {
         auto& seen = site == Site::Field ? reported_field_origins : reported_origins;
         if (!audit_location(loc) || !seen.insert(loc.getRawEncoding()).second) return;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = site == Site::Field
                             ? diagnostics.getCustomDiagID(
@@ -3840,6 +4001,7 @@ class IntegerWidthVisitor : public RecursiveASTVisitor<IntegerWidthVisitor> {
                           SourceRange range,
                           llvm::StringRef identity,
                           const Aliases& aliases) {
+        ++warning_count;
         const auto& source = context.getSourceManager();
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
@@ -3951,6 +4113,7 @@ class IntegerWidthVisitor : public RecursiveASTVisitor<IntegerWidthVisitor> {
     }
 
     void report_field(SourceLocation loc, SourceRange range, const Aliases& aliases) {
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(
             DiagnosticsEngine::Warning,
@@ -3960,6 +4123,8 @@ class IntegerWidthVisitor : public RecursiveASTVisitor<IntegerWidthVisitor> {
     }
 
 public:
+    int64_t warning_count = 0;
+
     IntegerWidthVisitor(ASTContext& context, llvm::StringRef checkout)
         : context(context), identity_paths(checkout) {}
 
@@ -4051,25 +4216,42 @@ public:
 
 class UnsignedParameterWidthConsumer : public ASTConsumer {
     std::string checkout;
+    bool report_completion = false;
 
 public:
-    explicit UnsignedParameterWidthConsumer(std::string checkout) : checkout(std::move(checkout)) {}
+    explicit UnsignedParameterWidthConsumer(std::string checkout, bool report_completion = false)
+        : checkout(std::move(checkout)), report_completion(report_completion) {}
 
     void HandleTranslationUnit(ASTContext& context) override {
-        IntegerWidthVisitor(context, checkout).TraverseDecl(context.getTranslationUnitDecl());
+        IntegerWidthVisitor visitor(context, checkout);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "u32-parameters", visitor.warning_count);
     }
 };
 
 class UnsignedParameterWidthAction : public PluginASTAction {
     std::string checkout;
+    bool report_completion = false;
 
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<UnsignedParameterWidthConsumer>(checkout);
+        return std::make_unique<UnsignedParameterWidthConsumer>(checkout, report_completion);
     }
 
     bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        if (args.size() > 1) return false;
-        if (!args.empty()) checkout = args.front();
+        checkout.clear();
+        report_completion = false;
+        bool have_checkout = false;
+        for (const auto& arg : args) {
+            if (arg == "report-completion") {
+                report_completion = true;
+            } else if (!have_checkout) {
+                checkout = arg;
+                have_checkout = true;
+            } else {
+                return false;
+            }
+        }
         return true;
     }
 };
@@ -4099,6 +4281,8 @@ class MixedSignCompareVisitor : public RecursiveASTVisitor<MixedSignCompareVisit
     }
 
 public:
+    int64_t warning_count = 0;
+
     explicit MixedSignCompareVisitor(ASTContext& context) : context(context) {}
 
     bool shouldVisitTemplateInstantiations() const { return true; }
@@ -4126,6 +4310,7 @@ public:
         if (rhs_signed && is_nonnegative_literal(rhs)) return true;
 
         if (!reported.insert(loc.getRawEncoding()).second) return true;
+        ++warning_count;
         auto& diagnostics = context.getDiagnostics();
         const auto id = diagnostics.getCustomDiagID(DiagnosticsEngine::Warning,
                                                     "mixed signed and unsigned integer comparison; "
@@ -4136,19 +4321,39 @@ public:
 };
 
 class MixedSignCompareConsumer : public ASTConsumer {
+    bool report_completion = false;
+
 public:
+    explicit MixedSignCompareConsumer(bool report_completion = false)
+        : report_completion(report_completion) {}
+
     void HandleTranslationUnit(ASTContext& context) override {
-        MixedSignCompareVisitor(context).TraverseDecl(context.getTranslationUnitDecl());
+        MixedSignCompareVisitor visitor(context);
+        if (!visitor.TraverseDecl(context.getTranslationUnitDecl())) return;
+        if (report_completion)
+            emit_gate_completion(context, "mixed-sign-compare", visitor.warning_count);
     }
 };
 
 class MixedSignCompareAction : public PluginASTAction {
+    bool report_completion = false;
+
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance&, llvm::StringRef) override {
-        return std::make_unique<MixedSignCompareConsumer>();
+        return std::make_unique<MixedSignCompareConsumer>(report_completion);
     }
 
     bool ParseArgs(const CompilerInstance&, const std::vector<std::string>& args) override {
-        return args.empty();
+        report_completion = false;
+        if (args.empty()) return true;
+        if (args.size() == 1 && args[0] == "report-completion") {
+            report_completion = true;
+            return true;
+        }
+        if (args.size() == 2 && args[1] == "report-completion") {
+            report_completion = true;
+            return true;
+        }
+        return false;
     }
 };
 

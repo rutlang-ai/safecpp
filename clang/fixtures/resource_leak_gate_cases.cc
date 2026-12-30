@@ -5694,3 +5694,510 @@ void bad_trivial_empty_and_defaulted_ctor_dmi_leaks() {
         (void)o;
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+// --- 9n. Lambda field-path summaries, structured bindings, and ctor body effects (round 17) ---
+
+void ok_lambda_field_path_summaries() {
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            if (p.a >= 0) close(p.a);
+        };
+        cleanup();
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&] {
+            if (p.a >= 0) close(p.a);
+        };
+        cleanup();
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&a = p.a] {
+            if (a >= 0) close(a);
+        };
+        cleanup();
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        NestedFdPair n{{open("a", 0)}, {open("b", 0)}};
+        auto cleanup = [&n] {
+            if (n.left.fd >= 0) close(n.left.fd);
+        };
+        cleanup();
+        if (n.right.fd >= 0) close(n.right.fd);
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        ScopeGuard g([&p] {
+            if (p.a >= 0) close(p.a);
+        });
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        // Escaping the whole aggregate inside a lambda still escapes all of its fields.
+        FdHolder h{open("a", 0)};
+        auto esc = [&h] { g_holder = h; };
+        esc();
+    }
+}
+
+int ok_lambda_field_path_return() {
+    FdPair p{open("a", 0), open("b", 0)};
+    auto get_a = [&p] { return p.a; };
+    if (p.b >= 0) close(p.b);
+    return get_a();
+}
+
+void bad_lambda_field_path_sibling_leaks() {
+    {
+        // Exact Codex repro: closing p.a in lambda must not suppress leak of p.b.
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            if (p.a >= 0) close(p.a);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&] {
+            if (p.a >= 0) close(p.a);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&a = p.a] {
+            if (a >= 0) close(a);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        NestedFdPair n{{open("a", 0)}, {open("b", 0)}};
+        auto cleanup = [&n] {
+            if (n.left.fd >= 0) close(n.left.fd);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        ScopeGuard g([&p] {
+            if (p.a >= 0) close(p.a);
+        });
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            int& r = p.a;
+            if (r >= 0) close(r);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_lambda_field_path_return_sibling_leak() {
+    FdPair p{open("a", 0), open("b", 0)};
+    auto get_a = [&p] { return p.a; };
+    return get_a();  // expected-warning {{resource handle leaked without release}}
+}
+
+void ok_structured_bindings(FdHolder& out_param) {
+    {
+        // Exact Codex repro: reference structured binding releases h.fd.
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        if (fd >= 0) close(fd);
+    }
+    {
+        const FdHolder h{open("a", 0)};
+        const auto& [fd] = h;
+        if (fd >= 0) close(fd);
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto&& [fd] = h;
+        if (fd >= 0) close(fd);
+    }
+    {
+        const auto& [a, b] = FdPair{open("a", 0), open("b", 0)};
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+    }
+    {
+        auto&& [a, b] = FdPair{open("a", 0), open("b", 0)};
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+    }
+    {
+        auto [a, b] = FdPair{open("a", 0), open("b", 0)};
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto [fd] = h;
+        if (fd >= 0) close(fd);
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto [fd] = h;
+        (void)fd;
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        int alias = fd;
+        if (alias >= 0) close(alias);
+    }
+    {
+        OuterFdHolder o{{open("a", 0)}, 1};
+        auto& [inner, tag] = o;
+        (void)tag;
+        auto& [fd] = inner;
+        if (fd >= 0) close(fd);
+    }
+    {
+        std::pair<int, int> sp{open("a", 0), 0};
+        auto& [a, b] = sp;
+        (void)b;
+        if (a >= 0) close(a);
+    }
+    {
+        // Assigning to a non-tracked structured binding (ref param) escapes the handle.
+        int raw = open("a", 0);
+        auto& [fd] = out_param;
+        fd = raw;
+    }
+    {
+        // Interop: structured binding (by-ref and by-value) inside a reference-capturing lambda.
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            auto& [a, b] = p;
+            (void)b;
+            if (a >= 0) close(a);
+        };
+        cleanup();
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            auto [a, b] = p;
+            (void)b;
+            if (a >= 0) close(a);
+        };
+        cleanup();
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        // C++17 if-init with structured binding.
+        if (auto [fd] = FdHolder{open("a", 0)}; fd >= 0) {
+            close(fd);
+        }
+    }
+}
+
+int ok_structured_binding_return() {
+    FdHolder h{open("a", 0)};
+    auto& [fd] = h;
+    return fd;
+}
+
+void bad_structured_bindings() {
+    {
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        (void)fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        auto [a, b] = FdPair{open("a", 0), open("b", 0)};
+        if (a >= 0) close(a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        const auto& [a, b] = FdPair{open("a", 0), open("b", 0)};
+        if (a >= 0) close(a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        if (fd >= 0) {
+            close(fd);
+            close(h.fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        if (fd >= 0) {
+            close(fd);
+            char c = 0;
+            (void)read(fd, &c, 1);  // expected-warning {{use of resource handle after close/release}}
+        }
+    }
+    {
+        FdHolder h{open("a", 0)};
+        auto& [fd] = h;
+        if (fd >= 0) {
+            fd = open("b", 0);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+            if (fd >= 0) close(fd);
+        }
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            auto& [a, b] = p;
+            (void)b;
+            if (a >= 0) close(a);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto cleanup = [&p] {
+            auto [a, b] = p;
+            (void)b;
+            if (a >= 0) close(a);
+        };
+        cleanup();
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        if (auto [fd] = FdHolder{open("a", 0)}; fd >= 0) {
+            (void)fd;
+        }  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void opaque_fd_helper(int fd);
+
+struct CtorCallsOpaqueHelperOnArg {
+    int fd;
+    explicit CtorCallsOpaqueHelperOnArg(int n) : fd(n) { opaque_fd_helper(fd); }
+};
+
+struct CtorReadsOnlyArg {
+    int fd;
+    explicit CtorReadsOnlyArg(int n) : fd(n) {
+        char c = 0;
+        if (fd >= 0) (void)read(fd, &c, 1);
+    }
+};
+
+struct BasePlainArg {
+    int fd;
+    explicit BasePlainArg(int n) : fd(n) {}
+};
+
+struct DerivedClosesBaseArg : BasePlainArg {
+    explicit DerivedClosesBaseArg(int n) : BasePlainArg(n) {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct CtorClosesArg {
+    int fd;
+    explicit CtorClosesArg(int n) : fd(n) {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct CtorClosesParamDirectly {
+    int fd = -1;
+    explicit CtorClosesParamDirectly(int n) {
+        if (n >= 0) close(n);
+    }
+};
+
+struct CtorEscapesArg {
+    int fd;
+    explicit CtorEscapesArg(int n) : fd(n) { escape_fd(fd); }
+};
+
+struct CtorGlobalsArg {
+    int fd;
+    explicit CtorGlobalsArg(int n) : fd(n) { g_holder.fd = fd; }
+};
+
+struct CtorCallsMethodArg {
+    int fd;
+    void reset();
+    explicit CtorCallsMethodArg(int n) : fd(n) { reset(); }
+};
+
+struct CtorOverwritesArg {
+    int fd;
+    explicit CtorOverwritesArg(int n) : fd(n) { fd = -1; }
+};
+
+struct CtorOutOfLineArg {
+    int fd;
+    explicit CtorOutOfLineArg(int n);
+};
+
+struct DerivedCtorClosesArg : CtorClosesArg {
+    explicit DerivedCtorClosesArg(int n) : CtorClosesArg(n) {}
+};
+
+struct OuterCtorClosesArg {
+    CtorClosesArg inner;
+    explicit OuterCtorClosesArg(int n) : inner(n) {}
+};
+
+struct DelegatingCtorClosesArg {
+    int fd;
+    DelegatingCtorClosesArg(int n, int) : fd(n) {
+        if (fd >= 0) close(fd);
+    }
+    explicit DelegatingCtorClosesArg(int n) : DelegatingCtorClosesArg(n, 0) {}
+};
+
+struct TwoArgCtorClosesFirst {
+    int a;
+    int b;
+    TwoArgCtorClosesFirst(int x, int y) : a(x), b(y) {
+        if (a >= 0) close(a);
+    }
+};
+
+struct BodyAssignArgCtor {
+    int fd = -1;
+    explicit BodyAssignArgCtor(int n) { fd = n; }
+};
+
+struct BodyAssignAndCloseArgCtor {
+    int fd = -1;
+    explicit BodyAssignAndCloseArgCtor(int n) {
+        fd = n;
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct LogOnlyArgCtor {
+    int fd;
+    int count;
+    explicit LogOnlyArgCtor(int n) : fd(n), count(0) {
+        count = 1;
+        do_log();
+    }
+};
+
+void ok_ctor_arg_body_effects() {
+    {
+        // Exact Codex repro: non-RAII constructor closes its fd argument in body.
+        CtorClosesArg h(open("a", 0));
+        (void)h;
+    }
+    {
+        int fd = open("a", 0);
+        CtorClosesArg h(fd);
+        (void)h;
+    }
+    {
+        (void)CtorClosesArg(open("a", 0));
+        CtorClosesArg(open("b", 0));
+    }
+    {
+        CtorClosesParamDirectly h1(open("a", 0));
+        int fd = open("b", 0);
+        CtorClosesParamDirectly h2(fd);
+        (void)h1;
+        (void)h2;
+    }
+    {
+        CtorEscapesArg h1(open("a", 0));
+        int fd = open("b", 0);
+        CtorEscapesArg h2(fd);
+        (void)h1;
+        (void)h2;
+    }
+    {
+        CtorGlobalsArg h1(open("a", 0));
+        int fd = open("b", 0);
+        CtorGlobalsArg h2(fd);
+        (void)h1;
+        (void)h2;
+    }
+    {
+        CtorCallsMethodArg h1(open("a", 0));
+        int fd = open("b", 0);
+        CtorCallsMethodArg h2(fd);
+        (void)h1;
+        (void)h2;
+    }
+    {
+        CtorOverwritesArg h(open("a", 0));
+        (void)h;
+    }
+    {
+        CtorOutOfLineArg h1(open("a", 0));
+        (void)h1;
+        CtorOutOfLineArg h2(open("b", 0));
+        if (h2.fd >= 0) close(h2.fd);
+    }
+    {
+        DerivedCtorClosesArg d(open("a", 0));
+        OuterCtorClosesArg o(open("b", 0));
+        DelegatingCtorClosesArg dg(open("c", 0));
+        int fd = open("d", 0);
+        DerivedCtorClosesArg d2(fd);
+        (void)d;
+        (void)o;
+        (void)dg;
+        (void)d2;
+    }
+    {
+        TwoArgCtorClosesFirst t(open("a", 0), open("b", 0));
+        if (t.b >= 0) close(t.b);
+    }
+    {
+        BodyAssignArgCtor h(open("a", 0));
+        if (h.fd >= 0) close(h.fd);
+        BodyAssignAndCloseArgCtor h2(open("b", 0));
+        (void)h2;
+    }
+    {
+        LogOnlyArgCtor r(open("a", 0));
+        if (r.fd >= 0) close(r.fd);
+    }
+    {
+        CtorCallsOpaqueHelperOnArg h(open("a", 0));
+        (void)h;
+        CtorReadsOnlyArg r(open("b", 0));
+        if (r.fd >= 0) close(r.fd);
+        DerivedClosesBaseArg d(open("c", 0));
+        (void)d;
+    }
+}
+
+void bad_ctor_arg_body_effects() {
+    {
+        // Only the first argument is closed by the constructor; t.b still leaks.
+        TwoArgCtorClosesFirst t(open("a", 0), open("b", 0));
+        (void)t;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Non-empty body that only logs / updates unrelated fields still leaves r.fd Open.
+        LogOnlyArgCtor r(open("a", 0));
+        (void)r;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Non-empty body that only reads from fd still leaves r.fd Open.
+        CtorReadsOnlyArg r(open("a", 0));
+        (void)r;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        BodyAssignArgCtor h(open("a", 0));
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(fd);
+            CtorClosesArg h(fd);  // expected-warning {{use of resource handle after close/release}}
+            (void)h;
+        }
+    }
+}

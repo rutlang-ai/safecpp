@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -347,8 +348,8 @@ struct CfgState {
     // Pending conditional rebind/alias results (dup2/dup3, signalfd reconfig, freopen).
     llvm::DenseMap<const Slot*, PendingRebindInfo> pending_rebinds;
     // Active local RAII scope-guard variables (e.g. `ScopeGuard g([&fd] { if (fd >= 0) close(fd); });`)
-    // mapped to the local variables their wrapped lambda may release when `~g()` runs.
-    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const VarDecl*, 2>> raii_guards;
+    // mapped to the local slots their wrapped lambda may release when `~g()` runs.
+    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 2>> raii_guards;
 
     static bool slot_less(const Slot* a, const Slot* b) { return a->id < b->id; }
 
@@ -980,9 +981,9 @@ public:
 };
 
 // Check if a DeclContext is global or ::std namespace (ignoring linkage specs and inline namespaces).
-bool is_global_or_std_ns(const FunctionDecl* fn) {
-    if (!fn || isa<CXXMethodDecl>(fn)) return false;
-    const DeclContext* dc = fn->getDeclContext();
+bool is_global_or_std_ns(const Decl* d) {
+    if (!d || isa<CXXMethodDecl>(d)) return false;
+    const DeclContext* dc = d->getDeclContext();
     while (dc && (isa<LinkageSpecDecl>(dc) ||
                   (isa<NamespaceDecl>(dc) && cast<NamespaceDecl>(dc)->isInline()))) {
         dc = dc->getParent();
@@ -1204,77 +1205,6 @@ bool is_local_ref_var(const VarDecl* var, const FunctionDecl* current_fn) {
     return !is_temp_owning_local_ref(var, current_fn);
 }
 
-const VarDecl* resolve_local_ref_expr(const Expr* expr,
-                                      const FunctionDecl* fn,
-                                      llvm::SmallPtrSetImpl<const VarDecl*>& visited) {
-    while (expr) {
-        expr = expr->IgnoreParens();
-        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
-            expr = clean->getSubExpr();
-            continue;
-        }
-        if (const auto* cast_expr = dyn_cast<CastExpr>(expr);
-            cast_expr && cast_expr->isGLValue() && cast_expr->getCastKind() == CK_NoOp) {
-            expr = cast_expr->getSubExpr();
-            continue;
-        }
-        if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_move_or_forward(call)) {
-            expr = call->getArg(0);
-            continue;
-        }
-        break;
-    }
-    if (!expr) return nullptr;
-
-    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-        const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
-        if (!vd) return nullptr;
-        if (is_local_tracked_var(vd, fn)) return vd;
-        if (is_local_ref_var(vd, fn) && vd->hasInit() && visited.insert(vd).second) {
-            return resolve_local_ref_expr(vd->getInit(), fn, visited);
-        }
-        return nullptr;
-    }
-    if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
-        if (bin->getOpcode() == BO_Assign) {
-            return resolve_local_ref_expr(bin->getLHS(), fn, visited);
-        }
-        if (bin->getOpcode() == BO_Comma) {
-            return resolve_local_ref_expr(bin->getRHS(), fn, visited);
-        }
-        return nullptr;
-    }
-    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
-        op && op->getOperator() == OO_Equal && op->isGLValue() && op->getNumArgs() >= 1) {
-        return resolve_local_ref_expr(op->getArg(0), fn, visited);
-    }
-    if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-        llvm::SmallPtrSet<const VarDecl*, 4> visited_true(visited.begin(), visited.end());
-        llvm::SmallPtrSet<const VarDecl*, 4> visited_false(visited.begin(), visited.end());
-        const VarDecl* t = resolve_local_ref_expr(cond->getTrueExpr(), fn, visited_true);
-        if (!t) return nullptr;
-        const VarDecl* f = resolve_local_ref_expr(cond->getFalseExpr(), fn, visited_false);
-        return (t == f) ? t : nullptr;
-    }
-    return nullptr;
-}
-
-const VarDecl* extract_local_var(const Expr* expr, const FunctionDecl* fn) {
-    expr = strip_wrappers(expr);
-    if (!expr) return nullptr;
-    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-        if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
-            if (is_local_tracked_var(vd, fn)) return vd;
-            if (is_local_ref_var(vd, fn) && vd->hasInit()) {
-                llvm::SmallPtrSet<const VarDecl*, 4> visited;
-                visited.insert(vd);
-                return resolve_local_ref_expr(vd->getInit(), fn, visited);
-            }
-        }
-    }
-    return nullptr;
-}
-
 const Slot* resolve_local_ref_slot(const Expr* expr,
                                    const FunctionDecl* fn,
                                    SlotPool& slots,
@@ -1302,6 +1232,12 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
     if (!expr) return nullptr;
 
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                return resolve_local_ref_slot(binding, fn, slots, visited);
+            }
+            return nullptr;
+        }
         const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
         if (!vd) return nullptr;
         if (is_local_tracked_var(vd, fn)) return slots.get_root(vd);
@@ -1319,6 +1255,32 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
             }
         }
         return nullptr;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(expr); call && call->getNumArgs() == 1) {
+        if (const FunctionDecl* callee = call->getDirectCallee();
+            callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+            callee->getName() == "get") {
+            if (const auto* targs = callee->getTemplateSpecializationArgs();
+                targs && targs->size() >= 1 &&
+                targs->get(0).getKind() == TemplateArgument::Integral) {
+                const llvm::APSInt idx = targs->get(0).getAsIntegral();
+                if (const Slot* base =
+                        resolve_local_ref_slot(call->getArg(0), fn, slots, visited)) {
+                    if (is_trackable_aggregate_type(base->type)) {
+                        if (const CXXRecordDecl* rec = base->type->getAsCXXRecordDecl();
+                            rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
+                            rec->getName() == "pair") {
+                            unsigned fi = 0;
+                            for (const FieldDecl* field : rec->fields()) {
+                                if (field->isUnnamedBitField()) continue;
+                                if (idx == fi) return slots.get_field(base, field);
+                                ++fi;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
         if (bin->getOpcode() == BO_Assign) {
@@ -1344,12 +1306,20 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
     return nullptr;
 }
 
-// Resolve a pure (side-effect-free) local variable or tracked non-RAII aggregate member
-// chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference thereto) to its Slot.
+// Resolve a pure (side-effect-free) local variable, structured binding, or tracked non-RAII
+// aggregate member chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference
+// thereto) to its Slot.
 const Slot* extract_direct_slot(const Expr* expr, const FunctionDecl* fn, SlotPool& slots) {
     expr = strip_wrappers(expr);
     if (!expr) return nullptr;
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                llvm::SmallPtrSet<const VarDecl*, 4> visited;
+                return resolve_local_ref_slot(binding, fn, slots, visited);
+            }
+            return nullptr;
+        }
         if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
             if (is_local_tracked_var(vd, fn)) return slots.get_root(vd);
             if (is_local_ref_var(vd, fn) && vd->hasInit()) {
@@ -1447,7 +1417,7 @@ bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn, SlotPool& slots) {
         if (ok == OO_Subscript || ok == OO_Star || ok == OO_Arrow) return true;
     }
     if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
-        if (isa<VarDecl>(ref->getDecl())) {
+        if (isa<VarDecl>(ref->getDecl()) || isa<BindingDecl>(ref->getDecl())) {
             if (!extract_direct_slot(ref, fn, slots)) return true;
         }
     }
@@ -1554,11 +1524,772 @@ unsigned call_arg_offset(const CallExpr* call, const FunctionDecl* callee) {
     return 0;
 }
 
+bool is_ctor_defaulted(const CXXConstructorDecl* decl) {
+    if (!decl) return false;
+    if (decl->isDefaulted()) return true;
+    if (const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition())) {
+        return def->isDefaulted();
+    }
+    return false;
+}
+
+// Returns true only when `decl` is guaranteed not to execute a user-provided body that
+// could release, escape, or overwrite resources acquired by member/default initializers.
+bool ctor_has_trivial_empty_body(const CXXConstructorDecl* decl) {
+    if (!decl) return false;
+    if (is_ctor_defaulted(decl)) return true;
+    const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+    if (!def) return false;
+    const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
+    return body && body->body_empty();
+}
+
+// Map constructor parameter indices to the member field paths they initialize
+// in a non-RAII constructor (e.g., `pair(A a, B b) : first(a), second(b) {}`).
+struct CtorParamPath {
+    unsigned param_idx = 0;
+    llvm::SmallVector<FieldStep, 4> path;
+
+    bool operator==(const CtorParamPath& other) const {
+        return param_idx == other.param_idx && path == other.path;
+    }
+};
+
+struct CtorParamSummary {
+    bool has_definition = false;
+    llvm::SmallVector<CtorParamPath, 4> surviving_param_paths;
+    llvm::SmallVector<unsigned, 4> consumed_params;
+    llvm::SmallVector<unsigned, 4> opaque_params;
+
+    bool is_param_consumed(unsigned idx) const {
+        return std::find(consumed_params.begin(), consumed_params.end(), idx) !=
+               consumed_params.end();
+    }
+
+    bool is_param_opaque(unsigned idx) const {
+        return std::find(opaque_params.begin(), opaque_params.end(), idx) != opaque_params.end();
+    }
+};
+
+bool field_path_has_prefix(llvm::ArrayRef<FieldStep> full, llvm::ArrayRef<FieldStep> prefix) {
+    return full.size() >= prefix.size() &&
+           std::equal(prefix.begin(), prefix.end(), full.begin());
+}
+
+// Returns true if `expr` refers to `this` (`out` empty) or a member chain rooted at `this`
+// (`out` populated outermost-to-innermost).
+bool extract_this_field_path(const Expr* expr, llvm::SmallVectorImpl<FieldStep>& out) {
+    expr = strip_wrappers(expr);
+    if (!expr) return false;
+    if (isa<CXXThisExpr>(expr)) {
+        return true;
+    }
+    if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_Deref) {
+        return extract_this_field_path(un->getSubExpr(), out);
+    }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+        const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl());
+        if (!field) return false;
+        const Expr* base = strip_wrappers(mem->getBase());
+        if (mem->isArrow()) {
+            if (!isa_and_nonnull<CXXThisExpr>(base)) return false;
+            out.push_back(FieldStep{field, -1});
+            return true;
+        }
+        if (!extract_this_field_path(base, out)) return false;
+        out.push_back(FieldStep{field, -1});
+        return true;
+    }
+    return false;
+}
+
+const CtorParamSummary& summarize_ctor_params_impl(
+    const CXXConstructorDecl* decl,
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache,
+    llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& active_ctors,
+    unsigned depth);
+
+void collect_param_indices_in_init_expr(const Expr* expr,
+                                        const CXXConstructorDecl* def,
+                                        llvm::SmallVectorImpl<unsigned>& out,
+                                        unsigned depth = 0) {
+    if (!expr || !def || depth > 6) return;
+    expr = strip_wrappers(expr);
+    if (!expr) return;
+    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+            collect_param_indices_in_init_expr(cast_expr->getSubExpr(), def, out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
+            for (unsigned i = 0; i < def->getNumParams(); ++i) {
+                if (def->getParamDecl(i) == pv) {
+                    if (std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+        collect_param_indices_in_init_expr(cond->getTrueExpr(), def, out, depth + 1);
+        collect_param_indices_in_init_expr(cond->getFalseExpr(), def, out, depth + 1);
+        return;
+    }
+    if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+        if (bin->getOpcode() == BO_Comma) {
+            collect_param_indices_in_init_expr(bin->getRHS(), def, out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+        for (const Expr* arg : ctor->arguments()) {
+            collect_param_indices_in_init_expr(arg, def, out, depth + 1);
+        }
+        return;
+    }
+    if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+        if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+            init_list = init_list->getSemanticForm();
+        }
+        for (const Expr* init : init_list->inits()) {
+            collect_param_indices_in_init_expr(init, def, out, depth + 1);
+        }
+        return;
+    }
+}
+
+void collect_param_paths_from_expr(
+    const Expr* expr,
+    const CXXConstructorDecl* def,
+    llvm::SmallVectorImpl<FieldStep>& cur_path,
+    llvm::SmallVectorImpl<CtorParamPath>& out_paths,
+    llvm::SmallDenseSet<unsigned, 4>& consumed_params,
+    llvm::SmallDenseSet<unsigned, 4>& opaque_params,
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache,
+    llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& active_ctors,
+    unsigned depth = 0) {
+    if (!expr || !def || depth > 6) return;
+    expr = strip_wrappers(expr);
+    if (!expr) return;
+    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+            collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out_paths,
+                                          consumed_params, opaque_params, cache, active_ctors,
+                                          depth + 1);
+        }
+        return;
+    }
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
+            for (unsigned i = 0; i < def->getNumParams(); ++i) {
+                if (def->getParamDecl(i) == pv) {
+                    out_paths.push_back(CtorParamPath{
+                        i, llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(expr)) {
+        if (const FunctionDecl* callee = call->getDirectCallee()) {
+            auto mark_call_arg_consumed = [&](const Expr* arg) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_param_indices_in_init_expr(arg, def, pidxs);
+                for (unsigned p : pidxs) consumed_params.insert(p);
+            };
+            if ((!builtin_release_kind(callee).empty() || is_fd_taking_wrapper(callee)) &&
+                call->getNumArgs() >= 1) {
+                mark_call_arg_consumed(call->getArg(0));
+            }
+            if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                mark_call_arg_consumed(call->getArg(2));
+            }
+            if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                mark_call_arg_consumed(call->getArg(1));
+            }
+            const unsigned offset = call_arg_offset(call, callee);
+            for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs();
+                 ++p) {
+                if (!find_param_annotation(callee, p, kReleasePrefix).empty() ||
+                    !find_param_annotation(callee, p, kEscapePrefix).empty()) {
+                    mark_call_arg_consumed(call->getArg(p + offset));
+                }
+            }
+        }
+        return;
+    }
+    if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+        if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+            init_list = init_list->getSemanticForm();
+        }
+        if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+            if (rd->isUnion()) {
+                if (const FieldDecl* uf = init_list->getInitializedFieldInUnion();
+                    uf && init_list->getNumInits() >= 1) {
+                    cur_path.push_back(FieldStep{uf, -1});
+                    collect_param_paths_from_expr(init_list->getInit(0), def, cur_path, out_paths,
+                                                  consumed_params, opaque_params, cache,
+                                                  active_ctors, depth + 1);
+                    cur_path.pop_back();
+                }
+            } else {
+                unsigned idx = 0;
+                if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                    const unsigned num_bases = cxx->getNumBases();
+                    for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
+                        collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path,
+                                                      out_paths, consumed_params, opaque_params,
+                                                      cache, active_ctors, depth + 1);
+                    }
+                }
+                auto field_it = rd->field_begin();
+                for (; idx < init_list->getNumInits(); ++idx) {
+                    while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
+                        ++field_it;
+                    }
+                    const FieldDecl* field = (field_it != rd->field_end()) ? *field_it++ : nullptr;
+                    if (!field) continue;
+                    cur_path.push_back(FieldStep{field, -1});
+                    collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path, out_paths,
+                                                  consumed_params, opaque_params, cache,
+                                                  active_ctors, depth + 1);
+                    cur_path.pop_back();
+                }
+            }
+        }
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+        const CXXConstructorDecl* inner_decl = ctor->getConstructor();
+        if (!inner_decl) return;
+        if (is_raii_class(inner_decl->getParent())) {
+            for (const Expr* arg : ctor->arguments()) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_param_indices_in_init_expr(arg, def, pidxs);
+                for (unsigned p : pidxs) consumed_params.insert(p);
+            }
+            return;
+        }
+        if (inner_decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+            collect_param_paths_from_expr(ctor->getArg(0), def, cur_path, out_paths,
+                                          consumed_params, opaque_params, cache, active_ctors,
+                                          depth + 1);
+            return;
+        }
+        const CtorParamSummary inner_sum =
+            summarize_ctor_params_impl(inner_decl, cache, active_ctors, depth + 1);
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            const bool annotated = !find_param_annotation(inner_decl, i, kReleasePrefix).empty() ||
+                                   !find_param_annotation(inner_decl, i, kEscapePrefix).empty();
+            if (annotated || inner_sum.is_param_consumed(i)) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_param_indices_in_init_expr(ctor->getArg(i), def, pidxs);
+                for (unsigned p : pidxs) consumed_params.insert(p);
+            } else if (!inner_sum.has_definition || inner_sum.is_param_opaque(i)) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_param_indices_in_init_expr(ctor->getArg(i), def, pidxs);
+                for (unsigned p : pidxs) opaque_params.insert(p);
+            }
+        }
+        for (const CtorParamPath& entry : inner_sum.surviving_param_paths) {
+            if (entry.param_idx >= ctor->getNumArgs()) continue;
+            const size_t saved_len = cur_path.size();
+            cur_path.append(entry.path.begin(), entry.path.end());
+            collect_param_paths_from_expr(ctor->getArg(entry.param_idx), def, cur_path, out_paths,
+                                          consumed_params, opaque_params, cache, active_ctors,
+                                          depth + 1);
+            cur_path.resize(saved_len);
+        }
+    }
+}
+
+// Analyze a non-empty non-RAII constructor body to determine which parameter-derived
+// resources are released, escaped, or overwritten during construction.
+class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer> {
+    const CXXConstructorDecl* ctor_def;
+    const FunctionDecl* current_fn;
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache;
+    llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& active_ctors;
+    unsigned depth;
+    llvm::DenseMap<const ValueDecl*, llvm::SmallVector<unsigned, 2>> local_param_map;
+    llvm::SmallVector<CtorParamPath, 4> field_paths;
+    llvm::SmallVector<CtorParamPath, 4> body_assigned_paths;
+    llvm::SmallVector<CtorParamPath, 4> overwritten_paths;
+    llvm::SmallDenseSet<unsigned, 4> consumed_params;
+    llvm::SmallDenseSet<unsigned, 4> opaque_params;
+
+    static bool is_known_non_releasing_io(const FunctionDecl* callee) {
+        if (!callee || !is_global_or_std_ns(callee) || !callee->getIdentifier()) return false;
+        const llvm::StringRef name = callee->getName();
+        return name == "read" || name == "write" || name == "pread" || name == "pwrite" ||
+               name == "fgetc" || name == "fgets" || name == "fread" || name == "fwrite" ||
+               name == "fflush" || name == "fseek" || name == "ftell" || name == "feof" ||
+               name == "ferror" || name == "fileno" || name == "readdir" || name == "dlsym" ||
+               name == "lseek" || name == "fstat" || name == "fsync" || name == "fdatasync" ||
+               name == "fcntl" || name == "ioctl";
+    }
+
+    static void add_unique(llvm::SmallVectorImpl<unsigned>& vec, unsigned idx) {
+        if (std::find(vec.begin(), vec.end(), idx) == vec.end()) {
+            vec.push_back(idx);
+        }
+    }
+
+    static void add_unique_path(llvm::SmallVectorImpl<CtorParamPath>& vec,
+                                const CtorParamPath& entry) {
+        if (std::find(vec.begin(), vec.end(), entry) == vec.end()) {
+            vec.push_back(entry);
+        }
+    }
+
+    void collect_params_for_this_path(llvm::ArrayRef<FieldStep> this_path,
+                                      llvm::SmallVectorImpl<unsigned>& out) const {
+        for (const CtorParamPath& entry : field_paths) {
+            if (field_path_has_prefix(entry.path, this_path) ||
+                field_path_has_prefix(this_path, entry.path)) {
+                add_unique(out, entry.param_idx);
+            }
+        }
+    }
+
+    void collect_expr_params(const Expr* expr,
+                             llvm::SmallVectorImpl<unsigned>& out,
+                             bool allow_addr_of = false) const {
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (allow_addr_of) {
+            if (const auto* un = dyn_cast<UnaryOperator>(expr);
+                un && un->getOpcode() == UO_AddrOf) {
+                collect_expr_params(un->getSubExpr(), out, false);
+                return;
+            }
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                collect_expr_params(cast_expr->getSubExpr(), out, allow_addr_of);
+            }
+            return;
+        }
+        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (const ValueDecl* vd = ref->getDecl()) {
+                if (auto it = local_param_map.find(vd); it != local_param_map.end()) {
+                    for (unsigned idx : it->second) add_unique(out, idx);
+                    return;
+                }
+                if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        collect_expr_params(binding, out, allow_addr_of);
+                    }
+                }
+            }
+            return;
+        }
+        llvm::SmallVector<FieldStep, 4> this_path;
+        if (extract_this_field_path(expr, this_path)) {
+            collect_params_for_this_path(this_path, out);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                collect_expr_params(bin->getRHS(), out, allow_addr_of);
+            } else if (bin->getOpcode() == BO_Assign) {
+                collect_expr_params(bin->getLHS(), out, allow_addr_of);
+            }
+            return;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
+            collect_expr_params(op->getArg(0), out, allow_addr_of);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
+                callee->getName() == "exchange" && call->getNumArgs() >= 1) {
+                collect_expr_params(call->getArg(0), out, false);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            collect_expr_params(cond->getTrueExpr(), out, allow_addr_of);
+            collect_expr_params(cond->getFalseExpr(), out, allow_addr_of);
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) {
+                collect_expr_params(arg, out, false);
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
+            for (const Expr* init : init_list->inits()) {
+                collect_expr_params(init, out, false);
+            }
+            return;
+        }
+    }
+
+    void mark_consumed_expr(const Expr* expr, bool allow_addr_of = false) {
+        llvm::SmallVector<unsigned, 4> pidxs;
+        collect_expr_params(expr, pidxs, allow_addr_of);
+        for (unsigned idx : pidxs) consumed_params.insert(idx);
+    }
+
+    void handle_assign(const Expr* lhs, const Expr* rhs) {
+        lhs = strip_wrappers(lhs);
+        if (!lhs || !rhs) return;
+        if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
+            if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (current_fn && is_in_current_fn(lhs_vd, current_fn) &&
+                    !isa<ParmVarDecl>(lhs_vd)) {
+                    llvm::SmallVector<unsigned, 2> rhs_params;
+                    collect_expr_params(rhs, rhs_params, false);
+                    for (unsigned idx : rhs_params) add_unique(local_param_map[lhs_vd], idx);
+                    return;
+                }
+                if (auto it = local_param_map.find(lhs_vd); it != local_param_map.end()) {
+                    llvm::SmallVector<unsigned, 2> rhs_params;
+                    collect_expr_params(rhs, rhs_params, false);
+                    for (unsigned idx : rhs_params) {
+                        if (std::find(it->second.begin(), it->second.end(), idx) ==
+                            it->second.end()) {
+                            consumed_params.insert(idx);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        llvm::SmallVector<FieldStep, 4> lhs_path;
+        if (extract_this_field_path(lhs, lhs_path) && !lhs_path.empty()) {
+            llvm::SmallVector<unsigned, 2> rhs_params;
+            collect_expr_params(rhs, rhs_params, false);
+            for (const CtorParamPath& entry : field_paths) {
+                if (field_path_has_prefix(entry.path, lhs_path) ||
+                    field_path_has_prefix(lhs_path, entry.path)) {
+                    if (std::find(rhs_params.begin(), rhs_params.end(), entry.param_idx) ==
+                        rhs_params.end()) {
+                        add_unique_path(overwritten_paths, entry);
+                    }
+                }
+            }
+            for (unsigned idx : rhs_params) {
+                CtorParamPath assigned{idx, lhs_path};
+                add_unique_path(field_paths, assigned);
+                add_unique_path(body_assigned_paths, assigned);
+            }
+            return;
+        }
+        // Assigning a parameter/field into external storage (global, *ptr, array, etc.) escapes it.
+        mark_consumed_expr(rhs, false);
+    }
+
+public:
+    CtorBodyEffectAnalyzer(const CXXConstructorDecl* ctor_def,
+                           const llvm::SmallVectorImpl<CtorParamPath>& init_paths,
+                           std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache,
+                           llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& active_ctors,
+                           unsigned depth)
+        : ctor_def(ctor_def),
+          current_fn(ctor_def),
+          cache(cache),
+          active_ctors(active_ctors),
+          depth(depth),
+          field_paths(init_paths.begin(), init_paths.end()) {
+        for (unsigned i = 0; i < ctor_def->getNumParams(); ++i) {
+            if (const ParmVarDecl* pv = ctor_def->getParamDecl(i)) {
+                local_param_map[pv].push_back(i);
+            }
+        }
+    }
+
+    const llvm::SmallDenseSet<unsigned, 4>& get_consumed_params() const { return consumed_params; }
+    const llvm::SmallDenseSet<unsigned, 4>& get_opaque_params() const { return opaque_params; }
+    const llvm::SmallVectorImpl<CtorParamPath>& get_body_assigned_paths() const {
+        return body_assigned_paths;
+    }
+    bool is_overwritten(const CtorParamPath& entry) const {
+        return std::find(overwritten_paths.begin(), overwritten_paths.end(), entry) !=
+               overwritten_paths.end();
+    }
+
+    // Skip unevaluated operands (sizeof, decltype, noexcept, alignof, non-evaluated typeid).
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* e) {
+        if (e && !e->isPotentiallyEvaluated()) return true;
+        return RecursiveASTVisitor::TraverseCXXTypeidExpr(e);
+    }
+
+    bool TraverseLambdaExpr(LambdaExpr* nested) {
+        if (!nested) return true;
+        auto cap_it = nested->capture_begin();
+        auto init_it = nested->capture_init_begin();
+        for (; cap_it != nested->capture_end() && init_it != nested->capture_init_end();
+             ++cap_it, ++init_it) {
+            const LambdaCapture& cap = *cap_it;
+            const Expr* init = *init_it;
+            if (!init) continue;
+            if (cap.capturesVariable()) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_expr_params(init, pidxs, false);
+                if (!pidxs.empty()) {
+                    if (cap.getCaptureKind() == LCK_ByCopy) {
+                        for (unsigned idx : pidxs) consumed_params.insert(idx);
+                    } else if (cap.getCaptureKind() == LCK_ByRef) {
+                        if (const ValueDecl* inner_vd = cap.getCapturedVar()) {
+                            for (unsigned idx : pidxs) add_unique(local_param_map[inner_vd], idx);
+                        }
+                    }
+                    continue;
+                }
+            }
+            TraverseStmt(const_cast<Expr*>(init));
+        }
+        const FunctionDecl* saved_fn = current_fn;
+        current_fn = nested->getCallOperator();
+        TraverseStmt(nested->getBody());
+        current_fn = saved_fn;
+        return true;
+    }
+
+    bool VisitVarDecl(VarDecl* vd) {
+        if (vd && vd->hasInit() && !isa<ParmVarDecl>(vd)) {
+            llvm::SmallVector<unsigned, 2> pidxs;
+            collect_expr_params(vd->getInit(), pidxs, false);
+            for (unsigned idx : pidxs) add_unique(local_param_map[vd], idx);
+        }
+        return true;
+    }
+
+    bool VisitBinaryOperator(BinaryOperator* bin) {
+        if (bin && bin->getOpcode() == BO_Assign) {
+            handle_assign(bin->getLHS(), bin->getRHS());
+        }
+        return true;
+    }
+
+    bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr* op) {
+        if (op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
+            handle_assign(op->getArg(0), op->getArg(1));
+        }
+        return true;
+    }
+
+    bool VisitCallExpr(CallExpr* call) {
+        if (!call || is_std_move_or_forward(call)) return true;
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+            llvm::SmallVector<FieldStep, 4> recv_path;
+            if (extract_this_field_path(mcall->getImplicitObjectArgument(), recv_path)) {
+                llvm::SmallVector<unsigned, 4> affected;
+                collect_params_for_this_path(recv_path, affected);
+                for (unsigned idx : affected) consumed_params.insert(idx);
+            }
+        }
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (!callee) {
+            for (const Expr* arg : call->arguments()) {
+                mark_consumed_expr(arg, true);
+            }
+            return true;
+        }
+        if ((!builtin_release_kind(callee).empty() || is_fd_taking_wrapper(callee)) &&
+            call->getNumArgs() >= 1) {
+            mark_consumed_expr(call->getArg(0), false);
+        }
+        if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+            mark_consumed_expr(call->getArg(2), false);
+        }
+        if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+            mark_consumed_expr(call->getArg(1), false);
+        }
+        const unsigned offset = call_arg_offset(call, callee);
+        for (unsigned p = 0; p < callee->getNumParams() && (p + offset) < call->getNumArgs(); ++p) {
+            const Expr* arg = call->getArg(p + offset);
+            const Expr* stripped = strip_wrappers(arg);
+            if (!find_param_annotation(callee, p, kReleasePrefix).empty() ||
+                !find_param_annotation(callee, p, kEscapePrefix).empty()) {
+                mark_consumed_expr(arg, true);
+                continue;
+            }
+            if (isa_and_nonnull<CXXThisExpr>(stripped)) {
+                llvm::SmallVector<unsigned, 4> affected;
+                collect_params_for_this_path({}, affected);
+                for (unsigned idx : affected) consumed_params.insert(idx);
+                continue;
+            }
+            if (const auto* un = dyn_cast_or_null<UnaryOperator>(stripped);
+                un && un->getOpcode() == UO_AddrOf) {
+                mark_consumed_expr(arg, true);
+                continue;
+            }
+            const QualType pt = callee->getParamDecl(p)->getType();
+            if ((pt->isLValueReferenceType() && !pt.getNonReferenceType().isConstQualified()) ||
+                pt->isRValueReferenceType()) {
+                mark_consumed_expr(arg, false);
+                continue;
+            }
+            if (!is_known_non_releasing_io(callee)) {
+                llvm::SmallVector<unsigned, 2> pidxs;
+                collect_expr_params(arg, pidxs, false);
+                for (unsigned idx : pidxs) opaque_params.insert(idx);
+            }
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+            op && op->getOperator() == OO_Call) {
+            for (unsigned a = 1; a < op->getNumArgs(); ++a) {
+                mark_consumed_expr(op->getArg(a), true);
+            }
+        }
+        return true;
+    }
+
+    bool VisitCXXConstructExpr(CXXConstructExpr* ctor) {
+        if (!ctor) return true;
+        const CXXConstructorDecl* decl = ctor->getConstructor();
+        const bool raii = decl && is_raii_class(decl->getParent());
+        const CtorParamSummary* inner_sum = nullptr;
+        if (!raii && decl && !decl->isCopyOrMoveConstructor()) {
+            inner_sum = &summarize_ctor_params_impl(decl, cache, active_ctors, depth + 1);
+        }
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            const bool annotated =
+                decl && (!find_param_annotation(decl, i, kReleasePrefix).empty() ||
+                         !find_param_annotation(decl, i, kEscapePrefix).empty());
+            if (raii || annotated || (inner_sum && inner_sum->is_param_consumed(i))) {
+                mark_consumed_expr(ctor->getArg(i), annotated);
+            }
+        }
+        return true;
+    }
+
+    bool VisitInitListExpr(InitListExpr* init_list) {
+        if (!init_list) return true;
+        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
+        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            for (const Expr* init : sem->inits()) {
+                mark_consumed_expr(init, false);
+            }
+        }
+        return true;
+    }
+};
+
+const CtorParamSummary& summarize_ctor_params_impl(
+    const CXXConstructorDecl* decl,
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache,
+    llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& active_ctors,
+    unsigned depth) {
+    static const CtorParamSummary kEmptySummary;
+    if (!decl || is_raii_class(decl->getParent()) || depth > 6) return kEmptySummary;
+    if (auto it = cache.find(decl); it != cache.end()) return it->second;
+    if (!active_ctors.insert(decl).second) return kEmptySummary;
+
+    CtorParamSummary summary;
+    if (is_ctor_defaulted(decl)) {
+        summary.has_definition = true;
+    } else if (const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition())) {
+        summary.has_definition = true;
+        llvm::SmallVector<CtorParamPath, 4> raw_paths;
+        llvm::SmallDenseSet<unsigned, 4> consumed_params;
+        llvm::SmallDenseSet<unsigned, 4> opaque_params;
+        llvm::SmallVector<FieldStep, 4> cur_path;
+        for (const CXXCtorInitializer* init : def->inits()) {
+            if (!init) continue;
+            if (init->isAnyMemberInitializer()) {
+                if (const FieldDecl* field = init->getAnyMember()) {
+                    cur_path.push_back(FieldStep{field, -1});
+                    collect_param_paths_from_expr(init->getInit(), def, cur_path, raw_paths,
+                                                  consumed_params, opaque_params, cache,
+                                                  active_ctors, depth + 1);
+                    cur_path.pop_back();
+                }
+            } else if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
+                collect_param_paths_from_expr(init->getInit(), def, cur_path, raw_paths,
+                                              consumed_params, opaque_params, cache, active_ctors,
+                                              depth + 1);
+            }
+        }
+
+        if (!ctor_has_trivial_empty_body(def) && def->getBody()) {
+            CtorBodyEffectAnalyzer analyzer(def, raw_paths, cache, active_ctors, depth);
+            analyzer.TraverseStmt(def->getBody());
+            for (unsigned idx : analyzer.get_consumed_params()) {
+                consumed_params.insert(idx);
+            }
+            for (unsigned idx : analyzer.get_opaque_params()) {
+                opaque_params.insert(idx);
+            }
+            for (const CtorParamPath& entry : raw_paths) {
+                if (!consumed_params.count(entry.param_idx) &&
+                    !opaque_params.count(entry.param_idx) && !analyzer.is_overwritten(entry)) {
+                    if (std::find(summary.surviving_param_paths.begin(),
+                                  summary.surviving_param_paths.end(),
+                                  entry) == summary.surviving_param_paths.end()) {
+                        summary.surviving_param_paths.push_back(entry);
+                    }
+                }
+            }
+            for (const CtorParamPath& entry : analyzer.get_body_assigned_paths()) {
+                if (!consumed_params.count(entry.param_idx) &&
+                    !opaque_params.count(entry.param_idx) && !analyzer.is_overwritten(entry)) {
+                    if (std::find(summary.surviving_param_paths.begin(),
+                                  summary.surviving_param_paths.end(),
+                                  entry) == summary.surviving_param_paths.end()) {
+                        summary.surviving_param_paths.push_back(entry);
+                    }
+                }
+            }
+        } else {
+            for (const CtorParamPath& entry : raw_paths) {
+                if (!consumed_params.count(entry.param_idx) &&
+                    !opaque_params.count(entry.param_idx)) {
+                    if (std::find(summary.surviving_param_paths.begin(),
+                                  summary.surviving_param_paths.end(),
+                                  entry) == summary.surviving_param_paths.end()) {
+                        summary.surviving_param_paths.push_back(entry);
+                    }
+                }
+            }
+        }
+
+        for (unsigned idx : consumed_params) summary.consumed_params.push_back(idx);
+        for (unsigned idx : opaque_params) {
+            if (!consumed_params.count(idx)) summary.opaque_params.push_back(idx);
+        }
+    }
+
+    active_ctors.erase(decl);
+    auto [it, _] = cache.try_emplace(decl, std::move(summary));
+    return it->second;
+}
+
+const CtorParamSummary& summarize_ctor_params(
+    const CXXConstructorDecl* decl,
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache) {
+    llvm::SmallPtrSet<const CXXConstructorDecl*, 8> active_ctors;
+    return summarize_ctor_params_impl(decl, cache, active_ctors, 0);
+}
+
 // Pre-collect acquirer CallExprs whose return value is consumed (not discarded).
 class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCollector> {
     ASTContext& context;
     const FunctionDecl* fn;
     SlotPool& slots;
+    std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& ctor_param_cache;
     llvm::DenseSet<const CallExpr*>& consumed;
     llvm::DenseSet<const Stmt*>& consumed_inits;
     llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>&
@@ -1732,6 +2463,7 @@ public:
         ASTContext& context,
         const FunctionDecl* fn,
         SlotPool& slots,
+        std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& ctor_param_cache,
         llvm::DenseSet<const CallExpr*>& consumed,
         llvm::DenseSet<const Stmt*>& consumed_inits,
         llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>&
@@ -1741,6 +2473,7 @@ public:
         : context(context),
           fn(fn),
           slots(slots),
+          ctor_param_cache(ctor_param_cache),
           consumed(consumed),
           consumed_inits(consumed_inits),
           consumed_ctor_fields(consumed_ctor_fields),
@@ -1797,11 +2530,15 @@ public:
         if (is_raii_class(decl->getParent())) {
             for (const Expr* arg : ctor->arguments()) mark_consumed_expr(arg);
         } else {
+            const CtorParamSummary* summary =
+                decl->isCopyOrMoveConstructor()
+                    ? nullptr
+                    : &summarize_ctor_params(decl, ctor_param_cache);
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const bool is_rel = !find_param_annotation(decl, i, kReleasePrefix).empty();
                 const bool is_esc = !find_param_annotation(decl, i, kEscapePrefix).empty();
                 if (is_rel) mark_release_arg_commas(ctor->getArg(i));
-                if (is_esc || is_rel) {
+                if (is_esc || is_rel || (summary && summary->is_param_consumed(i))) {
                     mark_consumed_expr(ctor->getArg(i));
                 }
             }
@@ -1979,23 +2716,25 @@ public:
 };
 
 struct LambdaCaptureSummary {
-    // Tracked local variables in the enclosing function captured by reference
-    // that the lambda body may release or escape.
-    llvm::SmallVector<const VarDecl*, 4> ref_releasing_vars;
-    // Tracked local variables in the enclosing function captured by reference
-    // that the lambda body directly returns (e.g., `[&fd] { return fd; }`).
-    llvm::SmallVector<const VarDecl*, 4> ref_returned_vars;
+    // Tracked local slots (variables or nested aggregate fields) in the enclosing function
+    // captured by reference that the lambda body may release or escape.
+    llvm::SmallVector<const Slot*, 4> ref_releasing_slots;
+    // Tracked local slots in the enclosing function captured by reference
+    // that the lambda body directly returns (e.g., `[&fd] { return fd; }`, `[&p] { return p.a; }`).
+    llvm::SmallVector<const Slot*, 4> ref_returned_slots;
 };
 
-// Analyze a lambda body to determine which by-reference captured variables of the enclosing
-// function may be released, escaped, or directly returned by invoking the lambda.
+// Analyze a lambda body to determine which by-reference captured slots (variables or nested
+// aggregate fields) of the enclosing function may be released, escaped, or directly returned
+// by invoking the lambda.
 class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnalyzer> {
     const FunctionDecl* current_op;
     const LambdaExpr* root_lam;
+    SlotPool& slots;
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries;
-    llvm::DenseMap<const VarDecl*, const VarDecl*> tracked;
-    llvm::SmallPtrSet<const VarDecl*, 4> releasing;
-    llvm::SmallPtrSet<const VarDecl*, 4> returned;
+    llvm::DenseMap<const ValueDecl*, const Slot*> tracked;
+    llvm::SmallPtrSet<const Slot*, 4> releasing;
+    llvm::SmallPtrSet<const Slot*, 4> returned;
     unsigned nested_depth = 0;
 
     const LambdaCaptureSummary* lookup_lambda_summary(QualType qt) const {
@@ -2011,13 +2750,13 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     void mark_releasing_lambda_expr(const Expr* expr) {
         if (!expr) return;
         if (const LambdaCaptureSummary* sum = lookup_lambda_summary(expr->getType())) {
-            for (const VarDecl* vd : sum->ref_releasing_vars) {
-                releasing.insert(vd);
+            for (const Slot* s : sum->ref_releasing_slots) {
+                releasing.insert(s);
             }
         }
     }
 
-    const VarDecl* resolve_tracked(const Expr* expr) const {
+    const Slot* resolve_tracked(const Expr* expr) const {
         expr = strip_wrappers(expr);
         if (!expr) return nullptr;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
@@ -2027,15 +2766,28 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             return nullptr;
         }
         if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl())) {
+            if (const ValueDecl* vd = ref->getDecl()) {
                 if (auto it = tracked.find(vd); it != tracked.end()) {
                     return it->second;
+                }
+                if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                    if (const Expr* binding = bd->getBinding()) {
+                        return resolve_tracked(binding);
+                    }
                 }
             }
             return nullptr;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
-            return resolve_tracked(mem->getBase());
+            if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+                if (const Slot* base = resolve_tracked(mem->getBase())) {
+                    if (is_trackable_aggregate_type(base->type)) {
+                        return slots.get_field(base, field);
+                    }
+                    return base;
+                }
+            }
+            return nullptr;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) return resolve_tracked(bin->getRHS());
@@ -2046,23 +2798,53 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return resolve_tracked(op->getArg(0));
         }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
+                decl->isCopyOrMoveConstructor()) {
+                return resolve_tracked(ctor->getArg(0));
+            }
+            return nullptr;
+        }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
-            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier() &&
-                callee->getName() == "exchange" && call->getNumArgs() >= 1) {
-                return resolve_tracked(call->getArg(0));
+            if (callee && is_global_or_std_ns(callee) && callee->getIdentifier()) {
+                if (callee->getName() == "exchange" && call->getNumArgs() >= 1) {
+                    return resolve_tracked(call->getArg(0));
+                }
+                if (callee->getName() == "get" && call->getNumArgs() == 1) {
+                    if (const auto* targs = callee->getTemplateSpecializationArgs();
+                        targs && targs->size() >= 1 &&
+                        targs->get(0).getKind() == TemplateArgument::Integral) {
+                        const llvm::APSInt idx = targs->get(0).getAsIntegral();
+                        if (const Slot* base = resolve_tracked(call->getArg(0))) {
+                            if (is_trackable_aggregate_type(base->type)) {
+                                if (const CXXRecordDecl* rec = base->type->getAsCXXRecordDecl();
+                                    rec && is_global_or_std_ns(rec) && rec->getIdentifier() &&
+                                    rec->getName() == "pair") {
+                                    unsigned fi = 0;
+                                    for (const FieldDecl* field : rec->fields()) {
+                                        if (field->isUnnamedBitField()) continue;
+                                        if (idx == fi) return slots.get_field(base, field);
+                                        ++fi;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return nullptr;
     }
 
     void collect_tracked_in_expr(const Expr* expr,
-                                 llvm::SmallVectorImpl<const VarDecl*>& out,
+                                 llvm::SmallVectorImpl<const Slot*>& out,
                                  bool allow_addr_of = false) const {
         expr = strip_wrappers(expr);
         if (!expr) return;
-        if (const VarDecl* vd = resolve_tracked(expr)) {
-            out.push_back(vd);
+        if (const Slot* s = resolve_tracked(expr)) {
+            out.push_back(s);
             return;
         }
         if (allow_addr_of) {
@@ -2104,10 +2886,10 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     }
 
     void mark_releasing_expr(const Expr* expr, bool allow_addr_of = false) {
-        llvm::SmallVector<const VarDecl*, 4> vars;
-        collect_tracked_in_expr(expr, vars, allow_addr_of);
-        for (const VarDecl* vd : vars) {
-            releasing.insert(vd);
+        llvm::SmallVector<const Slot*, 4> target_slots;
+        collect_tracked_in_expr(expr, target_slots, allow_addr_of);
+        for (const Slot* s : target_slots) {
+            releasing.insert(s);
         }
     }
 
@@ -2117,20 +2899,20 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
             if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl())) {
                 if (current_op && is_in_current_fn(lhs_vd, current_op)) {
-                    if (const VarDecl* outer = resolve_tracked(rhs)) {
+                    if (const Slot* outer = resolve_tracked(rhs)) {
                         tracked[lhs_vd] = outer;
                     }
                     return;
                 }
-                if (auto it = tracked.find(lhs_vd); it != tracked.end()) {
-                    llvm::SmallVector<const VarDecl*, 4> rhs_vars;
-                    collect_tracked_in_expr(rhs, rhs_vars, false);
-                    for (const VarDecl* vd : rhs_vars) {
-                        if (vd != it->second) releasing.insert(vd);
-                    }
-                    return;
-                }
             }
+        }
+        if (const Slot* lhs_slot = resolve_tracked(lhs)) {
+            llvm::SmallVector<const Slot*, 4> rhs_slots;
+            collect_tracked_in_expr(rhs, rhs_slots, false);
+            for (const Slot* s : rhs_slots) {
+                if (s != lhs_slot) releasing.insert(s);
+            }
+            return;
         }
         // Assigning a captured handle into a global, member, array, dereferenced pointer,
         // or another outer captured reference transfers/escapes it.
@@ -2142,24 +2924,26 @@ public:
     LambdaBodyEffectAnalyzer(
         const FunctionDecl* current_op,
         const LambdaExpr* root_lam,
+        SlotPool& slots,
         const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries,
-        const llvm::DenseMap<const VarDecl*, const VarDecl*>& initial_tracked)
+        const llvm::DenseMap<const ValueDecl*, const Slot*>& initial_tracked)
         : current_op(current_op),
           root_lam(root_lam),
+          slots(slots),
           known_summaries(known_summaries),
           tracked(initial_tracked) {}
 
     void collect_into(LambdaCaptureSummary& summary) const {
-        for (const VarDecl* vd : releasing) {
-            if (std::find(summary.ref_releasing_vars.begin(), summary.ref_releasing_vars.end(),
-                          vd) == summary.ref_releasing_vars.end()) {
-                summary.ref_releasing_vars.push_back(vd);
+        for (const Slot* s : releasing) {
+            if (std::find(summary.ref_releasing_slots.begin(), summary.ref_releasing_slots.end(),
+                          s) == summary.ref_releasing_slots.end()) {
+                summary.ref_releasing_slots.push_back(s);
             }
         }
-        for (const VarDecl* vd : returned) {
-            if (std::find(summary.ref_returned_vars.begin(), summary.ref_returned_vars.end(),
-                          vd) == summary.ref_returned_vars.end()) {
-                summary.ref_returned_vars.push_back(vd);
+        for (const Slot* s : returned) {
+            if (std::find(summary.ref_returned_slots.begin(), summary.ref_returned_slots.end(),
+                          s) == summary.ref_returned_slots.end()) {
+                summary.ref_returned_slots.push_back(s);
             }
         }
     }
@@ -2187,11 +2971,11 @@ public:
             const Expr* init = *init_it;
             if (!init) continue;
             if (cap.capturesVariable()) {
-                if (const VarDecl* outer = resolve_tracked(init)) {
+                if (const Slot* outer = resolve_tracked(init)) {
                     if (cap.getCaptureKind() == LCK_ByCopy) {
                         releasing.insert(outer);
                     } else if (cap.getCaptureKind() == LCK_ByRef) {
-                        if (const auto* inner_vd = dyn_cast<VarDecl>(cap.getCapturedVar())) {
+                        if (const ValueDecl* inner_vd = cap.getCapturedVar()) {
                             tracked[inner_vd] = outer;
                         }
                     }
@@ -2211,7 +2995,7 @@ public:
 
     bool VisitVarDecl(VarDecl* vd) {
         if (vd && vd->hasInit()) {
-            if (const VarDecl* outer = resolve_tracked(vd->getInit())) {
+            if (const Slot* outer = resolve_tracked(vd->getInit())) {
                 tracked[vd] = outer;
             }
         }
@@ -2314,10 +3098,10 @@ public:
     bool VisitReturnStmt(ReturnStmt* ret) {
         if (nested_depth == 0 && ret && ret->getRetValue()) {
             mark_releasing_lambda_expr(ret->getRetValue());
-            llvm::SmallVector<const VarDecl*, 4> vars;
-            collect_tracked_in_expr(ret->getRetValue(), vars, false);
-            for (const VarDecl* vd : vars) {
-                returned.insert(vd);
+            llvm::SmallVector<const Slot*, 4> ret_slots;
+            collect_tracked_in_expr(ret->getRetValue(), ret_slots, false);
+            for (const Slot* s : ret_slots) {
+                returned.insert(s);
             }
         }
         return true;
@@ -2327,6 +3111,7 @@ public:
 // Pre-collect summaries for all lambdas constructed directly inside `fn`.
 class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector> {
     const FunctionDecl* fn;
+    SlotPool& slots;
     llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries;
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
@@ -2337,7 +3122,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
         const CXXRecordDecl* rec = qt->getAsCXXRecordDecl();
         if (!rec || !rec->isLambda()) return false;
         auto it = summaries.find(rec);
-        return it != summaries.end() && !it->second.ref_releasing_vars.empty();
+        return it != summaries.end() && !it->second.ref_releasing_slots.empty();
     }
 
     void summarize_lambda(const LambdaExpr* lam) {
@@ -2345,7 +3130,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
         const CXXRecordDecl* cls = lam->getLambdaClass();
         if (!cls) return;
 
-        llvm::DenseMap<const VarDecl*, const VarDecl*> tracked;
+        llvm::DenseMap<const ValueDecl*, const Slot*> tracked;
         bool captures_releasing_lambda = false;
         auto cap_it = lam->capture_begin();
         auto init_it = lam->capture_init_begin();
@@ -2358,10 +3143,10 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
                 captures_releasing_lambda = true;
             }
             if (cap.getCaptureKind() != LCK_ByRef) continue;
-            const VarDecl* outer_vd = extract_local_var(init, fn);
-            if (!outer_vd) continue;
-            if (const auto* inner_vd = dyn_cast<VarDecl>(cap.getCapturedVar())) {
-                tracked[inner_vd] = outer_vd;
+            const Slot* outer_slot = extract_direct_slot(init, fn, slots);
+            if (!outer_slot) continue;
+            if (const ValueDecl* inner_vd = cap.getCapturedVar()) {
+                tracked[inner_vd] = outer_slot;
             }
         }
         if (tracked.empty() && !captures_releasing_lambda) return;
@@ -2373,7 +3158,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
             if (const FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
                 for (const FunctionDecl* spec : tmpl->specializations()) {
                     if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
-                    LambdaBodyEffectAnalyzer analyzer(spec, lam, summaries, tracked);
+                    LambdaBodyEffectAnalyzer analyzer(spec, lam, slots, summaries, tracked);
                     analyzer.TraverseStmt(spec->getBody());
                     analyzer.collect_into(summary);
                     analyzed_spec = true;
@@ -2381,7 +3166,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
             }
         }
         if (!analyzed_spec && lam->getBody()) {
-            LambdaBodyEffectAnalyzer analyzer(op, lam, summaries, tracked);
+            LambdaBodyEffectAnalyzer analyzer(op, lam, slots, summaries, tracked);
             analyzer.TraverseStmt(lam->getBody());
             analyzer.collect_into(summary);
         }
@@ -2390,9 +3175,10 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
 
 public:
     LambdaSummaryCollector(const FunctionDecl* fn,
+                           SlotPool& slots,
                            llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries,
                            const llvm::DenseSet<const Stmt*>& unevaluated)
-        : fn(fn), summaries(summaries), unevaluated(unevaluated) {}
+        : fn(fn), slots(slots), summaries(summaries), unevaluated(unevaluated) {}
 
     bool TraverseLambdaExpr(LambdaExpr* lam) {
         if (!lam) return true;
@@ -2417,6 +3203,7 @@ class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisit
         current_consumed_ctor_fields = nullptr;
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* current_lambda_summaries =
         nullptr;
+    mutable std::unordered_map<const CXXConstructorDecl*, CtorParamSummary> ctor_param_cache;
 
 public:
     static constexpr llvm::StringLiteral gate_name = "resource";
@@ -2940,11 +3727,6 @@ private:
         state.satisfy_open_alias_deps(escaped_slots, /*is_close=*/false);
     }
 
-    void escape_var_if_open(const VarDecl* var, CfgState& state) const {
-        if (!var) return;
-        escape_slot_if_open(current_slots->get_root(var), state);
-    }
-
     const LambdaCaptureSummary* find_lambda_summary_for_type(QualType qt) const {
         if (!current_lambda_summaries || qt.isNull()) return nullptr;
         qt = qt.getNonReferenceType();
@@ -2959,12 +3741,12 @@ private:
     }
 
     // If `expr` carries a local lambda whose body releases/escapes by-ref captured handles,
-    // mark those captured handles as Escaped when the lambda is invoked or handed off.
+    // mark those captured slots as Escaped when the lambda is invoked or handed off.
     void escape_lambda_releases_in_expr(const Expr* expr, CfgState& state) const {
         if (!expr || !current_lambda_summaries) return;
         if (const LambdaCaptureSummary* sum = find_lambda_summary_for_type(expr->getType())) {
-            for (const VarDecl* vd : sum->ref_releasing_vars) {
-                escape_var_if_open(vd, state);
+            for (const Slot* s : sum->ref_releasing_slots) {
+                escape_slot_if_open(s, state);
             }
             return;
         }
@@ -2988,15 +3770,15 @@ private:
     }
 
     void collect_lambda_releases_in_record(const CXXRecordDecl* rec,
-                                           llvm::SmallVectorImpl<const VarDecl*>& out,
+                                           llvm::SmallVectorImpl<const Slot*>& out,
                                            unsigned depth = 0) const {
         if (!rec || !rec->hasDefinition() || !current_lambda_summaries || depth > 4) return;
         if (rec->isLambda()) {
             if (auto it = current_lambda_summaries->find(rec);
                 it != current_lambda_summaries->end()) {
-                for (const VarDecl* vd : it->second.ref_releasing_vars) {
-                    if (std::find(out.begin(), out.end(), vd) == out.end()) {
-                        out.push_back(vd);
+                for (const Slot* s : it->second.ref_releasing_slots) {
+                    if (std::find(out.begin(), out.end(), s) == out.end()) {
+                        out.push_back(s);
                     }
                 }
             }
@@ -3086,8 +3868,8 @@ private:
             op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
             if (const LambdaCaptureSummary* sum =
                     find_lambda_summary_for_type(op->getArg(0)->getType())) {
-                for (const VarDecl* vd : sum->ref_returned_vars) {
-                    escape_slot(current_slots->get_root(vd), expr->getBeginLoc(), state, diagnose);
+                for (const Slot* s : sum->ref_returned_slots) {
+                    escape_slot(s, expr->getBeginLoc(), state, diagnose);
                 }
             }
             return;
@@ -3568,120 +4350,6 @@ private:
         return {};
     }
 
-    // Map constructor parameter indices to the member field paths they directly initialize
-    // in a non-RAII constructor's member-initializer list (e.g., `pair(A a, B b) : first(a), second(b) {}`).
-    struct CtorParamPath {
-        unsigned param_idx = 0;
-        llvm::SmallVector<FieldStep, 4> path;
-    };
-
-    static void collect_param_paths_from_expr(const Expr* expr,
-                                              const CXXConstructorDecl* def,
-                                              llvm::SmallVectorImpl<FieldStep>& cur_path,
-                                              llvm::SmallVectorImpl<CtorParamPath>& out,
-                                              unsigned depth = 0) {
-        if (!expr || !def || depth > 6) return;
-        expr = strip_wrappers(expr);
-        if (!expr) return;
-        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
-            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out,
-                                              depth + 1);
-            }
-            return;
-        }
-        if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-            if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
-                for (unsigned i = 0; i < def->getNumParams(); ++i) {
-                    if (def->getParamDecl(i) == pv) {
-                        out.push_back(CtorParamPath{
-                            i, llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
-                        return;
-                    }
-                }
-            }
-            return;
-        }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
-                if (rd->isUnion()) {
-                    if (const FieldDecl* uf = init_list->getInitializedFieldInUnion();
-                        uf && init_list->getNumInits() >= 1) {
-                        cur_path.push_back(FieldStep{uf, -1});
-                        collect_param_paths_from_expr(init_list->getInit(0), def, cur_path, out,
-                                                      depth + 1);
-                        cur_path.pop_back();
-                    }
-                } else {
-                    unsigned idx = 0;
-                    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
-                        const unsigned num_bases = cxx->getNumBases();
-                        for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
-                            collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path,
-                                                          out, depth + 1);
-                        }
-                    }
-                    auto field_it = rd->field_begin();
-                    for (; idx < init_list->getNumInits(); ++idx) {
-                        while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
-                            ++field_it;
-                        }
-                        const FieldDecl* field =
-                            (field_it != rd->field_end()) ? *field_it++ : nullptr;
-                        if (!field) continue;
-                        cur_path.push_back(FieldStep{field, -1});
-                        collect_param_paths_from_expr(init_list->getInit(idx), def, cur_path, out,
-                                                      depth + 1);
-                        cur_path.pop_back();
-                    }
-                }
-            }
-            return;
-        }
-        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
-            const CXXConstructorDecl* inner_decl = ctor->getConstructor();
-            if (!inner_decl || is_raii_class(inner_decl->getParent())) return;
-            if (inner_decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
-                collect_param_paths_from_expr(ctor->getArg(0), def, cur_path, out, depth + 1);
-                return;
-            }
-            llvm::SmallVector<CtorParamPath, 4> inner_map;
-            collect_ctor_param_paths(inner_decl, inner_map, depth + 1);
-            for (const CtorParamPath& entry : inner_map) {
-                if (entry.param_idx >= ctor->getNumArgs()) continue;
-                const size_t saved_len = cur_path.size();
-                cur_path.append(entry.path.begin(), entry.path.end());
-                collect_param_paths_from_expr(ctor->getArg(entry.param_idx), def, cur_path, out,
-                                              depth + 1);
-                cur_path.resize(saved_len);
-            }
-        }
-    }
-
-    static void collect_ctor_param_paths(const CXXConstructorDecl* decl,
-                                         llvm::SmallVectorImpl<CtorParamPath>& out,
-                                         unsigned depth = 0) {
-        if (!decl || depth > 6) return;
-        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
-        if (!def) return;
-        llvm::SmallVector<FieldStep, 4> cur_path;
-        for (const CXXCtorInitializer* init : def->inits()) {
-            if (!init) continue;
-            if (init->isAnyMemberInitializer()) {
-                if (const FieldDecl* field = init->getAnyMember()) {
-                    cur_path.push_back(FieldStep{field, -1});
-                    collect_param_paths_from_expr(init->getInit(), def, cur_path, out, depth + 1);
-                    cur_path.pop_back();
-                }
-            } else if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
-                collect_param_paths_from_expr(init->getInit(), def, cur_path, out, depth + 1);
-            }
-        }
-    }
-
     struct SubSlotRhs {
         llvm::SmallVector<FieldStep, 4> suffix;
         QualType type;
@@ -3711,26 +4379,6 @@ private:
                 llvm::SmallVector<FieldStep, 4>(prefix.begin(), prefix.end()),
                 field_type.isNull() ? init->getType() : field_type, fi, init->getBeginLoc()});
         }
-    }
-
-    static bool is_ctor_defaulted(const CXXConstructorDecl* decl) {
-        if (!decl) return false;
-        if (decl->isDefaulted()) return true;
-        if (const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition())) {
-            return def->isDefaulted();
-        }
-        return false;
-    }
-
-    // Returns true only when `decl` is guaranteed not to execute a user-provided body that
-    // could release, escape, or overwrite resources acquired by member/default initializers.
-    static bool ctor_has_trivial_empty_body(const CXXConstructorDecl* decl) {
-        if (!decl) return false;
-        if (is_ctor_defaulted(decl)) return true;
-        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
-        if (!def) return false;
-        const auto* body = dyn_cast_or_null<CompoundStmt>(def->getBody());
-        return body && body->body_empty();
     }
 
     // Fallback default-member-initializer walker for defaulted default constructors
@@ -4008,12 +4656,12 @@ private:
                                              visited_default_inits, visited_ctors);
             }
             if (ctor->getNumArgs() > 0) {
-                llvm::SmallVector<CtorParamPath, 4> param_map;
-                collect_ctor_param_paths(decl, param_map);
+                const CtorParamSummary& summary = summarize_ctor_params(decl, ctor_param_cache);
+                const bool allow_synthetic = ctor_has_trivial_empty_body(decl);
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* arg = ctor->getArg(i);
                     bool mapped = false;
-                    for (const CtorParamPath& entry : param_map) {
+                    for (const CtorParamPath& entry : summary.surviving_param_paths) {
                         if (entry.param_idx != i) continue;
                         mapped = true;
                         const size_t saved_len = prefix.size();
@@ -4025,7 +4673,8 @@ private:
                                            visited_default_inits, visited_ctors);
                         prefix.resize(saved_len);
                     }
-                    if (!mapped) {
+                    if (!mapped && allow_synthetic && !summary.is_param_consumed(i) &&
+                        !summary.is_param_opaque(i)) {
                         prefix.push_back(FieldStep{nullptr, static_cast<int>(i)});
                         collect_field_init(arg, arg->getType(), fn, state, prefix, out, depth + 1,
                                            visited_default_inits, visited_ctors);
@@ -4777,10 +5426,10 @@ private:
                 if (const CXXRecordDecl* rec =
                         vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
                     rec && is_raii_class(rec) && !rec->isLambda()) {
-                    llvm::SmallVector<const VarDecl*, 2> guarded;
+                    llvm::SmallVector<const Slot*, 2> guarded;
                     collect_lambda_releases_in_record(rec, guarded);
                     if (!guarded.empty()) {
-                        std::sort(guarded.begin(), guarded.end(), std::less<const VarDecl*>{});
+                        std::sort(guarded.begin(), guarded.end(), CfgState::slot_less);
                         state.raii_guards[vd] = std::move(guarded);
                     }
                 }
@@ -4920,9 +5569,8 @@ private:
                     op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
                     if (const LambdaCaptureSummary* sum =
                             find_lambda_summary_for_type(op->getArg(0)->getType())) {
-                        for (const VarDecl* vd : sum->ref_returned_vars) {
-                            escape_slot(current_slots->get_root(vd), call->getBeginLoc(), state,
-                                        diagnose);
+                        for (const Slot* s : sum->ref_returned_slots) {
+                            escape_slot(s, call->getBeginLoc(), state, diagnose);
                         }
                     }
                 }
@@ -5253,6 +5901,10 @@ private:
             const bool is_lambda_copy_or_move = decl && decl->getParent() &&
                                                 decl->getParent()->isLambda() &&
                                                 decl->isCopyOrMoveConstructor();
+            const CtorParamSummary* ctor_summary =
+                (!raii && decl && !decl->isCopyOrMoveConstructor())
+                    ? &summarize_ctor_params(decl, ctor_param_cache)
+                    : nullptr;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
                 const Slot* direct_slot = extract_direct_slot(arg, fn, *current_slots);
@@ -5284,7 +5936,7 @@ private:
                         continue;
                     }
                 }
-                if (raii) {
+                if (raii || (ctor_summary && ctor_summary->is_param_consumed(i))) {
                     eval_release_arg(arg, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                     if (const Slot* slot =
@@ -5523,8 +6175,8 @@ private:
         if (auto guard_it = state.raii_guards.find(vd); guard_it != state.raii_guards.end()) {
             const auto guarded_targets = guard_it->second;
             state.raii_guards.erase(guard_it);
-            for (const VarDecl* target : guarded_targets) {
-                escape_var_if_open(target, state);
+            for (const Slot* target : guarded_targets) {
+                escape_slot_if_open(target, state);
             }
         }
         const Stmt* trigger = le.getTriggerStmt();
@@ -5760,14 +6412,15 @@ private:
         llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>
             consumed_ctor_fields;
         llvm::DenseSet<const Stmt*> release_arg_commas;
-        ConsumedAcquirerCollector consumed_collector(context, fn, slots, consumed_calls,
-                                                     consumed_inits, consumed_ctor_fields,
-                                                     release_arg_commas, unevaluated);
+        ConsumedAcquirerCollector consumed_collector(context, fn, slots, ctor_param_cache,
+                                                     consumed_calls, consumed_inits,
+                                                     consumed_ctor_fields, release_arg_commas,
+                                                     unevaluated);
         consumed_collector.TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
         EscapedCondBranchCollector(fn, slots, escaped_cond_exprs, unevaluated).TraverseStmt(body);
         llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary> lambda_summaries;
-        LambdaSummaryCollector(fn, lambda_summaries, unevaluated).TraverseStmt(body);
+        LambdaSummaryCollector(fn, slots, lambda_summaries, unevaluated).TraverseStmt(body);
         struct EscapedCondGuard {
             const llvm::DenseSet<const Stmt*>*& slot;
             const llvm::DenseSet<const Stmt*>* prev;

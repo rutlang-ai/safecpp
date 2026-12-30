@@ -15639,6 +15639,81 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return StaticLocalInitKind::ConstantSafe;
             }
 
+            static bool has_constinit_attr_in_redecls(const VarDecl* vd) {
+                if (!vd) return false;
+                for (const VarDecl* redecl : vd->redecls()) {
+                    if (redecl && (redecl->hasAttr<ConstInitAttr>() || redecl->isConstexpr())) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            // Non-local C++ `thread_local` variables (namespace-scope, class static
+            // data members, inline/template variables, and block-scope `extern`
+            // declarations) with dynamic initialization or non-trivial destruction
+            // emit a TLS wrapper (`_ZTW*` -> `_ZTH*` / `__tls_init` /
+            // `__cxa_thread_atexit`) on first evaluated access in a thread.
+            // Constant-initialized, trivially destructed TLS and GNU `__thread`
+            // (`TLS_Static`) require no runtime initialization wrapper and are exempt.
+            bool is_unsafe_non_local_tls_var(const VarDecl* vd) const {
+                if (!vd || vd->isStaticLocal()) {
+                    return false;
+                }
+                const VarDecl* def = vd->getDefinition();
+                const VarDecl* target = def ? def : vd->getMostRecentDecl();
+                if (!target) target = vd;
+                if (target->getTLSKind() != VarDecl::TLS_Dynamic) {
+                    return false;
+                }
+                if (target->isInvalidDecl() || target->getType().isNull() ||
+                    target->getType()->isDependentType() ||
+                    (target->getDeclContext() && target->getDeclContext()->isDependentContext())) {
+                    return false;
+                }
+                if (const Expr* init = target->getInit();
+                    init && (init->isTypeDependent() || init->isValueDependent() ||
+                             init->containsErrors())) {
+                    return false;
+                }
+                const QualType base_ty = owner.context.getBaseElementType(target->getType());
+                if (base_ty.isNull() || base_ty->isIncompleteType()) {
+                    return true;
+                }
+                if (target->needsDestruction(owner.context) != QualType::DK_none) {
+                    return true;
+                }
+                if (!def) {
+                    return !has_constinit_attr_in_redecls(target);
+                }
+                const Expr* init = def->getInit();
+                if (!init || def->hasConstantInitialization()) {
+                    return false;
+                }
+                return true;
+            }
+
+            bool check_non_local_tls_decl(const ValueDecl* d,
+                                          SourceLocation loc,
+                                          SourceRange range) {
+                if (!d) return true;
+                if (const auto* bd = dyn_cast<BindingDecl>(d)) {
+                    const VarDecl* hv = bd->getHoldingVar();
+                    const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl());
+                    if (is_unsafe_non_local_tls_var(hv) ||
+                        is_unsafe_non_local_tls_var(decomp)) {
+                        return report_unsafe(loc, range);
+                    }
+                    return true;
+                }
+                if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                    if (is_unsafe_non_local_tls_var(vd)) {
+                        return report_unsafe(loc, range);
+                    }
+                }
+                return true;
+            }
+
             bool TraverseVarDecl(VarDecl* vd) {
                 if (!vd) return true;
                 switch (classify_static_local_init(vd)) {
@@ -16043,6 +16118,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 return true;
+            }
+
+            bool VisitDeclRefExpr(const DeclRefExpr* dre) {
+                if (!dre || dre->isNonOdrUse() == NOUR_Unevaluated) return true;
+                return check_non_local_tls_decl(dre->getDecl(), dre->getLocation(),
+                                                dre->getSourceRange());
+            }
+
+            bool VisitMemberExpr(const MemberExpr* me) {
+                if (!me || me->isNonOdrUse() == NOUR_Unevaluated) return true;
+                return check_non_local_tls_decl(me->getMemberDecl(), me->getMemberLoc(),
+                                                me->getSourceRange());
             }
 
             bool check_callee(const FunctionDecl* callee,

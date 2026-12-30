@@ -19759,4 +19759,362 @@ void test_r52_non_signal_handler_clean() {
     (void)r52_cached();
 }
 
+// ===========================================================================
+// Round 53: Dynamic non-local thread_local initialization at handler accesses
+// ===========================================================================
+
+static int r53_initialize() {
+    puts("init");
+    return 1;
+}
+
+struct R53EmptyPOD {};
+
+struct R53PartialDefaultInit {
+    R52TrivialPOD p;
+    int x = 1;
+};
+
+struct R53Incomplete;
+
+struct R53PolyBase {
+    virtual ~R53PolyBase() = default;
+};
+
+R53PolyBase* r53_get_poly();
+
+struct R53TupleLike {
+    int a;
+    int b;
+};
+
+namespace std {
+template <>
+struct tuple_size<R53TupleLike> {
+    static constexpr size_t value = 2;
+};
+template <size_t I>
+struct tuple_element<I, R53TupleLike> {
+    using type = int;
+};
+}  // namespace std
+
+template <size_t I>
+static int get(const R53TupleLike& t) {
+    return I == 0 ? t.a : t.b;
+}
+
+// Dynamically initialized or non-trivially destructed non-local TLS
+thread_local int r53_value = r53_initialize();
+thread_local int r53_dyn_safe_fn = r52_init();
+static thread_local int r53_st_dyn = r52_init();
+inline thread_local int r53_inl_dyn = r52_init();
+namespace {
+thread_local int r53_anon_dyn = r52_init();
+}  // namespace
+thread_local R52NonTrivialCtor r53_ntc;
+thread_local R52NonTrivialDtor r53_ntd{1};
+thread_local constinit R52NonTrivialDtor r53_ci_ntd{1};
+thread_local R52HasNonTrivialDtorMember r53_ntd_mem{1};
+thread_local R52NonTrivialDtor r53_ntd_arr[2]{1, 2};
+thread_local R53PartialDefaultInit r53_pdi;
+thread_local R52TrivialPOD r53_pod;
+thread_local R52TrivialPOD r53_pod_arr[4];
+thread_local R53PolyBase* r53_poly_dyn = r53_get_poly();
+thread_local R53PolyBase* r53_poly_const = nullptr;
+
+extern thread_local int r53_ext_tl;
+extern thread_local int r53_ext_arr[];
+extern constinit thread_local int r53_ext_ci_arr[];
+extern constinit thread_local R52NonTrivialDtor r53_ext_ci_ntd;
+extern constinit thread_local R52ConstexprDtorSafe r53_ext_ci_ced;
+extern thread_local R53Incomplete r53_ext_inc;
+extern constinit thread_local R53Incomplete r53_ext_inc_ci;
+extern thread_local int r53_ext_then_dyn;
+extern thread_local int r53_ext_then_const;
+
+template <typename T>
+thread_local T r53_vt_dyn = static_cast<T>(r52_init());
+template <typename T>
+thread_local T r53_vt_const = T{};
+template <typename T>
+thread_local T r53_vt_ext_const = T{};
+extern template thread_local int r53_vt_ext_const<int>;
+template <typename T>
+constinit thread_local T r53_vt_ext_ci = T{};
+extern template thread_local int r53_vt_ext_ci<int>;
+
+struct R53Holder {
+    static thread_local int s_dyn;
+    static thread_local int s_const;
+    static thread_local int s_ext_only;
+    static constinit thread_local int s_ext_ci;
+    static thread_local R52NonTrivialDtor s_ntd;
+    inline static thread_local int s_inline_dyn = r52_init();
+    inline static thread_local int s_inline_const = 5;
+    static int read_dyn() { return s_dyn; }
+    static int read_const() { return s_const; }
+};
+thread_local int R53Holder::s_dyn = r52_init();
+thread_local int R53Holder::s_const = 3;
+thread_local R52NonTrivialDtor R53Holder::s_ntd{1};
+
+// Constant-initialized, trivially destructed non-local TLS and GNU __thread
+thread_local int r53_zero = 0;
+thread_local int r53_uninit;
+thread_local int r53_int_arr[4];
+thread_local volatile int r53_sig_flag = 0;
+thread_local constexpr int r53_ce = 42;
+thread_local constinit int r53_ci = 7;
+thread_local const int r53_const_k = 5;
+thread_local R52ConstexprTrivial r53_s{1, 2};
+thread_local R52TrivialPOD r53_pod_val{};
+thread_local R52TrivialPOD r53_pod_arr_val[4]{};
+thread_local R53EmptyPOD r53_empty_pod;
+thread_local R52DefaultInitConst r53_def_const;
+thread_local std::atomic<int> r53_atom_zero{0};
+thread_local std::atomic<int> r53_atom_def;
+thread_local int* r53_ptr_null = nullptr;
+thread_local int* r53_ptr_g = &g_r52_ext;
+thread_local int& r53_ref_g = g_r52_ext;
+[[clang::no_destroy]] thread_local R52NonTrivialDtor r53_nd_ntd{1};
+thread_local R52ConstexprDtorSafe r53_ced{1};
+extern constinit thread_local int r53_ext_ci_tl;
+[[clang::require_constant_initialization]] extern thread_local int r53_ext_rci_tl;
+[[clang::no_destroy]] extern constinit thread_local R52NonTrivialDtor r53_ext_ci_nd_ntd;
+__thread int r53_gnu_tl = 0;
+extern __thread int r53_ext_gnu_tl;
+static thread_local int r53_st_const = 0;
+inline thread_local int r53_inl_const = 9;
+
+// TLS references/pointers to TLS temporaries or TLS objects (dynamically initialized)
+thread_local const int& r53_ref_lit = 42;
+thread_local int& r53_ref_tl = r53_zero;
+thread_local int* r53_ptr_tl = &r53_zero;
+thread_local const R52NonTrivialDtor& r53_ref_ntd = R52NonTrivialDtor{1};
+thread_local R52AggWithRef r53_agg_ntd{R52NonTrivialDtor{1}};
+
+// Structured bindings
+thread_local auto [r53_sb_ce_a, r53_sb_ce_b] = r52_make_pair_ce();
+thread_local auto [r53_sb_dyn_a, r53_sb_dyn_b] = r52_make_pair_dyn();
+thread_local auto [r53_sb_tup_a, r53_sb_tup_b] = R53TupleLike{1, 2};
+
+struct R53WithDefInitBad {
+    int x = r53_value;
+};
+
+struct R53WithDefInitGood {
+    int x = r53_zero;
+};
+
+static void r53_take_def_arg_bad(int x = r53_value) {
+    (void)x;
+}
+
+static void r53_take_def_arg_good(int x = r53_zero) {
+    (void)x;
+}
+
+struct R53WithCtorInitBad {
+    int x;
+    R53WithCtorInitBad() : x(r53_value) {}
+};
+
+struct R53WithDtorUseBad {
+    ~R53WithDtorUseBad() { (void)r53_value; }
+};
+
+static int r53_helper_read_dyn() {
+    return r53_value;
+}
+
+static int r53_helper_read_const() {
+    return r53_zero + r53_atom_zero.load() + r53_atom_def.load();
+}
+
+template <typename T>
+struct R53DepHolder {
+    static thread_local T s_tl;
+};
+
+// Uninstantiated dependent template must not crash or false-positive.
+template <typename T>
+SAFECPP_SIGNAL_HANDLER void test_r53_dependent_template_no_crash(int) {
+    (void)R53DepHolder<T>::s_tl;
+    (void)r53_vt_dyn<T>;
+}
+
+template <typename T>
+SAFECPP_SIGNAL_HANDLER void test_r53_instantiated_template_bad(int) {
+    (void)r53_vt_dyn<T>; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void r53_force_instantiation() {
+    test_r53_instantiated_template_bad<int>(0);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r53_signal_non_local_tls_bad(int) {
+    // Namespace-scope / static / inline / anon / template dynamically initialized TLS
+    (void)r53_value; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)&r53_value; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r53_value = 2; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    int& r_ref = r53_value; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r_ref;
+    (void)r53_dyn_safe_fn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_st_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_inl_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_anon_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ntc.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ntd.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ci_ntd.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ntd_mem.m.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ntd_arr[0].a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_pdi.x; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_pod.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_pod_arr[0].a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_vt_dyn<int>; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_vt_ext_const<int>; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Extern non-constinit, non-trivial dtor, incomplete, and later-defined dynamic TLS
+    (void)r53_ext_tl; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ext_arr[0]; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ext_ci_ntd.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ext_ci_ced.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)&r53_ext_inc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)&r53_ext_inc_ci; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ext_then_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    extern thread_local int r53_blk_ext;
+    (void)r53_blk_ext; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Class static thread_local data members (DeclRefExpr and MemberExpr)
+    R53Holder h;
+    R53Holder* hp = &h;
+    (void)R53Holder::s_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)h.s_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)hp->s_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)R53Holder::s_ext_only; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)R53Holder::s_ntd.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)R53Holder::s_inline_dyn; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)R53Holder::read_dyn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Dynamically initialized TLS references/pointers and structured bindings
+    (void)r53_ref_lit; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ref_tl; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ptr_tl; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_ref_ntd.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_agg_ntd.r.a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_sb_dyn_a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)r53_sb_tup_a; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Transitive helpers, lambdas, default init/arg, ctor/dtor, polymorphic typeid
+    (void)r53_helper_read_dyn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)[]() { return r53_value; }(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto cap = [x = r53_value]() { return x; }; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)cap;
+    R53WithDefInitBad wdi; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wdi;
+    r53_take_def_arg_bad(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R53WithCtorInitBad wci; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wci;
+    R53WithDtorUseBad wdu; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wdu;
+    (void)typeid(*r53_poly_dyn); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void r53_signal_reg_handler(int) {
+    (void)r53_value; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void r53_sigaction_reg_handler(int) {
+    (void)r53_helper_read_dyn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void r53_register_handlers() {
+    (void)signal(2, r53_signal_reg_handler);
+    struct sigaction sa{};
+    sa.sa_handler = r53_sigaction_reg_handler;
+    (void)sigaction(2, &sa, nullptr);
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r53_signal_const_non_local_tls_clean(int) {
+    R53Holder h;
+    R53Holder* hp = &h;
+    (void)r53_zero;
+    (void)r53_uninit;
+    (void)r53_int_arr[0];
+    (void)r53_sig_flag;
+    (void)r53_ce;
+    (void)r53_ci;
+    (void)r53_const_k;
+    (void)r53_s.a;
+    (void)r53_pod_val.a;
+    (void)r53_pod_arr_val[0].a;
+    (void)r53_empty_pod;
+    (void)r53_def_const.x;
+    (void)r53_atom_zero.load();
+    (void)r53_atom_def.load();
+    (void)r53_ptr_null;
+    (void)r53_ptr_g;
+    (void)r53_ref_g;
+    (void)r53_nd_ntd.a;
+    (void)r53_ced.a;
+    (void)r53_ext_ci_tl;
+    (void)r53_ext_ci_arr[0];
+    (void)r53_ext_rci_tl;
+    (void)r53_ext_ci_nd_ntd.a;
+    (void)r53_gnu_tl;
+    (void)r53_ext_gnu_tl;
+    (void)r53_st_const;
+    (void)r53_inl_const;
+    (void)r53_ext_then_const;
+    (void)r53_vt_const<int>;
+    (void)r53_vt_ext_ci<int>;
+    (void)R53Holder::s_const;
+    (void)h.s_const;
+    (void)hp->s_const;
+    (void)R53Holder::s_ext_ci;
+    (void)R53Holder::s_inline_const;
+    (void)R53Holder::read_const();
+    (void)r53_sb_ce_a;
+    (void)r53_helper_read_const();
+    R53WithDefInitGood wdig;
+    (void)wdig;
+    r53_take_def_arg_good();
+
+    extern constinit thread_local int r53_blk_ext_ci;
+    (void)r53_blk_ext_ci;
+    extern thread_local int r53_zero;
+    (void)r53_zero;
+
+    // Unevaluated, discarded, and uninvoked contexts must remain clean
+    (void)sizeof(r53_value);
+    (void)sizeof(h.s_dyn);
+    decltype(r53_value) x = 0;
+    (void)x;
+    (void)noexcept(r53_value);
+    (void)requires { r53_value; };
+    (void)typeid(r53_value);
+    (void)typeid(*r53_poly_const);
+    if constexpr (false) {
+        (void)r53_value;
+        (void)h.s_dyn;
+    }
+    if consteval {
+        (void)r53_value;
+    }
+    auto uninvoked = []() { return r53_value; };
+    (void)uninvoked;
+}
+
+void test_r53_non_signal_handler_clean() {
+    (void)r53_value;
+    (void)R53Holder::s_dyn;
+    (void)r53_ext_tl;
+    (void)r53_sb_dyn_a;
+    (void)r53_helper_read_dyn();
+}
+
+thread_local int r53_ext_then_const = 42;
+thread_local int r53_ext_then_dyn = r52_init();
+
 #pragma clang diagnostic pop

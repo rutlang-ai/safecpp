@@ -13127,4 +13127,368 @@ int good_r35_plain_enums_and_non_overlapping_ops(
     return *g_r35_opt;
 }
 
+// ============================================================================
+// Round 36a: Default member initializer engagement (CXXDefaultInitExpr)
+// ============================================================================
+
+std::optional<int> r36_unknown_opt();
+std::expected<int, int> r36_unknown_exp();
+int r36_mutate_opt_ref(std::optional<int>& o);
+
+// Negative cases (MUST NOT warn)
+
+struct R36OptDmiValue {
+    std::optional<int> o = 1;
+    R36OptDmiValue() {
+        int n = *o;
+        (void)n;
+    }
+};
+
+struct R36OptDmiBraceValue {
+    std::optional<int> o{42};
+    R36OptDmiBraceValue() {
+        int n = *o;
+        (void)n;
+    }
+};
+
+struct R36OptDmiListValue {
+    std::optional<int> o = {42};
+    R36OptDmiListValue() {
+        int n = *o;
+        (void)n;
+    }
+};
+
+struct R36OptDmiMakeOpt {
+    std::optional<int> o = std::make_optional(1);
+    R36OptDmiMakeOpt() {
+        int n = *o;
+        (void)n;
+    }
+};
+
+struct R36OptDmiCopyFromEngaged {
+    std::optional<int> a = 1;
+    std::optional<int> b = a;
+    R36OptDmiCopyFromEngaged() {
+        int n = *a + *b;
+        (void)n;
+    }
+};
+
+struct R36OptDmiMixedExplicitOther {
+    std::optional<int> o = 1;
+    int x;
+    R36OptDmiMixedExplicitOther() : x(5) {
+        int n = *o + x;
+        (void)n;
+    }
+};
+
+struct R36ExpDmiValue {
+    std::expected<int, int> e = 7;
+    R36ExpDmiValue() {
+        int n = *e;
+        (void)n;
+    }
+};
+
+struct R36ExpDmiDefaultBrace {
+    std::expected<int, int> e{};
+    R36ExpDmiDefaultBrace() {
+        int n = *e;
+        (void)n;
+    }
+};
+
+struct R36OptDmiRefMemberNoMutation {
+    std::optional<int> o = 1;
+    std::optional<int>& r = o;
+    R36OptDmiRefMemberNoMutation() {
+        int n = *o + *r;
+        (void)n;
+    }
+};
+
+struct R36OptDmiUsedInLaterDmiGood {
+    std::optional<int> o = 1;
+    int x = *o;
+    R36OptDmiUsedInLaterDmiGood() {
+        (void)x;
+    }
+};
+
+// Positive cases (MUST warn)
+
+struct R36OptDmiUsedInLaterDmiBad {
+    std::optional<int> o = std::nullopt;
+    int x = *o;
+    R36OptDmiUsedInLaterDmiBad() {  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)x;
+    }
+};
+
+struct R36OptDmiRefMemberMutateOrig {
+    std::optional<int> o = 1;
+    std::optional<int>& r = o;
+    R36OptDmiRefMemberMutateOrig() {
+        o.reset();
+        int n = *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiNullopt {
+    std::optional<int> o = std::nullopt;
+    R36OptDmiNullopt() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiEmptyBrace {
+    std::optional<int> o{};
+    R36OptDmiEmptyBrace() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiUnknown {
+    std::optional<int> o = r36_unknown_opt();
+    R36OptDmiUnknown() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiCopyFromEmpty {
+    std::optional<int> a = std::nullopt;
+    std::optional<int> b = a;
+    R36OptDmiCopyFromEmpty() {
+        int n = *b;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiOverriddenByNullopt {
+    std::optional<int> o = 1;
+    R36OptDmiOverriddenByNullopt() : o(std::nullopt) {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiLaterReset {
+    std::optional<int> o = 1;
+    int z = (o.reset(), 0);
+    R36OptDmiLaterReset() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiLaterMutateRef {
+    std::optional<int> o = 1;
+    int z = r36_mutate_opt_ref(o);
+    R36OptDmiLaterMutateRef() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiLaterMemberCall {
+    std::optional<int> o = 1;
+    int helper();
+    int z = helper();
+    R36OptDmiLaterMemberCall() {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiPtrMemberMutates {
+    std::optional<int> o = 1;
+    std::optional<int>* p = &o;
+    R36OptDmiPtrMemberMutates() {
+        p->reset();
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiRefMemberMutates {
+    std::optional<int> o = 1;
+    std::optional<int>& r = o;
+    R36OptDmiRefMemberMutates() {
+        r.reset();
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36OptDmiDelegatingCtor {
+    std::optional<int> o = 1;
+    R36OptDmiDelegatingCtor(int) : o(std::nullopt) {}
+    R36OptDmiDelegatingCtor() : R36OptDmiDelegatingCtor(0) {
+        int n = *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36ExpDmiUnexpected {
+    std::expected<int, int> e = std::unexpected(1);
+    R36ExpDmiUnexpected() {
+        int n = *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36ExpDmiUnknown {
+    std::expected<int, int> e = r36_unknown_exp();
+    R36ExpDmiUnknown() {
+        int n = *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+struct R36ExpDmiLaterReset {
+    std::expected<int, int> e = 1;
+    int z = (e = std::unexpected(2), 0);
+    R36ExpDmiLaterReset() {
+        int n = *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+        (void)n;
+    }
+};
+
+// ============================================================================
+// Round 36b: Scalar padding exclusion in collect_type_value_bits
+// ============================================================================
+
+struct R36NoPadScalars {
+    double d;
+    void* p;
+    float f;
+    int i;
+};
+
+struct R36NoPadComplexDouble {
+    __complex__ double z;
+};
+
+void good_r36_no_pad_scalars(const R36NoPadScalars& s, const R36NoPadComplexDouble& c,
+                             unsigned char* buf) {
+    std::memcpy(buf, &s, sizeof(s));
+    std::memcpy(buf, &c, sizeof(c));
+}
+
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 16
+struct R36BitIntPadded {
+    _BitInt(12) x;
+};
+
+struct R36BitIntExact {
+    _BitInt(16) x;
+};
+
+void test_r36_bitint_padding(const R36BitIntPadded& padded, const R36BitIntExact& exact,
+                             unsigned char* buf) {
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &padded, sizeof(padded));
+    std::memcpy(buf, &exact, sizeof(exact));
+}
+#endif
+
+#if defined(__SIZEOF_LONG_DOUBLE__) && defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 64 && \
+    __SIZEOF_LONG_DOUBLE__ > 10
+struct R36LongDoublePacket {
+    long double x;
+};
+
+struct R36LongDoublePacked {
+    long double x;
+} __attribute__((packed));
+
+struct R36LongDoubleArr2 {
+    long double arr[2];
+};
+
+struct R36LongDoubleArr3 {
+    long double arr[3];
+};
+
+struct R36LongDoubleStdArr2 {
+    std::array<long double, 2> arr;
+};
+
+struct R36ComplexLongDouble {
+    __complex__ long double z;
+};
+
+union R36LongDoubleUnion {
+    long double ld;
+    unsigned char raw[sizeof(long double)];
+};
+
+void bad_r36_long_double_scalar_padding(const R36LongDoublePacket& pkt,
+                                        const R36LongDoublePacket& pkt2,
+                                        const R36LongDoublePacked& packed_pkt,
+                                        const R36LongDoubleArr2& arr2,
+                                        const R36LongDoubleArr3& arr3,
+                                        const R36LongDoubleStdArr2& sarr2,
+                                        const R36ComplexLongDouble& cld,
+                                        const R36LongDoubleUnion& u,
+                                        unsigned char* buf) {
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&pkt, &pkt2, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, 11);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 10, sizeof(pkt) - 10);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &packed_pkt, sizeof(packed_pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr2, sizeof(arr2));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr2, sizeof(long double));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr3, sizeof(arr3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &sarr2, sizeof(sarr2));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &cld, sizeof(cld));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &cld, sizeof(long double));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&cld) + sizeof(long double),
+                sizeof(long double));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &u, sizeof(u));
+}
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+void good_r36_long_double_value_prefix_only(const R36LongDoublePacket& pkt,
+                                            const R36LongDoublePacked& packed_pkt,
+                                            const R36LongDoubleArr2& arr2,
+                                            const R36LongDoubleStdArr2& sarr2,
+                                            const R36ComplexLongDouble& cld,
+                                            const R36LongDoubleUnion& u,
+                                            unsigned char* buf) {
+    std::memcpy(buf, &pkt, 10);
+    std::memcpy(buf, &packed_pkt, 10);
+    std::memcpy(buf, &arr2, 10);
+    std::memcpy(buf, reinterpret_cast<const char*>(&arr2) + sizeof(long double), 10);
+    std::memcpy(buf, &sarr2, 10);
+    std::memcpy(buf, &cld, 10);
+    std::memcpy(buf, reinterpret_cast<const char*>(&cld) + sizeof(long double), 10);
+    std::memcpy(buf, &u, 10);
+}
+#endif
+#endif
+
+
 

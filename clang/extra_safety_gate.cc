@@ -16,7 +16,9 @@
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -3901,7 +3903,106 @@ void collect_type_value_bits(ASTContext& context,
         return;
     }
 
-    intervals.push_back({win_start, win_end});
+    auto emit_clamped_bits = [&](uint64_t start_bit, uint64_t bit_len, uint64_t wstart,
+                                 uint64_t wend, llvm::SmallVectorImpl<BitInterval>& out) {
+        if (bit_len == 0 || wstart >= wend) return;
+        const uint64_t end_bit =
+            (start_bit <= max_u64 - bit_len) ? (start_bit + bit_len) : max_u64;
+        const uint64_t s = std::max(start_bit, wstart);
+        const uint64_t e = std::min(end_bit, wend);
+        if (s < e) {
+            out.push_back({s, e});
+        }
+    };
+
+    auto emit_scalar_value_bits = [&](uint64_t ebase, uint64_t storage_bits, uint64_t value_bits,
+                                      uint64_t wstart, uint64_t wend,
+                                      llvm::SmallVectorImpl<BitInterval>& out) {
+        if (storage_bits == 0 || value_bits == 0 || wstart >= wend) return;
+        if (value_bits >= storage_bits) {
+            emit_clamped_bits(ebase, storage_bits, wstart, wend, out);
+            return;
+        }
+        const uint64_t pad_prefix =
+            context.getTargetInfo().isBigEndian() ? (storage_bits - value_bits) : 0;
+        if (ebase > max_u64 - pad_prefix) return;
+        emit_clamped_bits(ebase + pad_prefix, value_bits, wstart, wend, out);
+    };
+
+    auto collect_elem_value_bits = [&](uint64_t ebase, uint64_t elem_bits, uint64_t wstart,
+                                       uint64_t wend,
+                                       llvm::SmallVectorImpl<BitInterval>& out) {
+        if (wstart >= wend || elem_bits == 0) return;
+        if (elem->isRealFloatingType()) {
+            const uint64_t value_bits =
+                llvm::APFloat::semanticsSizeInBits(context.getFloatTypeSemantics(elem));
+            emit_scalar_value_bits(ebase, elem_bits, value_bits, wstart, wend, out);
+            return;
+        }
+        if (const auto* ct = elem->getAs<ComplexType>()) {
+            if (depth > 16) {
+                emit_clamped_bits(ebase, elem_bits, wstart, wend, out);
+                return;
+            }
+            const QualType part_ty = ct->getElementType().getCanonicalType().getUnqualifiedType();
+            const uint64_t part_bits = context.getTypeSize(part_ty);
+            if (part_bits == 0) return;
+            collect_type_value_bits(context, part_ty, ebase, wstart, wend, out, depth + 1);
+            if (ebase <= max_u64 - part_bits) {
+                collect_type_value_bits(context, part_ty, ebase + part_bits, wstart, wend, out,
+                                        depth + 1);
+            }
+            return;
+        }
+        if (const auto* bit_int = elem->getAs<BitIntType>()) {
+            emit_scalar_value_bits(ebase, elem_bits, bit_int->getNumBits(), wstart, wend, out);
+            return;
+        }
+        if (const auto* et = elem->getAs<EnumType>()) {
+            if (const EnumDecl* ed = et->getDecl(); ed && !ed->getIntegerType().isNull()) {
+                const QualType underlying =
+                    ed->getIntegerType().getCanonicalType().getUnqualifiedType();
+                if (const auto* bit_int = underlying->getAs<BitIntType>()) {
+                    emit_scalar_value_bits(ebase, elem_bits, bit_int->getNumBits(), wstart, wend,
+                                           out);
+                    return;
+                }
+            }
+        }
+        emit_clamped_bits(ebase, elem_bits, wstart, wend, out);
+    };
+
+    const uint64_t elem_bits = context.getTypeSize(elem);
+    if (elem_bits == 0) return;
+    if (count == 1) {
+        collect_elem_value_bits(base_bit, elem_bits, win_start, win_end, intervals);
+        return;
+    }
+
+    const uint64_t first_elem = (win_start - base_bit) / elem_bits;
+    const uint64_t last_elem =
+        std::min<uint64_t>(count - 1, (win_end - 1 - base_bit) / elem_bits);
+    if (first_elem > last_elem) return;
+
+    if (first_elem == last_elem) {
+        const uint64_t elem_base = base_bit + first_elem * elem_bits;
+        collect_elem_value_bits(elem_base, elem_bits, win_start, win_end, intervals);
+        return;
+    }
+    if (last_elem == first_elem + 1) {
+        const uint64_t elem0_base = base_bit + first_elem * elem_bits;
+        const uint64_t elem1_base = base_bit + last_elem * elem_bits;
+        collect_elem_value_bits(elem0_base, elem_bits, win_start, win_end, intervals);
+        collect_elem_value_bits(elem1_base, elem_bits, win_start, win_end, intervals);
+        return;
+    }
+
+    llvm::SmallVector<BitInterval, 8> elem_intervals;
+    collect_elem_value_bits(0, elem_bits, 0, elem_bits, elem_intervals);
+    normalize_bit_intervals(elem_intervals);
+    if (intervals_cover_range(elem_intervals, 0, elem_bits)) {
+        intervals.push_back({win_start, win_end});
+    }
 }
 
 void collect_field_value_bits(ASTContext& context,
@@ -5292,12 +5393,28 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true_es;
     }
 
-    EngageState eval_engagement(const Expr* e, const OptCfgState& st) {
+    EngageState eval_engagement(const Expr* e, const OptCfgState& st, unsigned depth = 0) {
+        if (depth > 16) return EngageState::MaybeEmpty;
         e = strip_transparent(e);
         if (!e) return EngageState::MaybeEmpty;
 
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+            const Expr* sub = die->getExpr();
+            if (!sub) return EngageState::MaybeEmpty;
+            const auto* cur_ctor = dyn_cast_or_null<CXXConstructorDecl>(current_opt_fn);
+            const FieldDecl* fd = die->getField();
+            const bool in_owning_ctor =
+                cur_ctor && fd && cur_ctor->getParent() &&
+                cur_ctor->getParent()->getCanonicalDecl() ==
+                    fd->getParent()->getCanonicalDecl();
+            if (!in_owning_ctor && expr_uses_cxx_this(sub)) {
+                return EngageState::MaybeEmpty;
+            }
+            return eval_engagement(sub, st, depth + 1);
+        }
+
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
-            return eval_engagement(cast->getSubExpr(), st);
+            return eval_engagement(cast->getSubExpr(), st, depth + 1);
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
@@ -5349,15 +5466,17 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(e)) {
-            if (is_optional_like_type(ile->getType())) {
-                if (ile->getNumInits() == 0) return default_construct_engagement(ile->getType());
-                if (ile->getNumInits() == 1) {
-                    const Expr* init0 = ile->getInit(0);
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            if (is_optional_like_type(sem->getType())) {
+                if (sem->getNumInits() == 0) return default_construct_engagement(sem->getType());
+                if (sem->getNumInits() == 1) {
+                    const Expr* init0 = sem->getInit(0);
                     if (is_nullopt_or_unexpected_type(init0->getType())) return EngageState::Empty;
                     if (is_optional_like_type(init0->getType())) {
-                        if (is_engagement_preserving_optional_op(ile->getType(), init0->getType(),
+                        if (is_engagement_preserving_optional_op(sem->getType(), init0->getType(),
                                                                  nullptr)) {
-                            return eval_engagement(init0, st);
+                            return eval_engagement(init0, st, depth + 1);
                         }
                         return EngageState::Engaged;
                     }
@@ -11060,8 +11179,29 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                    unevaluated_stmts, true);
                             if (!cur.terminated && init->isMemberInitializer()) {
                                 if (const FieldDecl* fd = init->getMember()) {
-                                    const QualType fty = fd->getType().getNonReferenceType();
-                                    if (is_optional_like_type(fty)) {
+                                    const QualType raw_fty = fd->getType();
+                                    const QualType fty = raw_fty.getNonReferenceType();
+                                    const Expr* eff_init = init_expr;
+                                    if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(
+                                            strip_transparent(eff_init))) {
+                                        if (const Expr* sub = die->getExpr()) {
+                                            eff_init = sub;
+                                        }
+                                    }
+                                    if (raw_fty->isReferenceType()) {
+                                        record_escaped_ref_escape(eff_init, fty, cur);
+                                        if (is_optional_like_type(fty)) {
+                                            cur.set_place(
+                                                OptPlaceKey{nullptr, canonical_field_decl(fd),
+                                                            nullptr},
+                                                eval_engagement(init_expr, cur),
+                                                /*is_mutation=*/false);
+                                        }
+                                    } else if (fty->isPointerType()) {
+                                        handle_ptr_escape(
+                                            eff_init, fty->getPointeeType().isConstQualified(),
+                                            cur);
+                                    } else if (is_optional_like_type(fty)) {
                                         cur.set_place(
                                             OptPlaceKey{nullptr, canonical_field_decl(fd), nullptr},
                                             eval_engagement(init_expr, cur),

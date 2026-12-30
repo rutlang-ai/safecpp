@@ -1515,6 +1515,15 @@ public:
     }
 };
 
+template <typename T>
+class weak_ptr {
+public:
+    weak_ptr() noexcept = default;
+    weak_ptr(const shared_ptr<T>&) noexcept {}
+    weak_ptr& operator=(const shared_ptr<T>&) noexcept { return *this; }
+    shared_ptr<T> lock() const noexcept;
+};
+
 template <typename T, typename... Args>
 shared_ptr<T> make_shared(Args&&...);
 
@@ -17458,6 +17467,385 @@ int ok_r39_scope_exit_exclusions() {
     acc += *p14;
 
     return acc;
+}
+
+// ============================================================================
+// Round 40 regression tests:
+//   1. std::dynamic_pointer_cast may fail (result potentially empty)
+//   2. Smart-pointer ownership held by value-capturing lambdas
+// ============================================================================
+
+struct LambdaHolderBox {
+    std::shared_ptr<std::vector<int>> p;
+};
+
+void bad_r40_dynamic_pointer_cast_may_fail() {
+    // Direct Codex repro: failed dynamic_pointer_cast produces empty shared_ptr; resetting
+    // original owner destroys pointee even while b is alive.
+    auto a1 = std::make_shared<CastBase>();
+    auto b1 = std::dynamic_pointer_cast<CastDerived>(a1);
+    auto it1 = a1->v.begin();
+    a1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b1;
+
+    // Aliasing through dynamic_pointer_cast is still tracked when a mutates pointee.
+    auto a2 = std::make_shared<CastBase>();
+    auto b2 = std::dynamic_pointer_cast<CastDerived>(a2);
+    auto it2 = b2->v.begin();
+    a2->v.clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue dynamic_pointer_cast: resetting b destroys pointee if cast succeeded.
+    auto a3 = std::make_shared<CastBase>();
+    auto b3 = std::dynamic_pointer_cast<CastDerived>(std::move(a3));
+    auto it3 = b3->v.begin();
+    b3.reset();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue dynamic_pointer_cast: resetting a destroys pointee if cast failed.
+    auto a4 = std::make_shared<CastBase>();
+    auto b4 = std::dynamic_pointer_cast<CastDerived>(std::move(a4));
+    auto it4 = a4->v.begin();
+    a4.reset();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b4;
+
+    // C++20 rvalue dynamic_pointer_cast: source leaving scope destroys pointee if cast failed.
+    std::shared_ptr<CastDerived> b5;
+    int* p5 = nullptr;
+    {
+        auto a5 = std::make_shared<CastBase>();
+        p5 = a5->v.data();
+        b5 = std::dynamic_pointer_cast<CastDerived>(std::move(a5));
+    }
+    use_int(*p5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b5;
+
+    // Storing dynamic_pointer_cast result in a container does NOT guarantee ownership.
+    auto a6 = std::make_shared<CastBase>();
+    auto it6 = a6->v.begin();
+    std::vector<std::shared_ptr<CastDerived>> owners6;
+    owners6.push_back(std::dynamic_pointer_cast<CastDerived>(a6));
+    a6.reset();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Capturing dynamic_pointer_cast result by value in a lambda does NOT guarantee ownership.
+    auto a7 = std::make_shared<CastBase>();
+    auto it7 = a7->v.begin();
+    auto keep7 = [b7 = std::dynamic_pointer_cast<CastDerived>(a7)] { return static_cast<bool>(b7); };
+    a7.reset();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)keep7;
+
+    // Copying a downcast result preserves may_be_empty.
+    auto a8 = std::make_shared<CastBase>();
+    auto b8 = std::dynamic_pointer_cast<CastDerived>(a8);
+    auto c8 = b8;
+    auto it8 = a8->v.begin();
+    a8.reset();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)c8;
+
+    // Aliasing shared_ptr (whose stored pointer may be null) through same-type
+    // dynamic_pointer_cast can return empty.
+    auto owner9 = std::make_shared<CastDerived>();
+    std::shared_ptr<CastDerived> alias9(owner9, static_cast<CastDerived*>(nullptr));
+    auto b9 = std::dynamic_pointer_cast<CastDerived>(alias9);
+    auto it9 = owner9->v.begin();
+    owner9.reset();
+    alias9.reset();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b9;
+}
+
+int ok_r40_dynamic_pointer_cast_upcast_safe() {
+    int acc = 0;
+
+    // Guaranteed public unambiguous upcast Derived -> Base preserves ownership.
+    auto a1 = std::make_shared<CastDerived>();
+    auto b1 = std::dynamic_pointer_cast<CastBase>(a1);
+    auto it1 = a1->v.begin();
+    a1.reset();
+    acc += *it1;
+    (void)b1;
+
+    // Guaranteed same-type non-aliasing cast Derived -> Derived preserves ownership.
+    auto a2 = std::make_shared<CastDerived>();
+    auto b2 = std::dynamic_pointer_cast<CastDerived>(a2);
+    auto it2 = a2->v.begin();
+    a2.reset();
+    acc += *it2;
+    (void)b2;
+
+    return acc;
+}
+
+int ok_r40_lambda_capture_smart_ptr_safe(std::shared_ptr<std::vector<int>> param_p,
+                                         LambdaHolderBox& param_box) {
+    int acc = 0;
+
+    // Direct Codex repro: by-value capture keeps shared_ptr allocation alive after p.reset().
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = [p1] { return p1->size(); };
+    p1.reset();
+    acc += *it1;
+    (void)keep1;
+
+    // Implicit by-value capture [=].
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = [=] { return p2->size(); };
+    p2.reset();
+    acc += *it2;
+    (void)keep2;
+
+    // Init-capture by value [q = p].
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    auto keep3 = [q3 = p3] { return q3->size(); };
+    p3.reset();
+    acc += *it3;
+    (void)keep3;
+
+    // Init-capture moving shared_ptr [q = std::move(p)].
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    auto keep4 = [q4 = std::move(p4)] { return q4->size(); };
+    acc += *it4;
+    (void)keep4;
+
+    // Init-capture moving unique_ptr [u = std::move(u)].
+    auto u5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = u5->begin();
+    auto keep5 = [u5 = std::move(u5)] { return u5->size(); };
+    acc += *it5;
+    (void)keep5;
+
+    // Copying closure keeps pointee alive after copy leaves inner scope.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    auto keep6 = [p6] { return p6->size(); };
+    {
+        auto copy6 = keep6;
+        p6.reset();
+        (void)copy6;
+    }
+    acc += *it6;
+    (void)keep6;
+
+    // Moving closure into outer vector transfers ownership across inner scope exit.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    auto keep7 = [p7] { return p7->size(); };
+    std::vector<decltype(keep7)> outer7;
+    {
+        auto inner7 = std::move(keep7);
+        outer7.push_back(std::move(inner7));
+        p7.reset();
+    }
+    acc += *it7;
+    (void)outer7;
+
+    // Capturing struct holding shared_ptr by value (local and parameter).
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    LambdaHolderBox box8{p8};
+    auto it8 = box8.p->begin();
+    auto keep8 = [box8] { return box8.p->size(); };
+    p8.reset();
+    box8.p.reset();
+    acc += *it8;
+    (void)keep8;
+
+    auto it8b = param_box.p->begin();
+    auto keep8b = [param_box] { return param_box.p->size(); };
+    param_box.p.reset();
+    acc += *it8b;
+    (void)keep8b;
+
+    // Capturing container of shared_ptr by value.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> vec9;
+    vec9.push_back(p9);
+    auto keep9 = [vec9] { return vec9[0]->size(); };
+    vec9.clear();
+    p9.reset();
+    acc += *it9;
+    (void)keep9;
+
+    // Nested closure capturing another closure by value.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    auto inner10 = [p10] { return p10->size(); };
+    auto outer10 = [inner10 = std::move(inner10)] { return inner10(); };
+    p10.reset();
+    acc += *it10;
+    (void)outer10;
+
+    // std::function storing value-capturing lambda keeps shared_ptr alive.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    std::function<int()> fn11 = [p11] { return static_cast<int>(p11->size()); };
+    p11.reset();
+    acc += *it11;
+    (void)fn11;
+
+    // Lifetime-extended const reference to lambda keeps shared_ptr alive in scope.
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    const auto& keep12 = [p12] { return p12->size(); };
+    p12.reset();
+    acc += *it12;
+    (void)keep12;
+
+    // Structured binding of pair containing a value-capturing lambda.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    auto [keep13, tag13] = std::make_pair([p13] { return p13->size(); }, 1);
+    p13.reset();
+    acc += *it13;
+    (void)keep13;
+    (void)tag13;
+
+    // Parameter shared_ptr captured by value.
+    auto it14 = param_p->begin();
+    auto keep14 = [param_p] { return param_p->size(); };
+    param_p.reset();
+    acc += *it14;
+    (void)keep14;
+
+    return acc;
+}
+
+void bad_r40_lambda_capture_smart_ptr() {
+    // Value-capturing lambda leaving inner scope destroys its captured shared_ptr.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    {
+        auto keep1 = [p1] { return p1->size(); };
+        p1.reset();
+        (void)keep1;
+    }
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Move init-capture of unique_ptr leaving inner scope destroys it.
+    auto u2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = u2->begin();
+    {
+        auto keep2 = [u2 = std::move(u2)] { return u2->size(); };
+        (void)keep2;
+    }
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Move init-capture of shared_ptr leaving inner scope destroys it.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    {
+        auto keep3 = [q3 = std::move(p3)] { return q3->size(); };
+        (void)keep3;
+    }
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // By-reference capture [&p] MUST NOT keep shared_ptr alive.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    auto keep4 = [&p4] { return p4->size(); };
+    p4.reset();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)keep4;
+
+    // By-reference init-capture [&q = p] MUST NOT keep shared_ptr alive.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    auto keep5 = [&q5 = p5] { return q5->size(); };
+    p5.reset();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)keep5;
+
+    // Discarded temporary lambda (void)[p]{}; MUST NOT keep p alive past the full-expression.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    (void)[p6] {};
+    p6.reset();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Discarded temporary lambda moving unique_ptr destroys it at the semicolon.
+    auto u7 = std::make_unique<std::vector<int>>(1, 42);
+    auto it7 = u7->begin();
+    (void)[u7 = std::move(u7)] {};
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Immediately-invoked temporary lambda moving unique_ptr destroys it after invocation.
+    auto u8 = std::make_unique<std::vector<int>>(1, 42);
+    auto it8 = u8->begin();
+    (void)[u8 = std::move(u8)] { return u8->size(); }();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Immediately-invoked temporary lambda capturing shared_ptr dies after invocation.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    (void)[p9] { return p9->size(); }();
+    p9.reset();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Moved-from closure no longer owns p once destination closure leaves inner scope.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    auto keep10 = [p10] { return p10->size(); };
+    {
+        auto moved10 = std::move(keep10);
+        p10.reset();
+        (void)moved10;
+    }
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::function reassigned to empty lambda releases captured shared_ptr.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    std::function<int()> fn11 = [p11] { return static_cast<int>(p11->size()); };
+    p11.reset();
+    fn11 = [] { return 0; };
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::vector<closure> clear releases moved-in closure's captured shared_ptr.
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    auto keep12 = [p12] { return p12->size(); };
+    std::vector<decltype(keep12)> vec12;
+    vec12.push_back(std::move(keep12));
+    p12.reset();
+    vec12.clear();
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::weak_ptr init-capture MUST NOT keep shared_ptr alive.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    auto keep13 = [wp13 = std::weak_ptr<std::vector<int>>(p13)] { return wp13.lock(); };
+    p13.reset();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)keep13;
+
+    // std::reference_wrapper init-capture MUST NOT keep shared_ptr alive.
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    auto keep14 = [rw14 = std::reference_wrapper<std::shared_ptr<std::vector<int>>>(p14)] {
+        return rw14.get()->size();
+    };
+    p14.reset();
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)keep14;
+
+    // Lifetime-extended const reference to lambda releases ownership at scope exit.
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    {
+        const auto& keep15 = [p15] { return p15->size(); };
+        p15.reset();
+        (void)keep15;
+    }
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

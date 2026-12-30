@@ -2,6 +2,7 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
@@ -890,6 +891,10 @@ bool is_std_unique_ptr_record(const CXXRecordDecl* rd) {
 
 bool is_std_shared_ptr_record(const CXXRecordDecl* rd) {
     return is_std_named_record_or_base(rd, "shared_ptr");
+}
+
+bool is_std_weak_ptr_record(const CXXRecordDecl* rd) {
+    return is_std_named_record_or_base(rd, "weak_ptr");
 }
 
 bool is_std_shared_ptr_cast_call(const CallExpr* call, bool* is_dynamic_out = nullptr) {
@@ -4112,6 +4117,45 @@ private:
         }
     }
 
+    bool dynamic_pointer_cast_may_fail(const CallExpr* call,
+                                       const SmartPtrPointeeState& state) const {
+        if (!call || call->getNumArgs() < 1 || state.has_stored_alias) return true;
+        auto extract_shared_ptr_elem = [](QualType qt) -> QualType {
+            qt = qt.getNonReferenceType().getCanonicalType();
+            const auto* cts =
+                dyn_cast_or_null<ClassTemplateSpecializationDecl>(qt->getAsCXXRecordDecl());
+            if (!cts || cts->getTemplateArgs().size() < 1 ||
+                cts->getTemplateArgs()[0].getKind() != TemplateArgument::Type) {
+                return QualType();
+            }
+            return cts->getTemplateArgs()[0].getAsType().getCanonicalType();
+        };
+        const QualType dst_elem = extract_shared_ptr_elem(call->getType());
+        const QualType src_elem = extract_shared_ptr_elem(call->getArg(0)->getType());
+        if (dst_elem.isNull() || src_elem.isNull() || dst_elem->isArrayType() ||
+            src_elem->isArrayType() || dst_elem->isVoidType() || src_elem->isVoidType()) {
+            return true;
+        }
+        const QualType dst_unqual = dst_elem.getUnqualifiedType();
+        const QualType src_unqual = src_elem.getUnqualifiedType();
+        if (src_unqual == dst_unqual) return false;
+        const CXXRecordDecl* src_rd = src_unqual->getAsCXXRecordDecl();
+        const CXXRecordDecl* dst_rd = dst_unqual->getAsCXXRecordDecl();
+        if (!src_rd || !dst_rd || !src_rd->hasDefinition() || !dst_rd->hasDefinition()) {
+            return true;
+        }
+        CXXBasePaths paths(/*FindAmbiguities=*/true, /*RecordPaths=*/true,
+                           /*DetectVirtual=*/false);
+        if (!src_rd->isDerivedFrom(dst_rd, paths) ||
+            paths.isAmbiguous(context.getCanonicalType(dst_unqual))) {
+            return true;
+        }
+        for (const CXXBasePath& path : paths) {
+            if (path.Access != AS_public) return true;
+        }
+        return false;
+    }
+
     SmartPtrPointeeState extract_smart_ptr_value_pointees(
         const Expr* e,
         bool is_shared,
@@ -4186,11 +4230,17 @@ private:
                     call->getArg(0), is_shared, fallback_site, st, src_cks_out,
                     src_may_be_unknown_out, materialize_src_if_shared);
             }
-            if (is_std_shared_ptr_cast_call(call)) {
-                return extract_smart_ptr_value_pointees(
+            bool is_dynamic = false;
+            if (is_std_shared_ptr_cast_call(call, &is_dynamic)) {
+                SmartPtrPointeeState res = extract_smart_ptr_value_pointees(
                     call->getArg(0), is_shared, fallback_site, st,
                     /*src_cks_out=*/nullptr, /*src_may_be_unknown_out=*/nullptr,
                     materialize_src_if_shared);
+                if (is_dynamic && dynamic_pointer_cast_may_fail(call, res)) {
+                    res.may_be_empty = true;
+                    res.guaranteed_shared_keys.clear();
+                }
+                return res;
             }
         }
 
@@ -4463,6 +4513,89 @@ private:
         return record_may_contain_owning_smart_ptr(qt->getAsCXXRecordDecl(), depth);
     }
 
+    template <typename Fn>
+    static void for_each_lambda_by_value_capture(const LambdaExpr* le, Fn&& fn) {
+        if (!le) return;
+        const CXXRecordDecl* closure = le->getLambdaClass();
+        if (!closure) return;
+        llvm::DenseMap<const ValueDecl*, FieldDecl*> capture_fields;
+        FieldDecl* this_capture_field = nullptr;
+        closure->getCaptureFields(capture_fields, this_capture_field);
+
+        auto cap_it = le->capture_begin();
+        auto cap_end = le->capture_end();
+        auto init_it = le->capture_init_begin();
+        auto init_end = le->capture_init_end();
+        for (; cap_it != cap_end && init_it != init_end; ++cap_it, ++init_it) {
+            const LambdaCapture& cap = *cap_it;
+            const LambdaCaptureKind kind = cap.getCaptureKind();
+            if (kind == LCK_ByRef || kind == LCK_This || kind == LCK_VLAType) continue;
+            const FieldDecl* fd = nullptr;
+            const Expr* cap_init = *init_it;
+            if (cap.capturesVariable()) {
+                const ValueDecl* cap_var = cap.getCapturedVar();
+                fd = cap_var ? capture_fields.lookup(cap_var) : nullptr;
+                if (!cap_init && le->isInitCapture(&cap)) {
+                    if (const auto* init_vd = dyn_cast_or_null<VarDecl>(cap_var)) {
+                        cap_init = init_vd->getInit();
+                    }
+                }
+            } else if (kind == LCK_StarThis) {
+                fd = this_capture_field;
+            }
+            if (!fd || fd->getType()->isReferenceType() || !cap_init) continue;
+            fn(fd, cap, cap_init);
+        }
+    }
+
+    static void materialize_record_smart_ptr_fields_if_needed(const ContainerKey& src_ck,
+                                                              const CXXRecordDecl* src_rd,
+                                                              CfgState& st,
+                                                              unsigned depth = 0) {
+        if (!src_rd || !src_rd->hasDefinition() || depth > 4 ||
+            src_ck.steps.size() >= kMaxContainerPathDepth) {
+            return;
+        }
+        if (is_std_owning_smart_ptr_record(src_rd) || src_rd->isInStdNamespace()) return;
+        for (const FieldDecl* fd : src_rd->fields()) {
+            if (!fd || fd->getType()->isReferenceType()) continue;
+            const QualType fty = fd->getType().getCanonicalType();
+            const CXXRecordDecl* frd = fty->getAsCXXRecordDecl();
+            if (!frd) continue;
+            ContainerKey field_ck = src_ck;
+            field_ck.steps.push_back(make_member_container_step(fd));
+            if (is_std_owning_smart_ptr_record(frd)) {
+                if (!find_smart_ptr_pointee(field_ck, st)) {
+                    set_smart_ptr_pointee_exact(
+                        field_ck,
+                        SmartPtrPointeeState::make_single(
+                            make_default_smart_ptr_pointee_key(field_ck),
+                            is_std_shared_ptr_record(frd)),
+                        st);
+                }
+            } else if (frd->hasDefinition() && !frd->isInStdNamespace()) {
+                materialize_record_smart_ptr_fields_if_needed(field_ck, frd, st, depth + 1);
+            }
+        }
+    }
+
+    static bool is_lifetime_extended_temp_ref(const VarDecl* vd) {
+        if (!vd || !vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
+        if (!vd->getType()->isReferenceType()) return false;
+        const Expr* init = vd->getInit();
+        while (init) {
+            if (const auto* c = dyn_cast<ExprWithCleanups>(init)) {
+                init = c->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
+                init = p->getSubExpr();
+            } else {
+                break;
+            }
+        }
+        const auto* mte = dyn_cast_or_null<MaterializeTemporaryExpr>(init);
+        return mte && mte->getExtendingDecl() == vd;
+    }
+
     struct InsertedSmartPtrCollection {
         llvm::SmallVector<SmartPtrPointeeState, 4> states;
         llvm::SmallVector<std::pair<ContainerKey, bool>, 4> composite_detach_keys;
@@ -4593,11 +4726,37 @@ private:
             return;
         }
 
+        if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+            for_each_lambda_by_value_capture(
+                le, [&](const FieldDecl*, const LambdaCapture&, const Expr* cap_init) {
+                    const Expr* unwrapped_init = strip_smart_ptr_value_wrappers(cap_init);
+                    bool cap_moved = !cap_init->isLValue();
+                    if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(unwrapped_init)) {
+                        const CXXConstructorDecl* cd = ctor->getConstructor();
+                        const ParmVarDecl* p0 =
+                            (cd && cd->getNumParams() >= 1) ? cd->getParamDecl(0) : nullptr;
+                        cap_moved =
+                            cd &&
+                            (cd->isMoveConstructor() ||
+                             (p0 && p0->getType()->isRValueReferenceType() &&
+                              !p0->getType().getNonReferenceType().isConstQualified()));
+                    }
+                    collect_inserted_smart_ptr_states(cap_init, cap_moved,
+                                                      /*allow_raw_ptr_adopt=*/false,
+                                                      raw_adopt_is_shared, st, out, depth + 1);
+                });
+            return;
+        }
+
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* crd = cd ? cd->getParent() : nullptr;
+            if (is_std_weak_ptr_record(crd) || is_non_owning_local_storage_type(ctor->getType())) {
+                return;
+            }
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
                 if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
-                const CXXConstructorDecl* cd = ctor->getConstructor();
                 const ParmVarDecl* cp = (cd && i < cd->getNumParams()) ? cd->getParamDecl(i)
                                                                        : nullptr;
                 const bool child_moved =
@@ -4627,6 +4786,9 @@ private:
             if (!arg_cks.empty()) {
                 const bool exact_src =
                     is_exact_single_container_key(arg_cks) && !expr_container_may_be_unknown(e, st);
+                if (exact_src && rd) {
+                    materialize_record_smart_ptr_fields_if_needed(arg_cks[0], rd, st);
+                }
                 for (const auto& entry : st.smart_ptr_pointees) {
                     bool matches = false;
                     for (const ContainerKey& ak : arg_cks) {
@@ -4850,10 +5012,15 @@ private:
         if (detach_src) {
             st.smart_ptr_pointees.erase(
                 std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
-                               [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                               [&](std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
                                    const ContainerKey* m = nullptr;
                                    if (!match_src(entry.first, m)) return false;
                                    collected.push_back(entry);
+                                   if (is_exact_container_key(entry.first)) {
+                                       entry.second =
+                                           SmartPtrPointeeState::make_empty(entry.second.is_shared);
+                                       return false;
+                                   }
                                    return true;
                                }),
                 st.smart_ptr_pointees.end());
@@ -4975,6 +5142,10 @@ private:
                                                const CXXRecordDecl* lhs_recv_rd,
                                                CfgState& st) const {
         if (lhs_cks.empty()) return;
+        if (is_std_weak_ptr_record(lhs_recv_rd) ||
+            (lhs && is_non_owning_local_storage_type(lhs->getType().getNonReferenceType()))) {
+            return;
+        }
         const bool lhs_may_unknown = expr_container_may_be_unknown(lhs, st);
 
         const unsigned assign_rhs_pidx =
@@ -5136,73 +5307,119 @@ private:
         }
     }
 
-    void update_smart_ptr_for_decl(const ValueDecl* cvd, const Expr* init, CfgState& st) const {
-        if (!cvd) return;
-        // Clear any stale entries rooted at `cvd` (e.g. loop re-entry).
-        st.smart_ptr_pointees.erase(
-            std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
-                           [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
-                               return entry.first.base == cvd;
-                           }),
-            st.smart_ptr_pointees.end());
+    void destroy_temporary_lambda_smart_ptrs(const LambdaExpr* le, CfgState& st) const {
+        if (!le) return;
+        InsertedSmartPtrCollection captured;
+        collect_inserted_smart_ptr_states(le, /*arg_is_moved=*/true,
+                                          /*allow_raw_ptr_adopt=*/false,
+                                          /*raw_adopt_is_shared=*/false, st, captured);
+        for (const auto& dk : captured.composite_detach_keys) {
+            set_smart_ptr_pointee_exact(dk.first, SmartPtrPointeeState::make_empty(dk.second), st);
+        }
+        const ContainerKeyList empty_excl;
+        for (const SmartPtrPointeeState& sp : captured.states) {
+            invalidate_smart_ptr_pointees(sp.keys, sp.is_shared, empty_excl, st);
+        }
+    }
 
-        const QualType vty = cvd->getType();
-        if (vty.isNull() || vty->isReferenceType()) return;
-        const QualType canon = vty.getCanonicalType();
+    void install_smart_ptr_subobjects_from_expr(const ContainerKey& dst_ck,
+                                                QualType dst_ty,
+                                                const Expr* init,
+                                                CfgState& st,
+                                                unsigned depth = 0) const {
+        if (depth > 8 || dst_ck.steps.size() >= kMaxContainerPathDepth || dst_ty.isNull()) return;
+        const QualType canon = dst_ty.getNonReferenceType().getCanonicalType();
         const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
+        if (is_std_weak_ptr_record(rd) || is_non_owning_local_storage_type(canon)) return;
         if (is_std_owning_smart_ptr_record(rd)) {
             const bool is_shared = is_std_shared_ptr_record(rd);
             if (!init) {
                 SmartPtrPointeeState def_state =
-                    SmartPtrPointeeState::make_single(make_alloc_site_key(cvd), is_shared);
+                    SmartPtrPointeeState::make_single(make_alloc_site_key(dst_ck.base), is_shared);
                 def_state.may_be_empty = true;
-                set_smart_ptr_pointee_exact(ContainerKey{cvd, {}}, def_state, st);
+                set_smart_ptr_pointee_exact(dst_ck, def_state, st);
                 return;
             }
-            SmartPtrPointeeState state =
-                extract_smart_ptr_value_pointees(init, is_shared, cvd, st);
-            set_smart_ptr_pointee_exact(ContainerKey{cvd, {}}, state, st);
+            const void* fallback_site =
+                (depth == 0) ? static_cast<const void*>(dst_ck.base)
+                             : static_cast<const void*>(init);
+            SmartPtrPointeeState state = extract_smart_ptr_value_pointees(
+                init, is_shared, fallback_site, st, nullptr, nullptr,
+                /*materialize_src_if_shared=*/is_shared && init->isLValue());
+            set_smart_ptr_pointee_exact(dst_ck, state, st);
             return;
         }
 
-        // Aggregate, std::array, or std::pair / std::tuple initialization with smart-pointer
-        // fields/elements (e.g., `Holder h{std::move(a)};`, `auto p = std::make_pair(std::move(a), 1);`).
         if (!init) return;
         const Expr* stripped = strip_smart_ptr_value_wrappers(init);
-        if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(stripped)) {
+        if (!stripped) return;
+
+        // Lambda closure: associate by-value captured smart pointers (and captured structs,
+        // containers, or nested closures holding smart pointers) with the closure's capture
+        // fields under `dst_ck`.
+        if (const auto* le = dyn_cast<LambdaExpr>(stripped)) {
+            for_each_lambda_by_value_capture(
+                le, [&](const FieldDecl* fd, const LambdaCapture&, const Expr* cap_init) {
+                    if (dst_ck.steps.size() >= kMaxContainerPathDepth) return;
+                    ContainerKey field_ck = dst_ck;
+                    field_ck.steps.push_back(make_member_container_step(fd));
+                    install_smart_ptr_subobjects_from_expr(field_ck, fd->getType(), cap_init, st,
+                                                           depth + 1);
+                });
+            return;
+        }
+
+        // ArrayInitLoopExpr (e.g. lambda capturing a C-array of smart pointers by value).
+        if (const auto* aile = dyn_cast<ArrayInitLoopExpr>(stripped)) {
+            if (const OpaqueValueExpr* common = aile->getCommonExpr()) {
+                if (const Expr* src = strip_smart_ptr_value_wrappers(common->getSourceExpr())) {
+                    ContainerKeyList src_cks;
+                    extract_container_keys(src, st, src_cks);
+                    if (!src_cks.empty()) {
+                        const ContainerKeyList dst_cks{dst_ck};
+                        relocate_smart_ptr_subtrees(
+                            src_cks, expr_container_may_be_unknown(src, st), dst_cks,
+                            /*dst_may_unknown=*/false, /*move_src=*/false,
+                            /*erase_first_const_index=*/false, st);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(stripped)) {
             const CXXConstructorDecl* cd = ctor->getConstructor();
             const CXXRecordDecl* crd = cd ? cd->getParent() : nullptr;
-            if (crd && crd->isInStdNamespace() && crd->getIdentifier() &&
-                (crd->getName() == "pair" || crd->getName() == "tuple")) {
-                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
-                    const Expr* arg_i = ctor->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
-                    const QualType aty = arg_i->getType().getNonReferenceType().getCanonicalType();
-                    const CXXRecordDecl* ard = aty->getAsCXXRecordDecl();
-                    if (!is_std_owning_smart_ptr_record(ard)) continue;
-                    ContainerKey elem_ck{cvd, {ContainerStep::make_index(i)}};
-                    const auto ep = st.expr_pointees.find(arg_i);
-                    SmartPtrPointeeState state =
-                        (ep != st.expr_pointees.end())
-                            ? ep->second
-                            : extract_smart_ptr_value_pointees(
-                                  arg_i, is_std_shared_ptr_record(ard), arg_i, st, nullptr, nullptr,
-                                  /*materialize_src_if_shared=*/is_std_shared_ptr_record(ard));
-                    state.is_shared = is_std_shared_ptr_record(ard);
-                    set_smart_ptr_pointee_exact(elem_ck, state, st);
-                }
-                return;
-            }
-            // Container copy/move construction (`auto owners2 = std::move(owners);`,
-            // `auto owners2 = owners;`) or container initialization with smart pointers
-            // (`std::vector<std::shared_ptr<T>> owners{sp};`, `owners(2, sp)`).
-            const ContainerKeyList dst_cks{ContainerKey{cvd, {}}};
-            if (cd && ctor->getNumArgs() >= 1 && ctor->getArg(0) &&
+            const bool is_same_type_copy_or_move =
+                cd && ctor->getNumArgs() >= 1 && ctor->getArg(0) &&
                 !isa<CXXDefaultArgExpr>(ctor->getArg(0)) &&
                 (cd->isCopyOrMoveConstructor() ||
                  (cd->getNumParams() >= 1 &&
                   cd->getParamDecl(0)->getType().getNonReferenceType().getCanonicalType() ==
-                      canon))) {
+                      canon));
+
+            if (crd && crd->isInStdNamespace() && crd->getIdentifier() &&
+                (crd->getName() == "pair" || crd->getName() == "tuple") &&
+                !is_same_type_copy_or_move) {
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const Expr* arg_i = ctor->getArg(i);
+                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
+                    ContainerKey elem_ck = dst_ck;
+                    if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
+                    elem_ck.steps.push_back(ContainerStep::make_index(i));
+                    QualType elem_ty = extract_tuple_type_element_type(canon, i);
+                    if (elem_ty.isNull()) elem_ty = arg_i->getType().getNonReferenceType();
+                    install_smart_ptr_subobjects_from_expr(elem_ck, elem_ty, arg_i, st, depth + 1);
+                }
+                return;
+            }
+
+            // Record/container/closure copy/move construction (`auto keep2 = keep;`,
+            // `auto owners2 = std::move(owners);`) or container/wrapper initialization with smart
+            // pointers or closures (`std::vector<std::shared_ptr<T>> owners{sp};`,
+            // `std::function<int()> fn = [p]{...};`).
+            const ContainerKeyList dst_cks{dst_ck};
+            if (is_same_type_copy_or_move) {
                 const ParmVarDecl* p0 = cd->getNumParams() >= 1 ? cd->getParamDecl(0) : nullptr;
                 const bool moves_src =
                     cd->isMoveConstructor() ||
@@ -5215,6 +5432,12 @@ private:
                     }
                 }
                 if (src_arg) {
+                    if (isa<LambdaExpr>(src_arg) || isa<InitListExpr>(src_arg) ||
+                        isa<ArrayInitLoopExpr>(src_arg)) {
+                        install_smart_ptr_subobjects_from_expr(dst_ck, canon, src_arg, st,
+                                                               depth + 1);
+                        return;
+                    }
                     if (const auto ep = st.expr_pointees.find(src_arg);
                         ep != st.expr_pointees.end()) {
                         llvm::SmallVector<SmartPtrPointeeState, 1> single{ep->second};
@@ -5225,10 +5448,13 @@ private:
                     ContainerKeyList src_cks;
                     extract_container_keys(src_arg, st, src_cks);
                     if (!src_cks.empty()) {
-                        relocate_smart_ptr_subtrees(
-                            src_cks, expr_container_may_be_unknown(src_arg, st), dst_cks,
-                            /*dst_may_unknown=*/false, moves_src,
-                            /*erase_first_const_index=*/false, st);
+                        const bool src_unk = expr_container_may_be_unknown(src_arg, st);
+                        if (is_exact_single_container_key(src_cks) && !src_unk) {
+                            materialize_record_smart_ptr_fields_if_needed(src_cks[0], crd, st);
+                        }
+                        relocate_smart_ptr_subtrees(src_cks, src_unk, dst_cks,
+                                                    /*dst_may_unknown=*/false, moves_src,
+                                                    /*erase_first_const_index=*/false, st);
                         return;
                     }
                 }
@@ -5240,8 +5466,8 @@ private:
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
                 if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
-                const ParmVarDecl* cp = (cd && i < cd->getNumParams()) ? cd->getParamDecl(i)
-                                                                       : nullptr;
+                const ParmVarDecl* cp =
+                    (cd && i < cd->getNumParams()) ? cd->getParamDecl(i) : nullptr;
                 const bool child_moved =
                     !ca->isLValue() ||
                     (cp && cp->getType()->isRValueReferenceType() &&
@@ -5262,9 +5488,10 @@ private:
             }
             return;
         }
-        if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
+
+        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
             if (const auto ep = st.expr_pointees.find(call); ep != st.expr_pointees.end()) {
-                const ContainerKeyList dst_cks{ContainerKey{cvd, {}}};
+                const ContainerKeyList dst_cks{dst_ck};
                 llvm::SmallVector<SmartPtrPointeeState, 1> single{ep->second};
                 store_container_elem_smart_ptrs(dst_cks, /*obj_may_unknown=*/false, single,
                                                 /*shift_const_indices=*/false, st);
@@ -5276,38 +5503,29 @@ private:
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
                     if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
-                    const QualType aty = arg_i->getType().getNonReferenceType().getCanonicalType();
-                    const CXXRecordDecl* ard = aty->getAsCXXRecordDecl();
-                    if (!is_std_owning_smart_ptr_record(ard)) continue;
-                    ContainerKey elem_ck{cvd, {ContainerStep::make_index(i)}};
-                    const auto ep = st.expr_pointees.find(arg_i);
-                    SmartPtrPointeeState state =
-                        (ep != st.expr_pointees.end())
-                            ? ep->second
-                            : extract_smart_ptr_value_pointees(
-                                  arg_i, is_std_shared_ptr_record(ard), arg_i, st, nullptr, nullptr,
-                                  /*materialize_src_if_shared=*/is_std_shared_ptr_record(ard));
-                    state.is_shared = is_std_shared_ptr_record(ard);
-                    set_smart_ptr_pointee_exact(elem_ck, state, st);
+                    ContainerKey elem_ck = dst_ck;
+                    if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
+                    elem_ck.steps.push_back(ContainerStep::make_index(i));
+                    QualType elem_ty = extract_tuple_type_element_type(canon, i);
+                    if (elem_ty.isNull()) elem_ty = arg_i->getType().getNonReferenceType();
+                    install_smart_ptr_subobjects_from_expr(elem_ck, elem_ty, arg_i, st, depth + 1);
                 }
                 return;
             }
         }
-        if (const auto* ile = dyn_cast_or_null<InitListExpr>(stripped)) {
+
+        if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
             if (rd && rd->hasDefinition() && !is_std_array_type(canon)) {
                 unsigned idx = 0;
                 for (const FieldDecl* fd : rd->fields()) {
                     if (idx >= ile->getNumInits()) break;
                     const Expr* elem_init = ile->getInit(idx++);
-                    if (!fd || !elem_init) continue;
-                    const QualType fty = fd->getType().getNonReferenceType().getCanonicalType();
-                    const CXXRecordDecl* frd = fty->getAsCXXRecordDecl();
-                    if (is_std_owning_smart_ptr_record(frd)) {
-                        ContainerKey field_ck{cvd, {make_member_container_step(fd)}};
-                        SmartPtrPointeeState state = extract_smart_ptr_value_pointees(
-                            elem_init, is_std_shared_ptr_record(frd), elem_init, st);
-                        set_smart_ptr_pointee_exact(field_ck, state, st);
-                    }
+                    if (!fd || !elem_init || fd->getType()->isReferenceType()) continue;
+                    ContainerKey field_ck = dst_ck;
+                    if (field_ck.steps.size() >= kMaxContainerPathDepth) continue;
+                    field_ck.steps.push_back(make_member_container_step(fd));
+                    install_smart_ptr_subobjects_from_expr(field_ck, fd->getType(), elem_init, st,
+                                                           depth + 1);
                 }
             } else if (is_std_array_type(canon) || canon->isArrayType()) {
                 const InitListExpr* elems = ile;
@@ -5320,18 +5538,32 @@ private:
                 for (unsigned i = 0; i < elems->getNumInits(); ++i) {
                     const Expr* elem_init = elems->getInit(i);
                     if (!elem_init) continue;
-                    const QualType ety =
-                        elem_init->getType().getNonReferenceType().getCanonicalType();
-                    const CXXRecordDecl* erd = ety->getAsCXXRecordDecl();
-                    if (is_std_owning_smart_ptr_record(erd)) {
-                        ContainerKey elem_ck{cvd, {ContainerStep::make_index(i)}};
-                        SmartPtrPointeeState state = extract_smart_ptr_value_pointees(
-                            elem_init, is_std_shared_ptr_record(erd), elem_init, st);
-                        set_smart_ptr_pointee_exact(elem_ck, state, st);
-                    }
+                    ContainerKey elem_ck = dst_ck;
+                    if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
+                    elem_ck.steps.push_back(ContainerStep::make_index(i));
+                    install_smart_ptr_subobjects_from_expr(
+                        elem_ck, elem_init->getType().getNonReferenceType(), elem_init, st,
+                        depth + 1);
                 }
             }
         }
+    }
+
+    void update_smart_ptr_for_decl(const ValueDecl* cvd, const Expr* init, CfgState& st) const {
+        if (!cvd) return;
+        // Clear any stale entries rooted at `cvd` (e.g. loop re-entry).
+        st.smart_ptr_pointees.erase(
+            std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
+                           [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                               return entry.first.base == cvd;
+                           }),
+            st.smart_ptr_pointees.end());
+
+        const QualType vty = cvd->getType();
+        const bool is_ext_temp = is_lifetime_extended_temp_ref(dyn_cast<VarDecl>(cvd));
+        if (vty.isNull() || (vty->isReferenceType() && !is_ext_temp)) return;
+        install_smart_ptr_subobjects_from_expr(ContainerKey{cvd, {}}, vty.getNonReferenceType(),
+                                               init, st);
     }
 
     void update_smart_ptr_for_decomposition(const DecompositionDecl* dd,
@@ -5409,7 +5641,6 @@ private:
                     if (tuple_type_element_is_reference(dd_ty, cur_idx)) continue;
                     const QualType bty = bd->getType().getNonReferenceType().getCanonicalType();
                     const CXXRecordDecl* brd = bty->getAsCXXRecordDecl();
-                    if (!is_std_owning_smart_ptr_record(brd)) continue;
 
                     ContainerStep step = ContainerStep::make_index(static_cast<int64_t>(cur_idx));
                     if (const Expr* binding_expr = strip_place_casts(bd->getBinding())) {
@@ -5422,6 +5653,16 @@ private:
                     }
                     ContainerKeyList elem_src_cks;
                     append_container_step(src_base_cks, step, elem_src_cks);
+                    if (!is_std_owning_smart_ptr_record(brd)) {
+                        if (is_exact_single_container_key(elem_src_cks) && !src_unk && brd) {
+                            materialize_record_smart_ptr_fields_if_needed(elem_src_cks[0], brd, st);
+                        }
+                        const ContainerKeyList dst_cks{ContainerKey{canonical_value_decl(bd), {}}};
+                        relocate_smart_ptr_subtrees(elem_src_cks, src_unk, dst_cks,
+                                                    /*dst_may_unknown=*/false, composite_moves,
+                                                    /*erase_first_const_index=*/false, st);
+                        continue;
+                    }
                     const bool is_shared = is_std_shared_ptr_record(brd);
                     if (!composite_moves && is_shared &&
                         is_exact_single_container_key(elem_src_cks) && !src_unk &&
@@ -5483,10 +5724,14 @@ private:
             if (tuple_type_element_is_reference(dd_ty, cur_idx)) continue;
             const QualType bty = bd->getType().getNonReferenceType().getCanonicalType();
             const CXXRecordDecl* brd = bty->getAsCXXRecordDecl();
-            if (!is_std_owning_smart_ptr_record(brd)) continue;
             const Expr* elem_init =
                 (elem_inits && cur_idx < num_elem_inits) ? elem_inits[cur_idx] : nullptr;
-            bind_from_elem_expr(canonical_value_decl(bd), brd, elem_init);
+            if (is_std_owning_smart_ptr_record(brd)) {
+                bind_from_elem_expr(canonical_value_decl(bd), brd, elem_init);
+            } else if (elem_init) {
+                install_smart_ptr_subobjects_from_expr(ContainerKey{canonical_value_decl(bd), {}},
+                                                       bty, elem_init, st);
+            }
         }
     }
 
@@ -5502,9 +5747,10 @@ private:
         if (!vd) return;
         const VarDecl* cvd = canonical_var_decl(vd);
         if (!cvd || !cvd->hasLocalStorage()) return;
+        const bool is_ext_temp = is_lifetime_extended_temp_ref(cvd);
         if (const auto* dd = dyn_cast<DecompositionDecl>(cvd)) {
             if (is_reference_to_existing_object(dd)) return;
-        } else if (cvd->getType()->isReferenceType()) {
+        } else if (cvd->getType()->isReferenceType() && !is_ext_temp) {
             return;
         }
 
@@ -16261,6 +16507,9 @@ private:
                                        unevaluated_stmts, false);
                 }
             }
+            if (!st.halted() && discarded_smart_ptr_exprs.count(le)) {
+                destroy_temporary_lambda_smart_ptrs(le, st);
+            }
             return;
         }
 
@@ -16851,6 +17100,13 @@ private:
                 transfer_iter_swap_effects(ocall->getArg(ranges_alg->first_arg),
                                            ocall->getArg(ranges_alg->first_arg + 1),
                                            st, emit_diags);
+            }
+
+            if (ook == OO_Call && ocall->getNumArgs() >= 1) {
+                if (const auto* temp_le = dyn_cast_or_null<LambdaExpr>(
+                        strip_smart_ptr_value_wrappers(ocall->getArg(0)))) {
+                    destroy_temporary_lambda_smart_ptrs(temp_le, st);
+                }
             }
 
             if (is_noreturn_call(ocall)) st.terminated = true;
@@ -17686,8 +17942,16 @@ private:
                 SmartPtrPointeeState cast_state = extract_smart_ptr_value_pointees(
                     arg0, /*is_shared=*/true, call, st, &src_cks, &src_may_unknown,
                     /*materialize_src_if_shared=*/!moves_src || is_dynamic_ptr_cast);
+                const bool dynamic_may_fail =
+                    is_dynamic_ptr_cast && dynamic_pointer_cast_may_fail(call, cast_state);
+                if (dynamic_may_fail) {
+                    // `std::dynamic_pointer_cast` returns an empty `shared_ptr` on failure,
+                    // so the result cannot guarantee ownership of the source pointee.
+                    cast_state.may_be_empty = true;
+                    cast_state.guaranteed_shared_keys.clear();
+                }
                 if (moves_src && !src_cks.empty()) {
-                    if (is_dynamic_ptr_cast) {
+                    if (dynamic_may_fail) {
                         // C++20 `dynamic_pointer_cast(shared_ptr<U>&&)` only moves from the
                         // source on cast success; weakly join empty so the source no longer
                         // must-owns the pointee while retaining its possible key if cast fails.

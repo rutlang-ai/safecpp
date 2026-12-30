@@ -3569,6 +3569,335 @@ int ok_safe_cases() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_real_stl_dynamic_cast_and_lambda_captures(self):
+        src = self.root / 'real_stl_dynamic_cast_lambda_captures.cc'
+        src.write_text('''#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+struct Base {
+    virtual ~Base() = default;
+    std::vector<int> v{42};
+};
+
+struct Derived : Base {};
+
+struct Holder {
+    std::shared_ptr<std::vector<int>> p;
+};
+
+#ifdef TEST_DYNAMIC_CAST_LVALUE_RESET_BAD
+int bad_dynamic_cast_lvalue_reset() {
+    auto a = std::make_shared<Base>();
+    auto b = std::dynamic_pointer_cast<Derived>(a);
+    auto it = a->v.begin();
+    a.reset();
+    (void)b;
+    return *it;
+}
+#endif
+
+#ifdef TEST_DYNAMIC_CAST_LVALUE_ALIAS_CLEAR_BAD
+int bad_dynamic_cast_lvalue_alias_clear() {
+    auto a = std::make_shared<Base>();
+    auto b = std::dynamic_pointer_cast<Derived>(a);
+    auto it = b->v.begin();
+    a->v.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DYNAMIC_CAST_RVALUE_B_RESET_BAD
+int bad_dynamic_cast_rvalue_b_reset() {
+    auto a = std::make_shared<Base>();
+    auto b = std::dynamic_pointer_cast<Derived>(std::move(a));
+    auto it = b->v.begin();
+    b.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DYNAMIC_CAST_RVALUE_A_RESET_BAD
+int bad_dynamic_cast_rvalue_a_reset() {
+    auto a = std::make_shared<Base>();
+    auto b = std::dynamic_pointer_cast<Derived>(std::move(a));
+    auto it = a->v.begin();
+    a.reset();
+    (void)b;
+    return *it;
+}
+#endif
+
+#ifdef TEST_DYNAMIC_CAST_CONTAINER_RESET_BAD
+int bad_dynamic_cast_container_reset() {
+    auto a = std::make_shared<Base>();
+    auto it = a->v.begin();
+    std::vector<std::shared_ptr<Derived>> owners;
+    owners.push_back(std::dynamic_pointer_cast<Derived>(a));
+    a.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_SCOPE_EXIT_SHARED_BAD
+int bad_lambda_scope_exit_shared() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    {
+        auto keep = [p] { return p->size(); };
+        p.reset();
+        (void)keep;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_SCOPE_EXIT_UNIQUE_BAD
+int bad_lambda_scope_exit_unique() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = u->begin();
+    {
+        auto keep = [u = std::move(u)] { return u->size(); };
+        (void)keep;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_BY_REF_CAPTURE_BAD
+int bad_lambda_by_ref_capture() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [&p] { return p->size(); };
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_DISCARDED_TEMP_SHARED_BAD
+int bad_lambda_discarded_temp_shared() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    [p] {};
+    p.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_DISCARDED_TEMP_UNIQUE_BAD
+int bad_lambda_discarded_temp_unique() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = u->begin();
+    [u = std::move(u)] {};
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_IIFE_UNIQUE_BAD
+int bad_lambda_iife_unique() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = u->begin();
+    (void)[u = std::move(u)] { return u->size(); }();
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_MOVED_CLOSURE_SCOPE_EXIT_BAD
+int bad_lambda_moved_closure_scope_exit() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p] { return p->size(); };
+    {
+        auto keep2 = std::move(keep);
+        p.reset();
+        (void)keep2;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_STD_FUNCTION_RESET_BAD
+int bad_lambda_std_function_reset() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<std::size_t()> fn = [p] { return p->size(); };
+    p.reset();
+    fn = nullptr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_LAMBDA_WEAK_PTR_CAPTURE_BAD
+int bad_lambda_weak_ptr_capture() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [wp = std::weak_ptr<std::vector<int>>(p)] { return wp.lock(); };
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+int ok_safe_cases(std::shared_ptr<std::vector<int>> param_p, Holder& param_h) {
+    int acc = 0;
+
+    // Guaranteed upcast dynamic_pointer_cast Derived -> Base keeps allocation alive.
+    auto a_up = std::make_shared<Derived>();
+    auto b_up = std::dynamic_pointer_cast<Base>(a_up);
+    auto it_up = a_up->v.begin();
+    a_up.reset();
+    acc += *it_up;
+    (void)b_up;
+
+    // Direct Codex repro: by-value capture keeps shared_ptr allocation alive.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = [p1] { return p1->size(); };
+    p1.reset();
+    acc += *it1;
+    (void)keep1;
+
+    // Implicit [=] capture.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = [=] { return p2->size(); };
+    p2.reset();
+    acc += *it2;
+    (void)keep2;
+
+    // Init-capture by value [q = p].
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    auto keep3 = [q3 = p3] { return q3->size(); };
+    p3.reset();
+    acc += *it3;
+    (void)keep3;
+
+    // Init-capture moving unique_ptr keeps allocation alive while closure lives.
+    auto u4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = u4->begin();
+    auto keep4 = [u4 = std::move(u4)] { return u4->size(); };
+    acc += *it4;
+    (void)keep4;
+
+    // Copying closure preserves shared ownership after copy leaves inner scope.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    auto keep5 = [p5] { return p5->size(); };
+    {
+        auto copy5 = keep5;
+        p5.reset();
+        (void)copy5;
+    }
+    acc += *it5;
+    (void)keep5;
+
+    // Capturing struct holding shared_ptr by value (local and parameter).
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    Holder h6{p6};
+    auto it6 = h6.p->begin();
+    auto keep6 = [h6] { return h6.p->size(); };
+    p6.reset();
+    h6.p.reset();
+    acc += *it6;
+    (void)keep6;
+
+    auto it6b = param_h.p->begin();
+    auto keep6b = [param_h] { return param_h.p->size(); };
+    param_h.p.reset();
+    acc += *it6b;
+    (void)keep6b;
+
+    // Capturing vector of shared_ptr by value.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> vec7{p7};
+    auto keep7 = [vec7] { return vec7[0]->size(); };
+    vec7.clear();
+    p7.reset();
+    acc += *it7;
+    (void)keep7;
+
+    // std::function storing value-capturing lambda.
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    std::function<std::size_t()> fn8 = [p8] { return p8->size(); };
+    p8.reset();
+    acc += *it8;
+    (void)fn8;
+
+    // std::optional storing moved closure.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    auto keep9 = [p9] { return p9->size(); };
+    std::optional<decltype(keep9)> opt9;
+    opt9.emplace(std::move(keep9));
+    p9.reset();
+    acc += *it9;
+    (void)opt9;
+
+    // Lifetime-extended const ref to lambda.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    const auto& keep10 = [p10] { return p10->size(); };
+    p10.reset();
+    acc += *it10;
+    (void)keep10;
+
+    // Parameter shared_ptr captured by value.
+    auto it11 = param_p->begin();
+    auto keep11 = [param_p] { return param_p->size(); };
+    param_p.reset();
+    acc += *it11;
+    (void)keep11;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_DYNAMIC_CAST_LVALUE_RESET_BAD',
+            '-DTEST_DYNAMIC_CAST_LVALUE_ALIAS_CLEAR_BAD',
+            '-DTEST_DYNAMIC_CAST_RVALUE_B_RESET_BAD',
+            '-DTEST_DYNAMIC_CAST_RVALUE_A_RESET_BAD',
+            '-DTEST_DYNAMIC_CAST_CONTAINER_RESET_BAD',
+            '-DTEST_LAMBDA_SCOPE_EXIT_SHARED_BAD',
+            '-DTEST_LAMBDA_SCOPE_EXIT_UNIQUE_BAD',
+            '-DTEST_LAMBDA_BY_REF_CAPTURE_BAD',
+            '-DTEST_LAMBDA_DISCARDED_TEMP_SHARED_BAD',
+            '-DTEST_LAMBDA_DISCARDED_TEMP_UNIQUE_BAD',
+            '-DTEST_LAMBDA_IIFE_UNIQUE_BAD',
+            '-DTEST_LAMBDA_MOVED_CLOSURE_SCOPE_EXIT_BAD',
+            '-DTEST_LAMBDA_STD_FUNCTION_RESET_BAD',
+            '-DTEST_LAMBDA_WEAK_PTR_CAPTURE_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

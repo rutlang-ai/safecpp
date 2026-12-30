@@ -21967,13 +21967,19 @@ MoveTag&& iter_move(Iter&& it) {
 }
 }  // namespace move_model
 
-// 5. ADL rvalue operator*(Iter&&) invoked by std::move_iterator::operator[] (no iter_move).
+// 5. ADL operator*(Iter&&) / operator*(Iter&) invoked by std::move_iterator::operator[]
+//    (no iter_move): libstdc++ 15+ and libc++ dereference the forwarded xvalue inside
+//    std::ranges::iter_move, whereas libstdc++ 13/14 dereferenced the lvalue parameter (*__e).
 namespace move_rval_model {
 struct MoveRvalTag {
     int x = 5;
 };
 using Iter = std::vector<MoveRvalTag>::iterator;
 MoveRvalTag& operator*(Iter&& it) {
+    g.reset();
+    return *std::to_address(it);
+}
+MoveRvalTag& operator*(Iter& it) {
     g.reset();
     return *std::to_address(it);
 }
@@ -22368,6 +22374,303 @@ int good_r58_clean_std_iterators_adaptors_and_accessors(
 }
 
 }  // namespace r58_delegated_iterator_ops
+
+// ---------------------------------------------------------------------------
+// 8bi. Round-59: exclude unused vector lanes and packed vector/matrix padding
+//      from value-bit coverage in raw-byte padding-leak checks
+// ---------------------------------------------------------------------------
+
+namespace r59_vector_padding_leaks {
+
+using Vec3 = float __attribute__((ext_vector_type(3)));
+using Vec4 = float __attribute__((ext_vector_type(4)));
+using Vec2 = float __attribute__((ext_vector_type(2)));
+using Vec5 = float __attribute__((ext_vector_type(5)));
+using IVec3 = int __attribute__((ext_vector_type(3)));
+using DVec3 = double __attribute__((ext_vector_type(3)));
+using DVec2 = double __attribute__((ext_vector_type(2)));
+using CVec3 = char __attribute__((ext_vector_type(3)));
+using CVec16 = char __attribute__((ext_vector_type(16)));
+using SVec3 = short __attribute__((ext_vector_type(3)));
+using BVec3 = bool __attribute__((ext_vector_type(3)));
+using BVec8 = bool __attribute__((ext_vector_type(8)));
+using BVec9 = bool __attribute__((ext_vector_type(9)));
+using BVec16 = bool __attribute__((ext_vector_type(16)));
+using BVec24 = bool __attribute__((ext_vector_type(24)));
+using BVec32 = bool __attribute__((ext_vector_type(32)));
+using GccIVec4 = int __attribute__((vector_size(16)));
+using GccFVec4 = float __attribute__((vector_size(16)));
+
+static_assert(sizeof(Vec3) == 16);
+static_assert(sizeof(Vec4) == 16);
+static_assert(sizeof(Vec5) == 32);
+static_assert(sizeof(IVec3) == 16);
+static_assert(sizeof(DVec3) == 32);
+static_assert(sizeof(CVec3) == 4);
+static_assert(sizeof(SVec3) == 8);
+static_assert(sizeof(BVec3) == 1);
+static_assert(sizeof(BVec8) == 1);
+static_assert(sizeof(BVec9) == 2);
+static_assert(sizeof(BVec16) == 2);
+static_assert(sizeof(BVec24) == 4);
+static_assert(sizeof(BVec32) == 4);
+
+// Exact Codex reproducer.
+struct Packet {
+    Vec3 lanes;
+};
+static_assert(sizeof(Packet) == 16);
+
+struct PacketIVec3 {
+    IVec3 lanes;
+};
+struct PacketDVec3 {
+    DVec3 lanes;
+};
+struct PacketCVec3 {
+    CVec3 lanes;
+};
+struct PacketSVec3 {
+    SVec3 lanes;
+};
+struct PacketVec5 {
+    Vec5 lanes;
+};
+struct PacketBVec3 {
+    BVec3 mask;
+};
+struct PacketBVec9 {
+    BVec9 mask;
+};
+struct PacketBVec24 {
+    BVec24 mask;
+};
+struct PacketVec3Arr {
+    Vec3 arr[3];
+};
+struct PacketVec3StdArr {
+    std::array<Vec3, 2> arr;
+};
+struct PacketNested {
+    int head;
+    Vec3 lanes;
+    int tail;
+};
+union PacketVec3Union {
+    Vec3 lanes;
+    unsigned char raw[sizeof(Vec3)];
+};
+
+// Packed vectors without unused lanes (negative controls).
+struct CleanVec4 {
+    Vec4 lanes;
+};
+struct CleanVec2 {
+    Vec2 lanes;
+};
+struct CleanDVec2 {
+    DVec2 lanes;
+};
+struct CleanCVec16 {
+    CVec16 lanes;
+};
+struct CleanBVec8 {
+    BVec8 mask;
+};
+struct CleanBVec16 {
+    BVec16 mask;
+};
+struct CleanBVec32 {
+    BVec32 mask;
+};
+struct CleanGccIVec4 {
+    GccIVec4 lanes;
+};
+struct CleanGccFVec4 {
+    GccFVec4 lanes;
+};
+struct CleanVec4Arr {
+    Vec4 arr[3];
+};
+
+void bad_r59_vector_unused_lane_padding_leaks(const Packet& pkt,
+                                              const Packet& pkt2,
+                                              const PacketIVec3& iv3,
+                                              const PacketDVec3& dv3,
+                                              const PacketCVec3& cv3,
+                                              const PacketSVec3& sv3,
+                                              const PacketVec5& v5,
+                                              const PacketBVec3& bv3,
+                                              const PacketBVec9& bv9,
+                                              const PacketBVec24& bv24,
+                                              const PacketVec3Arr& arr3,
+                                              const PacketVec3StdArr& sarr2,
+                                              const PacketNested& nested,
+                                              const PacketVec3Union& u,
+                                              const Vec3& direct_v3,
+                                              const Vec3& direct_v3_b,
+                                              const Vec3 (&raw_arr)[2],
+                                              const std::array<Vec3, 2>& raw_sarr,
+                                              unsigned char* buf) {
+    // Exact Codex reproducer: Packet::lanes is 16 bytes with only 12 value bytes.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&pkt, &pkt2, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memmove(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, 13);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 12, 4);
+
+    // Direct Vec3 copies / comparisons and member-address copies.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &direct_v3, sizeof(direct_v3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&direct_v3, &direct_v3_b, sizeof(direct_v3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt.lanes, sizeof(pkt.lanes));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&direct_v3) + 12, 4);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, raw_arr, sizeof(raw_arr));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, raw_arr + 1, sizeof(Vec3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, raw_sarr.data(), sizeof(raw_sarr));
+
+    // Other non-power-of-two ext_vector_type element types and widths.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &iv3, sizeof(iv3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &dv3, sizeof(dv3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &cv3, sizeof(cv3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &sv3, sizeof(sv3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &v5, sizeof(v5));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&v5) + 20, 12);
+
+    // Bit-packed boolean ext_vector_type with unused trailing bits.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &bv3, sizeof(bv3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &bv9, sizeof(bv9));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&bv9) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &bv24, sizeof(bv24));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&bv24) + 3, 1);
+
+    // Struct arrays, std::array, nested struct, and union containing Vec3.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr3, sizeof(arr3));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &sarr2, sizeof(sarr2));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &nested, sizeof(nested));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&nested) + 28, 4);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &u, sizeof(u));
+}
+
+void good_r59_vector_packed_and_value_subranges(const Packet& pkt,
+                                                const PacketVec5& v5,
+                                                const PacketBVec9& bv9,
+                                                const PacketBVec24& bv24,
+                                                const PacketNested& nested,
+                                                const PacketVec3Union& u,
+                                                const Vec3& direct_v3,
+                                                const Vec3& direct_v3_b,
+                                                const Vec3 (&raw_arr)[2],
+                                                const std::array<Vec3, 2>& raw_sarr,
+                                                const CleanVec4& cv4,
+                                                const CleanVec4& cv4_b,
+                                                const CleanVec2& cv2,
+                                                const CleanDVec2& cd2,
+                                                const CleanCVec16& cc16,
+                                                const CleanBVec8& cb8,
+                                                const CleanBVec16& cb16,
+                                                const CleanBVec32& cb32,
+                                                const CleanGccIVec4& gi4,
+                                                const CleanGccFVec4& gf4,
+                                                const CleanVec4Arr& cva,
+                                                const Vec4& direct_v4,
+                                                const GccIVec4& direct_gi4,
+                                                unsigned char* buf) {
+    // Power-of-two packed vectors have 100% value-bit coverage (zero false positives).
+    std::memcpy(buf, &cv4, sizeof(cv4));
+    (void)std::memcmp(&cv4, &cv4_b, sizeof(cv4));
+    std::memcpy(buf, &cv2, sizeof(cv2));
+    std::memcpy(buf, &cd2, sizeof(cd2));
+    std::memcpy(buf, &cc16, sizeof(cc16));
+    std::memcpy(buf, &cb8, sizeof(cb8));
+    std::memcpy(buf, &cb16, sizeof(cb16));
+    std::memcpy(buf, &cb32, sizeof(cb32));
+    std::memcpy(buf, &gi4, sizeof(gi4));
+    std::memcpy(buf, &gf4, sizeof(gf4));
+    std::memcpy(buf, &cva, sizeof(cva));
+    std::memcpy(buf, &direct_v4, sizeof(direct_v4));
+    std::memcpy(buf, &direct_gi4, sizeof(direct_gi4));
+
+    // Partial copies restricted strictly to initialized value bytes.
+    std::memcpy(buf, &pkt, 12);
+    std::memcpy(buf, &pkt, 0);
+    std::memcpy(buf, &pkt.lanes, 12);
+    std::memcpy(buf, &direct_v3, 12);
+    (void)std::memcmp(&direct_v3, &direct_v3_b, 12);
+    std::memcpy(buf, raw_arr + 1, 12);
+    std::memcpy(buf, &raw_sarr[1], 12);
+    std::memcpy(buf, &v5, 20);
+    std::memcpy(buf, &bv9, 1);
+    std::memcpy(buf, &bv24, 3);
+    std::memcpy(buf, &nested, 4);
+    std::memcpy(buf, reinterpret_cast<const char*>(&nested) + 16, 12);
+    std::memcpy(buf, reinterpret_cast<const char*>(&nested) + 32, 4);
+    std::memcpy(buf, &u, 12);
+}
+
+#if defined(__SIZEOF_LONG_DOUBLE__) && defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 64 && \
+    __SIZEOF_LONG_DOUBLE__ > 10
+using LDVec2 = long double __attribute__((ext_vector_type(2)));
+static_assert(sizeof(LDVec2) == 32);
+struct PacketLDVec2 {
+    LDVec2 lanes;
+};
+
+void test_r59_long_double_vector_padding(const PacketLDVec2& pkt, unsigned char* buf) {
+    // Two packed 80-bit lanes occupy bytes 0..19; bytes 20..31 are uninitialized padding.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 20, 12);
+    std::memcpy(buf, &pkt, 20);
+}
+#endif
+
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 4
+using BI4Vec4 = _BitInt(4) __attribute__((ext_vector_type(4)));
+static_assert(sizeof(BI4Vec4) == 4);
+struct PacketBI4Vec4 {
+    BI4Vec4 lanes;
+};
+
+void test_r59_subbyte_bitint_vector_padding(const PacketBI4Vec4& pkt, unsigned char* buf) {
+    // Four packed 4-bit lanes occupy bytes 0..1; bytes 2..3 are uninitialized padding.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 2, 2);
+    std::memcpy(buf, &pkt, 2);
+}
+#endif
+
+}  // namespace r59_vector_padding_leaks
 
 
 

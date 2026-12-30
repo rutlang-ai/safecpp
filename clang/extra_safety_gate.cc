@@ -4378,6 +4378,43 @@ void collect_type_value_bits(ASTContext& context,
                 }
             }
         }
+        auto packed_lane_value_bits = [&](QualType lane_ty) -> uint64_t {
+            if (lane_ty.isNull()) return 0;
+            lane_ty = lane_ty.getCanonicalType().getUnqualifiedType();
+            if (lane_ty->isIncompleteType() || lane_ty->isDependentType()) return 0;
+            if (lane_ty->isBooleanType()) return 1;
+            if (lane_ty->isRealFloatingType()) {
+                return llvm::APFloat::semanticsSizeInBits(context.getFloatTypeSemantics(lane_ty));
+            }
+            if (const auto* bit_int = lane_ty->getAs<BitIntType>()) {
+                return bit_int->getNumBits();
+            }
+            return context.getTypeSize(lane_ty);
+        };
+        if (const auto* vt = elem->getAs<VectorType>()) {
+            const uint64_t num_elems = vt->getNumElements();
+            const uint64_t lane_bits = packed_lane_value_bits(vt->getElementType());
+            if (num_elems == 0 || lane_bits == 0) return;
+            const uint64_t value_bits =
+                (num_elems <= max_u64 / lane_bits) ? (num_elems * lane_bits) : elem_bits;
+            emit_clamped_bits(ebase, std::min(value_bits, elem_bits), wstart, wend, out);
+            return;
+        }
+        if (const auto* mt = elem->getAs<ConstantMatrixType>()) {
+            const uint64_t rows = mt->getNumRows();
+            const uint64_t cols = mt->getNumColumns();
+            const uint64_t lane_bits = packed_lane_value_bits(mt->getElementType());
+            if (rows == 0 || cols == 0 || lane_bits == 0) return;
+            uint64_t value_bits = elem_bits;
+            if (rows <= max_u64 / cols) {
+                const uint64_t num_elems = rows * cols;
+                if (num_elems <= max_u64 / lane_bits) {
+                    value_bits = num_elems * lane_bits;
+                }
+            }
+            emit_clamped_bits(ebase, std::min(value_bits, elem_bits), wstart, wend, out);
+            return;
+        }
         emit_clamped_bits(ebase, elem_bits, wstart, wend, out);
     };
 
@@ -4591,7 +4628,7 @@ void collect_record_value_bits(ASTContext& context,
 }
 
 struct RawByteRecordAccess {
-    const RecordDecl* rd = nullptr;
+    QualType elem_ty;
     uint64_t byte_offset = 0;
     uint64_t elem_count = 1;
     bool out_of_bounds = false;
@@ -4600,21 +4637,29 @@ struct RawByteRecordAccess {
 bool record_has_padding_in_range(ASTContext& context,
                                  const RawByteRecordAccess& access,
                                  std::optional<uint64_t> length_bytes) {
-    const RecordDecl* rd = access.rd;
-    if (!rd) return false;
-    rd = rd->getDefinition();
-    if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
-        return false;
-    }
-    if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd); cxx && cxx->isEmpty()) {
-        return false;
-    }
-    if (rd->isUnion() && rd->field_empty()) {
-        return false;
-    }
+    if (access.elem_ty.isNull()) return false;
+    const QualType elem_ty = access.elem_ty.getCanonicalType().getUnqualifiedType();
+    if (elem_ty->isIncompleteType() || elem_ty->isDependentType()) return false;
 
-    const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
-    const uint64_t elem_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    const RecordDecl* rd = elem_ty->getAsRecordDecl();
+    uint64_t elem_bits = 0;
+    if (rd) {
+        rd = rd->getDefinition();
+        if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() ||
+            rd->isDependentContext()) {
+            return false;
+        }
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd); cxx && cxx->isEmpty()) {
+            return false;
+        }
+        if (rd->isUnion() && rd->field_empty()) {
+            return false;
+        }
+        const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+        elem_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
+    } else {
+        elem_bits = context.getTypeSize(elem_ty);
+    }
     if (elem_bits == 0) return false;
 
     if (length_bytes && *length_bytes == 0) {
@@ -4623,7 +4668,11 @@ bool record_has_padding_in_range(ASTContext& context,
 
     auto range_covered_in_record = [&](uint64_t req_start, uint64_t req_end) -> bool {
         llvm::SmallVector<BitInterval, 32> intervals;
-        collect_record_value_bits(context, rd, 0, req_start, req_end, intervals);
+        if (rd) {
+            collect_record_value_bits(context, rd, 0, req_start, req_end, intervals);
+        } else {
+            collect_type_value_bits(context, elem_ty, 0, req_start, req_end, intervals, 0);
+        }
         normalize_bit_intervals(intervals);
         return intervals_cover_range(intervals, req_start, req_end);
     };
@@ -4690,7 +4739,7 @@ bool is_single_byte_ptr_type(ASTContext& context, QualType qt) {
 }
 
 struct RecordArrayTypeInfo {
-    const RecordDecl* rd = nullptr;
+    QualType elem_ty;
     uint64_t elem_count = 0;
     bool is_array = false;
 };
@@ -4722,22 +4771,22 @@ RecordArrayTypeInfo decompose_record_array_type(ASTContext& context, QualType qt
         }
         break;
     }
-    if (const RecordDecl* rd = qt->getAsRecordDecl()) {
-        return {rd, total_count, saw_array};
+    if (qt->getAsRecordDecl() || qt->isVectorType() || qt->isConstantMatrixType()) {
+        return {qt, total_count, saw_array};
     }
     return {};
 }
 
-RawByteRecordAccess make_raw_byte_record_access(const RecordDecl* rd,
+RawByteRecordAccess make_raw_byte_record_access(QualType elem_ty,
                                                 __int128 signed_offset,
                                                 uint64_t elem_count,
                                                 bool offset_overflow) {
-    if (!rd) return {};
+    if (elem_ty.isNull()) return {};
     if (offset_overflow || signed_offset < 0 ||
         signed_offset > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
-        return {rd, 0, elem_count, /*out_of_bounds=*/true};
+        return {elem_ty, 0, elem_count, /*out_of_bounds=*/true};
     }
-    return {rd, static_cast<uint64_t>(signed_offset), elem_count, /*out_of_bounds=*/false};
+    return {elem_ty, static_cast<uint64_t>(signed_offset), elem_count, /*out_of_bounds=*/false};
 }
 
 RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr* arg) {
@@ -4786,19 +4835,19 @@ RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Exp
     };
 
     auto record_candidate = [&](const RecordArrayTypeInfo& info, bool is_concrete_obj) {
-        if (!info.rd) return;
-        if (!fallback.rd) {
-            fallback = make_raw_byte_record_access(info.rd, signed_offset, info.elem_count,
+        if (info.elem_ty.isNull()) return;
+        if (fallback.elem_ty.isNull()) {
+            fallback = make_raw_byte_record_access(info.elem_ty, signed_offset, info.elem_count,
                                                    offset_overflow);
             fallback_is_known_extent = is_concrete_obj;
             return;
         }
-        if (info.rd->getCanonicalDecl() != fallback.rd->getCanonicalDecl()) {
+        if (info.elem_ty != fallback.elem_ty) {
             return;
         }
         if (info.elem_count > fallback.elem_count ||
             (is_concrete_obj && !fallback_is_known_extent)) {
-            fallback = make_raw_byte_record_access(info.rd, signed_offset, info.elem_count,
+            fallback = make_raw_byte_record_access(info.elem_ty, signed_offset, info.elem_count,
                                                    offset_overflow);
             if (is_concrete_obj) {
                 fallback_is_known_extent = true;
@@ -4815,7 +4864,7 @@ RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Exp
         if (pointee->isVoidType() || pointee->isIncompleteType() || pointee->isDependentType()) {
             return 0;
         }
-        if (decompose_record_array_type(context, pointee).rd) {
+        if (!decompose_record_array_type(context, pointee).elem_ty.isNull()) {
             return static_cast<uint64_t>(context.getTypeSizeInChars(pointee).getQuantity());
         }
         return 0;
@@ -4827,12 +4876,12 @@ RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Exp
         if (qt->isPointerType()) {
             const QualType pointee = qt->getPointeeType().getCanonicalType();
             const RecordArrayTypeInfo info = decompose_record_array_type(context, pointee);
-            if (info.rd) {
+            if (!info.elem_ty.isNull()) {
                 record_candidate(info, /*is_concrete_obj=*/false);
             }
         } else {
             const RecordArrayTypeInfo info = decompose_record_array_type(context, qt);
-            if (info.rd) {
+            if (!info.elem_ty.isNull()) {
                 const bool is_concrete_obj = !isa<ArraySubscriptExpr>(cur) &&
                                              !isa<UnaryOperator>(cur) &&
                                              !isa<CXXOperatorCallExpr>(cur) &&
@@ -4884,7 +4933,7 @@ RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Exp
             if (base && idx_expr && !idx_expr->isValueDependent() && !idx_expr->isTypeDependent() &&
                 !elem_ty->isIncompleteType() && !elem_ty->isDependentType() &&
                 (is_single_byte_type(context, elem_ty) ||
-                 decompose_record_array_type(context, elem_ty).rd != nullptr)) {
+                 !decompose_record_array_type(context, elem_ty).elem_ty.isNull())) {
                 const uint64_t stride =
                     static_cast<uint64_t>(context.getTypeSizeInChars(elem_ty).getQuantity());
                 if (const auto val = idx_expr->getIntegerConstantExpr(context)) {
@@ -5028,7 +5077,7 @@ RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Exp
                 const bool followable_ptr =
                     vty->isPointerType() && vty.isConstQualified() && !vty.isVolatileQualified() &&
                     (is_raw_byte_or_void_ptr(vty) ||
-                     decompose_record_array_type(context, vty->getPointeeType()).rd != nullptr);
+                     !decompose_record_array_type(context, vty->getPointeeType()).elem_ty.isNull());
                 if (vd->hasInit() && followable_ptr && followed_vars.insert(vd).second) {
                     cur = vd->getInit()->IgnoreParens();
                     continue;
@@ -17274,7 +17323,8 @@ public:
                 for (unsigned idx : pad_arg_indices) {
                     const RawByteRecordAccess access =
                         unwrap_raw_byte_ptr_to_record(context, call->getArg(idx));
-                    if (access.rd && record_has_padding_in_range(context, access, op_len)) {
+                    if (!access.elem_ty.isNull() &&
+                        record_has_padding_in_range(context, access, op_len)) {
                         report(call->getExprLoc(), call->getSourceRange(), kPaddingLeak,
                                kWarnPaddingLeak);
                         break;

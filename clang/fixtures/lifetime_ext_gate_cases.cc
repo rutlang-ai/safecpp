@@ -132,6 +132,14 @@ struct [[clang::annotate("safecpp.allow_view_field")]] TestIterator {
     }
     TestIterator operator+(size_t n) const { return TestIterator{p + n}; }
     TestIterator operator-(size_t n) const { return TestIterator{p - n}; }
+    TestIterator& operator+=(size_t n) {
+        p += n;
+        return *this;
+    }
+    TestIterator& operator-=(size_t n) {
+        p -= n;
+        return *this;
+    }
     bool operator==(const TestIterator& o) const { return p == o.p; }
     bool operator!=(const TestIterator& o) const { return p != o.p; }
 };
@@ -10356,6 +10364,463 @@ int ok_comma_reset_moved_vector_via_comma_receiver() {
     (void)v2;
     (comma_log_event(), v).clear();
     return static_cast<int>(v.size());
+}
+
+// ===========================================================================
+// Round-24 regressions:
+//   1. PRRT_kwDOWaTJHM7KSLMc: Track moves selected by conditional expressions
+//      (including weak UAM updates, constant-condition pruning, nested
+//      conditional/comma branches, BinaryConditionalOperator, and container
+//      invalidation).
+//   2. PRRT_kwDOWaTJHM7KSLMn: Preserve alias origins, container pointers, and
+//      local-borrow taint through assignment-expression results (built-in
+//      BO_Assign, compound pointer arithmetic assignments, and overloaded
+//      lvalue-returning operator=/operator+=/operator-=).
+// ===========================================================================
+
+void consume_uptr_rvalue(std::unique_ptr<int>&&);
+int* g_assign_expr_ptr = nullptr;
+
+// --- PRRT_kwDOWaTJHM7KSLMc: Positive (must warn) ---
+
+int bad_cond_move_ctor_both_deref(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = flag ? std::move(p) : std::move(r);
+    (void)q;
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_cond_move_ctor_single_use(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = flag ? std::move(p) : std::move(r);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_assign_both_deref(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    std::unique_ptr<int> q;
+    q = flag ? std::move(p) : std::move(r);
+    (void)q;
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_cond_move_rvalue_fn_arg(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    consume_uptr_rvalue(flag ? std::move(p) : std::move(r));
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_cond_move_same_var_both_branches(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto q = flag ? std::move(p) : std::move(p);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_one_branch_temp(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto q = flag ? std::move(p) : std::unique_ptr<int>{};
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_one_branch_rvalue_ref(bool flag, std::unique_ptr<int>&& ext) {
+    auto p = std::make_unique<int>(1);
+    auto q = flag ? std::move(p) : std::move(ext);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_nested_and_comma(bool f1, bool f2) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto s = std::make_unique<int>(3);
+    auto q = f1 ? (comma_log_event(), std::move(p))
+                : (f2 ? std::move(r) : (comma_log_event(), std::move(s)));
+    (void)q;
+    return *p + *r + *s; // expected-warning 3 {{use of object after std::move}}
+}
+
+int bad_cond_move_const_true_moved_branch() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = true ? std::move(p) : std::move(r);
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_const_false_moved_branch() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = false ? std::move(p) : std::move(r);
+    (void)q;
+    return *r; // expected-warning {{use of object after std::move}}
+}
+
+int bad_cond_move_container_invalidates_both(bool flag) {
+    std::vector<int> v1, v2;
+    auto it1 = v1.begin();
+    auto it2 = v2.begin();
+    auto v3 = flag ? std::move(v1) : std::move(v2);
+    (void)v3;
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_cond_move_container_uam_both(bool flag) {
+    std::vector<int> v1, v2;
+    auto v3 = flag ? std::move(v1) : std::move(v2);
+    (void)v3;
+    return static_cast<int>(v1.size() + v2.size()); // expected-warning 2 {{use of object after std::move}}
+}
+
+int bad_cond_move_container_const_true_invalidates_live() {
+    std::vector<int> v1, v2;
+    auto it1 = v1.begin();
+    auto v3 = true ? std::move(v1) : std::move(v2);
+    (void)v3;
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_binary_cond_move_both_deref() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = std::move(p) ?: std::move(r);
+    (void)q;
+    return *p + *r; // expected-warning 2 {{use of object after std::move}}
+}
+
+// --- PRRT_kwDOWaTJHM7KSLMc: Negative (must NOT warn) ---
+
+int ok_cond_move_reset_before_use(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = flag ? std::move(p) : std::move(r);
+    (void)q;
+    p.reset(new int(3));
+    return *p;
+}
+
+int ok_cond_move_reassign_before_use(bool flag) {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = flag ? std::move(p) : std::move(r);
+    (void)q;
+    r = std::make_unique<int>(4);
+    return *r;
+}
+
+int ok_cond_move_const_true_dead_branch_valid() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = true ? std::move(p) : std::move(r);
+    (void)q;
+    return *r;
+}
+
+int ok_cond_move_const_false_dead_branch_valid() {
+    auto p = std::make_unique<int>(1);
+    auto r = std::make_unique<int>(2);
+    auto q = false ? std::move(p) : std::move(r);
+    (void)q;
+    return *p;
+}
+
+int ok_cond_move_container_const_true_dead_branch_iter_valid() {
+    std::vector<int> v1, v2;
+    auto it2 = v2.begin();
+    auto v3 = true ? std::move(v1) : std::move(v2);
+    (void)v3;
+    return *it2;
+}
+
+int ok_cond_move_const_false_dead_vec_not_moved() {
+    std::vector<int> v1, v2;
+    auto v3 = false ? std::move(v1) : std::move(v2);
+    (void)v3;
+    return static_cast<int>(v1.size());
+}
+
+// --- PRRT_kwDOWaTJHM7KSLMn: Positive (must warn) ---
+
+int bad_assign_expr_vector_data_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int* q = (p = v.data());
+    v.clear();
+    return *q; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_chained_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int* q = nullptr;
+    int* r = (q = p = v.data());
+    v.clear();
+    return *r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_iterator_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    std::vector<int>::iterator it1;
+    auto it2 = (it1 = v.begin());
+    v.clear();
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_chained_iterator_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    std::vector<int>::iterator it1, it2;
+    auto it3 = (it2 = it1 = v.begin());
+    v.clear();
+    return *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_assign_expr_string_view_dangling() {
+    std::string s;
+    std::string_view sv1;
+    std::string_view sv2 = (sv1 = s);
+    s.push_back('!');
+    use_sv(sv2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_container_ptr_dangling() {
+    std::vector<int> v;
+    std::vector<int>* vp1 = nullptr;
+    auto* vp2 = (vp1 = &v);
+    int* p = vp2->data();
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_container_ptr_mutate_dangling() {
+    std::vector<int> v;
+    std::vector<int>* vp1 = nullptr;
+    auto* vp2 = (vp1 = &v);
+    int* p = v.data();
+    vp2->clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_comma_deref_ref_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int& r = (p = v.data(), *p);
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_direct_deref_ref_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int& r = *(p = v.data());
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_compound_ptr_add_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = v.data();
+    int* q = (p += 1);
+    v.clear();
+    return *q; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_compound_iter_add_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it1 = v.begin();
+    auto it2 = (it1 += 1);
+    v.clear();
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_elem_ref_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int& r = (v[0] = 42);
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_ptr_ref_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int*& rp = (p = v.data());
+    v.clear();
+    return *rp; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_global_lhs_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* q = (g_assign_expr_ptr = v.data());
+    v.clear();
+    return *q; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_assign_expr_container_view_lhs_cleared() {
+    std::string s1, s2;
+    std::string_view sv = (s1 = s2);
+    s1.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+auto bad_assign_expr_local_borrow_in_lambda() {
+    int x = 1;
+    int* p = nullptr;
+    int* q = (p = &x);
+    return [q]() { return *q; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- PRRT_kwDOWaTJHM7KSLMn: Negative (must NOT warn) ---
+
+int ok_assign_expr_vector_data_not_invalidated() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int* q = (p = v.data());
+    return *q;
+}
+
+int ok_assign_expr_overwritten_with_safe_target() {
+    std::vector<int> v;
+    v.push_back(1);
+    int safe = 42;
+    int* p = v.data();
+    int* q = (p = &safe);
+    v.clear();
+    return *q;
+}
+
+int ok_assign_expr_overwritten_with_other_container() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    int* p = a.data();
+    int* q = (p = b.data());
+    a.clear();
+    return *q;
+}
+
+int ok_assign_expr_iterator_not_invalidated() {
+    std::vector<int> v;
+    v.push_back(1);
+    std::vector<int>::iterator it1;
+    auto it2 = (it1 = v.begin());
+    return *it2;
+}
+
+int ok_assign_expr_compound_iter_add_not_invalidated() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it1 = v.begin();
+    auto it2 = (it1 += 1);
+    return *it2;
+}
+
+void ok_assign_expr_container_view_rhs_cleared() {
+    std::string s1, s2;
+    std::string_view sv = (s1 = s2);
+    s2.clear();
+    use_sv(sv);
+}
+
+int ok_assign_expr_may_alias_lhs_other_cleared(bool cond) {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    int* p1 = a.data();
+    int* p2 = b.data();
+    int* q = ((cond ? p1 : p2) = b.data());
+    a.clear();
+    return *q;
+}
+
+int ok_assign_expr_ptr_ref_rebound() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    int* p = nullptr;
+    int*& rp = (p = a.data());
+    p = b.data();
+    a.clear();
+    return *rp;
+}
+
+auto ok_assign_expr_local_borrow_overwritten_with_param(int* ext) {
+    int x = 1;
+    int* p = &x;
+    int* q = (p = ext);
+    return [q]() { return *q; };
+}
+
+int ok_assign_expr_refreshes_invalidated_ptr() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = v.data();
+    v.clear();
+    v.push_back(2);
+    int* q = (p = v.data());
+    return *q;
+}
+
+int ok_assign_expr_refreshes_invalidated_iter() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it1 = v.begin();
+    v.clear();
+    v.push_back(2);
+    auto it2 = (it1 = v.begin());
+    return *it2;
+}
+
+int ok_assign_expr_param_container_ptr_cleared_to_null(std::vector<int>* vp1) {
+    auto* vp2 = (vp1 = nullptr);
+    int* p = vp2->data();
+    vp1->clear();
+    return *p;
+}
+
+int bad_assign_expr_ptr_arithmetic_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = nullptr;
+    int* q = (p = v.data()) + 1;
+    v.clear();
+    return *q; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_alias_ptr_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = v.begin();
+    decltype(&it) pit1 = nullptr;
+    auto* pit2 = (pit1 = &it);
+    v.clear();
+    return **pit2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_assign_expr_propagates_already_invalidated_ptr() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = v.data();
+    v.clear();
+    int* q = nullptr;
+    int* r = (q = p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return *r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

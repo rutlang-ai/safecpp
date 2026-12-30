@@ -1815,6 +1815,29 @@ private:
         return nullptr;
     }
 
+    static bool is_lvalue_returning_assignment_op(const CXXOperatorCallExpr* ocall) {
+        if (!ocall || ocall->getNumArgs() != 2) return false;
+        const OverloadedOperatorKind ook = ocall->getOperator();
+        if (ook != OO_Equal && ook != OO_PlusEqual && ook != OO_MinusEqual) return false;
+        if (!ocall->isLValue()) return false;
+        const QualType ret_ty = ocall->getType().getNonReferenceType().getCanonicalType();
+        const QualType lhs_ty =
+            ocall->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+        return !ret_ty.isNull() && !lhs_ty.isNull() &&
+               ret_ty.getUnqualifiedType() == lhs_ty.getUnqualifiedType();
+    }
+
+    std::optional<bool> try_eval_const_bool(const Expr* cond) const {
+        if (!cond || cond->isValueDependent() || cond->HasSideEffects(context)) {
+            return std::nullopt;
+        }
+        bool val = false;
+        if (cond->EvaluateAsBooleanCondition(val, context)) {
+            return val;
+        }
+        return std::nullopt;
+    }
+
     ContainerStep extract_subscript_step(const Expr* idx_expr, bool indirect = false) const {
         if (!idx_expr) return ContainerStep::make_wildcard(indirect);
         idx_expr = strip_place_casts(idx_expr);
@@ -1877,6 +1900,10 @@ private:
         if (!e) return;
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                extract_container_keys(*cval ? cond->getTrueExpr() : cond->getFalseExpr(), st, out);
+                return;
+            }
             extract_container_keys(cond->getTrueExpr(), st, out);
             extract_container_keys(cond->getFalseExpr(), st, out);
             return;
@@ -1885,6 +1912,19 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 extract_container_keys(bo->getRHS(), st, out);
+            } else if (bo->getOpcode() == BO_Assign) {
+                const QualType ty = bo->getType().getNonReferenceType().getCanonicalType();
+                if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+                    TrackedKeySet ptr_info;
+                    extract_container_ptr_keys(bo, st, ptr_info);
+                    if (!ptr_info.keys.empty()) {
+                        for (const ContainerKey& ck : ptr_info.keys) {
+                            add_unique_container_key(out, ck);
+                        }
+                        return;
+                    }
+                }
+                extract_container_keys(bo->getLHS(), st, out);
             }
             return;
         }
@@ -1921,6 +1961,10 @@ private:
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                extract_container_keys(ocall->getArg(0), st, out);
+                return;
+            }
             const OverloadedOperatorKind ook = ocall->getOperator();
             if (ook == OO_Subscript && ocall->getNumArgs() >= 2) {
                 ContainerKeyList base_keys;
@@ -2117,7 +2161,21 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 return expr_container_may_be_unknown(bo->getRHS(), st);
             }
+            if (bo->getOpcode() == BO_Assign) {
+                const QualType ty = bo->getType().getNonReferenceType().getCanonicalType();
+                if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+                    TrackedKeySet ks;
+                    extract_container_ptr_keys(bo, st, ks);
+                    return ks.may_be_unknown;
+                }
+                return expr_container_may_be_unknown(bo->getLHS(), st);
+            }
             return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return expr_container_may_be_unknown(ocall->getArg(0), st);
+            }
         }
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
@@ -2141,6 +2199,16 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(sub)) {
             if (bo->getOpcode() == BO_Comma) {
                 extract_addr_of_record_keys(bo->getRHS(), st, out);
+                return;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                extract_addr_of_record_keys(bo->getLHS(), st, out);
+                return;
+            }
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(sub)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                extract_addr_of_record_keys(ocall->getArg(0), st, out);
                 return;
             }
         }
@@ -2224,6 +2292,16 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 extract_container_ptr_keys(bo->getRHS(), st, out);
+                return;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                const VarDecl* lhs_vd = extract_direct_local_var(bo->getLHS());
+                if (lhs_vd && !lhs_vd->getType()->isReferenceType() &&
+                    (!isa<ParmVarDecl>(lhs_vd) || st.ptr_aliases.count(lhs_vd))) {
+                    extract_container_ptr_keys(bo->getLHS(), st, out);
+                } else {
+                    extract_container_ptr_keys(bo->getRHS(), st, out);
+                }
                 return;
             }
             out.may_be_unknown = true;
@@ -2562,6 +2640,16 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 return resolve_tuple_var_targets(bo->getRHS(), st, false);
             }
+            if (bo->getOpcode() == BO_Assign) {
+                return resolve_tuple_var_targets(bo->getLHS(), st, false);
+            }
+            return res;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return resolve_tuple_var_targets(ocall->getArg(0), st, false);
+            }
             return res;
         }
 
@@ -2747,6 +2835,22 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 extract_alias_origins(bo->getRHS(), st, out, allow_direct_container_var,
                                       lvalue_address);
+            } else if (bo->getOpcode() == BO_Assign) {
+                const Expr* lhs = bo->getLHS();
+                const QualType lhs_ty =
+                    lhs ? lhs->getType().getNonReferenceType().getCanonicalType() : QualType();
+                if (lvalue_address || is_container_record_type(lhs_ty) ||
+                    resolve_alias_var_targets(lhs, st).is_must_alias) {
+                    extract_alias_origins(lhs, st, out, allow_direct_container_var,
+                                          lvalue_address);
+                } else {
+                    extract_alias_origins(
+                        bo->getRHS(), st, out,
+                        allow_direct_container_var || is_non_owning_view_type(lhs_ty),
+                        /*lvalue_address=*/false);
+                }
+            } else if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                extract_alias_origins(bo->getLHS(), st, out, false, false);
             } else if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 extract_alias_origins(bo->getLHS(), st, out, false, false);
                 extract_alias_origins(bo->getRHS(), st, out, false, false);
@@ -2821,6 +2925,22 @@ private:
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                const Expr* lhs = ocall->getArg(0);
+                const QualType lhs_ty =
+                    lhs ? lhs->getType().getNonReferenceType().getCanonicalType() : QualType();
+                if (ook != OO_Equal || lvalue_address || is_container_record_type(lhs_ty) ||
+                    resolve_alias_var_targets(lhs, st).is_must_alias) {
+                    extract_alias_origins(lhs, st, out, allow_direct_container_var,
+                                          lvalue_address);
+                } else {
+                    extract_alias_origins(
+                        ocall->getArg(1), st, out,
+                        allow_direct_container_var || is_non_owning_view_type(lhs_ty),
+                        /*lvalue_address=*/false);
+                }
+                return;
+            }
             if (ook == OO_Subscript && ocall->getNumArgs() >= 1) {
                 if (allow_direct_container_var && is_container_record_type(ocall->getType())) {
                     const size_t before = out.size();
@@ -3121,8 +3241,25 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 extract_tuple_elem_aliases(bo->getRHS(), st, out);
+            } else if (bo->getOpcode() == BO_Assign) {
+                if (resolve_tuple_var_targets(bo->getLHS(), st, false).is_must_alias) {
+                    extract_tuple_elem_aliases(bo->getLHS(), st, out);
+                } else {
+                    extract_tuple_elem_aliases(bo->getRHS(), st, out);
+                }
             }
             return;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
+                if (resolve_tuple_var_targets(ocall->getArg(0), st, false).is_must_alias) {
+                    extract_tuple_elem_aliases(ocall->getArg(0), st, out);
+                } else {
+                    extract_tuple_elem_aliases(ocall->getArg(1), st, out);
+                }
+                return;
+            }
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
@@ -3520,6 +3657,15 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 return expr_produces_iterator(bo->getRHS(), st);
             }
+            if (bo->getOpcode() == BO_Assign) {
+                if (resolve_alias_var_targets(bo->getLHS(), st).is_must_alias) {
+                    return expr_produces_iterator(bo->getLHS(), st);
+                }
+                return expr_produces_iterator(bo->getRHS(), st);
+            }
+            if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                return expr_produces_iterator(bo->getLHS(), st);
+            }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_produces_iterator(bo->getLHS(), st) ||
                        expr_produces_iterator(bo->getRHS(), st);
@@ -3528,6 +3674,13 @@ private:
         }
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                if (ook == OO_Equal &&
+                    !resolve_alias_var_targets(ocall->getArg(0), st).is_must_alias) {
+                    return expr_produces_iterator(ocall->getArg(1), st);
+                }
+                return expr_produces_iterator(ocall->getArg(0), st);
+            }
             if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
                  ook == OO_MinusMinus) &&
                 ocall->getNumArgs() >= 1) {
@@ -3653,6 +3806,15 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 return expr_has_invalidated_alias(bo->getRHS(), st);
             }
+            if (bo->getOpcode() == BO_Assign) {
+                if (resolve_alias_var_targets(bo->getLHS(), st).is_must_alias) {
+                    return expr_has_invalidated_alias(bo->getLHS(), st);
+                }
+                return expr_has_invalidated_alias(bo->getRHS(), st);
+            }
+            if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                return expr_has_invalidated_alias(bo->getLHS(), st);
+            }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_has_invalidated_alias(bo->getLHS(), st) ||
                        expr_has_invalidated_alias(bo->getRHS(), st);
@@ -3671,6 +3833,13 @@ private:
         }
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                if (ook == OO_Equal &&
+                    !resolve_alias_var_targets(ocall->getArg(0), st).is_must_alias) {
+                    return expr_has_invalidated_alias(ocall->getArg(1), st);
+                }
+                return expr_has_invalidated_alias(ocall->getArg(0), st);
+            }
             if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
                  ook == OO_MinusMinus) &&
                 ocall->getNumArgs() >= 1) {
@@ -3838,8 +4007,11 @@ private:
             return false;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-            if (bo->getOpcode() == BO_Comma) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_Assign) {
                 return expr_has_invalidated_exchange_alias(bo->getRHS(), st, unwarned_only);
+            }
+            if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                return expr_has_invalidated_exchange_alias(bo->getLHS(), st, unwarned_only);
             }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_has_invalidated_exchange_alias(bo->getLHS(), st, unwarned_only) ||
@@ -3857,6 +4029,10 @@ private:
         }
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             const OverloadedOperatorKind ook = ocall->getOperator();
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return expr_has_invalidated_exchange_alias(
+                    ook == OO_Equal ? ocall->getArg(1) : ocall->getArg(0), st, unwarned_only);
+            }
             if ((ook == OO_Plus || ook == OO_Minus || ook == OO_PlusPlus ||
                  ook == OO_MinusMinus) &&
                 ocall->getNumArgs() >= 1) {
@@ -3931,10 +4107,19 @@ private:
         const bool ret_is_subrange = is_std_ranges_subrange_type(e->getType());
         if (!ret_is_iter && !ret_is_subrange) return false;
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-            if (bo->getOpcode() == BO_Comma) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_Assign) {
                 return expr_returns_iterator(bo->getRHS());
             }
+            if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                return expr_returns_iterator(bo->getLHS());
+            }
             return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return expr_returns_iterator(
+                    ocall->getOperator() == OO_Equal ? ocall->getArg(1) : ocall->getArg(0));
+            }
         }
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
             const CXXMethodDecl* md = mcall->getMethodDecl();
@@ -4019,6 +4204,16 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 return expr_refers_to_local_storage(bo->getRHS(), st, depth + 1, allow_state);
+            }
+            if (bo->getOpcode() == BO_Assign || bo->getOpcode() == BO_AddAssign ||
+                bo->getOpcode() == BO_SubAssign) {
+                return expr_refers_to_local_storage(bo->getLHS(), st, depth + 1, allow_state);
+            }
+            return false;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return expr_refers_to_local_storage(ocall->getArg(0), st, depth + 1, allow_state);
             }
             return false;
         }
@@ -4140,6 +4335,12 @@ private:
             return res;
         }
 
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return resolve_callback_targets(ocall->getArg(0), st);
+            }
+        }
+
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                 return resolve_callback_targets(call->getArg(0), st);
@@ -4245,6 +4446,9 @@ private:
             if (bo->getOpcode() == BO_Comma) {
                 return resolve_callback_targets(bo->getRHS(), st);
             }
+            if (bo->getOpcode() == BO_Assign) {
+                return resolve_callback_targets(bo->getLHS(), st);
+            }
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
@@ -4345,6 +4549,25 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 return expr_borrows_local_storage(bo->getRHS(), st, depth + 1);
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias) {
+                    return expr_borrows_local_storage(bo->getLHS(), st, depth + 1);
+                }
+                return expr_borrows_local_storage(bo->getRHS(), st, depth + 1);
+            }
+            if (bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) {
+                return expr_borrows_local_storage(bo->getLHS(), st, depth + 1);
+            }
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                if (ocall->getOperator() == OO_Equal &&
+                    !resolve_callback_targets(ocall->getArg(0), st).is_must_alias) {
+                    return expr_borrows_local_storage(ocall->getArg(1), st, depth + 1);
+                }
+                return expr_borrows_local_storage(ocall->getArg(0), st, depth + 1);
             }
         }
 
@@ -4544,6 +4767,15 @@ private:
             return std::nullopt;
         }
 
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
+                if (resolve_callback_targets(ocall->getArg(0), st).is_must_alias) {
+                    return find_escaping_lambda(ocall->getArg(0), st);
+                }
+                return find_escaping_lambda(ocall->getArg(1), st);
+            }
+        }
+
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                 return find_escaping_lambda(call->getArg(0), st);
@@ -4561,6 +4793,12 @@ private:
 
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
+                return find_escaping_lambda(bo->getRHS(), st);
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias) {
+                    return find_escaping_lambda(bo->getLHS(), st);
+                }
                 return find_escaping_lambda(bo->getRHS(), st);
             }
             return std::nullopt;
@@ -4618,6 +4856,15 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(lhs)) {
             if (bo->getOpcode() == BO_Comma) {
                 return is_escaping_assignment_target(bo->getRHS());
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                return is_escaping_assignment_target(bo->getLHS());
+            }
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(lhs)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                return is_escaping_assignment_target(ocall->getArg(0));
             }
         }
 
@@ -4695,6 +4942,13 @@ private:
             return;
         }
 
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                extract_alias_var_targets(ocall->getArg(0), st, out);
+                return;
+            }
+        }
+
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                 extract_alias_var_targets(call->getArg(0), st, out);
@@ -4763,6 +5017,11 @@ private:
                 extract_alias_var_targets(bo->getRHS(), st, out);
                 return;
             }
+            if (bo->getOpcode() == BO_Assign || bo->getOpcode() == BO_AddAssign ||
+                bo->getOpcode() == BO_SubAssign) {
+                extract_alias_var_targets(bo->getLHS(), st, out);
+                return;
+            }
             out.may_be_unknown = true;
             return;
         }
@@ -4824,6 +5083,15 @@ private:
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Comma) {
                 extract_alias_var_ptr_targets(bo->getRHS(), st, out);
+                return;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                const VarDecl* lhs_vd = extract_direct_local_var(bo->getLHS());
+                if (lhs_vd && !lhs_vd->getType()->isReferenceType()) {
+                    extract_alias_var_ptr_targets(bo->getLHS(), st, out);
+                } else {
+                    extract_alias_var_ptr_targets(bo->getRHS(), st, out);
+                }
                 return;
             }
             out.may_be_unknown = true;
@@ -4976,6 +5244,10 @@ private:
         }
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return resolve_movable_targets(*cval ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                               st);
+            }
             const MovableTargets t = resolve_movable_targets(cond->getTrueExpr(), st);
             const MovableTargets f = resolve_movable_targets(cond->getFalseExpr(), st);
             for (const VarDecl* v : t.vars) add_unique_var(res.vars, v);
@@ -4991,6 +5263,20 @@ private:
                 MovableTargets rhs = resolve_movable_targets(bo->getRHS(), st);
                 rhs.is_direct_or_ref = false;
                 return rhs;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                MovableTargets lhs = resolve_movable_targets(bo->getLHS(), st);
+                lhs.is_direct_or_ref = false;
+                return lhs;
+            }
+            return res;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall)) {
+                MovableTargets lhs = resolve_movable_targets(ocall->getArg(0), st);
+                lhs.is_direct_or_ref = false;
+                return lhs;
             }
             return res;
         }
@@ -5232,8 +5518,9 @@ private:
         }
     }
 
-    // If `arg` is `std::move(c)` where `c` is a container-like record object, populate `out` with
-    // its possible ContainerKey(s) so derived aliases are invalidated when `c` is consumed.
+    // If `arg` is `std::move(c)` (including through comma or conditional expressions) where `c` is
+    // a container-like record object, populate `out` with its possible ContainerKey(s) so derived
+    // aliases are invalidated when `c` is consumed.
     void extract_std_moved_container_keys(const Expr* arg,
                                           const CfgState& st,
                                           ContainerKeyList& out) const {
@@ -5243,6 +5530,18 @@ private:
             arg = strip_place_casts(bo->getRHS());
         }
         if (!arg) return;
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(arg)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    extract_std_moved_container_keys(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), st, out);
+                    return;
+                }
+            }
+            extract_std_moved_container_keys(cond->getTrueExpr(), st, out);
+            extract_std_moved_container_keys(cond->getFalseExpr(), st, out);
+            return;
+        }
         const auto* call = dyn_cast<CallExpr>(arg);
         if (!is_std_move_call(call)) return;
         const Expr* inner = strip_place_casts(call->getArg(0));
@@ -5255,23 +5554,64 @@ private:
         extract_container_keys(inner, st, out);
     }
 
-    void consume_moved_expr(const Expr* arg, CfgState& st) const {
-        const Expr* stripped = strip_place_casts(arg);
-        while (const auto* bo = dyn_cast_or_null<BinaryOperator>(stripped)) {
+    void collect_consumed_move_states(
+        const Expr* arg,
+        const CfgState& st,
+        llvm::SmallDenseMap<const VarDecl*, MoveState, 4>& out) const {
+        arg = strip_place_casts(arg);
+        while (const auto* bo = dyn_cast_or_null<BinaryOperator>(arg)) {
             if (bo->getOpcode() != BO_Comma) break;
-            stripped = strip_place_casts(bo->getRHS());
+            arg = strip_place_casts(bo->getRHS());
         }
-        if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
+        if (!arg) return;
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(arg)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    collect_consumed_move_states(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), st, out);
+                    return;
+                }
+            }
+            llvm::SmallDenseMap<const VarDecl*, MoveState, 4> t_vars;
+            llvm::SmallDenseMap<const VarDecl*, MoveState, 4> f_vars;
+            collect_consumed_move_states(cond->getTrueExpr(), st, t_vars);
+            collect_consumed_move_states(cond->getFalseExpr(), st, f_vars);
+            auto merge_var = [&](const VarDecl* v) {
+                MoveState base_s = st.lookup_move(v);
+                if (base_s == MoveState::Unknown) base_s = MoveState::Valid;
+                const auto tit = t_vars.find(v);
+                const auto fit = f_vars.find(v);
+                const MoveState t_s = tit != t_vars.end() ? tit->second : base_s;
+                const MoveState f_s = fit != f_vars.end() ? fit->second : base_s;
+                out[v] = join_move(t_s, f_s);
+            };
+            for (const auto& entry : t_vars) merge_var(entry.first);
+            for (const auto& entry : f_vars) {
+                if (!t_vars.count(entry.first)) merge_var(entry.first);
+            }
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(arg)) {
             if (is_std_move_call(call)) {
                 const MovableTargets targets = resolve_movable_targets(call->getArg(0), st);
                 for (const VarDecl* moved : targets.vars) {
                     if (targets.is_must_alias) {
-                        st.move_states[moved] = MoveState::Moved;
+                        out[moved] = MoveState::Moved;
                     } else {
-                        st.move_states[moved] = join_move(st.lookup_move(moved), MoveState::Moved);
+                        MoveState old_s = st.lookup_move(moved);
+                        if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+                        out[moved] = join_move(old_s, MoveState::Moved);
                     }
                 }
             }
+        }
+    }
+
+    void consume_moved_expr(const Expr* arg, CfgState& st) const {
+        llvm::SmallDenseMap<const VarDecl*, MoveState, 4> moved_vars;
+        collect_consumed_move_states(arg, st, moved_vars);
+        for (const auto& entry : moved_vars) {
+            st.move_states[entry.first] = entry.second;
         }
         ContainerKeyList moved_cks;
         extract_std_moved_container_keys(arg, st, moved_cks);
@@ -5342,6 +5682,12 @@ private:
                 vty.getNonReferenceType().getCanonicalType()->isArrayType()) {
                 const Expr* unwrapped = strip_place_casts(rhs);
                 while (unwrapped) {
+                    if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(unwrapped)) {
+                        if (is_lvalue_returning_assignment_op(ocall)) {
+                            unwrapped = strip_place_casts(ocall->getArg(0));
+                            continue;
+                        }
+                    }
                     if (const auto* call = dyn_cast<CallExpr>(unwrapped)) {
                         if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                             unwrapped = strip_place_casts(call->getArg(0));
@@ -5350,6 +5696,10 @@ private:
                     } else if (const auto* bo = dyn_cast<BinaryOperator>(unwrapped)) {
                         if (bo->getOpcode() == BO_Comma) {
                             unwrapped = strip_place_casts(bo->getRHS());
+                            continue;
+                        }
+                        if (bo->getOpcode() == BO_Assign) {
+                            unwrapped = strip_place_casts(bo->getLHS());
                             continue;
                         }
                     }

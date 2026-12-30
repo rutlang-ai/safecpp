@@ -6639,3 +6639,525 @@ void bad_sibling_field_init_aliases() {
         }
     }
 }
+
+// ============================================================================
+// Round 19 regression tests:
+// 1. Direct release of rebind-call results (PRRT_kwDOWaTJHM7KTuXg)
+// 2. Non-trivial / user-provided copy & move constructors and assignment (PRRT_kwDOWaTJHM7KTuXk)
+// ============================================================================
+
+namespace std {
+template <typename T, typename U = T>
+T exchange(T& obj, U&& new_value) {
+    T old_value = std::move(obj);
+    obj = std::forward<U>(new_value);
+    return old_value;
+}
+}  // namespace std
+
+void release_fd_r19(SAFECPP_RELEASE_RESOURCE("fd") int fd);
+void release_wrong_kind_r19(SAFECPP_RELEASE_RESOURCE("FILE") int fd);
+
+void ok_r19_direct_release_rebind_calls(int src, int param_dst, FILE* param_f, int param_sfd,
+                                        const void* mask) {
+    // Exact Codex repro: dup2 to synthetic const destination immediately closed.
+    close(dup2(src, 100));
+    close(dup3(src, 101, 0));
+
+    // Unowned local destination variable.
+    int dst1 = 102;
+    close(dup2(src, dst1));
+    int dst2 = 103;
+    close(dup3(src, dst2, 0));
+
+    // Borrowed parameter destination.
+    close(dup2(src, param_dst));
+
+    // Reopening a previously closed local fd via dup2 and immediately closing it.
+    int closed_dst = open("a", 0);
+    if (closed_dst >= 0) {
+        close(closed_dst);
+        close(dup2(src, closed_dst));
+    }
+
+    // dup2(fd, fd) on an open fd is a valid no-op returning fd, which close releases.
+    int self_fd = open("b", 0);
+    if (self_fd >= 0) {
+        close(dup2(self_fd, self_fd));
+    }
+
+    // Comma and explicit cast wrappers around direct rebind release.
+    close((do_log(), static_cast<int>(dup2(src, 104))));
+
+    // Custom annotated releaser on direct dup2.
+    release_fd_r19(dup2(src, 105));
+
+    // freopen: success closes reopened stream; failure already closed original stream.
+    fclose(freopen("b", "r", param_f));
+    FILE* f1 = fopen("a", "r");
+    if (f1) {
+        fclose(freopen("b", "r", f1));
+    }
+    FILE* f2 = fopen("a", "r");
+    if (f2) {
+        FILE* alias = f2;
+        (void)alias;
+        fclose(freopen("b", "r", f2));
+    }
+    FILE* f3 = fopen("a", "r");
+    if (f3) {
+        fclose(freopen("c", "r", freopen("b", "r", f3)));
+    }
+
+    // signalfd: acquire mode (-1) and borrowed parameter reconfig mode.
+    close(signalfd(-1, mask, 0));
+    close(signalfd(param_sfd, mask, 0));
+}
+
+void bad_r19_direct_release_rebind_open_dst_dup2(int src) {
+    int dst = open("a", 0);
+    if (dst >= 0) {
+        close(dup2(src, dst));
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_rebind_open_dst_dup3(int src) {
+    int dst = open("a", 0);
+    if (dst >= 0) {
+        close(dup3(src, dst, 0));
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_rebind_prior_open_const_fd(int src) {
+    dup2(src, 106);
+    // If the second dup2 fails, the prior open fd 106 still leaks because close(-1) is a no-op.
+    close(dup2(src, 106));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_dup3_self_einval() {
+    int fd = open("a", 0);
+    if (fd >= 0) {
+        // dup3(fd, fd, 0) always fails with EINVAL (-1) and does NOT close fd.
+        close(dup3(fd, fd, 0));
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_signalfd_open_sfd(const void* mask) {
+    int sfd = signalfd(-1, mask, 0);
+    if (sfd >= 0) {
+        // If signalfd fails, sfd remains open and close(-1) does not release it.
+        close(signalfd(sfd, mask, 0));
+    }
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_signalfd_maybe_open(bool cond, const void* mask) {
+    int sfd = cond ? signalfd(-1, mask, 0) : -1;
+    close(signalfd(sfd, mask, 0));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_direct_release_rebind_double_close_and_mismatch(int src) {
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            fclose(freopen("b", "r", f));
+            fclose(f);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        close(dup2(src, 107));
+        close(107);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            pclose(freopen("b", "r", f));  // expected-warning {{resource handle released with mismatched releaser}}
+        }
+    }
+    {
+        release_wrong_kind_r19(dup2(src, 108));  // expected-warning {{resource handle released with mismatched releaser}}
+    }
+}
+
+struct DupCopyH {
+    int fd;
+    explicit DupCopyH(int fd) : fd(fd) {}
+    DupCopyH(const DupCopyH& other) : fd(dup(other.fd)) {}
+};
+
+struct CondDupCopyH {
+    int fd;
+    explicit CondDupCopyH(int fd) : fd(fd) {}
+    CondDupCopyH(const CondDupCopyH& other) : fd(other.fd >= 0 ? dup(other.fd) : -1) {}
+};
+
+struct DelegatingDupCopyH {
+    int fd;
+    explicit DelegatingDupCopyH(int fd) : fd(fd) {}
+    DelegatingDupCopyH(const DelegatingDupCopyH& other) : DelegatingDupCopyH(dup(other.fd)) {}
+};
+
+struct UserAliasCopyH {
+    int fd;
+    explicit UserAliasCopyH(int fd) : fd(fd) {}
+    UserAliasCopyH(const UserAliasCopyH& other) : fd(other.fd) {}
+};
+
+struct TwoFieldCopyH {
+    int a;
+    int b;
+    TwoFieldCopyH(int a, int b) : a(a), b(b) {}
+    TwoFieldCopyH(const TwoFieldCopyH& other) : a(other.a), b(other.b) {}
+};
+
+struct MixedCopyH {
+    int aliased;
+    int cloned;
+    MixedCopyH(int a, int c) : aliased(a), cloned(c) {}
+    MixedCopyH(const MixedCopyH& other) : aliased(other.aliased), cloned(dup(other.cloned)) {}
+};
+
+struct MoveNullH {
+    int fd;
+    explicit MoveNullH(int fd) : fd(fd) {}
+    MoveNullH(MoveNullH&& other) : fd(other.fd) { other.fd = -1; }
+};
+
+struct MoveBodyH {
+    int fd = -1;
+    explicit MoveBodyH(int fd) : fd(fd) {}
+    MoveBodyH(MoveBodyH&& other) {
+        fd = other.fd;
+        other.fd = -1;
+    }
+};
+
+struct MoveExchangeH {
+    int fd;
+    explicit MoveExchangeH(int fd) : fd(fd) {}
+    MoveExchangeH(MoveExchangeH&& other) : fd(std::exchange(other.fd, -1)) {}
+};
+
+struct OuterDefaultedDupH {
+    DupCopyH inner;
+    int shared;
+    OuterDefaultedDupH(int a, int s) : inner(a), shared(s) {}
+};
+
+struct DerivedDefaultedDupH : DupCopyH {
+    int extra;
+    DerivedDefaultedDupH(int a, int e) : DupCopyH(a), extra(e) {}
+};
+
+struct OuterMoveNullH {
+    MoveNullH inner;
+    explicit OuterMoveNullH(int a) : inner(a) {}
+};
+
+struct UserDupAssignH {
+    int fd;
+    explicit UserDupAssignH(int fd) : fd(fd) {}
+    UserDupAssignH& operator=(const UserDupAssignH& other) {
+        if (fd >= 0) close(fd);
+        fd = dup(other.fd);
+        return *this;
+    }
+};
+
+struct NonResourceTagRaii {
+    int v = 0;
+    NonResourceTagRaii() = default;
+    NonResourceTagRaii(const NonResourceTagRaii& o) : v(o.v) {}
+    ~NonResourceTagRaii() {}
+};
+
+struct DefaultedWithRaiiFieldH {
+    int fd;
+    NonResourceTagRaii tag;
+};
+
+DupCopyH ok_r19_return_dup_nrvo() {
+    DupCopyH a(open("a", 0));
+    return a;
+}
+
+void ok_r19_user_copy_and_move_ctors() {
+    {
+        // Exact Codex repro: closing both independent dup'd descriptors is clean.
+        DupCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        DupCopyH b(a);
+        close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Copy-initialization syntax with dup copy ctor.
+        DupCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        DupCopyH b = a;
+        close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Conditional dup copy ctor.
+        CondDupCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        CondDupCopyH b(a);
+        close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Delegating dup copy ctor.
+        DelegatingDupCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        DelegatingDupCopyH b(a);
+        close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Extracting field from temporary DupCopyH.
+        DupCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        int x = DupCopyH(a).fd;
+        close(a.fd);
+        if (x >= 0) close(x);
+    }
+    {
+        // User-provided identity copy ctor still aliases cleanly.
+        UserAliasCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        UserAliasCopyH b(a);
+        close(a.fd);
+    }
+    {
+        UserAliasCopyH a(open("a", 0));
+        if (a.fd < 0) return;
+        UserAliasCopyH b(a);
+        close(b.fd);
+    }
+    {
+        // Two-field user copy ctor maps each field independently.
+        TwoFieldCopyH a(open("a", 0), open("b", 0));
+        TwoFieldCopyH b(a);
+        if (a.a >= 0) close(a.a);
+        if (b.b >= 0) close(b.b);
+    }
+    {
+        // Mixed aliased + dup'd copy ctor.
+        MixedCopyH a(open("a", 0), open("b", 0));
+        MixedCopyH b(a);
+        if (a.aliased >= 0) close(a.aliased);
+        if (a.cloned >= 0) close(a.cloned);
+        if (b.cloned >= 0) close(b.cloned);
+    }
+    {
+        // Move constructor nulling out other.fd (only b.fd closed).
+        MoveNullH a(open("a", 0));
+        if (a.fd < 0) return;
+        MoveNullH b(std::move(a));
+        close(b.fd);
+    }
+    {
+        // Move constructor nulling out other.fd (guarded close on a.fd + close on b.fd).
+        MoveNullH a(open("a", 0));
+        if (a.fd < 0) return;
+        MoveNullH b(std::move(a));
+        if (a.fd >= 0) close(a.fd);
+        close(b.fd);
+    }
+    {
+        // Move constructor assigning in body and nulling other.fd.
+        MoveBodyH a(open("a", 0));
+        if (a.fd < 0) return;
+        MoveBodyH b(std::move(a));
+        if (a.fd >= 0) close(a.fd);
+        close(b.fd);
+    }
+    {
+        // Move constructor using std::exchange(other.fd, -1).
+        MoveExchangeH a(open("a", 0));
+        if (a.fd < 0) return;
+        MoveExchangeH b(std::move(a));
+        if (a.fd >= 0) close(a.fd);
+        close(b.fd);
+    }
+    {
+        // Compiler-defaulted move ctor wrapping MoveNullH.
+        OuterMoveNullH a(open("a", 0));
+        if (a.inner.fd < 0) return;
+        OuterMoveNullH b(std::move(a));
+        if (a.inner.fd >= 0) close(a.inner.fd);
+        close(b.inner.fd);
+    }
+    {
+        // Compiler-defaulted copy ctor wrapping DupCopyH + shared fd field.
+        OuterDefaultedDupH a(open("a", 0), open("b", 0));
+        OuterDefaultedDupH b(a);
+        if (a.inner.fd >= 0) close(a.inner.fd);
+        if (b.inner.fd >= 0) close(b.inner.fd);
+        if (a.shared >= 0) close(a.shared);
+    }
+    {
+        // Compiler-defaulted copy ctor on derived class inheriting DupCopyH.
+        DerivedDefaultedDupH a(open("a", 0), open("b", 0));
+        DerivedDefaultedDupH b(a);
+        if (a.fd >= 0) close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+        if (b.extra >= 0) close(b.extra);
+    }
+    {
+        // User-provided dup copy assignment does not falsely alias b.fd to a.fd.
+        UserDupAssignH a(open("a", 0));
+        if (a.fd < 0) return;
+        UserDupAssignH b(-1);
+        b = a;
+        close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+    }
+    {
+        // Defaulted copy ctor with non-trivial RAII sibling field still aliases fd cleanly.
+        DefaultedWithRaiiFieldH a{open("a", 0), {}};
+        if (a.fd < 0) return;
+        DefaultedWithRaiiFieldH b(a);
+        close(b.fd);
+    }
+}
+
+void bad_r19_dup_copy_ctor_leak_copy() {
+    // Exact Codex leak case: closing a.fd leaves b.fd (acquired by dup) leaked.
+    DupCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    DupCopyH b(a);
+    close(a.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_dup_copy_ctor_leak_orig() {
+    DupCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    DupCopyH b(a);
+    if (b.fd >= 0) close(b.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_cond_dup_copy_ctor_leak() {
+    CondDupCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    CondDupCopyH b(a);
+    close(a.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_delegating_dup_copy_ctor_leak() {
+    DelegatingDupCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    DelegatingDupCopyH b(a);
+    close(a.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_discarded_dup_copy_temp() {
+    DupCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    (void)DupCopyH(a);  // expected-warning {{resource handle leaked without release}}
+    close(a.fd);
+}
+
+DupCopyH bad_r19_explicit_copy_return_leaks_orig() {
+    DupCopyH a(open("a", 0));
+    if (a.fd < 0) return DupCopyH(-1);
+    return DupCopyH(a);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r19_user_alias_copy_double_close() {
+    UserAliasCopyH a(open("a", 0));
+    if (a.fd < 0) return;
+    UserAliasCopyH b(a);
+    close(a.fd);
+    close(b.fd);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_r19_two_field_copy_double_close() {
+    TwoFieldCopyH a(open("a", 0), open("b", 0));
+    TwoFieldCopyH b(a);
+    if (a.a >= 0) {
+        close(a.a);
+        close(b.a);  // expected-warning {{double release/close of resource handle}}
+    }
+    if (b.b >= 0) close(b.b);
+}
+
+void bad_r19_mixed_copy_leak_and_double_close() {
+    {
+        MixedCopyH a(open("a", 0), open("b", 0));
+        MixedCopyH b(a);
+        if (a.aliased >= 0) {
+            close(a.aliased);
+            close(b.aliased);  // expected-warning {{double release/close of resource handle}}
+        }
+        if (a.cloned >= 0) close(a.cloned);
+        if (b.cloned >= 0) close(b.cloned);
+    }
+    {
+        MixedCopyH a(open("a", 0), open("b", 0));
+        MixedCopyH b(a);
+        if (a.aliased >= 0) close(a.aliased);
+        if (a.cloned >= 0) close(a.cloned);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r19_move_null_leak_when_only_src_closed() {
+    MoveNullH a(open("a", 0));
+    if (a.fd < 0) return;
+    MoveNullH b(std::move(a));
+    // a.fd was nulled to -1; closing a.fd does not close b.fd.
+    close(a.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_move_exchange_leak() {
+    MoveExchangeH a(open("a", 0));
+    if (a.fd < 0) return;
+    MoveExchangeH b(std::move(a));
+    (void)b;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r19_outer_defaulted_dup_leak_and_double_close() {
+    {
+        OuterDefaultedDupH a(open("a", 0), open("b", 0));
+        OuterDefaultedDupH b(a);
+        if (a.inner.fd >= 0) close(a.inner.fd);
+        if (a.shared >= 0) close(a.shared);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        OuterDefaultedDupH a(open("a", 0), open("b", 0));
+        OuterDefaultedDupH b(a);
+        if (a.inner.fd >= 0) close(a.inner.fd);
+        if (b.inner.fd >= 0) close(b.inner.fd);
+        if (a.shared >= 0) {
+            close(a.shared);
+            close(b.shared);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+}
+
+void bad_r19_derived_defaulted_dup_leak_and_double_close() {
+    {
+        DerivedDefaultedDupH a(open("a", 0), open("b", 0));
+        DerivedDefaultedDupH b(a);
+        if (a.fd >= 0) close(a.fd);
+        if (a.extra >= 0) close(a.extra);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        DerivedDefaultedDupH a(open("a", 0), open("b", 0));
+        DerivedDefaultedDupH b(a);
+        if (a.fd >= 0) close(a.fd);
+        if (b.fd >= 0) close(b.fd);
+        if (a.extra >= 0) {
+            close(a.extra);
+            close(b.extra);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+}
+
+void bad_r19_user_dup_assign_leaks_src() {
+    UserDupAssignH a(open("a", 0));
+    if (a.fd < 0) return;
+    UserDupAssignH b(-1);
+    b = a;
+    if (b.fd >= 0) close(b.fd);
+}  // expected-warning {{resource handle leaked without release}}

@@ -1397,6 +1397,10 @@ const LambdaCaptureSummary* lookup_lambda_call_summary_in_map(
     return nullptr;
 }
 
+bool is_fieldwise_identity_copy_or_move_ctor(
+    const CXXConstructorDecl* decl,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited = nullptr);
+
 // Resolve the Slot whose handle/value is produced by `expr` after its side effects
 // have been evaluated. Unwraps side-effecting expressions (`BO_Assign`, `OO_Equal`,
 // `BO_Comma`), non-void explicit casts, `ConditionalOperator` when both branches resolve
@@ -1472,7 +1476,7 @@ const Slot* extract_result_slot(
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
         const CXXConstructorDecl* decl = ctor->getConstructor();
         if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
-            decl->isCopyOrMoveConstructor()) {
+            is_fieldwise_identity_copy_or_move_ctor(decl)) {
             return extract_result_slot(ctor->getArg(0), fn, slots, state, lambda_summaries);
         }
         return nullptr;
@@ -1622,6 +1626,135 @@ bool is_ctor_defaulted(const CXXConstructorDecl* decl) {
     return false;
 }
 
+bool is_method_defaulted(const CXXMethodDecl* decl) {
+    if (!decl) return false;
+    if (decl->isDefaulted()) return true;
+    if (const auto* def = dyn_cast_or_null<CXXMethodDecl>(decl->getDefinition())) {
+        return def->isDefaulted();
+    }
+    return false;
+}
+
+// Returns true only when `decl` is a trivial or compiler-defaulted copy/move constructor
+// whose non-RAII base/member subobjects also perform fieldwise identity copy/move.
+bool is_fieldwise_identity_copy_or_move_ctor(
+    const CXXConstructorDecl* decl,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited) {
+    if (!decl || !decl->isCopyOrMoveConstructor()) return false;
+    if (decl->isTrivial()) return true;
+    if (!is_ctor_defaulted(decl)) return false;
+    const CXXRecordDecl* rec = decl->getParent();
+    if (!rec || !rec->hasDefinition()) return false;
+    llvm::SmallPtrSet<const CXXRecordDecl*, 8> local_visited;
+    auto* v = visited ? visited : &local_visited;
+    if (!v->insert(rec).second) return true;
+    const bool is_move = decl->isMoveConstructor();
+    auto sub_record_ok = [&](const CXXRecordDecl* sub) -> bool {
+        if (!sub || !sub->hasDefinition() || is_raii_class(sub)) return true;
+        bool has_matching = false;
+        for (const CXXConstructorDecl* c : sub->ctors()) {
+            if (!c || c->isDeleted()) continue;
+            if (is_move ? c->isMoveConstructor() : c->isCopyConstructor()) {
+                has_matching = true;
+                if (!is_fieldwise_identity_copy_or_move_ctor(c, v)) return false;
+            }
+        }
+        if (is_move && !has_matching) {
+            for (const CXXConstructorDecl* c : sub->ctors()) {
+                if (!c || c->isDeleted()) continue;
+                if (c->isCopyConstructor()) {
+                    if (!is_fieldwise_identity_copy_or_move_ctor(c, v)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    for (const CXXBaseSpecifier& base : rec->bases()) {
+        if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+            if (!sub_record_ok(brec)) {
+                v->erase(rec);
+                return false;
+            }
+        }
+    }
+    for (const FieldDecl* field : rec->fields()) {
+        if (!field || field->isUnnamedBitField()) continue;
+        QualType ft = field->getType().getNonReferenceType();
+        while (const auto* arr = dyn_cast_or_null<ConstantArrayType>(ft.getTypePtrOrNull())) {
+            ft = arr->getElementType();
+        }
+        if (const CXXRecordDecl* frec = ft->getAsCXXRecordDecl()) {
+            if (!sub_record_ok(frec)) {
+                v->erase(rec);
+                return false;
+            }
+        }
+    }
+    v->erase(rec);
+    return true;
+}
+
+// Returns true only when `decl` is a trivial or compiler-defaulted copy/move assignment
+// operator whose non-RAII base/member subobjects also perform fieldwise identity assignment.
+bool is_fieldwise_identity_copy_or_move_assign(
+    const CXXMethodDecl* decl,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited = nullptr) {
+    if (!decl || (!decl->isCopyAssignmentOperator() && !decl->isMoveAssignmentOperator())) {
+        return false;
+    }
+    if (decl->isTrivial()) return true;
+    if (!is_method_defaulted(decl)) return false;
+    const CXXRecordDecl* rec = decl->getParent();
+    if (!rec || !rec->hasDefinition()) return false;
+    llvm::SmallPtrSet<const CXXRecordDecl*, 8> local_visited;
+    auto* v = visited ? visited : &local_visited;
+    if (!v->insert(rec).second) return true;
+    const bool is_move = decl->isMoveAssignmentOperator();
+    auto sub_record_ok = [&](const CXXRecordDecl* sub) -> bool {
+        if (!sub || !sub->hasDefinition() || is_raii_class(sub)) return true;
+        bool has_matching = false;
+        for (const CXXMethodDecl* m : sub->methods()) {
+            if (!m || m->isDeleted()) continue;
+            if (is_move ? m->isMoveAssignmentOperator() : m->isCopyAssignmentOperator()) {
+                has_matching = true;
+                if (!is_fieldwise_identity_copy_or_move_assign(m, v)) return false;
+            }
+        }
+        if (is_move && !has_matching) {
+            for (const CXXMethodDecl* m : sub->methods()) {
+                if (!m || m->isDeleted()) continue;
+                if (m->isCopyAssignmentOperator()) {
+                    if (!is_fieldwise_identity_copy_or_move_assign(m, v)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    for (const CXXBaseSpecifier& base : rec->bases()) {
+        if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+            if (!sub_record_ok(brec)) {
+                v->erase(rec);
+                return false;
+            }
+        }
+    }
+    for (const FieldDecl* field : rec->fields()) {
+        if (!field || field->isUnnamedBitField()) continue;
+        QualType ft = field->getType().getNonReferenceType();
+        while (const auto* arr = dyn_cast_or_null<ConstantArrayType>(ft.getTypePtrOrNull())) {
+            ft = arr->getElementType();
+        }
+        if (const CXXRecordDecl* frec = ft->getAsCXXRecordDecl()) {
+            if (!sub_record_ok(frec)) {
+                v->erase(rec);
+                return false;
+            }
+        }
+    }
+    v->erase(rec);
+    return true;
+}
+
 // Returns true only when `decl` is guaranteed not to execute a user-provided body that
 // could release, escape, or overwrite resources acquired by member/default initializers.
 bool ctor_has_trivial_empty_body(const CXXConstructorDecl* decl) {
@@ -1633,20 +1766,31 @@ bool ctor_has_trivial_empty_body(const CXXConstructorDecl* decl) {
     return body && body->body_empty();
 }
 
-// Map constructor parameter indices to the member field paths they initialize
-// in a non-RAII constructor (e.g., `pair(A a, B b) : first(a), second(b) {}`).
+// Map constructor parameter indices (optionally a sub-field chain `src_path` on that param,
+// e.g. `other.fd`) to the member field paths they initialize in a non-RAII constructor.
 struct CtorParamPath {
     unsigned param_idx = 0;
+    llvm::SmallVector<FieldStep, 4> src_path;
     llvm::SmallVector<FieldStep, 4> path;
 
     bool operator==(const CtorParamPath& other) const {
-        return param_idx == other.param_idx && path == other.path;
+        return param_idx == other.param_idx && src_path == other.src_path && path == other.path;
+    }
+};
+
+struct CtorParamReset {
+    unsigned param_idx = 0;
+    llvm::SmallVector<FieldStep, 4> src_path;
+
+    bool operator==(const CtorParamReset& other) const {
+        return param_idx == other.param_idx && src_path == other.src_path;
     }
 };
 
 struct CtorParamSummary {
     bool has_definition = false;
     llvm::SmallVector<CtorParamPath, 4> surviving_param_paths;
+    llvm::SmallVector<CtorParamReset, 4> reset_param_paths;
     llvm::SmallVector<unsigned, 4> consumed_params;
     llvm::SmallVector<unsigned, 4> opaque_params;
 
@@ -1659,6 +1803,88 @@ struct CtorParamSummary {
         return std::find(opaque_params.begin(), opaque_params.end(), idx) != opaque_params.end();
     }
 };
+
+// Returns true if `expr` is a simple non-resource invalidation sentinel (e.g. `-1`, `0`,
+// `nullptr`, `NULL`) commonly used when a move constructor nulls out a source handle.
+bool is_sentinel_reset_rhs(const Expr* expr) {
+    expr = strip_wrappers(expr);
+    if (!expr) return false;
+    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+            return is_sentinel_reset_rhs(cast_expr->getSubExpr());
+        }
+        return false;
+    }
+    if (isa<CXXNullPtrLiteralExpr>(expr) || isa<GNUNullExpr>(expr)) return true;
+    if (const auto* lit = dyn_cast<IntegerLiteral>(expr)) {
+        return lit->getValue().isZero();
+    }
+    if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_Minus) {
+        if (const auto* lit = dyn_cast_or_null<IntegerLiteral>(strip_wrappers(un->getSubExpr()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns true if `expr` refers to parameter `out_param_idx` of `def` (`out_src_path` empty)
+// or a non-arrow member chain rooted at that parameter (`out_src_path` outermost-to-innermost).
+bool extract_param_field_path(const Expr* expr,
+                              const CXXConstructorDecl* def,
+                              unsigned& out_param_idx,
+                              llvm::SmallVectorImpl<FieldStep>& out_src_path) {
+    expr = strip_wrappers(expr);
+    if (!expr || !def) return false;
+    if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+        if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+            return extract_param_field_path(cast_expr->getSubExpr(), def, out_param_idx,
+                                            out_src_path);
+        }
+        return false;
+    }
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
+            for (unsigned i = 0; i < def->getNumParams(); ++i) {
+                if (def->getParamDecl(i) == pv) {
+                    out_param_idx = i;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+        if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
+            if (extract_param_field_path(mem->getBase(), def, out_param_idx, out_src_path)) {
+                out_src_path.push_back(FieldStep{field, -1});
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Recognizes `std::exchange(param[.field...], sentinel)` in a constructor initializer or body.
+bool extract_std_exchange_param_path(const Expr* expr,
+                                     const CXXConstructorDecl* def,
+                                     unsigned& out_param_idx,
+                                     llvm::SmallVectorImpl<FieldStep>& out_src_path,
+                                     bool& out_resets_sentinel) {
+    out_resets_sentinel = false;
+    expr = strip_wrappers(expr);
+    const auto* call = dyn_cast_or_null<CallExpr>(expr);
+    if (!call || call->getNumArgs() < 2) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !is_global_or_std_ns(callee) || !callee->getIdentifier() ||
+        callee->getName() != "exchange") {
+        return false;
+    }
+    if (!extract_param_field_path(call->getArg(0), def, out_param_idx, out_src_path)) {
+        return false;
+    }
+    out_resets_sentinel = is_sentinel_reset_rhs(call->getArg(1));
+    return true;
+}
 
 bool field_path_has_prefix(llvm::ArrayRef<FieldStep> full, llvm::ArrayRef<FieldStep> prefix) {
     return full.size() >= prefix.size() &&
@@ -1722,6 +1948,10 @@ void collect_param_indices_in_init_expr(const Expr* expr,
         }
         return;
     }
+    if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+        collect_param_indices_in_init_expr(mem->getBase(), def, out, depth + 1);
+        return;
+    }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
         collect_param_indices_in_init_expr(cond->getTrueExpr(), def, out, depth + 1);
         collect_param_indices_in_init_expr(cond->getFalseExpr(), def, out, depth + 1);
@@ -1755,6 +1985,7 @@ void collect_param_paths_from_expr(
     const CXXConstructorDecl* def,
     llvm::SmallVectorImpl<FieldStep>& cur_path,
     llvm::SmallVectorImpl<CtorParamPath>& out_paths,
+    llvm::SmallVectorImpl<CtorParamReset>& reset_paths,
     llvm::SmallDenseSet<unsigned, 4>& consumed_params,
     llvm::SmallDenseSet<unsigned, 4>& opaque_params,
     std::unordered_map<const CXXConstructorDecl*, CtorParamSummary>& cache,
@@ -1765,30 +1996,45 @@ void collect_param_paths_from_expr(
     expr = strip_wrappers(expr);
     if (!expr) return;
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
-        collect_param_paths_from_expr(die->getExpr(), def, cur_path, out_paths, consumed_params,
-                                      opaque_params, cache, active_ctors, depth + 1,
-                                      this_prefix_len);
+        collect_param_paths_from_expr(die->getExpr(), def, cur_path, out_paths, reset_paths,
+                                      consumed_params, opaque_params, cache, active_ctors,
+                                      depth + 1, this_prefix_len);
         return;
     }
     if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
         if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
             collect_param_paths_from_expr(cast_expr->getSubExpr(), def, cur_path, out_paths,
-                                          consumed_params, opaque_params, cache, active_ctors,
-                                          depth + 1, this_prefix_len);
+                                          reset_paths, consumed_params, opaque_params, cache,
+                                          active_ctors, depth + 1, this_prefix_len);
         }
         return;
     }
-    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-        if (const auto* pv = dyn_cast<ParmVarDecl>(ref->getDecl())) {
-            for (unsigned i = 0; i < def->getNumParams(); ++i) {
-                if (def->getParamDecl(i) == pv) {
-                    out_paths.push_back(CtorParamPath{
-                        i, llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
-                    return;
+    {
+        unsigned param_idx = 0;
+        llvm::SmallVector<FieldStep, 4> src_path;
+        if (extract_param_field_path(expr, def, param_idx, src_path)) {
+            out_paths.push_back(CtorParamPath{
+                param_idx, std::move(src_path),
+                llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
+            return;
+        }
+    }
+    {
+        unsigned param_idx = 0;
+        llvm::SmallVector<FieldStep, 4> src_path;
+        bool resets_sentinel = false;
+        if (extract_std_exchange_param_path(expr, def, param_idx, src_path, resets_sentinel)) {
+            if (resets_sentinel) {
+                CtorParamReset reset{param_idx, src_path};
+                if (std::find(reset_paths.begin(), reset_paths.end(), reset) == reset_paths.end()) {
+                    reset_paths.push_back(std::move(reset));
                 }
             }
+            out_paths.push_back(CtorParamPath{
+                param_idx, std::move(src_path),
+                llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
+            return;
         }
-        return;
     }
     {
         llvm::SmallVector<FieldStep, 4> this_path;
@@ -1803,7 +2049,8 @@ void collect_param_paths_from_expr(
                     llvm::SmallVector<FieldStep, 4> dst_path(cur_path.begin(), cur_path.end());
                     dst_path.append(out_paths[j].path.begin() + full_src.size(),
                                     out_paths[j].path.end());
-                    out_paths.push_back(CtorParamPath{out_paths[j].param_idx, std::move(dst_path)});
+                    out_paths.push_back(CtorParamPath{out_paths[j].param_idx, out_paths[j].src_path,
+                                                      std::move(dst_path)});
                 }
             }
             return;
@@ -1852,9 +2099,9 @@ void collect_param_paths_from_expr(
                             ? obj_prefix_len
                             : this_prefix_len;
                     cur_path.push_back(FieldStep{uf, -1});
-                    collect_param_paths_from_expr(elem, def, cur_path, out_paths, consumed_params,
-                                                  opaque_params, cache, active_ctors, depth + 1,
-                                                  elem_prefix);
+                    collect_param_paths_from_expr(elem, def, cur_path, out_paths, reset_paths,
+                                                  consumed_params, opaque_params, cache,
+                                                  active_ctors, depth + 1, elem_prefix);
                     cur_path.pop_back();
                 }
             } else {
@@ -1867,7 +2114,7 @@ void collect_param_paths_from_expr(
                             isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                                 ? obj_prefix_len
                                 : this_prefix_len;
-                        collect_param_paths_from_expr(elem, def, cur_path, out_paths,
+                        collect_param_paths_from_expr(elem, def, cur_path, out_paths, reset_paths,
                                                       consumed_params, opaque_params, cache,
                                                       active_ctors, depth + 1, elem_prefix);
                     }
@@ -1885,9 +2132,9 @@ void collect_param_paths_from_expr(
                             ? obj_prefix_len
                             : this_prefix_len;
                     cur_path.push_back(FieldStep{field, -1});
-                    collect_param_paths_from_expr(elem, def, cur_path, out_paths, consumed_params,
-                                                  opaque_params, cache, active_ctors, depth + 1,
-                                                  elem_prefix);
+                    collect_param_paths_from_expr(elem, def, cur_path, out_paths, reset_paths,
+                                                  consumed_params, opaque_params, cache,
+                                                  active_ctors, depth + 1, elem_prefix);
                     cur_path.pop_back();
                 }
             }
@@ -1905,8 +2152,8 @@ void collect_param_paths_from_expr(
             }
             return;
         }
-        if (inner_decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
-            collect_param_paths_from_expr(ctor->getArg(0), def, cur_path, out_paths,
+        if (is_fieldwise_identity_copy_or_move_ctor(inner_decl) && ctor->getNumArgs() == 1) {
+            collect_param_paths_from_expr(ctor->getArg(0), def, cur_path, out_paths, reset_paths,
                                           consumed_params, opaque_params, cache, active_ctors,
                                           depth + 1, this_prefix_len);
             return;
@@ -1926,13 +2173,39 @@ void collect_param_paths_from_expr(
                 for (unsigned p : pidxs) opaque_params.insert(p);
             }
         }
+        for (const CtorParamReset& rp : inner_sum.reset_param_paths) {
+            if (rp.param_idx >= ctor->getNumArgs()) continue;
+            unsigned outer_param = 0;
+            llvm::SmallVector<FieldStep, 4> outer_src;
+            if (extract_param_field_path(ctor->getArg(rp.param_idx), def, outer_param, outer_src)) {
+                outer_src.append(rp.src_path.begin(), rp.src_path.end());
+                CtorParamReset combined{outer_param, std::move(outer_src)};
+                if (std::find(reset_paths.begin(), reset_paths.end(), combined) ==
+                    reset_paths.end()) {
+                    reset_paths.push_back(std::move(combined));
+                }
+            }
+        }
         for (const CtorParamPath& entry : inner_sum.surviving_param_paths) {
             if (entry.param_idx >= ctor->getNumArgs()) continue;
             const size_t saved_len = cur_path.size();
             cur_path.append(entry.path.begin(), entry.path.end());
-            collect_param_paths_from_expr(ctor->getArg(entry.param_idx), def, cur_path, out_paths,
-                                          consumed_params, opaque_params, cache, active_ctors,
-                                          depth + 1, this_prefix_len);
+            if (entry.src_path.empty()) {
+                collect_param_paths_from_expr(ctor->getArg(entry.param_idx), def, cur_path,
+                                              out_paths, reset_paths, consumed_params,
+                                              opaque_params, cache, active_ctors, depth + 1,
+                                              this_prefix_len);
+            } else {
+                unsigned outer_param = 0;
+                llvm::SmallVector<FieldStep, 4> outer_src;
+                if (extract_param_field_path(ctor->getArg(entry.param_idx), def, outer_param,
+                                             outer_src)) {
+                    outer_src.append(entry.src_path.begin(), entry.src_path.end());
+                    out_paths.push_back(CtorParamPath{
+                        outer_param, std::move(outer_src),
+                        llvm::SmallVector<FieldStep, 4>(cur_path.begin(), cur_path.end())});
+                }
+            }
             cur_path.resize(saved_len);
         }
     }
@@ -1950,8 +2223,10 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
     llvm::SmallVector<CtorParamPath, 4> field_paths;
     llvm::SmallVector<CtorParamPath, 4> body_assigned_paths;
     llvm::SmallVector<CtorParamPath, 4> overwritten_paths;
+    llvm::SmallVector<CtorParamReset, 4> reset_param_paths;
     llvm::SmallDenseSet<unsigned, 4> consumed_params;
     llvm::SmallDenseSet<unsigned, 4> opaque_params;
+    unsigned branch_depth = 0;
 
     static bool is_known_non_releasing_io(const FunctionDecl* callee) {
         if (!callee || !is_global_or_std_ns(callee) || !callee->getIdentifier()) return false;
@@ -1972,6 +2247,13 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
 
     static void add_unique_path(llvm::SmallVectorImpl<CtorParamPath>& vec,
                                 const CtorParamPath& entry) {
+        if (std::find(vec.begin(), vec.end(), entry) == vec.end()) {
+            vec.push_back(entry);
+        }
+    }
+
+    static void add_unique_reset(llvm::SmallVectorImpl<CtorParamReset>& vec,
+                                 const CtorParamReset& entry) {
         if (std::find(vec.begin(), vec.end(), entry) == vec.end()) {
             vec.push_back(entry);
         }
@@ -2023,6 +2305,14 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
         if (extract_this_field_path(expr, this_path)) {
             collect_params_for_this_path(this_path, out);
             return;
+        }
+        {
+            unsigned param_idx = 0;
+            llvm::SmallVector<FieldStep, 4> param_path;
+            if (extract_param_field_path(expr, ctor_def, param_idx, param_path)) {
+                add_unique(out, param_idx);
+                return;
+            }
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Comma) {
@@ -2100,6 +2390,30 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
         }
         llvm::SmallVector<FieldStep, 4> lhs_path;
         if (extract_this_field_path(lhs, lhs_path) && !lhs_path.empty()) {
+            unsigned direct_param = 0;
+            llvm::SmallVector<FieldStep, 4> direct_src;
+            bool is_exchange_reset = false;
+            const bool is_direct_param =
+                extract_param_field_path(rhs, ctor_def, direct_param, direct_src) ||
+                extract_std_exchange_param_path(rhs, ctor_def, direct_param, direct_src,
+                                                is_exchange_reset);
+            if (is_direct_param) {
+                for (const CtorParamPath& entry : field_paths) {
+                    if (field_path_has_prefix(entry.path, lhs_path) ||
+                        field_path_has_prefix(lhs_path, entry.path)) {
+                        if (entry.param_idx != direct_param || entry.src_path != direct_src) {
+                            add_unique_path(overwritten_paths, entry);
+                        }
+                    }
+                }
+                if (is_exchange_reset && branch_depth == 0) {
+                    add_unique_reset(reset_param_paths, CtorParamReset{direct_param, direct_src});
+                }
+                CtorParamPath assigned{direct_param, std::move(direct_src), lhs_path};
+                add_unique_path(field_paths, assigned);
+                add_unique_path(body_assigned_paths, assigned);
+                return;
+            }
             llvm::SmallVector<unsigned, 2> rhs_params;
             collect_expr_params(rhs, rhs_params, false);
             for (const CtorParamPath& entry : field_paths) {
@@ -2112,11 +2426,26 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
                 }
             }
             for (unsigned idx : rhs_params) {
-                CtorParamPath assigned{idx, lhs_path};
+                CtorParamPath assigned{idx, {}, lhs_path};
                 add_unique_path(field_paths, assigned);
                 add_unique_path(body_assigned_paths, assigned);
             }
             return;
+        }
+        {
+            unsigned lhs_param = 0;
+            llvm::SmallVector<FieldStep, 4> lhs_param_path;
+            if (extract_param_field_path(lhs, ctor_def, lhs_param, lhs_param_path)) {
+                if (is_sentinel_reset_rhs(rhs)) {
+                    if (branch_depth == 0) {
+                        add_unique_reset(reset_param_paths,
+                                         CtorParamReset{lhs_param, std::move(lhs_param_path)});
+                    }
+                    return;
+                }
+                mark_consumed_expr(rhs, false);
+                return;
+            }
         }
         // Assigning a parameter/field into external storage (global, *ptr, array, etc.) escapes it.
         mark_consumed_expr(rhs, false);
@@ -2146,9 +2475,61 @@ public:
     const llvm::SmallVectorImpl<CtorParamPath>& get_body_assigned_paths() const {
         return body_assigned_paths;
     }
+    const llvm::SmallVectorImpl<CtorParamReset>& get_reset_param_paths() const {
+        return reset_param_paths;
+    }
     bool is_overwritten(const CtorParamPath& entry) const {
         return std::find(overwritten_paths.begin(), overwritten_paths.end(), entry) !=
                overwritten_paths.end();
+    }
+
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (Stmt* init = s->getInit()) TraverseStmt(init);
+        if (VarDecl* cond_var = s->getConditionVariable()) TraverseDecl(cond_var);
+        if (Expr* cond = s->getCond()) TraverseStmt(cond);
+        ++branch_depth;
+        if (Stmt* th = s->getThen()) TraverseStmt(th);
+        if (Stmt* el = s->getElse()) TraverseStmt(el);
+        --branch_depth;
+        return true;
+    }
+    bool TraverseConditionalOperator(ConditionalOperator* c) {
+        if (!c) return true;
+        TraverseStmt(c->getCond());
+        ++branch_depth;
+        TraverseStmt(c->getTrueExpr());
+        TraverseStmt(c->getFalseExpr());
+        --branch_depth;
+        return true;
+    }
+    bool TraverseWhileStmt(WhileStmt* s) {
+        if (!s) return true;
+        ++branch_depth;
+        const bool ok = RecursiveASTVisitor::TraverseWhileStmt(s);
+        --branch_depth;
+        return ok;
+    }
+    bool TraverseForStmt(ForStmt* s) {
+        if (!s) return true;
+        ++branch_depth;
+        const bool ok = RecursiveASTVisitor::TraverseForStmt(s);
+        --branch_depth;
+        return ok;
+    }
+    bool TraverseDoStmt(DoStmt* s) {
+        if (!s) return true;
+        ++branch_depth;
+        const bool ok = RecursiveASTVisitor::TraverseDoStmt(s);
+        --branch_depth;
+        return ok;
+    }
+    bool TraverseSwitchStmt(SwitchStmt* s) {
+        if (!s) return true;
+        ++branch_depth;
+        const bool ok = RecursiveASTVisitor::TraverseSwitchStmt(s);
+        --branch_depth;
+        return ok;
     }
 
     // Skip unevaluated operands (sizeof, decltype, noexcept, alignof, non-evaluated typeid).
@@ -2188,7 +2569,9 @@ public:
         }
         const FunctionDecl* saved_fn = current_fn;
         current_fn = nested->getCallOperator();
+        ++branch_depth;
         TraverseStmt(nested->getBody());
+        --branch_depth;
         current_fn = saved_fn;
         return true;
     }
@@ -2289,7 +2672,7 @@ public:
         const CXXConstructorDecl* decl = ctor->getConstructor();
         const bool raii = decl && is_raii_class(decl->getParent());
         const CtorParamSummary* inner_sum = nullptr;
-        if (!raii && decl && !decl->isCopyOrMoveConstructor()) {
+        if (!raii && decl && !is_fieldwise_identity_copy_or_move_ctor(decl)) {
             inner_sum = &summarize_ctor_params_impl(decl, cache, active_ctors, depth + 1);
         }
         for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
@@ -2330,11 +2713,13 @@ const CtorParamSummary& summarize_ctor_params_impl(
     if (!active_ctors.insert(decl).second) return kEmptySummary;
 
     CtorParamSummary summary;
-    if (is_ctor_defaulted(decl)) {
+    const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+    if (is_ctor_defaulted(decl) && (!def || def->inits().empty())) {
         summary.has_definition = true;
-    } else if (const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition())) {
+    } else if (def) {
         summary.has_definition = true;
         llvm::SmallVector<CtorParamPath, 4> raw_paths;
+        llvm::SmallVector<CtorParamReset, 4> raw_resets;
         llvm::SmallDenseSet<unsigned, 4> consumed_params;
         llvm::SmallDenseSet<unsigned, 4> opaque_params;
         llvm::SmallVector<FieldStep, 4> cur_path;
@@ -2344,12 +2729,12 @@ const CtorParamSummary& summarize_ctor_params_impl(
                 if (const FieldDecl* field = init->getAnyMember()) {
                     cur_path.push_back(FieldStep{field, -1});
                     collect_param_paths_from_expr(init->getInit(), def, cur_path, raw_paths,
-                                                  consumed_params, opaque_params, cache,
+                                                  raw_resets, consumed_params, opaque_params, cache,
                                                   active_ctors, depth + 1);
                     cur_path.pop_back();
                 }
             } else if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
-                collect_param_paths_from_expr(init->getInit(), def, cur_path, raw_paths,
+                collect_param_paths_from_expr(init->getInit(), def, cur_path, raw_paths, raw_resets,
                                               consumed_params, opaque_params, cache, active_ctors,
                                               depth + 1);
             }
@@ -2363,6 +2748,11 @@ const CtorParamSummary& summarize_ctor_params_impl(
             }
             for (unsigned idx : analyzer.get_opaque_params()) {
                 opaque_params.insert(idx);
+            }
+            for (const CtorParamReset& r : analyzer.get_reset_param_paths()) {
+                if (std::find(raw_resets.begin(), raw_resets.end(), r) == raw_resets.end()) {
+                    raw_resets.push_back(r);
+                }
             }
             for (const CtorParamPath& entry : raw_paths) {
                 if (!consumed_params.count(entry.param_idx) &&
@@ -2397,6 +2787,11 @@ const CtorParamSummary& summarize_ctor_params_impl(
             }
         }
 
+        for (const CtorParamReset& r : raw_resets) {
+            if (!consumed_params.count(r.param_idx) && !opaque_params.count(r.param_idx)) {
+                summary.reset_param_paths.push_back(r);
+            }
+        }
         for (unsigned idx : consumed_params) summary.consumed_params.push_back(idx);
         for (unsigned idx : opaque_params) {
             if (!consumed_params.count(idx)) summary.opaque_params.push_back(idx);
@@ -2458,7 +2853,7 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
-                decl->isCopyOrMoveConstructor()) {
+                is_fieldwise_identity_copy_or_move_ctor(decl)) {
                 mark_release_arg_commas(ctor->getArg(0));
             }
             return;
@@ -2525,7 +2920,7 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(base)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent())) {
-                if (decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+                if (is_fieldwise_identity_copy_or_move_ctor(decl) && ctor->getNumArgs() == 1) {
                     mark_consumed_temp_member(ctor->getArg(0), field, depth + 1);
                 } else {
                     consumed_ctor_fields[ctor].push_back(field);
@@ -2662,7 +3057,7 @@ public:
             for (const Expr* arg : ctor->arguments()) mark_consumed_expr(arg);
         } else {
             const CtorParamSummary* summary =
-                decl->isCopyOrMoveConstructor()
+                is_fieldwise_identity_copy_or_move_ctor(decl)
                     ? nullptr
                     : &summarize_ctor_params(decl, ctor_param_cache);
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
@@ -2927,7 +3322,7 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
-                decl->isCopyOrMoveConstructor()) {
+                is_fieldwise_identity_copy_or_move_ctor(decl)) {
                 return resolve_tracked(ctor->getArg(0));
             }
             return nullptr;
@@ -4072,6 +4467,34 @@ private:
             return;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (decl && !ctor->isElidable() && !is_raii_class(decl->getParent()) &&
+                decl->isCopyOrMoveConstructor() && !is_fieldwise_identity_copy_or_move_ctor(decl) &&
+                ctor->getNumArgs() == 1) {
+                const CtorParamSummary& summary = summarize_ctor_params(decl, ctor_param_cache);
+                if (summary.has_definition) {
+                    const Expr* arg0 = ctor->getArg(0);
+                    if (summary.is_param_consumed(0) || summary.is_param_opaque(0)) {
+                        escape_return_expr(arg0, fn, state, diagnose);
+                    } else {
+                        const Slot* arg_slot = resolve_result_slot(arg0, fn, &state);
+                        for (const CtorParamPath& entry : summary.surviving_param_paths) {
+                            if (entry.param_idx != 0) continue;
+                            if (entry.src_path.empty()) {
+                                escape_return_expr(arg0, fn, state, diagnose);
+                                break;
+                            }
+                            if (arg_slot) {
+                                if (const Slot* sub =
+                                        current_slots->get_subpath(arg_slot, entry.src_path)) {
+                                    escape_slot(sub, arg0->getBeginLoc(), state, diagnose);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             for (const Expr* arg : ctor->arguments()) {
                 escape_return_expr(arg, fn, state, diagnose);
             }
@@ -4140,6 +4563,98 @@ private:
         }
     }
 
+    // Resolve the target destination slot produced by a direct rebind call
+    // (`dup2`/`dup3`, `signalfd` reconfig, `freopen`) when passed directly to a releaser.
+    const Slot* resolve_rebind_release_slot(const Expr* expr,
+                                            const FunctionDecl* fn,
+                                            const CfgState& state,
+                                            unsigned depth = 0) const {
+        if (!expr || depth > 8) return nullptr;
+        expr = strip_wrappers(expr);
+        if (!expr) return nullptr;
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                return resolve_rebind_release_slot(cast_expr->getSubExpr(), fn, state, depth + 1);
+            }
+            return nullptr;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                return resolve_rebind_release_slot(bin->getRHS(), fn, state, depth + 1);
+            }
+            return nullptr;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            const Slot* t =
+                resolve_rebind_release_slot(cond->getTrueExpr(), fn, state, depth + 1);
+            if (!t) return nullptr;
+            const Slot* f =
+                resolve_rebind_release_slot(cond->getFalseExpr(), fn, state, depth + 1);
+            if (!f) return nullptr;
+            if (t == f || state.are_aliased(t, f)) return t;
+            return nullptr;
+        }
+        const auto* call = dyn_cast<CallExpr>(expr);
+        if (!call) return nullptr;
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+            const Expr* arg1 = call->getArg(1);
+            const bool is_dup3 = callee && callee->getName() == "dup3";
+            int64_t cval = 0;
+            if (eval_int_const(arg1, cval)) {
+                if (cval < 3) return nullptr;
+                int64_t src_cval = 0;
+                const bool same_const_fd =
+                    eval_int_const(call->getArg(0), src_cval) && src_cval == cval;
+                const Slot* cslot = current_slots->find_const_fd(cval);
+                if (!cslot || !state.vars.count(cslot)) return nullptr;
+                const bool same_target =
+                    same_const_fd || is_same_dup_target(call, fn, state, cslot);
+                if (same_target &&
+                    (is_dup3 || state.get_slot(cslot).bits == ResourceValue::BitClosed)) {
+                    return nullptr;
+                }
+                return cslot;
+            }
+            if (const Slot* dst_slot = resolve_result_slot(arg1, fn, &state)) {
+                const bool same_target = is_same_dup_target(call, fn, state, dst_slot);
+                if (same_target &&
+                    (is_dup3 || state.get_slot(dst_slot).bits == ResourceValue::BitClosed)) {
+                    return nullptr;
+                }
+                if (state.vars.count(dst_slot) || dst_slot->has_param_root()) {
+                    return dst_slot;
+                }
+            }
+            return nullptr;
+        }
+        if (is_signalfd_fn(callee) && call->getNumArgs() >= 1) {
+            const Slot* fd_slot = nullptr;
+            const SignalfdMode mode = classify_signalfd_call(call, fn, state, fd_slot);
+            if ((mode == SignalfdMode::ReconfigSlot ||
+                 mode == SignalfdMode::MaybeAcquireReconfigSlot) &&
+                fd_slot && (state.vars.count(fd_slot) || fd_slot->has_param_root()) &&
+                state.get_slot(fd_slot).bits != ResourceValue::BitClosed) {
+                return fd_slot;
+            }
+            return nullptr;
+        }
+        if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+            const Expr* arg2 = call->getArg(2);
+            const Slot* stream_slot = resolve_result_slot(arg2, fn, &state);
+            if (!stream_slot) {
+                stream_slot = resolve_rebind_release_slot(arg2, fn, state, depth + 1);
+            }
+            if (stream_slot &&
+                (state.vars.count(stream_slot) || stream_slot->has_param_root()) &&
+                state.get_slot(stream_slot).bits != ResourceValue::BitClosed) {
+                return stream_slot;
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+
     void handle_release(const Expr* arg,
                         llvm::StringRef expected_kind,
                         SourceLocation call_loc,
@@ -4147,13 +4662,28 @@ private:
                         CfgState& state,
                         bool diagnose) {
         const Slot* slot = nullptr;
+        bool from_rebind_call = false;
         if (expected_kind == "fd") {
             slot = find_const_fd_slot_for_expr(arg);
         }
         if (!slot) {
             slot = resolve_result_slot(arg, fn, &state);
         }
+        if (!slot) {
+            slot = resolve_rebind_release_slot(arg, fn, state);
+            from_rebind_call = (slot != nullptr);
+        }
         if (!slot) return;
+
+        bool has_direct_rebind = false;
+        PendingRebindInfo rebind_info;
+        if (from_rebind_call) {
+            if (auto rb_it = state.pending_rebinds.find(slot);
+                rb_it != state.pending_rebinds.end() && rb_it->second.direct_call) {
+                rebind_info = rb_it->second;
+                has_direct_rebind = true;
+            }
+        }
 
         const auto group = state.alias_group(slot);
         bool any_closed = false;
@@ -4220,6 +4750,40 @@ private:
         for (auto& [wrapper, info] : state.adopted_from) {
             if (info.src_fd && state.are_aliased(info.src_fd, slot)) {
                 info.src_closed = true;
+            }
+        }
+
+        // For direct releases of rebind calls whose failure preserves the pre-call target
+        // (e.g. `close(dup2(src, dst))`, `close(signalfd(sfd, ...))`), the failure path passes
+        // -1 to the releaser (no-op) and retains the pre-call target state. Join that failure
+        // state back with the post-release success state.
+        if (has_direct_rebind && rebind_info.on_failure == RebindFailureAction::RestoreTarget) {
+            for (const auto& [sv, saved_rv] : rebind_info.saved_states) {
+                if (auto it = state.vars.find(sv); it != state.vars.end()) {
+                    it->second.join_from(saved_rv);
+                } else {
+                    state.vars[sv] = saved_rv;
+                }
+            }
+            if (!rebind_info.saved_open_deps.empty() && state.get_slot(slot).may_be_open()) {
+                llvm::SmallVector<const Slot*, 2> restored_deps;
+                bool all_live = true;
+                for (const Slot* d : rebind_info.saved_open_deps) {
+                    if (!d || !state.vars.count(d)) {
+                        all_live = false;
+                        break;
+                    }
+                    const Slot* mapped = state.alias_root(d);
+                    if (mapped != slot && !state.are_aliased(mapped, slot)) {
+                        restored_deps.push_back(mapped);
+                    }
+                }
+                if (all_live) {
+                    CfgState::normalize_dep_list(slot, restored_deps);
+                    if (!restored_deps.empty()) {
+                        state.open_alias_deps[slot] = std::move(restored_deps);
+                    }
+                }
             }
         }
     }
@@ -4555,7 +5119,7 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(rhs)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
-                decl->isCopyOrMoveConstructor()) {
+                is_fieldwise_identity_copy_or_move_ctor(decl)) {
                 return compute_rhs(ctor->getArg(0), fn, state, depth + 1, visited_default_inits,
                                    init_ctx);
             }
@@ -5035,42 +5599,114 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(rhs)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (!decl || is_raii_class(decl->getParent())) return false;
-            if (decl->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+            if (is_fieldwise_identity_copy_or_move_ctor(decl) && ctor->getNumArgs() == 1) {
                 return collect_aggregate_rhs(ctor->getArg(0), fn, state, prefix, out, depth + 1,
                                              visited_default_inits, visited_ctors, init_ctx);
             }
             if (ctor->getNumArgs() > 0) {
                 const CtorParamSummary& summary = summarize_ctor_params(decl, ctor_param_cache);
-                const bool allow_synthetic = ctor_has_trivial_empty_body(decl);
+                const bool allow_synthetic =
+                    ctor_has_trivial_empty_body(decl) && !decl->isCopyOrMoveConstructor();
+                struct MappedSrcRange {
+                    llvm::SmallVector<FieldStep, 4> src_path;
+                    size_t out_begin = 0;
+                    size_t out_end = 0;
+                    llvm::SmallVector<FieldStep, 4> first_prefix;
+                };
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* arg = ctor->getArg(i);
-                    bool mapped = false;
-                    size_t first_out_begin = 0;
-                    size_t first_out_end = 0;
-                    llvm::SmallVector<FieldStep, 4> first_prefix;
+                    bool mapped_any = false;
+                    llvm::SmallVector<MappedSrcRange, 4> mapped_ranges;
                     for (const CtorParamPath& entry : summary.surviving_param_paths) {
                         if (entry.param_idx != i) continue;
+                        mapped_any = true;
+                        const MappedSrcRange* prior = nullptr;
+                        for (const MappedSrcRange& mr : mapped_ranges) {
+                            if (mr.src_path == entry.src_path) {
+                                prior = &mr;
+                                break;
+                            }
+                        }
                         const size_t saved_len = prefix.size();
                         prefix.append(entry.path.begin(), entry.path.end());
-                        if (!mapped) {
-                            mapped = true;
-                            first_out_begin = out.size();
-                            first_prefix.assign(prefix.begin(), prefix.end());
-                            QualType ftype = (!entry.path.empty() && entry.path.back().field)
-                                                 ? entry.path.back().field->getType()
-                                                 : arg->getType();
-                            collect_field_init(arg, ftype, fn, state, prefix, out, depth + 1,
-                                               visited_default_inits, visited_ctors, init_ctx);
-                            first_out_end = out.size();
+                        if (!prior) {
+                            const size_t out_begin = out.size();
+                            llvm::SmallVector<FieldStep, 4> first_prefix(prefix.begin(),
+                                                                         prefix.end());
+                            if (entry.src_path.empty()) {
+                                QualType ftype = (!entry.path.empty() && entry.path.back().field)
+                                                     ? entry.path.back().field->getType()
+                                                     : arg->getType();
+                                collect_field_init(arg, ftype, fn, state, prefix, out, depth + 1,
+                                                   visited_default_inits, visited_ctors, init_ctx);
+                            } else if (const Slot* arg_slot =
+                                           resolve_result_slot(arg, fn, &state)) {
+                                if (const Slot* src_slot =
+                                        current_slots->get_subpath(arg_slot, entry.src_path)) {
+                                    const auto strict_subs =
+                                        state.slots_with_prefix(src_slot, /*strict=*/true);
+                                    if (!strict_subs.empty()) {
+                                        for (const Slot* s : strict_subs) {
+                                            llvm::SmallVector<FieldStep, 4> full(prefix.begin(),
+                                                                                 prefix.end());
+                                            full.append(s->path.begin() + src_slot->path.size(),
+                                                        s->path.end());
+                                            out.push_back(SubSlotRhs{
+                                                std::move(full), s->type,
+                                                RhsInfo{state.get_slot(s), s, nullptr, true, false},
+                                                arg->getBeginLoc()});
+                                        }
+                                    } else if (state.vars.count(src_slot) ||
+                                               src_slot->has_param_root()) {
+                                        QualType ftype =
+                                            (!entry.path.empty() && entry.path.back().field)
+                                                ? entry.path.back().field->getType()
+                                                : src_slot->type;
+                                        out.push_back(SubSlotRhs{
+                                            llvm::SmallVector<FieldStep, 4>(prefix.begin(),
+                                                                            prefix.end()),
+                                            ftype,
+                                            RhsInfo{state.get_slot(src_slot), src_slot, nullptr,
+                                                    true, false},
+                                            arg->getBeginLoc()});
+                                    }
+                                }
+                            } else {
+                                llvm::SmallVector<FieldStep, 4> empty_prefix;
+                                llvm::SmallVector<SubSlotRhs, 4> arg_subs;
+                                if (collect_aggregate_rhs(arg, fn, state, empty_prefix, arg_subs,
+                                                          depth + 1, visited_default_inits,
+                                                          visited_ctors, init_ctx)) {
+                                    for (const SubSlotRhs& asub : arg_subs) {
+                                        if (!field_path_has_prefix(asub.suffix, entry.src_path)) {
+                                            continue;
+                                        }
+                                        llvm::SmallVector<FieldStep, 4> full(prefix.begin(),
+                                                                             prefix.end());
+                                        full.append(asub.suffix.begin() + entry.src_path.size(),
+                                                    asub.suffix.end());
+                                        RhsInfo extracted = asub.info;
+                                        extracted.sibling_source_suffix.clear();
+                                        extracted.sibling_open_deps.clear();
+                                        extracted.from_sibling_init = false;
+                                        out.push_back(SubSlotRhs{std::move(full), asub.type,
+                                                                 std::move(extracted),
+                                                                 asub.expr_loc});
+                                    }
+                                }
+                            }
+                            mapped_ranges.push_back(MappedSrcRange{
+                                entry.src_path, out_begin, out.size(), std::move(first_prefix)});
                         } else {
                             // Alias subsequent fields initialized from the same constructor
-                            // argument (e.g., `H(int x) : fd(x), copy(fd) {}`) to the first
-                            // field's sub-slots.
-                            for (size_t k = first_out_begin; k < first_out_end; ++k) {
+                            // argument / source sub-field to the first field's sub-slots.
+                            for (size_t k = prior->out_begin; k < prior->out_end; ++k) {
                                 const SubSlotRhs src_sub = out[k];
-                                if (!field_path_has_prefix(src_sub.suffix, first_prefix)) continue;
+                                if (!field_path_has_prefix(src_sub.suffix, prior->first_prefix)) {
+                                    continue;
+                                }
                                 llvm::SmallVector<FieldStep, 4> full(prefix.begin(), prefix.end());
-                                full.append(src_sub.suffix.begin() + first_prefix.size(),
+                                full.append(src_sub.suffix.begin() + prior->first_prefix.size(),
                                             src_sub.suffix.end());
                                 RhsInfo dup_info = src_sub.info;
                                 if (dup_info.sibling_source_suffix.empty()) {
@@ -5083,7 +5719,7 @@ private:
                         }
                         prefix.resize(saved_len);
                     }
-                    if (!mapped && allow_synthetic && !summary.is_param_consumed(i) &&
+                    if (!mapped_any && allow_synthetic && !summary.is_param_consumed(i) &&
                         !summary.is_param_opaque(i)) {
                         prefix.push_back(FieldStep{nullptr, static_cast<int>(i)});
                         collect_field_init(arg, arg->getType(), fn, state, prefix, out, depth + 1,
@@ -5810,6 +6446,7 @@ private:
                         install_remapped_deps(entry.holder, entry.dep_roots);
                     }
                 }
+                apply_ctor_param_resets(rhs, dst, fn, state);
                 return;
             }
         }
@@ -5822,6 +6459,80 @@ private:
             drop_old_sub_slots(dst, assign_loc, state, diagnose, is_init);
         }
         assign_single_slot_info(dst, info, assign_loc, assign_loc, state, diagnose, is_init);
+    }
+
+    // Apply unconditional source-field resets performed by non-RAII move constructors
+    // (e.g., `H(H&& other) : fd(other.fd) { other.fd = -1; }` or `std::exchange(other.fd, -1)`)
+    // after `dst`'s sub-slots have been initialized, transferring ownership to surviving aliases.
+    void apply_ctor_param_resets(const Expr* expr,
+                                 const Slot* dst,
+                                 const FunctionDecl* fn,
+                                 CfgState& state,
+                                 unsigned depth = 0) const {
+        if (!expr || depth > 8) return;
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            apply_ctor_param_resets(die->getExpr(), dst, fn, state, depth + 1);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                apply_ctor_param_resets(cast_expr->getSubExpr(), dst, fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                apply_ctor_param_resets(bin->getRHS(), dst, fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
+                init_list = init_list->getSemanticForm();
+            }
+            for (const Expr* elem : init_list->inits()) {
+                apply_ctor_param_resets(elem, dst, fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) {
+                apply_ctor_param_resets(arg, dst, fn, state, depth + 1);
+            }
+            const CXXConstructorDecl* decl = ctor->getConstructor();
+            if (!decl || is_raii_class(decl->getParent()) ||
+                is_fieldwise_identity_copy_or_move_ctor(decl)) {
+                return;
+            }
+            const CtorParamSummary& summary = summarize_ctor_params(decl, ctor_param_cache);
+            for (const CtorParamReset& rp : summary.reset_param_paths) {
+                if (rp.param_idx >= ctor->getNumArgs()) continue;
+                const Slot* arg_slot = resolve_result_slot(ctor->getArg(rp.param_idx), fn, &state);
+                if (!arg_slot) continue;
+                const Slot* reset_slot =
+                    rp.src_path.empty() ? arg_slot
+                                        : current_slots->get_subpath(arg_slot, rp.src_path);
+                if (!reset_slot || (dst && reset_slot->has_prefix(dst))) continue;
+                auto targets = state.slots_with_prefix(reset_slot);
+                if (targets.empty()) targets.push_back(reset_slot);
+                for (const Slot* t : targets) {
+                    if (dst && t->has_prefix(dst)) continue;
+                    // Only reset `t` when ownership is not lost (either `t` is not Open or
+                    // transfers to a surviving alias such as `dst`'s newly initialized field).
+                    if (state.get_slot(t).may_be_open() &&
+                        !state.transfer_open_to_surviving_alias(t)) {
+                        continue;
+                    }
+                    state.invalidate_adoptions_for(t);
+                    state.invalidate_pending_rebinds_for(t);
+                    state.break_aliases_for(t);
+                    state.invalidate_guards_for(t);
+                    state.vars[t] = ResourceValue::unowned();
+                }
+            }
+        }
     }
 
     // Evaluate side effects inside an argument passed to a releaser / escape / wrapper /
@@ -5855,7 +6566,7 @@ private:
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(arg)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
-                decl->isCopyOrMoveConstructor()) {
+                is_fieldwise_identity_copy_or_move_ctor(decl)) {
                 eval_release_arg(ctor->getArg(0), fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
                 return;
@@ -5956,6 +6667,12 @@ private:
                 // Evaluate inner side effects first (e.g., `return read(fd, ...);`).
                 eval_stmt(rv, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false,
                           false);
+                // If Clang applies NRVO to the returned local variable, the copy/move constructor
+                // is elided and the variable itself escapes directly into the caller's return slot.
+                if (const VarDecl* nrvo = ret->getNRVOCandidate();
+                    nrvo && nrvo->isNRVOVariable() && is_local_tracked_var(nrvo, fn)) {
+                    escape_slot(current_slots->get_root(nrvo), rv->getBeginLoc(), state, diagnose);
+                }
                 // Escape directly returned handles / wrapper-constructed return values.
                 escape_return_expr(rv, fn, state, diagnose);
             }
@@ -6024,6 +6741,12 @@ private:
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 2) {
             const Expr* lhs = op->getArg(0);
             const Expr* rhs = op->getArg(1);
+            const auto* assign_md = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+            const bool is_user_copy_or_move_assign =
+                assign_md &&
+                (assign_md->isCopyAssignmentOperator() || assign_md->isMoveAssignmentOperator()) &&
+                !is_raii_class(assign_md->getParent()) &&
+                !is_fieldwise_identity_copy_or_move_assign(assign_md);
             const Slot* rhs_slot = extract_direct_slot(rhs, fn, *current_slots);
             if (!rhs_slot) {
                 eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
@@ -6033,7 +6756,37 @@ private:
                     eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                 }
-                assign_to_slot(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+                const bool dst_has_subs = !state.slots_with_prefix(dst, /*strict=*/true).empty();
+                bool rhs_has_subs = false;
+                if (is_user_copy_or_move_assign) {
+                    if (rhs_slot && !state.slots_with_prefix(rhs_slot, /*strict=*/true).empty()) {
+                        rhs_has_subs = true;
+                    } else if (!compute_rhs(rhs, fn, state).has_resource &&
+                               is_trackable_aggregate_type(dst->type)) {
+                        llvm::SmallVector<FieldStep, 4> tmp_prefix;
+                        llvm::SmallVector<SubSlotRhs, 4> tmp_subs;
+                        if (collect_aggregate_rhs(rhs, fn, state, tmp_prefix, tmp_subs) &&
+                            !tmp_subs.empty()) {
+                            rhs_has_subs = true;
+                        }
+                    }
+                }
+                if (is_user_copy_or_move_assign && (dst_has_subs || rhs_has_subs)) {
+                    // Do not blindly fieldwise-alias tracked sub-slots across a user-provided
+                    // copy/move assignment operator (which may close, dup, or null fields).
+                    escape_slot_if_open(dst, state);
+                    drop_old_sub_slots(dst, op->getOperatorLoc(), state, diagnose,
+                                       /*is_init=*/true);
+                    if (assign_md->isMoveAssignmentOperator()) {
+                        if (rhs_slot) {
+                            escape_slot_if_open(rhs_slot, state);
+                        } else {
+                            escape_return_expr(rhs, fn, state, diagnose);
+                        }
+                    }
+                } else {
+                    assign_to_slot(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+                }
                 if (const CXXRecordDecl* dst_rec =
                         !dst->type.isNull() ? dst->type->getAsCXXRecordDecl() : nullptr;
                     dst_rec && is_raii_class(dst_rec) && !dst_rec->isLambda()) {
@@ -6409,8 +7162,10 @@ private:
             const bool is_lambda_copy_or_move = decl && decl->getParent() &&
                                                 decl->getParent()->isLambda() &&
                                                 decl->isCopyOrMoveConstructor();
+            const bool is_identity_copy_or_move =
+                decl && !raii && is_fieldwise_identity_copy_or_move_ctor(decl);
             const CtorParamSummary* ctor_summary =
-                (!raii && decl && !decl->isCopyOrMoveConstructor())
+                (!raii && decl && !is_identity_copy_or_move)
                     ? &summarize_ctor_params(decl, ctor_param_cache)
                     : nullptr;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
@@ -6451,8 +7206,7 @@ private:
                     } else {
                         escape_return_expr(arg, fn, state, diagnose);
                     }
-                } else if (decl && !raii && decl->isCopyOrMoveConstructor() &&
-                           ctor->getNumArgs() == 1 && direct_slot) {
+                } else if (is_identity_copy_or_move && ctor->getNumArgs() == 1 && direct_slot) {
                     if (current_escaped_cond_exprs &&
                         current_escaped_cond_exprs->count(strip_wrappers(arg))) {
                         escape_slot(direct_slot, arg->getBeginLoc(), state, diagnose);
@@ -6466,7 +7220,7 @@ private:
             }
             // Check discarded non-RAII constructor temporaries whose member initializers
             // (including default member initializers) acquire an open resource.
-            if (diagnose && decl && !raii && !decl->isCopyOrMoveConstructor() &&
+            if (diagnose && decl && !raii && !is_identity_copy_or_move &&
                 (!current_consumed_inits || !current_consumed_inits->count(ctor))) {
                 llvm::SmallVector<FieldStep, 4> prefix;
                 llvm::SmallVector<SubSlotRhs, 4> subs;

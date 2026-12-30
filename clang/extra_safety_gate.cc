@@ -6408,11 +6408,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (type_ops_may_have_side_effects(base.getType(), depth + 1)) return true;
         }
         for (const FieldDecl* fd : def->fields()) {
-            if (fd->getType()->isReferenceType()) continue;
             if (fd->hasInClassInitializer() &&
                 init_expr_may_have_side_effects(fd->getInClassInitializer(), depth + 1)) {
                 return true;
             }
+            if (fd->getType()->isReferenceType()) continue;
             if (type_ops_may_have_side_effects(fd->getType(), depth + 1)) return true;
         }
         return false;
@@ -6421,7 +6421,31 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool init_expr_may_have_side_effects(const Expr* e, unsigned depth = 0) {
         if (!e) return false;
         if (depth > 8) return true;
-        e = strip_transparent(e);
+        while (e) {
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                if (dtor_may_mutate_type(bte->getType(), depth + 1)) return true;
+                e = bte->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+            } else if (const auto* c = dyn_cast<ExprWithCleanups>(e)) {
+                e = c->getSubExpr();
+            } else if (const auto* m = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = m->getSubExpr();
+            } else if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+                e = ce->getSubExpr();
+            } else if (const auto* s = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+                e = s->getReplacement();
+            } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(e)) {
+                if (!ove->getSourceExpr()) break;
+                e = ove->getSourceExpr();
+            } else if (const auto* da = dyn_cast<CXXDefaultArgExpr>(e)) {
+                e = da->getExpr();
+            } else if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(e)) {
+                e = rbo->getSemanticForm();
+            } else {
+                break;
+            }
+        }
         if (!e) return false;
         if (isa<IntegerLiteral, FloatingLiteral, CharacterLiteral, CXXBoolLiteralExpr,
                 CXXNullPtrLiteralExpr, StringLiteral, ImplicitValueInitExpr, DeclRefExpr,
@@ -6438,6 +6462,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 cargs.push_back(arg);
             }
             if (is_optional_like_type(ctor->getType())) {
+                const CXXConstructorDecl* cdecl = ctor->getConstructor();
+                if (cdecl && cdecl->getInheritedConstructor() &&
+                    ctor_decl_may_have_side_effects(cdecl, cdecl->getParent(), cargs, depth + 1)) {
+                    return true;
+                }
                 if (optional_payload_ops_may_have_side_effects(ctor->getType(), depth + 1)) {
                     return true;
                 }
@@ -6499,6 +6528,28 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true;
     }
 
+    bool default_init_subobject_may_have_side_effects(QualType sub_ty, unsigned depth) {
+        if (depth > 8) return true;
+        sub_ty = context.getBaseElementType(sub_ty.getNonReferenceType());
+        if (sub_ty.isNull()) return false;
+        const CXXRecordDecl* sub_rd = sub_ty->getAsCXXRecordDecl();
+        if (!sub_rd) return false;
+        const CXXRecordDecl* sub_def = sub_rd->getDefinition();
+        if (!sub_def || !sub_def->isCompleteDefinition() || sub_def->isInvalidDecl()) {
+            return true;
+        }
+        if (sub_def->hasTrivialDefaultConstructor()) return false;
+        bool found = false;
+        for (const CXXConstructorDecl* sub_c : sub_def->ctors()) {
+            if (!sub_c->isDefaultConstructor() || sub_c->isDeleted()) continue;
+            found = true;
+            if (ctor_decl_may_have_side_effects(sub_c, sub_def, {}, depth + 1)) {
+                return true;
+            }
+        }
+        return !found;
+    }
+
     bool ctor_decl_may_have_side_effects(const CXXConstructorDecl* cdecl,
                                          const CXXRecordDecl* rd,
                                          llvm::ArrayRef<const Expr*> args,
@@ -6508,11 +6559,115 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (cdecl->isTrivial()) return false;
 
         if (const auto inh = cdecl->getInheritedConstructor()) {
-            if (const CXXConstructorDecl* base_ctor = inh.getConstructor()) {
-                return ctor_decl_may_have_side_effects(base_ctor, base_ctor->getParent(), args,
-                                                       depth + 1);
+            const CXXConstructorDecl* base_ctor = inh.getConstructor();
+            if (!base_ctor) return true;
+            if (ctor_decl_may_have_side_effects(base_ctor, base_ctor->getParent(), args,
+                                                depth + 1)) {
+                return true;
             }
-            return true;
+            const CXXRecordDecl* derived_rd = rd ? rd : cdecl->getParent();
+            const CXXRecordDecl* derived_def =
+                derived_rd ? derived_rd->getDefinition() : nullptr;
+            if (!derived_def || !derived_def->isCompleteDefinition() ||
+                derived_def->isInvalidDecl()) {
+                return true;
+            }
+
+            llvm::SmallDenseSet<std::pair<const CXXRecordDecl*, unsigned>, 8> checked_bases;
+            llvm::SmallDenseSet<const FieldDecl*, 8> checked_fields;
+
+            const CXXRecordDecl* constructed_base_canon = nullptr;
+            bool constructs_vbase = false;
+            if (const ConstructorUsingShadowDecl* shadow = inh.getShadowDecl()) {
+                constructs_vbase = shadow->constructsVirtualBase();
+                if (const CXXRecordDecl* cb = shadow->getConstructedBaseClass()) {
+                    constructed_base_canon = cb->getCanonicalDecl();
+                }
+            }
+            if (!constructed_base_canon && base_ctor->getParent()) {
+                constructed_base_canon = base_ctor->getParent()->getCanonicalDecl();
+            }
+            if (constructed_base_canon) {
+                checked_bases.insert(
+                    {constructed_base_canon, static_cast<unsigned>(constructs_vbase)});
+            }
+
+            for (const CXXCtorInitializer* init : cdecl->inits()) {
+                if (!init) continue;
+                if (init->isBaseInitializer()) {
+                    if (const Type* bty = init->getBaseClass()) {
+                        if (const CXXRecordDecl* brd = bty->getAsCXXRecordDecl()) {
+                            checked_bases.insert(
+                                {brd->getCanonicalDecl(),
+                                 static_cast<unsigned>(init->isBaseVirtual())});
+                        }
+                    }
+                } else if (init->isMemberInitializer()) {
+                    if (const FieldDecl* fd = init->getMember()) {
+                        checked_fields.insert(fd->getCanonicalDecl());
+                    }
+                } else if (init->isIndirectMemberInitializer()) {
+                    if (const IndirectFieldDecl* ifd = init->getIndirectMember();
+                        ifd && !ifd->chain().empty()) {
+                        if (const auto* outer_fd = dyn_cast<FieldDecl>(ifd->chain().front())) {
+                            checked_fields.insert(outer_fd->getCanonicalDecl());
+                        }
+                    }
+                }
+                const Expr* init_expr = init->getInit();
+                if (!init_expr) continue;
+                const Expr* stripped = strip_transparent(init_expr);
+                if (const auto* inh_init = dyn_cast_or_null<CXXInheritedCtorInitExpr>(stripped)) {
+                    const CXXConstructorDecl* init_ctor = inh_init->getConstructor();
+                    if (!init_ctor) return true;
+                    if (init_ctor->getCanonicalDecl() == base_ctor->getCanonicalDecl()) {
+                        continue;
+                    }
+                    if (ctor_decl_may_have_side_effects(init_ctor, init_ctor->getParent(), args,
+                                                        depth + 1)) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (init_expr_may_have_side_effects(init_expr, depth + 1)) {
+                    return true;
+                }
+            }
+
+            for (const CXXBaseSpecifier& base : derived_def->bases()) {
+                const CXXRecordDecl* brd = base.getType()->getAsCXXRecordDecl();
+                if (brd &&
+                    checked_bases.count(
+                        {brd->getCanonicalDecl(), static_cast<unsigned>(base.isVirtual())})) {
+                    continue;
+                }
+                if (default_init_subobject_may_have_side_effects(base.getType(), depth)) {
+                    return true;
+                }
+            }
+            for (const CXXBaseSpecifier& vbase : derived_def->vbases()) {
+                const CXXRecordDecl* vbrd = vbase.getType()->getAsCXXRecordDecl();
+                if (vbrd && checked_bases.count({vbrd->getCanonicalDecl(), 1u})) {
+                    continue;
+                }
+                if (default_init_subobject_may_have_side_effects(vbase.getType(), depth)) {
+                    return true;
+                }
+            }
+            for (const FieldDecl* fd : derived_def->fields()) {
+                if (checked_fields.count(fd->getCanonicalDecl())) continue;
+                if (fd->hasInClassInitializer()) {
+                    if (init_expr_may_have_side_effects(fd->getInClassInitializer(), depth + 1)) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (fd->getType()->isReferenceType()) continue;
+                if (default_init_subobject_may_have_side_effects(fd->getType(), depth)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         const CXXRecordDecl* def = rd ? rd->getDefinition() : nullptr;
@@ -6817,6 +6972,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (cdecl->isUserProvided()) return true;
 
         auto subobject_ctor_may_have_side_effects = [&](QualType sub_ty) -> bool {
+            if (cdecl->isDefaultConstructor()) {
+                return default_init_subobject_may_have_side_effects(sub_ty, depth);
+            }
             sub_ty = context.getBaseElementType(sub_ty.getNonReferenceType());
             if (sub_ty.isNull()) return false;
             const CXXRecordDecl* sub_rd = sub_ty->getAsCXXRecordDecl();
@@ -6824,18 +6982,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             const CXXRecordDecl* sub_def = sub_rd->getDefinition();
             if (!sub_def || !sub_def->isCompleteDefinition() || sub_def->isInvalidDecl()) {
                 return true;
-            }
-            if (cdecl->isDefaultConstructor()) {
-                if (sub_def->hasTrivialDefaultConstructor()) return false;
-                bool found = false;
-                for (const CXXConstructorDecl* sub_c : sub_def->ctors()) {
-                    if (!sub_c->isDefaultConstructor()) continue;
-                    found = true;
-                    if (ctor_decl_may_have_side_effects(sub_c, sub_def, {}, depth + 1)) {
-                        return true;
-                    }
-                }
-                return !found;
             }
             if (cdecl->isCopyConstructor()) {
                 if (sub_def->hasTrivialCopyConstructor()) return false;
@@ -6868,13 +7014,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (subobject_ctor_may_have_side_effects(base.getType())) return true;
         }
         for (const FieldDecl* fd : def->fields()) {
-            if (fd->getType()->isReferenceType()) continue;
             if (cdecl->isDefaultConstructor() && fd->hasInClassInitializer()) {
                 if (init_expr_may_have_side_effects(fd->getInClassInitializer(), depth + 1)) {
                     return true;
                 }
                 continue;
             }
+            if (fd->getType()->isReferenceType()) continue;
             if (subobject_ctor_may_have_side_effects(fd->getType())) return true;
         }
         return false;
@@ -8238,6 +8384,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     st.invalidate_globals();
                 }
             } else {
+                const bool inherited_ctor_side_effects =
+                    cdecl && cdecl->getInheritedConstructor() &&
+                    ctor_may_have_side_effects(ctor, args);
                 unsigned explicit_args = 0;
                 const Expr* first_arg = nullptr;
                 for (const Expr* arg : args) {
@@ -8250,7 +8399,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     is_engagement_preserving_optional_op(ctor->getType(), first_arg->getType(),
                                                          cdecl);
                 if (is_preserving_opt_ctor) {
-                    if (optional_payload_ops_may_have_side_effects(ctor->getType()) ||
+                    if (inherited_ctor_side_effects ||
+                        optional_payload_ops_may_have_side_effects(ctor->getType()) ||
                         optional_payload_ops_may_have_side_effects(first_arg->getType()) ||
                         optional_preserving_conversion_may_have_side_effects(
                             ctor->getType(), first_arg->getType())) {
@@ -8261,6 +8411,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 } else {
                     apply_opt_forwarding_arg_effects(cdecl, args, 0, ctor->getType(), st,
                                                      /*record_escapes=*/true);
+                    if (inherited_ctor_side_effects) {
+                        st.invalidate_escaped_bools();
+                        st.invalidate_escaped_places();
+                        st.invalidate_globals();
+                    }
                 }
             }
             return;

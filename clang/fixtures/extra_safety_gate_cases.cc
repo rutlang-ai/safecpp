@@ -10102,3 +10102,228 @@ int good_r26_default_arg_ternary_false_arm_engaged() {
     g_r26_opt.reset();
     return r26_default_ternary_deref();
 }
+
+// ---------------------------------------------------------------------------
+// 8aa. Round-27: inherited-constructor derived-subobject initialization effects
+// ---------------------------------------------------------------------------
+
+static std::optional<int> g_r27_opt;
+static int g_r27_ref_target = 0;
+
+struct R27MutMember {
+    R27MutMember() { g_r27_opt.reset(); }
+};
+
+struct R27MutBase {
+    R27MutBase() { g_r27_opt.reset(); }
+};
+
+struct R27MutDtorTmp {
+    ~R27MutDtorTmp() { g_r27_opt.reset(); }
+};
+
+struct R27ResetInit : std::string {
+    using std::string::string;
+    int marker = (g_r27_opt.reset(), 0);
+};
+
+struct R27DerivedMutMember : std::string {
+    using std::string::string;
+    R27MutMember m;
+};
+
+struct R27DerivedMutSibling : std::string, R27MutBase {
+    using std::string::string;
+};
+
+struct R27DerivedMutVBase : std::string, virtual R27MutBase {
+    using std::string::string;
+};
+
+struct R27IndirectVHolder : virtual R27MutBase {};
+
+struct R27DerivedIndVBase : std::string, R27IndirectVHolder {
+    using std::string::string;
+};
+
+struct R27MultiD2 : R27ResetInit {
+    using R27ResetInit::R27ResetInit;
+    int extra = 1;
+};
+
+struct R27MutDV1 : virtual std::string {
+    using std::string::string;
+    int marker = (g_r27_opt.reset(), 0);
+};
+
+struct R27MutDV2 : R27MutDV1 {
+    using R27MutDV1::R27MutDV1;
+};
+
+struct R27RefInit : std::string {
+    using std::string::string;
+    int& ref = (g_r27_opt.reset(), g_r27_ref_target);
+};
+
+struct R27TmpDtorInit : std::string {
+    using std::string::string;
+    int marker = ((void)R27MutDtorTmp{}, 0);
+};
+
+struct R27AnonUnionInit : std::string {
+    using std::string::string;
+    union {
+        int marker = (g_r27_opt.reset(), 0);
+        double d;
+    };
+};
+
+template <typename T>
+struct R27MutOpt : std::optional<T> {
+    using std::optional<T>::optional;
+    int marker = (g_r27_opt.reset(), 0);
+};
+
+struct R27DerivedMutDtor : std::string {
+    using std::string::string;
+    R27MutDtorTmp m;
+};
+
+struct R27PureBase {
+    int b = 3;
+};
+
+struct R27PureD : std::string {
+    using std::string::string;
+    int tag = 7;
+};
+
+struct R27PureRich : std::string, R27PureBase {
+    using std::string::string;
+    int tag = 7;
+    std::string label = "ok";
+    std::vector<int> nums;
+};
+
+struct R27PureMultiD2 : R27PureD {
+    using R27PureD::R27PureD;
+    int extra = 2;
+};
+
+struct R27PureDV1 : virtual std::string {
+    using std::string::string;
+    int tag = 7;
+};
+
+struct R27PureDV2 : R27PureDV1 {
+    using R27PureDV1::R27PureDV1;
+    int extra = 2;
+};
+
+// Positive cases (MUST warn)
+
+int bad_r27_inherited_ctor_default_member_init_resets_global() {
+    g_r27_opt.emplace(1);
+    R27ResetInit d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_member_default_ctor_resets_global() {
+    g_r27_opt.emplace(1);
+    R27DerivedMutMember d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_sibling_base_default_ctor_resets_global() {
+    g_r27_opt.emplace(1);
+    R27DerivedMutSibling d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_vbase_default_ctor_resets_global() {
+    g_r27_opt.emplace(1);
+    R27DerivedMutVBase d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_indirect_vbase_default_ctor_resets_global() {
+    g_r27_opt.emplace(1);
+    R27DerivedIndVBase d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_multilevel_nonvirtual_resets_global() {
+    g_r27_opt.emplace(1);
+    R27MultiD2 d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_multilevel_virtual_resets_global() {
+    g_r27_opt.emplace(1);
+    R27MutDV2 d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_ref_member_init_resets_global() {
+    g_r27_opt.emplace(1);
+    R27RefInit d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_tmp_dtor_member_init_resets_global() {
+    g_r27_opt.emplace(1);
+    R27TmpDtorInit d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_anon_union_member_init_resets_global() {
+    g_r27_opt.emplace(1);
+    R27AnonUnionInit d("text");
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_derived_optional_member_init_resets_global() {
+    g_r27_opt.emplace(1);
+    R27MutOpt<int> d(42);
+    (void)d;
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r27_inherited_ctor_derived_mutating_dtor_resets_global() {
+    g_r27_opt.emplace(1);
+    {
+        R27DerivedMutDtor d("text");
+        (void)d;
+    }
+    return *g_r27_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn — pure derived inheriting constructors preserve Engaged)
+
+int good_r27_inherited_ctor_pure_derived() {
+    g_r27_opt.emplace(42);
+    R27PureD d("text");
+    (void)d;
+    return *g_r27_opt;
+}
+
+int good_r27_inherited_ctor_pure_rich_and_multilevel() {
+    g_r27_opt.emplace(42);
+    R27PureRich d1("text");
+    R27PureMultiD2 d2("text");
+    R27PureDV2 d3("text");
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    return *g_r27_opt;
+}

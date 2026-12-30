@@ -30,12 +30,24 @@ constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
     return static_cast<typename remove_reference<T>::type&&>(t);
 }
 
+template <typename T, typename U>
+inline constexpr bool is_same_v = false;
+template <typename T>
+inline constexpr bool is_same_v<T, T> = true;
+
+template <typename F, typename... Args>
+decltype(auto) invoke(F&& f, Args&&... args);
+
 template <typename T>
 struct reference_wrapper {
     T* ptr;
     explicit reference_wrapper(T& t) noexcept : ptr(&t) {}
     T& get() const noexcept { return *ptr; }
     operator T&() const noexcept { return *ptr; }
+    template <typename... Args>
+    decltype(auto) operator()(Args&&... args) const {
+        return invoke(*ptr, static_cast<Args&&>(args)...);
+    }
 };
 template <typename T>
 reference_wrapper(T&) -> reference_wrapper<T>;
@@ -377,12 +389,35 @@ T exchange(T& obj, U&& new_value) {
     return old;
 }
 
+template <typename Pmf, typename Obj, typename... Rest>
+decltype(auto) __invoke_pmf(Pmf pmf, Obj&& obj, Rest&&... rest) {
+    if constexpr (requires { (obj.get().*pmf)(static_cast<Rest&&>(rest)...); }) {
+        return (obj.get().*pmf)(static_cast<Rest&&>(rest)...);
+    } else if constexpr (requires {
+                             (static_cast<Obj&&>(obj).*pmf)(static_cast<Rest&&>(rest)...);
+                         }) {
+        return (static_cast<Obj&&>(obj).*pmf)(static_cast<Rest&&>(rest)...);
+    } else {
+        return ((*static_cast<Obj&&>(obj)).*pmf)(static_cast<Rest&&>(rest)...);
+    }
+}
+
 template <typename F, typename... Args>
-void invoke(F&&, Args&&...) {}
+decltype(auto) invoke(F&& f, Args&&... args) {
+    if constexpr (requires { static_cast<F&&>(f)(static_cast<Args&&>(args)...); }) {
+        return static_cast<F&&>(f)(static_cast<Args&&>(args)...);
+    } else {
+        return __invoke_pmf(static_cast<F&&>(f), static_cast<Args&&>(args)...);
+    }
+}
 
 template <typename R, typename F, typename... Args>
-R invoke_r(F&&, Args&&...) {
-    return R{};
+R invoke_r(F&& f, Args&&... args) {
+    if constexpr (is_same_v<R, void>) {
+        (void)invoke(static_cast<F&&>(f), static_cast<Args&&>(args)...);
+    } else {
+        return static_cast<R>(invoke(static_cast<F&&>(f), static_cast<Args&&>(args)...));
+    }
 }
 
 struct thread {
@@ -11944,6 +11979,352 @@ void test_r33_pmf_mutex_ok(std::mutex& m1, std::mutex& m2, std::shared_mutex& sm
     if (cond) {
         (m1.*param_op)();
     }
+}
+
+// ===========================================================================
+// Round 34 regressions:
+//   (1) Guard summaries for generic lambdas invoked through std::invoke /
+//       std::invoke_r (including std::ref, std::move, multi-specialization,
+//       direct calls, and bool try_lock branches)
+//   (2) Unwrap std::invoke / std::invoke_r targets before thread-boundary,
+//       stack-boundary pre-scan, and flow-sensitive stack provenance checks
+// ===========================================================================
+
+// --- Issue 1: Generic lambda guard summaries via std::invoke / std::invoke_r ---
+
+void test_r34_generic_lambda_invoke_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(task, 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_invoke_ref_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(std::ref(task), 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_invoke_move_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(std::move(task), 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_invoke_r_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke_r<void>(task, 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_direct_and_op_double_bad(std::mutex& m1, std::mutex& m2) {
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        task(0);
+        m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m1.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m2, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        task.operator()(0);
+        m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m2.unlock();
+    }
+}
+
+void test_r34_generic_lambda_invoke_twice_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(task, 0);
+    std::invoke(task, 1.0); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r34_generic_lambda_multi_spec_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto x) mutable {
+        if constexpr (std::is_same_v<decltype(x), int>) {
+            g.lock();
+        }
+    };
+    // double specialization does not lock -> safe to lock/unlock m.
+    std::invoke(task, 1.0);
+    m.lock();
+    m.unlock();
+    // int specialization DOES lock -> subsequent m.lock() deadlocks.
+    std::invoke(task, 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+        (void)g.release();
+    };
+    std::invoke(task, 0);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r34_generic_lambda_temp_release_leak_bad(std::mutex& m) {
+    std::invoke([g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+        (void)g.release();
+    }, 0);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r34_generic_lambda_try_lock_then_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        return g.try_lock();
+    };
+    if (std::invoke(task, 0)) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+void test_r34_generic_lambda_pmf_spec_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(&decltype(task)::template operator()<int>, task, 0);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r34_generic_lambda_invoke_ok(std::mutex& m, std::recursive_mutex& rm) {
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(std::ref(task), 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(std::move(task), 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke_r<void>(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+            g.unlock();
+        };
+        std::invoke(task, 0);
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto x) mutable {
+            if constexpr (std::is_same_v<decltype(x), int>) {
+                g.lock();
+            }
+        };
+        std::invoke(task, 1.0);
+        m.lock();
+        m.unlock();
+        std::invoke(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            return g.try_lock();
+        };
+        if (std::invoke(task, 0)) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            return g.try_lock();
+        };
+        if (std::invoke_r<bool>(task, 0)) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        rm.lock();
+        auto task =
+            [g = std::unique_lock<std::recursive_mutex>(rm, std::defer_lock)](auto) mutable {
+                g.lock();
+            };
+        std::invoke(task, 0);
+        rm.unlock();
+    }
+}
+
+// --- Issue 2: Unwrap std::invoke / std::invoke_r before thread/stack checks ---
+
+struct SAFECPP_NOT_SEND R34NotSendHandle {
+    int fd = 0;
+};
+
+struct SAFECPP_NOT_SYNC R34NotSyncState {
+    int v = 0;
+};
+
+SAFECPP_SPAWN_THREAD void r34_spawn_handle(R34NotSendHandle) {}
+SAFECPP_SPAWN_THREAD int r34_spawn_handle_ret(R34NotSendHandle) { return 0; }
+SAFECPP_SPAWN_THREAD void r34_spawn_int(int) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_ptr(int*) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_ref(int&) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_rw(std::reference_wrapper<int>) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_view(std::basic_string_view<char>) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_ns_ptr(R34NotSyncState*) {}
+SAFECPP_SPAWN_THREAD void r34_spawn_ns_ref(const R34NotSyncState&) {}
+
+struct SAFECPP_NOT_SEND R34Executor {
+    SAFECPP_SPAWN_THREAD void spawn_handle(R34NotSendHandle) {}
+    SAFECPP_SPAWN_THREAD void spawn_int(int) {}
+    SAFECPP_SPAWN_THREAD void spawn_ptr(int*) {}
+    SAFECPP_SPAWN_THREAD void spawn_ref(int&) {}
+    SAFECPP_SPAWN_THREAD void spawn_ns_ref(const R34NotSyncState&) {}
+    SAFECPP_SPAWN_THREAD static void static_spawn_handle(R34NotSendHandle) {}
+};
+
+struct R34FunctorSpawner {
+    SAFECPP_SPAWN_THREAD void operator()(R34NotSendHandle) const {}
+    SAFECPP_SPAWN_THREAD void operator()(int*) const {}
+};
+
+static int g_r34_val = 7;
+static const char g_r34_str[] = "global";
+
+void* r34_pthread_worker(void* p) { return p; }
+
+void test_r34_invoke_spawn_send_sync_bad(R34Executor& exec, R34NotSyncState& ns) {
+    std::invoke(&r34_spawn_handle, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(r34_spawn_handle, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    constexpr auto fp = &r34_spawn_handle;
+    std::invoke(fp, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(std::ref(r34_spawn_handle), R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(std::ref(fp), R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke_r<void>(&r34_spawn_handle, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    (void)std::invoke_r<int>(&r34_spawn_handle_ret, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::invoke(&R34Executor::spawn_handle, exec, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&R34Executor::spawn_handle, &exec, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&R34Executor::spawn_handle, std::ref(exec), R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    constexpr auto pmf = &R34Executor::spawn_handle;
+    std::invoke(pmf, exec, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke_r<void>(&R34Executor::spawn_handle, exec, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&R34Executor::static_spawn_handle, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    R34FunctorSpawner spawner;
+    std::invoke(spawner, R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(std::ref(spawner), R34NotSendHandle{}); // expected-warning {{non-Send type transferred across thread boundary}}
+
+    std::invoke(&r34_spawn_ns_ptr, &ns); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&r34_spawn_ns_ref, ns); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::invoke(&R34Executor::spawn_ns_ref, exec, ns); // expected-warning {{non-Sync type shared across thread boundary}}
+}
+
+void test_r34_invoke_stack_ptr_bad(R34Executor& exec) {
+    int local = 0;
+    std::invoke(&r34_spawn_ptr, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&R34Executor::spawn_ptr, exec, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke_r<void>(&r34_spawn_ptr, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R34FunctorSpawner spawner;
+    std::invoke(spawner, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r34_invoke_stack_ref_rw_view_bad(R34Executor& exec) {
+    int local = 0;
+    std::invoke(&r34_spawn_ref, local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&R34Executor::spawn_ref, exec, local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r34_spawn_rw, std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    char buf[8]{};
+    std::basic_string_view<char> sv{buf, 4};
+    std::invoke(&r34_spawn_view, sv); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r34_invoke_pthread_and_atomic_bad() {
+    int local = 0;
+    pthread_t tid{};
+    (void)std::invoke(&pthread_create, &tid, nullptr, &r34_pthread_worker, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::atomic<int> a{0};
+    (void)std::invoke(&std::atomic<int>::load, a, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(&std::atomic<int>::store, a, 1, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+    std::invoke(&std::atomic_thread_fence, std::memory_order_relaxed); // expected-warning {{relaxed atomic_thread_fence has no synchronization effect}}
+}
+
+void test_r34_invoke_spawn_and_stack_ok(R34Executor& exec,
+                                        void (*param_fp)(R34NotSendHandle),
+                                        bool cond) {
+    // Mutable / non-const function pointers and PMFs must not false-positive.
+    void (*mut_fp)(R34NotSendHandle) = &r34_spawn_handle;
+    if (cond) {
+        std::invoke(mut_fp, R34NotSendHandle{});
+        std::invoke(std::ref(mut_fp), R34NotSendHandle{});
+    }
+    void (R34Executor::*mut_pmf)(R34NotSendHandle) = &R34Executor::spawn_handle;
+    if (cond) {
+        std::invoke(mut_pmf, exec, R34NotSendHandle{});
+    }
+    if (cond) {
+        std::invoke(param_fp, R34NotSendHandle{});
+    }
+
+    // Safe Send/Sync args and non-Send local receiver on PMF (arg 1 is receiver, not param 0).
+    R34Executor local_exec;
+    int local = 0;
+    std::invoke(&r34_spawn_int, local);
+    std::invoke(&R34Executor::spawn_int, local_exec, local);
+    std::invoke_r<void>(&R34Executor::spawn_int, std::ref(local_exec), 42);
+
+    // Flow-sensitive CFG provenance: overwritten to global -> safe!
+    int* p = &local;
+    p = &g_r34_val;
+    std::invoke(&r34_spawn_ptr, p);
+    std::invoke(&R34Executor::spawn_ptr, local_exec, p);
+    std::invoke_r<void>(&r34_spawn_ptr, p);
+
+    auto rw = std::ref(local);
+    rw = std::ref(g_r34_val);
+    std::invoke(&r34_spawn_rw, rw);
+
+    char buf[8]{};
+    std::basic_string_view<char> sv{buf, 4};
+    sv = std::basic_string_view<char>{g_r34_str, 6};
+    std::invoke(&r34_spawn_view, sv);
+
+    std::invoke(&r34_spawn_ref, g_r34_val);
+    std::invoke(&R34Executor::spawn_ref, local_exec, g_r34_val);
+
+    pthread_t tid{};
+    (void)std::invoke(&pthread_create, &tid, nullptr, &r34_pthread_worker, p);
 }
 
 #pragma clang diagnostic pop

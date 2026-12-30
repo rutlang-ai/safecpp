@@ -3300,6 +3300,238 @@ void test_r33_real_pmf_invoke_leak_bad(std::mutex& m) {
         self.assertIn('double lock of non-recursive mutex on same path', out_r33_bad)
         self.assertIn('mutex locked without matching unlock on exit path', out_r33_bad)
 
+        # Round 34: real <functional> std::invoke / std::invoke_r with generic
+        # lambdas (single and multi-specialization, std::ref, std::move, bool
+        # try_lock) and unwrapped thread-boundary / flow-sensitive stack checks
+        # (GCC 14 libstdc++ and libc++ compatible).
+        r34_src = self.root / 'conc_r34_real_invoke.cc'
+        r34_src.write_text('''#include "safecpp/concurrency.h"
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <shared_mutex>
+#include <string_view>
+#include <type_traits>
+
+void r34_work();
+
+struct SAFECPP_NOT_SEND R34RealHandle {
+    int fd = 0;
+};
+
+struct SAFECPP_NOT_SYNC R34RealNotSync {
+    int v = 0;
+};
+
+SAFECPP_SPAWN_THREAD void r34_real_spawn_handle(R34RealHandle);
+SAFECPP_SPAWN_THREAD int r34_real_spawn_handle_ret(R34RealHandle);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_int(int);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_ptr(int*);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_ref(int&);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_rw(std::reference_wrapper<int>);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_view(std::string_view);
+SAFECPP_SPAWN_THREAD void r34_real_spawn_ns_ref(const R34RealNotSync&);
+
+struct SAFECPP_NOT_SEND R34RealExecutor {
+    SAFECPP_SPAWN_THREAD void spawn_handle(R34RealHandle);
+    SAFECPP_SPAWN_THREAD void spawn_int(int);
+    SAFECPP_SPAWN_THREAD void spawn_ptr(int*);
+    SAFECPP_SPAWN_THREAD void spawn_ref(int&);
+};
+
+struct R34RealFunctor {
+    SAFECPP_SPAWN_THREAD void operator()(R34RealHandle) const;
+};
+
+static int g_r34_real_val = 9;
+
+void test_r34_real_ok(std::mutex& m, std::recursive_mutex& rm,
+                      R34RealExecutor& exec,
+                      void (*param_fp)(R34RealHandle), bool cond) {
+    // Generic lambdas invoked via std::invoke / std::invoke_r / direct.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(std::ref(task), 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke(std::move(task), 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            g.lock();
+        };
+        std::invoke_r<void>(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto x) mutable {
+            if constexpr (std::is_same_v<decltype(x), int>) {
+                g.lock();
+            }
+        };
+        std::invoke(task, 1.0);
+        m.lock();
+        m.unlock();
+        std::invoke(task, 0);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+            return g.try_lock();
+        };
+        if (std::invoke(task, 0)) {
+            r34_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        rm.lock();
+        auto task =
+            [g = std::unique_lock<std::recursive_mutex>(rm, std::defer_lock)](auto) mutable {
+                g.lock();
+            };
+        std::invoke(task, 0);
+        rm.unlock();
+    }
+
+    // Mutable function pointer / PMF / param fp must stay warning-free.
+    void (*mut_fp)(R34RealHandle) = &r34_real_spawn_handle;
+    if (cond) {
+        std::invoke(mut_fp, R34RealHandle{});
+        std::invoke(std::ref(mut_fp), R34RealHandle{});
+    }
+    void (R34RealExecutor::*mut_pmf)(R34RealHandle) = &R34RealExecutor::spawn_handle;
+    if (cond) {
+        std::invoke(mut_pmf, exec, R34RealHandle{});
+    }
+    if (cond) {
+        std::invoke(param_fp, R34RealHandle{});
+    }
+
+    // Flow-sensitive overwritten-to-global stack provenance safe paths.
+    R34RealExecutor local_exec;
+    int local = 0;
+    std::invoke(&r34_real_spawn_int, local);
+    std::invoke(&R34RealExecutor::spawn_int, local_exec, local);
+
+    int* p = &local;
+    p = &g_r34_real_val;
+    std::invoke(&r34_real_spawn_ptr, p);
+    std::invoke(&R34RealExecutor::spawn_ptr, local_exec, p);
+    std::invoke_r<void>(&r34_real_spawn_ptr, p);
+
+    auto rw = std::ref(local);
+    rw = std::ref(g_r34_real_val);
+    std::invoke(&r34_real_spawn_rw, rw);
+
+    char buf[8]{};
+    std::string_view sv(buf, 4);
+    sv = "safe_literal";
+    std::invoke(&r34_real_spawn_view, sv);
+
+    std::invoke(&r34_real_spawn_ref, g_r34_real_val);
+    std::invoke(&R34RealExecutor::spawn_ref, local_exec, g_r34_real_val);
+}
+
+#ifdef TEST_BAD_R34_GENERIC_LAMBDA_INVOKE
+void test_r34_real_generic_invoke_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(task, 0);
+    m.lock();
+    m.unlock();
+}
+
+void test_r34_real_generic_invoke_ref_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(std::ref(task), 0);
+    m.lock();
+    m.unlock();
+}
+
+void test_r34_real_generic_invoke_move_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke(std::move(task), 0);
+    m.lock();
+    m.unlock();
+}
+
+void test_r34_real_generic_invoke_r_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto) mutable {
+        g.lock();
+    };
+    std::invoke_r<void>(task, 0);
+    m.lock();
+    m.unlock();
+}
+
+void test_r34_real_generic_multi_spec_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)](auto x) mutable {
+        if constexpr (std::is_same_v<decltype(x), int>) {
+            g.lock();
+        }
+    };
+    std::invoke(task, 1.0);
+    m.lock();
+    m.unlock();
+    std::invoke(task, 0);
+    m.lock();
+    m.unlock();
+}
+#endif
+
+#ifdef TEST_BAD_R34_INVOKE_THREAD_BOUNDARY
+void test_r34_real_invoke_spawn_bad(R34RealExecutor& exec, R34RealNotSync& ns) {
+    std::invoke(&r34_real_spawn_handle, R34RealHandle{});
+    constexpr auto fp = &r34_real_spawn_handle;
+    std::invoke(std::ref(fp), R34RealHandle{});
+    (void)std::invoke_r<int>(&r34_real_spawn_handle_ret, R34RealHandle{});
+    std::invoke(&R34RealExecutor::spawn_handle, exec, R34RealHandle{});
+    std::invoke(R34RealFunctor{}, R34RealHandle{});
+    std::invoke(&r34_real_spawn_ns_ref, ns);
+}
+
+void test_r34_real_invoke_stack_bad(R34RealExecutor& exec) {
+    int local = 0;
+    std::invoke(&r34_real_spawn_ptr, &local);
+    std::invoke(&R34RealExecutor::spawn_ptr, exec, &local);
+    std::invoke(&r34_real_spawn_ref, local);
+    std::invoke(&r34_real_spawn_rw, std::ref(local));
+    char buf[8]{};
+    std::string_view sv(buf, 4);
+    std::invoke(&r34_real_spawn_view, sv);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r34_src)
+        out_r34_gen = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r34_src, '--', '-DTEST_BAD_R34_GENERIC_LAMBDA_INVOKE')
+        self.assertIn('concurrency=5', out_r34_gen)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r34_gen)
+        out_r34_spawn = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                     r34_src, '--', '-DTEST_BAD_R34_INVOKE_THREAD_BOUNDARY')
+        self.assertIn('concurrency=11', out_r34_spawn)
+        self.assertIn('non-Send type transferred across thread boundary', out_r34_spawn)
+        self.assertIn('non-Sync type shared across thread boundary', out_r34_spawn)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r34_spawn)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

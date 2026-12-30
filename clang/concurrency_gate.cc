@@ -2472,6 +2472,15 @@ public:
 llvm::SmallVector<const FunctionDecl*, 2> resolve_constant_callees(const ASTContext& ctx,
                                                                    const CallExpr* call);
 
+struct ResolvedCallTarget {
+    const FunctionDecl* callee = nullptr;
+    unsigned arg_offset = 0;
+    const Expr* receiver = nullptr;
+};
+
+llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& ctx,
+                                                              const CallExpr* call);
+
 // Fast pre-check to skip stack-provenance CFG construction when a function has
 // no stack-checked thread spawn boundary (SAFECPP_SPAWN_THREAD, pthread_create,
 // or a detached std::thread / std::jthread constructor).
@@ -2563,13 +2572,16 @@ public:
 
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
-        for (const FunctionDecl* fn : resolve_constant_callees(ctx, call)) {
+        for (const ResolvedCallTarget& target : resolve_call_targets(ctx, call)) {
+            const FunctionDecl* fn = target.callee;
+            if (!fn) continue;
             if (has_any_annotation(fn, kAnnSpawnThread)) {
                 found = true;
                 return false;
             }
             if (fn->getIdentifier() && fn->getName() == "pthread_create" &&
-                is_global_or_std_context(fn->getDeclContext()) && call->getNumArgs() >= 4) {
+                is_global_or_std_context(fn->getDeclContext()) &&
+                call->getNumArgs() >= target.arg_offset + 4) {
                 found = true;
                 return false;
             }
@@ -3033,6 +3045,306 @@ llvm::SmallVector<const FunctionDecl*, 2> resolve_constant_callees(const ASTCont
         return out;
     }
     return extract_handler_functions(ctx, call->getCallee());
+}
+
+bool is_within_std_namespace(const DeclContext* dc) {
+    while (dc) {
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isStdNamespace()) return true;
+        }
+        dc = dc->getParent();
+    }
+    return false;
+}
+
+const CXXRecordDecl* get_receiver_record(const Expr* recv) {
+    if (!recv) return nullptr;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(recv, ref_inner) && ref_inner) {
+        recv = ref_inner;
+    }
+    const Expr* obj = strip_wrappers(recv);
+    if (!obj) return nullptr;
+    QualType ty = obj->getType().getNonReferenceType();
+    if (auto wrapped = get_std_template_first_type_arg(ty, "reference_wrapper")) {
+        ty = *wrapped;
+    }
+    if (ty->isPointerType()) {
+        ty = ty->getPointeeType();
+    }
+    return ty->getAsCXXRecordDecl();
+}
+
+// Resolve the exact `operator()` CXXMethodDecl invoked on `callable_rd` (e.g.,
+// a generic lambda specialization or functor overload) by a `std::invoke` /
+// `std::invoke_r` call expression.
+const CXXMethodDecl* resolve_invoked_record_call_op(
+    const ASTContext& ctx,
+    const CallExpr* invoke_call,
+    const CXXRecordDecl* callable_rd) {
+    if (!callable_rd) return nullptr;
+    if (callable_rd->isLambda() && !callable_rd->isGenericLambda()) {
+        const CXXMethodDecl* md = callable_rd->getLambdaCallOperator();
+        if (!md || md->isDependentContext()) return nullptr;
+        if (const FunctionDecl* def = md->getDefinition()) {
+            return cast<CXXMethodDecl>(def);
+        }
+        return cast<CXXMethodDecl>(md->getCanonicalDecl());
+    }
+    if (!invoke_call) return nullptr;
+    const FunctionDecl* invoke_callee = invoke_call->getDirectCallee();
+    if (!invoke_callee) return nullptr;
+
+    const CXXRecordDecl* target_rd = callable_rd->getCanonicalDecl();
+
+    struct InvokeOpFinder : public RecursiveASTVisitor<InvokeOpFinder> {
+        const ASTContext& ctx;
+        const CXXRecordDecl* target_rd;
+        llvm::SmallPtrSet<const FunctionDecl*, 16> visited;
+        const CXXMethodDecl* found = nullptr;
+        bool ambiguous = false;
+        unsigned depth = 0;
+
+        InvokeOpFinder(const ASTContext& ctx, const CXXRecordDecl* target_rd)
+            : ctx(ctx), target_rd(target_rd) {}
+
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+            if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+            return TraverseStmt(te->getExprOperand());
+        }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+        bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+        bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+        bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
+        bool TraverseIfStmt(IfStmt* s) {
+            if (!s) return true;
+            if (s->isConsteval()) {
+                Stmt* active = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+                return active ? TraverseStmt(active) : true;
+            }
+            if (s->isConstexpr()) {
+                if (std::optional<Stmt*> active = s->getNondiscardedCase(ctx)) {
+                    if (Stmt* init = s->getInit()) {
+                        if (!TraverseStmt(init)) return false;
+                    }
+                    if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                        if (!TraverseStmt(cond_var)) return false;
+                    }
+                    return *active ? TraverseStmt(*active) : true;
+                }
+            }
+            return RecursiveASTVisitor<InvokeOpFinder>::TraverseIfStmt(s);
+        }
+
+        bool matches_target_record(const CXXRecordDecl* parent) const {
+            if (!parent) return false;
+            const CXXRecordDecl* canon_parent = parent->getCanonicalDecl();
+            if (canon_parent == target_rd) return true;
+            if (const CXXRecordDecl* def = target_rd->getDefinition()) {
+                if (const CXXRecordDecl* parent_def = parent->getDefinition()) {
+                    return def->isDerivedFrom(parent_def);
+                }
+            }
+            return false;
+        }
+
+        bool VisitCallExpr(const CallExpr* sub_call) {
+            if (!sub_call || ambiguous) return !ambiguous;
+            const FunctionDecl* fn = sub_call->getDirectCallee();
+            if (!fn || fn->isDependentContext()) return true;
+            if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+                if (md->getOverloadedOperator() == OO_Call &&
+                    matches_target_record(md->getParent())) {
+                    const CXXMethodDecl* resolved =
+                        md->getDefinition() ? cast<CXXMethodDecl>(md->getDefinition())
+                                            : cast<CXXMethodDecl>(md->getCanonicalDecl());
+                    if (!found) {
+                        found = resolved;
+                    } else if (found->getCanonicalDecl() != resolved->getCanonicalDecl()) {
+                        ambiguous = true;
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            if (depth < 16 && is_within_std_namespace(fn->getDeclContext())) {
+                const FunctionDecl* def = fn->getDefinition();
+                if (def && def->hasBody() && !def->isDependentContext() &&
+                    visited.insert(def->getCanonicalDecl()).second) {
+                    ++depth;
+                    const bool cont = TraverseStmt(def->getBody());
+                    --depth;
+                    return cont && !ambiguous;
+                }
+            }
+            return true;
+        }
+    };
+
+    if (const FunctionDecl* def = invoke_callee->getDefinition();
+        def && def->hasBody() && !def->isDependentContext()) {
+        InvokeOpFinder finder(ctx, target_rd);
+        finder.visited.insert(def->getCanonicalDecl());
+        finder.TraverseStmt(def->getBody());
+        if (finder.ambiguous) return nullptr;
+        if (finder.found) return finder.found;
+    }
+
+    // Fallback when std::invoke lacks a body: match instantiated generic
+    // lambda call-operator specializations by forwarded argument count/types.
+    if (callable_rd->isLambda() && callable_rd->isGenericLambda() &&
+        invoke_call->getNumArgs() >= 1) {
+        if (const FunctionTemplateDecl* ftd = callable_rd->getDependentLambdaCallOperator()) {
+            const unsigned n_fwd = invoke_call->getNumArgs() - 1;
+            llvm::SmallVector<const CXXMethodDecl*, 2> exact_matches;
+            llvm::SmallVector<const CXXMethodDecl*, 2> compat_matches;
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                const auto* md = dyn_cast_or_null<CXXMethodDecl>(spec);
+                if (!md || md->isDependentContext()) continue;
+                const FunctionDecl* sdef = md->getDefinition();
+                if (!sdef || !sdef->hasBody()) continue;
+                if (n_fwd < md->getMinRequiredArguments()) continue;
+                if (!md->isVariadic() && n_fwd > md->getNumParams()) continue;
+                const CXXMethodDecl* resolved = cast<CXXMethodDecl>(sdef);
+                compat_matches.push_back(resolved);
+                bool exact = true;
+                for (unsigned i = 0; i < n_fwd && i < md->getNumParams(); ++i) {
+                    const QualType pty = md->getParamDecl(i)
+                                             ->getType()
+                                             .getNonReferenceType()
+                                             .getCanonicalType()
+                                             .getUnqualifiedType();
+                    const QualType aty = invoke_call->getArg(i + 1)
+                                             ->getType()
+                                             .getNonReferenceType()
+                                             .getCanonicalType()
+                                             .getUnqualifiedType();
+                    if (pty != aty) {
+                        exact = false;
+                        break;
+                    }
+                }
+                if (exact) {
+                    exact_matches.push_back(resolved);
+                }
+            }
+            if (exact_matches.size() == 1) return exact_matches[0];
+            if (exact_matches.empty() && compat_matches.size() == 1) return compat_matches[0];
+        }
+    }
+    return nullptr;
+}
+
+llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& ctx,
+                                                              const CallExpr* call) {
+    llvm::SmallVector<ResolvedCallTarget, 2> out;
+    if (!call) return out;
+
+    const FunctionDecl* direct = call->getDirectCallee();
+    const bool is_std_invoke =
+        direct && direct->getIdentifier() &&
+        (direct->getName() == "invoke" || direct->getName() == "invoke_r") &&
+        is_in_std_namespace(direct->getDeclContext()) && call->getNumArgs() >= 1;
+    if (!is_std_invoke) {
+        for (const FunctionDecl* fn : resolve_constant_callees(ctx, call)) {
+            if (!fn) continue;
+            const unsigned arg_offset = call_expr_param_arg_offset(call, fn);
+            const Expr* receiver = nullptr;
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                receiver = mce->getImplicitObjectArgument();
+            } else if (isa<CXXOperatorCallExpr>(call) && arg_offset == 1 &&
+                       call->getNumArgs() > 0) {
+                receiver = call->getArg(0);
+            }
+            out.push_back(ResolvedCallTarget{fn, arg_offset, receiver});
+        }
+        return out;
+    }
+
+    const Expr* fn_arg = call->getArg(0);
+    llvm::SmallPtrSet<const VarDecl*, 4> unwrapped_rws;
+    for (unsigned step = 0; step < 16 && fn_arg; ++step) {
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
+            fn_arg = ref_inner;
+            continue;
+        }
+        const Expr* stripped = strip_wrappers(fn_arg);
+        if (!stripped) break;
+        if (const auto* c = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* cfn = c->getDirectCallee();
+                cfn && cfn->getIdentifier() && is_in_std_namespace(cfn->getDeclContext()) &&
+                c->getNumArgs() == 1 &&
+                (cfn->getName() == "move" || cfn->getName() == "forward")) {
+                fn_arg = c->getArg(0);
+                continue;
+            }
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(stripped)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                vd && !isa<ParmVarDecl>(vd) && !vd->getType().isVolatileQualified()) {
+                const QualType vty = vd->getType();
+                const bool is_const_rw =
+                    (vd->isConstexpr() || vty.isConstQualified() ||
+                     (vty->isReferenceType() &&
+                      !vty.getNonReferenceType().isVolatileQualified() &&
+                      vty.getNonReferenceType().isConstQualified())) &&
+                    get_std_template_first_type_arg(vty.getNonReferenceType(), "reference_wrapper")
+                        .has_value();
+                if (is_const_rw && vd->getAnyInitializer() &&
+                    unwrapped_rws.insert(vd->getCanonicalDecl()).second) {
+                    fn_arg = vd->getAnyInitializer();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    if (!fn_arg) return out;
+
+    const Expr* stripped_fn = strip_wrappers(fn_arg);
+    const bool is_pmf =
+        stripped_fn && stripped_fn->getType().getNonReferenceType()->isMemberFunctionPointerType();
+
+    const auto handlers = extract_handler_functions(ctx, fn_arg);
+    if (!handlers.empty()) {
+        for (const FunctionDecl* fn : handlers) {
+            if (!fn) continue;
+            if (is_pmf) {
+                if (call->getNumArgs() < 2) continue;
+                out.push_back(ResolvedCallTarget{fn, /*arg_offset=*/2, call->getArg(1)});
+            } else {
+                const auto* md = dyn_cast<CXXMethodDecl>(fn);
+                const Expr* recv =
+                    (md && !md->isStatic() && !md->isExplicitObjectMemberFunction())
+                        ? call->getArg(0)
+                        : nullptr;
+                out.push_back(ResolvedCallTarget{fn, /*arg_offset=*/1, recv});
+            }
+        }
+        return out;
+    }
+
+    if (!is_pmf && stripped_fn) {
+        QualType rty = stripped_fn->getType().getNonReferenceType();
+        if (auto wrapped = get_std_template_first_type_arg(rty, "reference_wrapper")) {
+            rty = wrapped->getNonReferenceType();
+        }
+        if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
+            rd && !is_within_std_namespace(rd->getDeclContext())) {
+            if (const CXXMethodDecl* md = resolve_invoked_record_call_op(ctx, call, rd)) {
+                out.push_back(ResolvedCallTarget{md, /*arg_offset=*/1, call->getArg(0)});
+            }
+        }
+    }
+    return out;
 }
 
 const CXXMethodDecl* resolve_definite_const_method_impl(
@@ -8139,8 +8451,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (const Expr* stripped = strip_wrappers(fn_arg)) {
                             const QualType arg_ty = stripped->getType().getNonReferenceType();
                             if (const CXXRecordDecl* rd = arg_ty->getAsCXXRecordDecl();
-                                rd && rd->isLambda() && !rd->isGenericLambda()) {
-                                if (const CXXMethodDecl* call_op = rd->getLambdaCallOperator();
+                                rd && rd->isLambda()) {
+                                if (const CXXMethodDecl* call_op =
+                                        resolve_invoked_record_call_op(owner.context, call, rd);
                                     call_op && !call_op->isDependentContext()) {
                                     targets.push_back(call_op->getDefinition()
                                                           ? call_op->getDefinition()
@@ -11976,11 +12289,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         override_loc.isValid() ? override_loc : call->getExprLoc();
                     const SourceRange call_range =
                         override_loc.isValid() ? override_range : call->getSourceRange();
-                    auto unwrap_invoke_recv = [](const Expr* arg) -> const Expr* {
+                    auto unwrap_invoke_raw_recv = [](const Expr* arg) -> const Expr* {
                         while (arg) {
-                            arg = strip_wrappers(arg);
-                            if (!arg) return nullptr;
-                            if (const auto* call_arg = dyn_cast<CallExpr>(arg)) {
+                            const Expr* stripped = strip_wrappers(arg);
+                            if (!stripped) return arg;
+                            if (const auto* call_arg = dyn_cast<CallExpr>(stripped)) {
                                 if (const FunctionDecl* fn = call_arg->getDirectCallee();
                                     fn && fn->getIdentifier() &&
                                     is_in_std_namespace(fn->getDeclContext()) &&
@@ -11996,10 +12309,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         return arg;
                     };
+                    auto unwrap_invoke_recv = [&](const Expr* arg) -> const Expr* {
+                        const Expr* raw = unwrap_invoke_raw_recv(arg);
+                        return raw ? strip_wrappers(raw) : nullptr;
+                    };
                     if (call->getNumArgs() >= 2) {
                         if (const CXXMethodDecl* resolved_md =
                                 resolve_definite_const_method(context, call->getArg(0))) {
-                            const Expr* invoked_recv = unwrap_invoke_recv(call->getArg(1));
+                            const Expr* invoked_raw_recv = unwrap_invoke_raw_recv(call->getArg(1));
+                            const Expr* invoked_recv =
+                                invoked_raw_recv ? strip_wrappers(invoked_raw_recv) : nullptr;
                             llvm::StringRef mname;
                             MutexKey key;
                             bool is_rec = false;
@@ -12014,16 +12333,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 const Expr* swap_arg =
                                     call->getNumArgs() >= 3 ? unwrap_invoke_recv(call->getArg(2))
                                                             : nullptr;
-                                apply_guard_member_op(call, resolved_md, invoked_recv, swap_arg,
+                                apply_guard_member_op(call, resolved_md, invoked_raw_recv, swap_arg,
                                                       state, expr_guards, expr_mutex_ptrs,
                                                       mutated_ptrs, diagnose, call_loc, call_range);
                                 return;
                             }
                             if (resolved_md->getParent() && resolved_md->getParent()->isLambda() &&
                                 resolved_md->getOverloadedOperator() == OO_Call) {
-                                if (invoked_recv) {
+                                if (invoked_raw_recv) {
                                     apply_lambda_call_op_summary(
-                                        resolved_md, invoked_recv, call, state, expr_guards,
+                                        resolved_md, invoked_raw_recv, call, state, expr_guards,
                                         mutated_ptrs, diagnose, call_loc, call_range);
                                 }
                                 apply_rvalue_ref_guard_args(call, callee, /*start_arg_idx=*/2,
@@ -12036,16 +12355,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const CXXMethodDecl* invoked_md = nullptr;
                     const Expr* invoked_recv = nullptr;
                     unsigned consumed_args = 0;
-                    const Expr* recv = unwrap_invoke_recv(call->getArg(0));
+                    const Expr* raw_recv = unwrap_invoke_raw_recv(call->getArg(0));
+                    const Expr* recv = raw_recv ? strip_wrappers(raw_recv) : nullptr;
                     if (recv) {
                         const QualType rty = recv->getType().getNonReferenceType();
                         if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
                             rd && rd->isLambda()) {
                             consumed_args = 1;
-                            if (!rd->isGenericLambda()) {
-                                invoked_md = rd->getLambdaCallOperator();
-                                invoked_recv = recv;
-                            }
+                            invoked_md = resolve_invoked_record_call_op(context, call, rd);
+                            invoked_recv = raw_recv;
                         }
                     }
                     if (consumed_args > 0) {
@@ -13851,19 +14169,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             const FunctionDecl* callee = call->getDirectCallee();
+            const auto resolved_targets = resolve_call_targets(context, call);
             if (collect) {
-                for (const FunctionDecl* target : resolve_constant_callees(context, call)) {
-                    if (has_any_annotation(target, kAnnSpawnThread)) {
-                        const unsigned arg_offset = call_expr_param_arg_offset(call, target);
-                        for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                for (const ResolvedCallTarget& target : resolved_targets) {
+                    const FunctionDecl* fn = target.callee;
+                    if (!fn) continue;
+                    if (has_any_annotation(fn, kAnnSpawnThread)) {
+                        for (unsigned i = target.arg_offset; i < call->getNumArgs(); ++i) {
                             record_spawn_arg_prov(call->getArg(i), /*is_pthread_arg=*/false,
                                                   prov_ctx);
                         }
                     }
-                    if (target->getIdentifier() && target->getName() == "pthread_create" &&
-                        is_global_or_std_context(target->getDeclContext()) &&
-                        call->getNumArgs() >= 4) {
-                        record_spawn_arg_prov(call->getArg(3), /*is_pthread_arg=*/true, prov_ctx);
+                    if (fn->getIdentifier() && fn->getName() == "pthread_create" &&
+                        is_global_or_std_context(fn->getDeclContext()) &&
+                        call->getNumArgs() >= target.arg_offset + 4) {
+                        record_spawn_arg_prov(call->getArg(target.arg_offset + 3),
+                                              /*is_pthread_arg=*/true, prov_ctx);
                     }
                 }
             }
@@ -14084,8 +14405,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             // Calling a local lambda closure that captured tracked variables by reference.
-            if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
-                md && md->getParent() && md->getParent()->isLambda()) {
+            auto apply_lambda_ref_capture_taint = [&](const FunctionDecl* fn) {
+                const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+                if (!md || !md->getParent() || !md->getParent()->isLambda()) return;
                 const CXXRecordDecl* lrd = md->getParent();
                 llvm::SmallVector<const VarDecl*, 4> ref_tracked;
                 bool has_other_local = false;
@@ -14122,7 +14444,41 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     apply_weak_local_taint_to_slot(context, state, TrackedSlot{v, {}, false},
                                                    v->getType(), has_other_local);
                 }
+            };
+
+            const bool is_std_invoke_call =
+                callee && callee->getIdentifier() &&
+                (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 1;
+            llvm::SmallVector<const Expr*, 8> args(call->arguments().begin(),
+                                                   call->arguments().end());
+            if (is_std_invoke_call && !resolved_targets.empty()) {
+                for (const ResolvedCallTarget& target : resolved_targets) {
+                    const FunctionDecl* fn = target.callee;
+                    if (!fn) continue;
+                    apply_lambda_ref_capture_taint(fn);
+                    const Expr* mutable_receiver = nullptr;
+                    if (const auto* md = dyn_cast<CXXMethodDecl>(fn);
+                        md && !md->isStatic() && !md->isExplicitObjectMemberFunction() &&
+                        !md->isConst() && target.receiver) {
+                        const Expr* recv_expr = target.receiver;
+                        const Expr* ref_inner = nullptr;
+                        if (is_std_ref_or_cref_call(recv_expr, ref_inner) && ref_inner) {
+                            recv_expr = ref_inner;
+                        }
+                        if (const Expr* stripped_r = strip_wrappers(recv_expr);
+                            stripped_r &&
+                            !stripped_r->getType().getNonReferenceType()->isPointerType()) {
+                            mutable_receiver = recv_expr;
+                        }
+                    }
+                    apply_call_arg_mutations(context, args, fn, target.arg_offset, state, prov_ctx,
+                                             mutable_receiver);
+                }
+                return;
             }
+
+            apply_lambda_ref_capture_taint(callee);
 
             const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
             const Expr* mutable_receiver = nullptr;
@@ -14139,8 +14495,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     mutable_receiver = mce->getImplicitObjectArgument();
                 }
             }
-            llvm::SmallVector<const Expr*, 8> args(call->arguments().begin(),
-                                                   call->arguments().end());
             apply_call_arg_mutations(context, args, callee, arg_offset, state, prov_ctx,
                                      mutable_receiver);
             return;
@@ -14381,6 +14735,24 @@ public:
         return RecursiveASTVisitor<ConcurrencyGateVisitor>::TraverseIfStmt(s);
     }
 
+    bool TraverseFunctionDecl(FunctionDecl* fn) {
+        if (fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "invoke" || name == "invoke_r" || name.starts_with("__invoke")) {
+                return true;
+            }
+        }
+        return RecursiveASTVisitor<ConcurrencyGateVisitor>::TraverseFunctionDecl(fn);
+    }
+
+    bool TraverseCXXMethodDecl(CXXMethodDecl* md) {
+        if (md && md->getOverloadedOperator() == OO_Call &&
+            is_std_record_named(md->getParent(), "reference_wrapper")) {
+            return true;
+        }
+        return RecursiveASTVisitor<ConcurrencyGateVisitor>::TraverseCXXMethodDecl(md);
+    }
+
     bool VisitFunctionDecl(const FunctionDecl* fn) {
         if (!fn) return true;
         if (has_any_annotation(fn, kAnnSignalHandler)) {
@@ -14440,16 +14812,17 @@ public:
     // Check (a), (b), and (c) registration for CallExpr.
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
-        const auto callees = resolve_constant_callees(context, call);
-        if (callees.empty()) return true;
+        const auto targets = resolve_call_targets(context, call);
+        if (targets.empty()) return true;
 
         const auto* mce = dyn_cast<CXXMemberCallExpr>(call);
-        for (const FunctionDecl* fn : callees) {
+        for (const ResolvedCallTarget& target : targets) {
+            const FunctionDecl* fn = target.callee;
             if (!fn) continue;
+            const unsigned arg_offset = target.arg_offset;
 
             // Check (a): SAFECPP_SPAWN_THREAD functions/methods.
             if (has_any_annotation(fn, kAnnSpawnThread)) {
-                const unsigned arg_offset = call_expr_param_arg_offset(call, fn);
                 for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                     const unsigned param_idx = i - arg_offset;
                     const bool param_ref = param_is_explicit_ref(fn, param_idx);
@@ -14462,16 +14835,18 @@ public:
             if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
                 if (md->getIdentifier() &&
                     (is_std_atomic_record(md->getParent()) ||
-                     (mce && is_std_atomic_record(get_member_call_receiver_record(mce))))) {
+                     (mce && is_std_atomic_record(get_member_call_receiver_record(mce))) ||
+                     (target.receiver &&
+                      is_std_atomic_record(get_receiver_record(target.receiver))))) {
                     const llvm::StringRef mname = md->getName();
                     if (mname == "load") {
-                        check_atomic_load_order(call, 0);
+                        check_atomic_load_order(call, arg_offset + 0);
                     } else if (mname == "store") {
-                        check_atomic_store_order(call, 1);
+                        check_atomic_store_order(call, arg_offset + 1);
                     } else if (mname == "compare_exchange_weak" ||
                                mname == "compare_exchange_strong") {
-                        if (call->getNumArgs() >= 4) {
-                            check_atomic_cmpxchg_order(call, 2, 3);
+                        if (call->getNumArgs() >= arg_offset + 4) {
+                            check_atomic_cmpxchg_order(call, arg_offset + 2, arg_offset + 3);
                         }
                     }
                 }
@@ -14484,10 +14859,10 @@ public:
             // Check (a): std::async
             if (name == "async" && is_in_std_namespace(fn->getDeclContext())) {
                 const bool is_deferred_only =
-                    call->getNumArgs() >= 2 &&
-                    is_provably_deferred_launch(context, call->getArg(0));
+                    call->getNumArgs() >= arg_offset + 2 &&
+                    is_provably_deferred_launch(context, call->getArg(arg_offset));
                 if (!is_deferred_only) {
-                    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                         check_thread_arg(call->getArg(i), call->getExprLoc(),
                                          call->getSourceRange(), /*check_stack=*/false,
                                          /*is_pthread_arg=*/false, /*param_is_lval_ref=*/false);
@@ -14497,31 +14872,31 @@ public:
 
             // Check (a): pthread_create(thread, attr, start_routine, arg)
             if (name == "pthread_create" && is_global_or_std_context(fn->getDeclContext())) {
-                if (call->getNumArgs() >= 4) {
-                    check_thread_arg(call->getArg(3), call->getExprLoc(), call->getSourceRange(),
-                                     /*check_stack=*/true, /*is_pthread_arg=*/true,
-                                     /*param_is_lval_ref=*/false);
+                if (call->getNumArgs() >= arg_offset + 4) {
+                    check_thread_arg(call->getArg(arg_offset + 3), call->getExprLoc(),
+                                     call->getSourceRange(), /*check_stack=*/true,
+                                     /*is_pthread_arg=*/true, /*param_is_lval_ref=*/false);
                 }
             }
 
             // Check (b): free atomic functions and atomic_thread_fence
             if (is_global_or_std_context(fn->getDeclContext())) {
                 if (name == "atomic_thread_fence") {
-                    check_atomic_fence_order(call, 0);
+                    check_atomic_fence_order(call, arg_offset + 0);
                 } else if (name == "atomic_load_explicit") {
-                    check_atomic_load_order(call, 1);
+                    check_atomic_load_order(call, arg_offset + 1);
                 } else if (name == "atomic_store_explicit") {
-                    check_atomic_store_order(call, 2);
+                    check_atomic_store_order(call, arg_offset + 2);
                 } else if (name == "atomic_compare_exchange_weak_explicit" ||
                            name == "atomic_compare_exchange_strong_explicit") {
-                    check_atomic_cmpxchg_order(call, 3, 4);
+                    check_atomic_cmpxchg_order(call, arg_offset + 3, arg_offset + 4);
                 }
             }
 
             // Check (c): signal(sig, handler)
             if (name == "signal" && is_global_or_std_context(fn->getDeclContext())) {
-                if (call->getNumArgs() >= 2) {
-                    register_signal_handlers(call->getArg(1));
+                if (call->getNumArgs() >= arg_offset + 2) {
+                    register_signal_handlers(call->getArg(arg_offset + 1));
                 }
             }
         }

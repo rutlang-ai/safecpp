@@ -15123,6 +15123,546 @@ int good_r40_ord_only_eq_is_pure(std::optional<R40OrdX> a, std::optional<R40OrdX
     return *g_r40_opt;
 }
 
+// ============================================================================
+// Round 41: Custom observer receiver engagement invalidation & error_code /
+// error_condition forwarding conversions
+// ============================================================================
+
+struct R41MutValueProbe {
+    int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    explicit operator bool() const { return p != nullptr; }
+    int value() {
+        int v = *p;
+        p = nullptr;
+        return v;
+    }
+    int value_or(int fallback) {
+        int v = p ? *p : fallback;
+        p = nullptr;
+        return v;
+    }
+    int error() {
+        p = nullptr;
+        return -1;
+    }
+    int& operator*() { return *p; }
+};
+
+struct R41MutDerefProbe {
+    int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    int operator*() {
+        int v = *p;
+        p = nullptr;
+        return v;
+    }
+};
+
+struct R41MutArrowProbe {
+    OptPoint* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    OptPoint* operator->() {
+        OptPoint* r = p;
+        p = nullptr;
+        return r;
+    }
+};
+
+struct R41MutHasValueProbe {
+    int* p = nullptr;
+    bool has_value() {
+        bool r = (p != nullptr);
+        p = nullptr;
+        return r;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R41MutBoolNotProbe {
+    int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    explicit operator bool() {
+        bool r = (p != nullptr);
+        p = nullptr;
+        return r;
+    }
+    bool operator!() {
+        bool r = (p == nullptr);
+        p = nullptr;
+        return r;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R41OpaqueNonConstProbe {
+    int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    int value();
+    int& operator*() const { return *p; }
+};
+
+struct R41MutableFieldProbe {
+    mutable int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    int value() const {
+        int v = *p;
+        p = nullptr;
+        return v;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R41OpaqueMutableProbe {
+    mutable int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    int value() const;
+    int& operator*() const { return *p; }
+};
+
+struct R41ConstCastProbe {
+    int val_ = 0;
+    bool ok_ = false;
+    bool has_value() const { return ok_; }
+    int value() const {
+        const_cast<R41ConstCastProbe*>(this)->ok_ = false;  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+        return val_;
+    }
+    int operator*() const { return val_; }
+};
+
+struct R41VirtualProbe {
+    int val_ = 0;
+    bool ok_ = false;
+    bool has_value() const { return ok_; }
+    virtual int value() const { return val_; }
+    int operator*() const { return val_; }
+};
+
+struct R41FreeOpMutProbe {
+    mutable int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    int value() const { return *p; }
+    friend int operator*(const R41FreeOpMutProbe& x) {
+        int v = *x.p;
+        x.p = nullptr;
+        return v;
+    }
+};
+
+struct R41Holder {
+    R41MutValueProbe probe;
+    std::optional<int> other;
+};
+
+struct R41PureConstProbe {
+    OptPoint pt_{1, 2};
+    bool ok_ = true;
+    bool has_value() const { return ok_; }
+    int value() const;
+    int operator*() const;
+};
+
+struct R41ReadOnlyInlineProbe {
+    OptPoint pt_{1, 2};
+    bool ok_ = false;
+    bool has_value() const { return ok_; }
+    int& value() { return pt_.x; }
+    int& operator*() { return pt_.x; }
+    OptPoint* operator->() { return &pt_; }
+};
+
+// Positive cases: custom observer mutating receiver engagement (must warn)
+
+int bad_r41_mut_value_invalidates_receiver(R41MutValueProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_value_invalidates_cached_bool(R41MutValueProbe probe) {
+    bool ok = probe.has_value();
+    if (ok) {
+        (void)probe.value();
+    }
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_value_or_invalidates_cached_bool(R41MutValueProbe probe) {
+    bool ok = probe.has_value();
+    (void)probe.value_or(0);
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_error_invalidates_receiver(R41MutValueProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.error();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_deref_invalidates_receiver(R41MutDerefProbe probe) {
+    if (probe.has_value()) {
+        (void)*probe;
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_arrow_invalidates_receiver(R41MutArrowProbe probe) {
+    if (probe.has_value()) {
+        int x = probe->x;
+        return x + probe->y;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_has_value_cond(R41MutHasValueProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_operator_bool_standalone(R41MutBoolNotProbe probe) {
+    if (probe.has_value()) {
+        (void)static_cast<bool>(probe);
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mut_operator_not_standalone(R41MutBoolNotProbe probe) {
+    if (probe.has_value()) {
+        (void)!probe;
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_opaque_non_const_value(R41OpaqueNonConstProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_mutable_field_const_value(R41MutableFieldProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_opaque_mutable_field_const_value(R41OpaqueMutableProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_const_cast_value(R41ConstCastProbe probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_virtual_const_value(R41VirtualProbe& probe) {
+    if (probe.has_value()) {
+        (void)probe.value();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_member_mut_value(R41Holder h) {
+    if (h.probe.has_value()) {
+        (void)h.probe.value();
+        return *h.probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r41_free_op_mutable_field(R41FreeOpMutProbe probe) {
+    if (probe.has_value()) {
+        (void)*probe;
+        return probe.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases: custom observers that cannot mutate receiver (must NOT warn)
+
+int good_r41_pure_const_probe(R41PureConstProbe probe) {
+    if (probe.has_value()) {
+        int a = probe.value();
+        return a + *probe;
+    }
+    return 0;
+}
+
+int good_r41_readonly_inline_non_const_probe(R41ReadOnlyInlineProbe probe) {
+    if (probe.has_value()) {
+        int a = probe.value();
+        return a + *probe + probe->x;
+    }
+    return 0;
+}
+
+int good_r41_member_mut_value_preserves_sibling(R41Holder h) {
+    h.other.emplace(7);
+    if (h.probe.has_value()) {
+        (void)h.probe.value();
+        return *h.other;
+    }
+    return *h.other;
+}
+
+// ============================================================================
+// Round 41 Part 2: error_code / error_condition conversions in forwarding paths
+// ============================================================================
+
+std::optional<int> g_r41_opt;
+
+enum class R41Err { Failure = 1 };
+
+inline std::error_code make_error_code(R41Err e) {
+    g_r41_opt.reset();
+    return std::error_code(static_cast<int>(e), std::generic_category());
+}
+
+enum class R41Cond { Bad = 1 };
+
+inline std::error_condition make_error_condition(R41Cond c) {
+    g_r41_opt.reset();
+    return std::error_condition(static_cast<int>(c), std::generic_category());
+}
+
+namespace std {
+template <>
+struct is_error_code_enum<R41Err> : true_type {};
+template <>
+struct is_error_condition_enum<R41Cond> : true_type {};
+}  // namespace std
+
+struct R41DmiErrOpt {
+    std::optional<std::error_code> e = R41Err::Failure;
+};
+
+// Positive cases (must warn)
+
+int bad_r41_optional_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> e(R41Err::Failure);
+    (void)e;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_code_in_place_ctor() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> e(std::in_place, R41Err::Failure);
+    (void)e;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_code_emplace() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> e;
+    e.emplace(R41Err::Failure);
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_code_assign() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> e;
+    e = R41Err::Failure;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_code_value_or() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> e;
+    (void)e.value_or(R41Err::Failure);
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_make_optional_error_code() {
+    g_r41_opt.emplace(1);
+    auto e = std::make_optional<std::error_code>(R41Err::Failure);
+    (void)e;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_condition_ctor() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_condition> c(R41Cond::Bad);
+    (void)c;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_condition_emplace() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_condition> c;
+    c.emplace(R41Cond::Bad);
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_error_condition_assign() {
+    g_r41_opt.emplace(1);
+    std::optional<std::error_condition> c;
+    c = R41Cond::Bad;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_expected_value_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::expected<std::error_code, int> ex(R41Err::Failure);
+    (void)ex;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_expected_unexpect_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::expected<int, std::error_code> ex(std::unexpect, R41Err::Failure);
+    (void)ex;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_expected_unexpected_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::expected<int, std::error_code> ex{std::unexpected(R41Err::Failure)};
+    (void)ex;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_expected_unexpected_error_code_assign() {
+    g_r41_opt.emplace(1);
+    std::expected<int, std::error_code> ex;
+    ex = std::unexpected(R41Err::Failure);
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_converting_ctor_from_err() {
+    std::optional<R41Err> src(R41Err::Failure);
+    g_r41_opt.emplace(1);
+    std::optional<std::error_code> dst(src);
+    (void)dst;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_optional_converting_assign_from_err() {
+    std::optional<R41Err> src(R41Err::Failure);
+    std::optional<std::error_code> dst;
+    g_r41_opt.emplace(1);
+    dst = src;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_pair_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::pair<std::error_code, int> p(R41Err::Failure, 1);
+    (void)p;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_tuple_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::tuple<std::error_code, int> t(R41Err::Failure, 1);
+    (void)t;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_variant_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::variant<std::error_code, int> v(R41Err::Failure);
+    (void)v;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_unexpected_error_code_ctor() {
+    g_r41_opt.emplace(1);
+    std::unexpected<std::error_code> u(R41Err::Failure);
+    (void)u;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_nested_optional_pair_error_code() {
+    g_r41_opt.emplace(1);
+    std::optional<std::pair<std::error_code, int>> op(std::in_place, R41Err::Failure, 1);
+    (void)op;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_nested_optional_optional_error_code() {
+    g_r41_opt.emplace(1);
+    std::optional<std::optional<std::error_code>> oo(std::in_place, R41Err::Failure);
+    (void)oo;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r41_dmi_optional_error_code() {
+    g_r41_opt.emplace(1);
+    R41DmiErrOpt s;
+    (void)s;
+    return *g_r41_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: non-converting error_code / error_condition and std::errc (must NOT warn)
+
+int good_r41_optional_error_code_and_condition_pure(std::error_code ec,
+                                                    std::error_condition cond,
+                                                    const std::error_category& cat) {
+    g_r41_opt.emplace(42);
+    std::optional<std::error_code> o1;
+    std::optional<std::error_code> o2(std::nullopt);
+    std::optional<std::error_code> o3(std::in_place);
+    std::optional<std::error_code> o4(ec);
+    std::optional<std::error_code> o5(std::in_place, 1, cat);
+    o1.emplace(ec);
+    o1 = ec;
+    o2.emplace(1, cat);
+
+    std::optional<std::error_condition> c1(cond);
+    std::optional<std::error_condition> c2(std::errc::invalid_argument);
+    c1.emplace(std::errc::invalid_argument);
+    c1 = std::errc::invalid_argument;
+    std::error_condition direct_cond(std::errc::invalid_argument);
+
+    std::expected<std::error_code, int> ex1(ec);
+    std::expected<int, std::error_code> ex2(std::unexpect, ec);
+    std::pair<std::error_code, int> p(ec, 1);
+    std::tuple<std::error_code, int> t(ec, 1);
+
+    (void)o1;
+    (void)o2;
+    (void)o3;
+    (void)o4;
+    (void)o5;
+    (void)c1;
+    (void)c2;
+    (void)direct_cond;
+    (void)ex1;
+    (void)ex2;
+    (void)p;
+    (void)t;
+    return *g_r41_opt;
+}
+
+
 
 
 

@@ -1880,6 +1880,31 @@ public:
     R operator()(Args...) const { return R(); }
 };
 
+template <typename Sig>
+class function_ref;
+
+template <typename R, typename... Args>
+class function_ref<R(Args...)> {
+public:
+    function_ref() = default;
+    function_ref(const function_ref&) = default;
+    template <typename F>
+    function_ref(F&&) noexcept {}
+    function_ref& operator=(const function_ref&) = default;
+    template <typename F>
+    function_ref& operator=(F&&) noexcept {
+        return *this;
+    }
+    R operator()(Args...) const { return R(); }
+};
+
+struct identity {
+    template <typename T>
+    constexpr T&& operator()(T&& t) const noexcept {
+        return static_cast<T&&>(t);
+    }
+};
+
 class thread {
 public:
     template <typename F, typename... Args>
@@ -2120,7 +2145,9 @@ insert_iterator<Container> inserter(Container& c, typename Container::iterator i
 }
 
 namespace execution {
+struct sequenced_policy {};
 struct parallel_policy {};
+inline constexpr sequenced_policy seq{};
 inline constexpr parallel_policy par{};
 }  // namespace execution
 
@@ -2236,6 +2263,20 @@ template <typename FwdIt, typename T>
 void replace(FwdIt, FwdIt, const T&, const T&) {}
 template <typename FwdIt, typename Pred, typename T>
 void replace_if(FwdIt, FwdIt, Pred, const T&) {}
+template <typename FwdIt, typename T>
+void uninitialized_fill(FwdIt, FwdIt, const T&) {}
+template <typename FwdIt, typename Size, typename T>
+FwdIt uninitialized_fill_n(FwdIt first, Size, const T&) {
+    return first;
+}
+template <typename InIt, typename FwdIt>
+FwdIt uninitialized_copy(InIt, InIt, FwdIt d_first) {
+    return d_first;
+}
+template <typename InIt, typename FwdIt>
+FwdIt uninitialized_move(InIt, InIt, FwdIt d_first) {
+    return d_first;
+}
 template <typename FwdIt>
 FwdIt shift_left(FwdIt first, FwdIt, long) {
     return first;
@@ -2663,12 +2704,24 @@ struct __fill_n_fn {
 inline constexpr __fill_n_fn fill_n{};
 
 struct __generate_fn {
+    template <typename I, typename S, typename Gen>
+    I operator()(I first, S, Gen) const {
+        return first;
+    }
     template <typename R, typename Gen>
     auto operator()(R&& r, Gen) const {
         return r.begin();
     }
 };
 inline constexpr __generate_fn generate{};
+
+struct __generate_n_fn {
+    template <typename O, typename Gen>
+    O operator()(O first, long, Gen) const {
+        return first;
+    }
+};
+inline constexpr __generate_n_fn generate_n{};
 
 struct __replace_fn {
     template <typename R, typename T>
@@ -2677,6 +2730,14 @@ struct __replace_fn {
     }
 };
 inline constexpr __replace_fn replace{};
+
+struct __replace_if_fn {
+    template <typename R, typename Pred, typename T>
+    auto operator()(R&& r, Pred, const T&) const {
+        return r.begin();
+    }
+};
+inline constexpr __replace_if_fn replace_if{};
 
 struct __move_fn {
     template <typename I, typename S, typename O>
@@ -20313,6 +20374,456 @@ void ok_r46_assigning_algorithms_preserve_unaffected_aliases(
     auto pv1 = param_vv[1].begin();
     std::destroy_at(&param_vv[0]);
     use_int(*pv1);
+}
+
+// ============================================================================
+// Round 47: Callback capture & local-borrow state propagation through
+// assigning, copying, moving, generating, and transforming algorithms.
+// ============================================================================
+
+struct R47CbBox {
+    std::function<int()> cb;
+    int tag = 0;
+    bool operator==(const R47CbBox& o) const { return tag == o.tag; }
+};
+
+struct R47TwoCbBox {
+    std::function<int()> bad;
+    std::function<int()> good;
+};
+
+struct R47MemberHolder {
+    std::array<std::function<int()>, 2> member_arr;
+    std::vector<std::function<int()>> member_vec;
+
+    void bad_member_algos() {
+        int x = 42;
+        std::fill(member_arr.begin(), member_arr.end(), [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+        std::fill(member_arr.begin(), member_arr.end(), [this] { return 1; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+        std::fill_n(std::back_inserter(member_vec), 1, [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+};
+
+std::array<std::function<int()>, 2> g_r47_cbs;
+std::vector<std::function<int()>> g_r47_vec;
+
+// 1. Exact Codex reproducer: std::fill into std::array<std::function<int()>, 1>.
+std::function<int()> bad_r47_codex_fill_array() {
+    int x = 42;
+    std::array<std::function<int()>, 1> callbacks;
+    std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return callbacks[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 2. Value-assigning algorithms: fill_n, execution policy, ranges::fill, ranges::fill_n,
+//    replace, replace_if, replace_copy, replace_copy_if, uninitialized_fill*, std::array::fill.
+std::function<int()> bad_r47_fill_n_array() {
+    int x = 42;
+    std::array<std::function<int()>, 2> callbacks;
+    std::fill_n(callbacks.begin(), 1, [&x] { return x; });
+    return callbacks[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_fill_exec_policy() {
+    int x = 42;
+    std::array<std::function<int()>, 1> callbacks;
+    std::fill(std::execution::seq, callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return callbacks[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_ranges_fill_and_fill_n() {
+    int x = 42;
+    std::array<std::function<int()>, 1> a1;
+    (void)std::ranges::fill(a1, [&x] { return x; });
+    std::array<std::function<int()>, 1> a2;
+    (void)std::ranges::fill_n(a2.begin(), 1, [&x] { return x; });
+    (void)a2;
+    return a1[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_ranges_fill_n_return() {
+    int x = 42;
+    std::array<std::function<int()>, 1> a;
+    (void)std::ranges::fill_n(a.begin(), 1, [&x] { return x; });
+    return a.front(); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_replace_and_replace_if() {
+    int x = 42;
+    R47CbBox old_b{{}, 0};
+    R47CbBox new_b;
+    new_b.cb = [&x] { return x; };
+    new_b.tag = 1;
+    std::array<R47CbBox, 2> boxes;
+    std::replace(boxes.begin(), boxes.end(), old_b, new_b);
+    return boxes[1].cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_replace_if_ranges() {
+    int x = 42;
+    std::array<std::function<int()>, 1> cbs;
+    (void)std::ranges::replace_if(cbs, [](const std::function<int()>&) { return true; },
+                                  [&x] { return x; });
+    return cbs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_replace_copy_if_value() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    std::array<std::function<int()>, 1> dst;
+    (void)std::replace_copy_if(src.begin(), src.end(), dst.begin(),
+                               [](const std::function<int()>&) { return true; },
+                               [&x] { return x; });
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_uninitialized_fill_and_n() {
+    int x = 42;
+    std::array<std::function<int()>, 1> a;
+    std::uninitialized_fill(a.begin(), a.end(), [&x] { return x; });
+    return a[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_uninitialized_fill_n() {
+    int x = 42;
+    std::array<std::function<int()>, 1> a;
+    (void)std::uninitialized_fill_n(a.begin(), 1, [&x] { return x; });
+    return a[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_array_member_fill_var() {
+    int x = 42;
+    std::function<int()> cb;
+    cb = [&x] { return x; };
+    std::array<std::function<int()>, 1> a;
+    a.fill(cb);
+    return a[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function_ref<int()> bad_r47_function_ref_array_fill() {
+    int x = 42;
+    auto fn = [&x] { return x; };
+    std::array<std::function_ref<int()>, 1> refs;
+    std::fill(refs.begin(), refs.end(), fn);
+    return refs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 3. Container types: vector, deque, list, C array, back_inserter, span, *begin().
+std::function<int()> bad_r47_vector_fill() {
+    int x = 42;
+    std::vector<std::function<int()>> cbs(1);
+    std::fill(cbs.begin(), cbs.end(), [&x] { return x; });
+    return cbs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_vector_back_inserter() {
+    int x = 42;
+    std::vector<std::function<int()>> cbs;
+    (void)std::fill_n(std::back_inserter(cbs), 1, [&x] { return x; });
+    return cbs.front(); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_deque_fill() {
+    int x = 42;
+    std::deque<std::function<int()>> dq;
+    std::fill(dq.begin(), dq.end(), [&x] { return x; });
+    return dq.back(); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_list_fill_iter_deref() {
+    int x = 42;
+    std::list<std::function<int()>> li;
+    (void)std::fill_n(std::back_inserter(li), 1, [&x] { return x; });
+    return *li.begin(); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_c_array_fill() {
+    int x = 42;
+    std::function<int()> cbs[2];
+    std::fill(cbs, cbs + 2, [&x] { return x; });
+    return cbs[1]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_span_ranges_fill() {
+    int x = 42;
+    std::array<std::function<int()>, 1> cbs;
+    std::span<std::function<int()>> sp(cbs);
+    (void)std::ranges::fill(sp, [&x] { return x; });
+    return sp[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 4. Copy / move algorithms (copy, copy_n, copy_if, copy_backward, move, move_backward,
+//    rotate_copy, partition_copy, uninitialized_copy, uninitialized_move, move_iterator,
+//    ranges::copy, ranges::move).
+std::function<int()> bad_r47_copy_between_locals() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    std::fill(src.begin(), src.end(), [&x] { return x; });
+    std::array<std::function<int()>, 1> dst;
+    (void)std::copy(src.begin(), src.end(), dst.begin());
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_move_back_inserter() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::vector<std::function<int()>> dst;
+    (void)std::move(src.begin(), src.end(), std::back_inserter(dst));
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_copy_move_iterator() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::copy(std::make_move_iterator(src.begin()),
+                    std::make_move_iterator(src.end()), dst.begin());
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_partition_copy_both_outputs() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst_t;
+    std::array<std::function<int()>, 1> dst_f;
+    (void)std::partition_copy(src.begin(), src.end(), dst_t.begin(), dst_f.begin(),
+                              [](const std::function<int()>&) { return true; });
+    (void)dst_t;
+    return dst_f[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_ranges_copy_and_move() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> mid;
+    std::array<std::function<int()>, 1> dst;
+    (void)std::ranges::copy(src, mid.begin());
+    (void)std::ranges::move(mid, dst.begin());
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::move_only_function<int()> bad_r47_move_only_function_move() {
+    int x = 42;
+    std::array<std::move_only_function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::move_only_function<int()>, 1> dst;
+    (void)std::move(src.begin(), src.end(), dst.begin());
+    return std::move(dst[0]); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_uninitialized_copy_and_move() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::uninitialized_copy(src.begin(), src.end(), dst.begin());
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 5. Generator & transform algorithms (generate, generate_n, ranges::generate, transform,
+//    ranges::transform, binary transform, member projection, std::identity).
+std::function<int()> bad_r47_generate_captured_cb() {
+    int x = 42;
+    std::function<int()> cb;
+    cb = [&x] { return x; };
+    std::array<std::function<int()>, 1> cbs;
+    std::generate(cbs.begin(), cbs.end(), [&cb] { return cb; });
+    return cbs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_ranges_generate_n_init_capture() {
+    int x = 42;
+    auto fn = [&x] { return x; };
+    std::array<std::function<int()>, 1> cbs;
+    (void)std::ranges::generate_n(cbs.begin(), 1, [c = fn] { return c; });
+    return cbs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_transform_passthrough() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::transform(src.begin(), src.end(), dst.begin(),
+                         [](const std::function<int()>& f) { return f; });
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_transform_member_extract() {
+    int x = 42;
+    std::array<R47CbBox, 1> src;
+    src[0].cb = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::transform(src.begin(), src.end(), dst.begin(),
+                         [](const R47CbBox& b) { return b.cb; });
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_transform_binary_second_src() {
+    int x = 42;
+    std::array<int, 1> ints;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::transform(ints.begin(), ints.end(), src.begin(), dst.begin(),
+                         [](int k, const std::function<int()>& f) {
+                             return [f, k] { return f() + k; };
+                         });
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r47_ranges_transform_identity() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    (void)std::ranges::transform(src, dst.begin(), std::identity{});
+    return dst[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 6. Direct escaping destinations (global, static, out-param, back_inserter(out), span param).
+void bad_r47_direct_escaping_destinations(std::vector<std::function<int()>>& out_vec,
+                                          std::span<std::function<int()>> out_span,
+                                          std::function<int()>* out_ptr) {
+    int x = 42;
+    static std::array<std::function<int()>, 1> s_arr;
+    std::fill(g_r47_cbs.begin(), g_r47_cbs.end(), [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    std::fill(s_arr.begin(), s_arr.end(), [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    (void)std::fill_n(std::back_inserter(out_vec), 1, [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    (void)std::ranges::fill(out_span, [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    (void)std::fill_n(out_ptr, 1, [&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+
+    std::array<std::function<int()>, 1> local_cbs;
+    std::fill(local_cbs.begin(), local_cbs.end(), [&x] { return x; });
+    (void)std::copy(local_cbs.begin(), local_cbs.end(), std::back_inserter(g_r47_vec)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 7. Inner-scope lifetime expiry: invoking callback after captured local dies.
+int bad_r47_inner_scope_fill_then_call() {
+    std::array<std::function<int()>, 1> callbacks;
+    {
+        int x = 42;
+        std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    }
+    return callbacks[0](); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_r47_inner_scope_copy_then_call() {
+    std::array<std::function<int()>, 1> callbacks;
+    {
+        int x = 42;
+        std::array<std::function<int()>, 1> tmp;
+        std::fill(tmp.begin(), tmp.end(), [&x] { return x; });
+        (void)std::copy(tmp.begin(), tmp.end(), callbacks.begin());
+    }
+    return callbacks[0](); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 8. Local pointer / string_view propagation through fill into escaping lambda capture.
+auto bad_r47_local_ptr_and_view_fill() {
+    int x = 42;
+    std::array<int*, 1> ptrs;
+    std::fill(ptrs.begin(), ptrs.end(), &x);
+    return [p = ptrs[0]] { return *p; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r47_local_sv_fill() {
+    std::string s("hello");
+    std::vector<std::string_view> views(1);
+    std::fill(views.begin(), views.end(), std::string_view(s));
+    return [sv = views[0]] { return static_cast<int>(sv.size()); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 9. Clean negative controls (ZERO warnings expected).
+std::function<int()> ok_r47_safe_callbacks_and_non_escaping(int param,
+                                                            int* ext_ptr,
+                                                            std::vector<std::function<int()>>& out_vec) {
+    int x = 42;
+
+    // Value-capturing & non-capturing lambdas into local and escaping destinations.
+    std::array<std::function<int()>, 2> a1;
+    std::fill(a1.begin(), a1.end(), [x, param, ext_ptr] { return x + param + *ext_ptr; });
+    std::fill(out_vec.begin(), out_vec.end(), [x] { return x; });
+    (void)std::fill_n(std::back_inserter(out_vec), 1, [] { return 7; });
+
+    // Local callback container with [&x] that never escapes and is called while x is alive.
+    std::array<std::function<int()>, 2> local_cbs;
+    std::fill(local_cbs.begin(), local_cbs.end(), [&x] { return x; });
+    std::vector<std::function<int()>> local_vec(1);
+    (void)std::copy_n(local_cbs.begin(), 1, local_vec.begin());
+    use_int(local_cbs[0]());
+    use_int(local_vec[0]());
+
+    // Full-range overwrite with a safe callback clears previous dangling state.
+    std::array<std::function<int()>, 2> overwritten;
+    std::fill(overwritten.begin(), overwritten.end(), [&x] { return x; });
+    std::fill(overwritten.begin(), overwritten.end(), [] { return 7; });
+
+    std::array<std::function<int()>, 2> ranges_overwritten;
+    (void)std::ranges::fill(ranges_overwritten, [&x] { return x; });
+    (void)std::ranges::fill(ranges_overwritten, [] { return 9; });
+
+    // Partial fill_n into index 0 leaves untouched safe sibling at index 1 clean.
+    std::array<std::function<int()>, 2> partial;
+    partial[1] = [] { return 3; };
+    (void)std::fill_n(partial.begin(), 1, [&x] { return x; });
+
+    // Struct with bad + good callback fields: returning good field is clean.
+    R47TwoCbBox proto;
+    proto.bad = [&x] { return x; };
+    proto.good = [] { return 5; };
+    std::array<R47TwoCbBox, 2> boxes;
+    std::fill(boxes.begin(), boxes.end(), proto);
+
+    // Inner-scope dangling callback overwritten before invocation is clean.
+    std::array<std::function<int()>, 1> refilled;
+    {
+        int inner = 10;
+        std::fill(refilled.begin(), refilled.end(), [&inner] { return inner; });
+    }
+    std::fill(refilled.begin(), refilled.end(), [] { return 11; });
+    use_int(refilled[0]());
+
+    // Loop refill of local callback array before calling is clean.
+    std::array<std::function<int()>, 1> looped;
+    for (int i = 0; i < 2; ++i) {
+        int lv = i;
+        std::fill(looped.begin(), looped.end(), [&lv] { return lv; });
+        use_int(looped[0]());
+    }
+
+    // Synchronous [&x] generator / transform returning a value-capturing lambda is clean.
+    std::array<std::function<int()>, 1> gen_safe;
+    std::generate(gen_safe.begin(), gen_safe.end(), [&x] {
+        int v = x;
+        return [v] { return v; };
+    });
+    std::array<std::function<int()>, 1> tx_safe;
+    (void)std::transform(local_cbs.begin(), local_cbs.begin() + 1, tx_safe.begin(),
+                         [](const std::function<int()>& f) {
+                             int v = f();
+                             return [v] { return v; };
+                         });
+
+    // Transform extracting non-callback int field from CbBox is clean.
+    std::array<R47CbBox, 1> box_src;
+    box_src[0].cb = [&x] { return x; };
+    std::array<int, 1> tag_dst;
+    (void)std::transform(box_src.begin(), box_src.end(), tag_dst.begin(),
+                         [](const R47CbBox& b) { return b.tag; });
+    use_int(tag_dst[0]);
+
+    (void)a1;
+    (void)overwritten;
+    (void)ranges_overwritten;
+    (void)partial;
+    (void)boxes;
+    (void)gen_safe;
+    return tx_safe[0];
 }
 
 }  // namespace lifetime_ext_tests

@@ -6847,6 +6847,381 @@ int ok_cases(std::vector<std::shared_ptr<int>>& param_sps) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_stdlib_assigning_algorithm_callback_captures(self):
+        src = self.root / 'lifetime_ext_algo_callbacks.cc'
+        src.write_text(r'''
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <functional>
+#include <iterator>
+#include <list>
+#include <memory>
+#include <ranges>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <version>
+#if defined(__cpp_lib_execution)
+#include <execution>
+#endif
+
+struct CbBox {
+    std::function<int()> cb;
+    int tag = 0;
+    bool operator==(const CbBox& o) const { return tag == o.tag; }
+};
+
+struct TwoCbBox {
+    std::function<int()> bad;
+    std::function<int()> good;
+};
+
+static std::array<std::function<int()>, 2> g_arr;
+static std::vector<std::function<int()>> g_vec;
+
+#if defined(TEST_CODEX_FILL_REPRO)
+std::function<int()> bad_codex_fill() {
+    int x = 42;
+    std::array<std::function<int()>, 1> callbacks;
+    std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_FILL_N_BAD)
+std::function<int()> bad_fill_n() {
+    int x = 42;
+    std::array<std::function<int()>, 2> callbacks;
+    std::fill_n(callbacks.begin(), 1, [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_RANGES_FILL_BAD)
+std::function<int()> bad_ranges_fill() {
+    int x = 42;
+    std::array<std::function<int()>, 1> callbacks;
+    std::ranges::fill(callbacks, [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_EXEC_SEQ_FILL_BAD) && defined(__cpp_lib_execution)
+std::function<int()> bad_exec_seq_fill() {
+    int x = 42;
+    std::array<std::function<int()>, 1> callbacks;
+    std::fill(std::execution::seq, callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_REPLACE_BAD)
+std::function<int()> bad_replace_box() {
+    int x = 42;
+    CbBox old_b{{}, 0};
+    CbBox new_b;
+    new_b.cb = [&x] { return x; };
+    new_b.tag = 1;
+    std::array<CbBox, 2> boxes;
+    std::replace(boxes.begin(), boxes.end(), old_b, new_b);
+    return boxes[1].cb;
+}
+#endif
+
+#if defined(TEST_REPLACE_IF_BAD)
+std::function<int()> bad_replace_if() {
+    int x = 42;
+    std::array<std::function<int()>, 2> callbacks;
+    std::replace_if(callbacks.begin(), callbacks.end(),
+                    [](const std::function<int()>& f) { return !f; },
+                    [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_COPY_LOCAL_BAD)
+std::function<int()> bad_copy_local() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    std::fill(src.begin(), src.end(), [&x] { return x; });
+    std::array<std::function<int()>, 1> dst;
+    std::copy(src.begin(), src.end(), dst.begin());
+    return dst[0];
+}
+#endif
+
+#if defined(TEST_MOVE_BACK_INSERTER_BAD)
+std::function<int()> bad_move_back_inserter() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::vector<std::function<int()>> dst;
+    std::move(src.begin(), src.end(), std::back_inserter(dst));
+    return dst[0];
+}
+#endif
+
+#if defined(TEST_COPY_MOVE_ITER_BAD)
+std::function<int()> bad_copy_move_iter() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    std::copy(std::make_move_iterator(src.begin()),
+              std::make_move_iterator(src.end()), dst.begin());
+    return dst[0];
+}
+#endif
+
+#if defined(TEST_GENERATE_CAPTURED_CB_BAD)
+std::function<int()> bad_generate_cb() {
+    int x = 42;
+    std::function<int()> cb;
+    cb = [&x] { return x; };
+    std::array<std::function<int()>, 1> callbacks;
+    std::generate(callbacks.begin(), callbacks.end(), [&cb] { return cb; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_TRANSFORM_PASSTHROUGH_BAD)
+std::function<int()> bad_transform_passthrough() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    std::transform(src.begin(), src.end(), dst.begin(), [](const auto& f) { return f; });
+    return dst[0];
+}
+#endif
+
+#if defined(TEST_RANGES_TRANSFORM_IDENTITY_BAD)
+std::function<int()> bad_ranges_transform_identity() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    src[0] = [&x] { return x; };
+    std::array<std::function<int()>, 1> dst;
+    std::ranges::transform(src, dst.begin(), std::identity{});
+    return dst[0];
+}
+#endif
+
+#if defined(TEST_OUT_PARAM_BACK_INSERTER_BAD)
+void bad_out_param_back_inserter(std::vector<std::function<int()>>& out) {
+    int x = 42;
+    std::fill_n(std::back_inserter(out), 1, [&x] { return x; });
+}
+#endif
+
+#if defined(TEST_GLOBAL_FILL_BAD)
+void bad_global_fill() {
+    int x = 42;
+    std::fill(g_arr.begin(), g_arr.end(), [&x] { return x; });
+}
+#endif
+
+#if defined(TEST_GLOBAL_COPY_BAD)
+void bad_global_copy() {
+    int x = 42;
+    std::array<std::function<int()>, 1> src;
+    std::fill(src.begin(), src.end(), [&x] { return x; });
+    std::copy(src.begin(), src.end(), std::back_inserter(g_vec));
+}
+#endif
+
+#if defined(TEST_SPAN_PARAM_FILL_BAD)
+void bad_span_param_fill(std::span<std::function<int()>> sp) {
+    int x = 42;
+    std::ranges::fill(sp, [&x] { return x; });
+}
+#endif
+
+#if defined(TEST_INNER_SCOPE_CALL_BAD)
+int bad_inner_scope_call() {
+    std::array<std::function<int()>, 1> callbacks;
+    {
+        int x = 42;
+        std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    }
+    return callbacks[0]();
+}
+#endif
+
+#if defined(TEST_VECTOR_FILL_BAD)
+std::function<int()> bad_vector_fill() {
+    int x = 42;
+    std::vector<std::function<int()>> callbacks(1);
+    std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return callbacks[0];
+}
+#endif
+
+#if defined(TEST_DEQUE_FRONT_INSERTER_BAD)
+std::function<int()> bad_deque_front_inserter() {
+    int x = 42;
+    std::deque<std::function<int()>> callbacks;
+    std::fill_n(std::front_inserter(callbacks), 1, [&x] { return x; });
+    return callbacks.front();
+}
+#endif
+
+#if defined(TEST_LIST_DEREF_BAD)
+std::function<int()> bad_list_deref() {
+    int x = 42;
+    std::list<std::function<int()>> callbacks(1);
+    std::fill(callbacks.begin(), callbacks.end(), [&x] { return x; });
+    return *callbacks.begin();
+}
+#endif
+
+#if defined(TEST_C_ARRAY_FILL_BAD)
+std::function<int()> bad_c_array_fill() {
+    int x = 42;
+    std::function<int()> callbacks[2];
+    std::fill(callbacks, callbacks + 2, [&x] { return x; });
+    return callbacks[1];
+}
+#endif
+
+#if defined(TEST_LOCAL_PTR_FILL_CAPTURE_BAD)
+auto bad_local_ptr_fill_capture() {
+    int x = 42;
+    std::array<int*, 1> ptrs;
+    std::fill(ptrs.begin(), ptrs.end(), &x);
+    return [p = ptrs[0]] { return *p; };
+}
+#endif
+
+std::function<int()> ok_clean_callback_algorithms(int param,
+                                                  int* ext_ptr,
+                                                  std::vector<std::function<int()>>& out_vec) {
+    int x = 42;
+    std::array<std::function<int()>, 2> a1;
+    std::fill(a1.begin(), a1.end(), [x, param, ext_ptr] { return x + param + *ext_ptr; });
+    std::fill(out_vec.begin(), out_vec.end(), [x] { return x; });
+    std::fill_n(std::back_inserter(out_vec), 1, [] { return 7; });
+
+    std::array<std::function<int()>, 2> local_cbs;
+    std::fill(local_cbs.begin(), local_cbs.end(), [&x] { return x; });
+    std::vector<std::function<int()>> local_vec(1);
+    std::copy_n(local_cbs.begin(), 1, local_vec.begin());
+    int sum = local_cbs[0]() + local_vec[0]();
+
+    std::array<std::function<int()>, 2> overwritten;
+    std::fill(overwritten.begin(), overwritten.end(), [&x] { return x; });
+    std::fill(overwritten.begin(), overwritten.end(), [] { return 7; });
+
+    std::array<std::function<int()>, 2> ranges_overwritten;
+    std::ranges::fill(ranges_overwritten, [&x] { return x; });
+    std::ranges::fill(ranges_overwritten, [] { return 9; });
+
+    std::array<std::function<int()>, 2> partial;
+    partial[1] = [] { return 3; };
+    std::fill_n(partial.begin(), 1, [&x] { return x; });
+
+    TwoCbBox proto;
+    proto.bad = [&x] { return x; };
+    proto.good = [] { return 5; };
+    std::array<TwoCbBox, 2> boxes;
+    std::fill(boxes.begin(), boxes.end(), proto);
+
+    std::array<std::function<int()>, 1> refilled;
+    {
+        int inner = 10;
+        std::fill(refilled.begin(), refilled.end(), [&inner] { return inner; });
+    }
+    std::fill(refilled.begin(), refilled.end(), [] { return 11; });
+    sum += refilled[0]();
+
+    std::array<std::function<int()>, 1> looped;
+    for (int i = 0; i < 2; ++i) {
+        int lv = i;
+        std::fill(looped.begin(), looped.end(), [&lv] { return lv; });
+        sum += looped[0]();
+    }
+
+    std::array<std::function<int()>, 1> gen_safe;
+    std::generate(gen_safe.begin(), gen_safe.end(), [&x] {
+        int v = x;
+        return [v] { return v; };
+    });
+
+    std::array<std::function<int()>, 1> tx_safe;
+    std::transform(local_cbs.begin(), local_cbs.begin() + 1, tx_safe.begin(),
+                   [](const std::function<int()>& f) {
+                       int v = f();
+                       return [v] { return v; };
+                   });
+
+    (void)sum;
+    (void)overwritten;
+    (void)ranges_overwritten;
+    (void)partial;
+    (void)boxes;
+    (void)gen_safe;
+    return tx_safe[0];
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <ranges>\n#include <functional>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        base_cases = [
+            '-DTEST_CODEX_FILL_REPRO',
+            '-DTEST_FILL_N_BAD',
+            '-DTEST_RANGES_FILL_BAD',
+            '-DTEST_REPLACE_BAD',
+            '-DTEST_REPLACE_IF_BAD',
+            '-DTEST_COPY_LOCAL_BAD',
+            '-DTEST_MOVE_BACK_INSERTER_BAD',
+            '-DTEST_COPY_MOVE_ITER_BAD',
+            '-DTEST_GENERATE_CAPTURED_CB_BAD',
+            '-DTEST_TRANSFORM_PASSTHROUGH_BAD',
+            '-DTEST_RANGES_TRANSFORM_IDENTITY_BAD',
+            '-DTEST_OUT_PARAM_BACK_INSERTER_BAD',
+            '-DTEST_GLOBAL_FILL_BAD',
+            '-DTEST_GLOBAL_COPY_BAD',
+            '-DTEST_SPAN_PARAM_FILL_BAD',
+            '-DTEST_INNER_SCOPE_CALL_BAD',
+            '-DTEST_VECTOR_FILL_BAD',
+            '-DTEST_DEQUE_FRONT_INSERTER_BAD',
+            '-DTEST_LIST_DEREF_BAD',
+            '-DTEST_C_ARRAY_FILL_BAD',
+            '-DTEST_LOCAL_PTR_FILL_CAPTURE_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            exec_probe = subprocess.run(
+                ['clang++', '-std=c++23', *stdlib_flags, '-fsyntax-only', '-x', 'c++', '-'],
+                input='#include <algorithm>\n#include <array>\n#include <execution>\n'
+                      '#include <functional>\n'
+                      'void f() { std::array<int, 1> a; std::fill(std::execution::seq, a.begin(), a.end(), 1); }\n',
+                text=True,
+                capture_output=True,
+            )
+            cases = list(base_cases)
+            if exec_probe.returncode == 0:
+                cases.append('-DTEST_EXEC_SEQ_FILL_BAD')
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(esc_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

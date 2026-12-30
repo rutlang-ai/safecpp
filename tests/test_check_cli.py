@@ -7222,6 +7222,538 @@ std::function<int()> ok_clean_callback_algorithms(int param,
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(esc_msg, out)
 
+    def test_round48_shared_ptr_non_moving_algorithms_real_stl(self):
+        src = self.root / 'r48_shared_ptr_non_moving_algorithms.cc'
+        src.write_text(r'''
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <ranges>
+#include <utility>
+#include <vector>
+
+struct SpBox {
+    std::shared_ptr<std::vector<int>> sp;
+    bool operator==(const SpBox& o) const { return sp == o.sp; }
+};
+
+void opaque_mutate(std::vector<std::shared_ptr<std::vector<int>>>& v);
+
+#if defined(TEST_EMPTY_VEC_FILL_BAD)
+int bad_empty_vec_fill() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_RUNTIME_SIZED_FILL_BAD)
+int bad_runtime_sized_fill(std::size_t n) {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(n);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_FILL_N_ZERO_BAD)
+int bad_fill_n_zero() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::fill_n(owners.begin(), 0, p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_FILL_THEN_CLEAR_BAD)
+int bad_fill_then_clear() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    owners.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_FILL_THEN_OVERWRITE_NULL_BAD)
+int bad_fill_then_overwrite_null() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    std::fill(owners.begin(), owners.end(), nullptr);
+    return *it;
+}
+#endif
+
+#if defined(TEST_FILL_THEN_ELEM_RESET_BAD)
+int bad_fill_then_elem_reset() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    owners[0].reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_FILL_INNER_SCOPE_DIES_BAD)
+int bad_fill_inner_scope_dies() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    {
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+    }
+    return *it;
+}
+#endif
+
+#if defined(TEST_CONDITIONAL_REPLACE_BAD)
+int bad_conditional_replace() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::replace(owners.begin(), owners.end(), std::shared_ptr<std::vector<int>>{}, p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_CONDITIONAL_COPY_IF_BAD)
+int bad_conditional_copy_if() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> src{p};
+    p.reset();
+    std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+    std::copy_if(src.begin(), src.end(), dst.begin(),
+                 [](const auto&) { return true; });
+    src.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_ONE_ARM_BRANCH_NONEMPTY_BAD)
+int bad_one_arm_branch(bool cond) {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    if (cond) {
+        owners.push_back(nullptr);
+    }
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_OPAQUE_MUTATE_BEFORE_FILL_BAD)
+int bad_opaque_mutate_before_fill() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    opaque_mutate(owners);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_COPY_N_MISSES_SECOND_ELEM_BAD)
+int bad_copy_n_misses_second_elem() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> src(2);
+    src.push_back(p);
+    p.reset();
+    std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+    std::copy_n(src.begin(), 1, dst.begin());
+    src.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_COPY_BACK_INSERTER_THEN_CLEAR_BAD)
+int bad_copy_back_inserter_then_clear() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> src{p};
+    p.reset();
+    std::vector<std::shared_ptr<std::vector<int>>> dst;
+    std::copy(src.begin(), src.end(), std::back_inserter(dst));
+    src.clear();
+    dst.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_RANGES_UNINITIALIZED_COPY_EMPTY_DST_BAD)
+int bad_ranges_uninit_copy_empty_dst() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> src{p};
+    p.reset();
+    std::vector<std::shared_ptr<std::vector<int>>> dst;
+    std::ranges::uninitialized_copy(src, dst);
+    src.clear();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SELF_COPY_INITLIST_BAD)
+int bad_partial_self_copy_initlist() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners = {nullptr, p};
+    std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SELF_COPY_VEC_EXACT_BAD)
+int bad_partial_self_copy_vec_exact() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+    owners[1] = p;
+    std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SELF_COPY_N_VEC_EXACT_BAD)
+int bad_partial_self_copy_n_vec_exact() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+    owners[1] = p;
+    std::copy_n(owners.begin(), 1, owners.begin() + 1);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SELF_COPY_ARRAY_BAD)
+int bad_partial_self_copy_array() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::array<std::shared_ptr<std::vector<int>>, 2> owners = {nullptr, p};
+    std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SELF_COPY_N_ARRAY_BAD)
+int bad_partial_self_copy_n_array() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::array<std::shared_ptr<std::vector<int>>, 2> owners = {nullptr, p};
+    std::copy_n(owners.begin(), 1, owners.begin() + 1);
+    p.reset();
+    return *it;
+}
+#endif
+
+#if defined(TEST_PARTIAL_SUBRANGE_COPY_WILDCARD_BAD)
+int bad_partial_subrange_copy_wildcard() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> src = {nullptr, p};
+    p.reset();
+    std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+    std::copy(src.begin(), src.begin() + 1, dst.begin());
+    src.clear();
+    return *it;
+}
+#endif
+
+int ok_codex_repro_and_valid_cases(bool cond) {
+    int acc = 0;
+
+    // Exact Codex reproducer.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+
+    // Initializer-list non-empty vector `{nullptr}` + std::fill.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners{nullptr};
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+
+    // push_back(nullptr) / resize(1) / both-arm nonempty + std::fill.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.push_back(nullptr);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.resize(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        if (cond) {
+            owners.push_back(nullptr);
+        } else {
+            owners.resize(2);
+        }
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+
+    // fill_n(..., 1, p), back_inserter, ranges::fill, uninitialized_fill_n.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill_n(owners.begin(), 1, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        std::fill_n(std::back_inserter(owners), 1, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::ranges::fill(owners, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::uninitialized_fill_n(owners.begin(), 1, p);
+        p.reset();
+        acc += *it;
+    }
+
+    // std::array + std::fill and .fill(p) + size-2 partial reset.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners;
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners;
+        owners.fill(p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners[0].reset();
+        acc += *it;
+    }
+
+    // std::copy (regular & back_inserter), std::copy_backward, std::copy_n, std::ranges::copy.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        std::copy(src.begin(), src.end(), dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst;
+        std::copy(src.begin(), src.end(), std::back_inserter(dst));
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        std::copy_backward(src.begin(), src.end(), dst.end());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        std::copy_n(src.begin(), 1, dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst;
+        std::ranges::copy(src, std::back_inserter(dst));
+        src.clear();
+        acc += *it;
+    }
+
+    // generate, generate_n, transform, ranges::transform(std::identity{}).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::generate(owners.begin(), owners.end(), [&p] { return p; });
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        std::transform(src.begin(), src.end(), dst.begin(), [](const auto& sp) { return sp; });
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        std::ranges::transform(src, dst.begin(), std::identity{});
+        src.clear();
+        acc += *it;
+    }
+
+    // Struct holding shared_ptr filled into nonempty vector.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<SpBox> owners(1);
+        std::fill(owners.begin(), owners.end(), SpBox{p});
+        p.reset();
+        acc += *it;
+    }
+
+    // Full-container self-copy preserves existing sole shared owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners = {p};
+        p.reset();
+        std::copy(owners.begin(), owners.end(), owners.begin());
+        acc += *it;
+    }
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <memory>\n#include <ranges>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_EMPTY_VEC_FILL_BAD',
+            '-DTEST_RUNTIME_SIZED_FILL_BAD',
+            '-DTEST_FILL_N_ZERO_BAD',
+            '-DTEST_FILL_THEN_CLEAR_BAD',
+            '-DTEST_FILL_THEN_OVERWRITE_NULL_BAD',
+            '-DTEST_FILL_THEN_ELEM_RESET_BAD',
+            '-DTEST_FILL_INNER_SCOPE_DIES_BAD',
+            '-DTEST_CONDITIONAL_REPLACE_BAD',
+            '-DTEST_CONDITIONAL_COPY_IF_BAD',
+            '-DTEST_ONE_ARM_BRANCH_NONEMPTY_BAD',
+            '-DTEST_OPAQUE_MUTATE_BEFORE_FILL_BAD',
+            '-DTEST_COPY_N_MISSES_SECOND_ELEM_BAD',
+            '-DTEST_COPY_BACK_INSERTER_THEN_CLEAR_BAD',
+            '-DTEST_RANGES_UNINITIALIZED_COPY_EMPTY_DST_BAD',
+            '-DTEST_PARTIAL_SELF_COPY_INITLIST_BAD',
+            '-DTEST_PARTIAL_SELF_COPY_VEC_EXACT_BAD',
+            '-DTEST_PARTIAL_SELF_COPY_N_VEC_EXACT_BAD',
+            '-DTEST_PARTIAL_SELF_COPY_ARRAY_BAD',
+            '-DTEST_PARTIAL_SELF_COPY_N_ARRAY_BAD',
+            '-DTEST_PARTIAL_SUBRANGE_COPY_WILDCARD_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

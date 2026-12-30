@@ -20826,4 +20826,745 @@ std::function<int()> ok_r47_safe_callbacks_and_non_escaping(int param,
     return tx_safe[0];
 }
 
+// ============================================================================
+// Round 48: Shared-pointer ownership propagation through non-moving assigning,
+// copying, generating, and transforming algorithms with provable non-emptiness.
+// ============================================================================
+
+struct R48SpBox {
+    std::shared_ptr<std::vector<int>> sp;
+    bool operator==(const R48SpBox& o) const { return sp.get() == o.sp.get(); }
+};
+
+void opaque_mutate_sp_vec(std::vector<std::shared_ptr<std::vector<int>>>& v);
+
+// 1. Exact Codex reproducer + valid value-writing, copying, generating, and transforming cases
+//    (ZERO warnings expected).
+int ok_r48_codex_fill_shared_ptr_repro() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+    std::fill(owners.begin(), owners.end(), p);
+    p.reset();
+    return *it;
+}
+
+int ok_r48_valid_shared_ptr_non_moving_algorithms(bool cond,
+                                                  std::shared_ptr<std::vector<int>> param_p) {
+    int acc = 0;
+
+    // 1. fill_n with constant count >= 1 (regular iterator & back_inserter on empty vector).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 1);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::fill_n(owners.begin(), 1, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 2);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        (void)std::fill_n(std::back_inserter(owners), 1, p);
+        p.reset();
+        acc += *it;
+    }
+
+    // 2. Execution policy fill, ranges::fill, ranges::fill_n, uninitialized_fill*.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 3);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(std::execution::seq, owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 4);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::ranges::fill(owners, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 5);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::ranges::fill_n(owners.begin(), 1, p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 6);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::uninitialized_fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 7);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::uninitialized_fill_n(owners.begin(), 1, p);
+        p.reset();
+        acc += *it;
+    }
+
+    // 3. std::array & C array: std::fill, member .fill(), and partial element reset on size-2.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 8);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners;
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 9);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners;
+        owners.fill(p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 10);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners;
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners[0].reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 11);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners[0].reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 12);
+        auto it = p->begin();
+        std::shared_ptr<std::vector<int>> owners[1];
+        std::fill(owners, owners + 1, p);
+        p.reset();
+        acc += *it;
+    }
+
+    // 4. Container made provably nonempty via push_back, emplace_back, resize(1), assign(1, ...),
+    //    or both arms of a branch.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 13);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.push_back(std::shared_ptr<std::vector<int>>{});
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 14);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        (void)owners.emplace_back();
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 15);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.resize(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 16);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.assign(1, std::shared_ptr<std::vector<int>>{});
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 17);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        if (cond) {
+            owners.push_back(std::shared_ptr<std::vector<int>>{});
+        } else {
+            owners.resize(2);
+        }
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        acc += *it;
+    }
+
+    // 5. Composite struct holding shared_ptr filled into provably nonempty vector.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 18);
+        auto it = p->begin();
+        std::vector<R48SpBox> owners(1);
+        std::fill(owners.begin(), owners.end(), R48SpBox{p});
+        p.reset();
+        acc += *it;
+    }
+
+    // 6. Copying algorithms: copy (begin/end, cbegin/cend, back_inserter), copy_backward,
+    //    copy_n, uninitialized_copy, ranges::copy, ranges::copy_n.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 19);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy(src.begin(), src.end(), dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 20);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy(src.cbegin(), src.cend(), dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 21);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst;
+        (void)std::copy(src.begin(), src.end(), std::back_inserter(dst));
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 22);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_backward(src.begin(), src.end(), dst.end());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 23);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 1, dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 24);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 2> src{p, {}};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 1, dst.begin());
+        src[0].reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 25);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src(2, p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 1, dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 26);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::uninitialized_copy(src.begin(), src.end(), dst.begin());
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 27);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 1> src{p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst;
+        (void)std::ranges::copy(src, std::back_inserter(dst));
+        src[0].reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 28);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::ranges::copy_n(src.begin(), 1, dst.begin());
+        src.clear();
+        acc += *it;
+    }
+
+    // 7. generate, generate_n, ranges::generate, transform, ranges::transform(std::identity{}).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 29);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::generate(owners.begin(), owners.end(), [&p] { return p; });
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 30);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::generate_n(owners.begin(), 1, [p] { return p; });
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 31);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::ranges::generate(owners, [c = p] { return c; });
+        p.reset();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 32);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::transform(src.begin(), src.end(), dst.begin(),
+                             [](const std::shared_ptr<std::vector<int>>& sp) { return sp; });
+        src.clear();
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 33);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::ranges::transform(src, dst.begin(), std::identity{});
+        src.clear();
+        acc += *it;
+    }
+
+    // 8. Parameter shared_ptr copied into provably nonempty local container via std::fill.
+    {
+        auto it = param_p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), param_p);
+        param_p.reset();
+        acc += *it;
+    }
+
+    // 9. Full-container self-copy preserves existing sole shared owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 34);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        p.reset();
+        (void)std::copy(owners.begin(), owners.end(), owners.begin());
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 35);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        owners.push_back(p);
+        p.reset();
+        (void)std::ranges::copy(owners, owners.begin());
+        acc += *it;
+    }
+
+    return acc;
+}
+
+// 2. Must-diagnose soundness cases (0 FN): possibly-empty destination, count 0/runtime,
+//    co-owner subsequently cleared/overwritten/reset/out-of-scope, conditional algorithms,
+//    one-arm branch, partial copy_n missing element, and opaque mutation clearing non-emptiness.
+void bad_r48_shared_ptr_non_moving_algorithms_soundness(bool cond, std::size_t runtime_n) {
+    // Empty default-constructed destination.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 1);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Explicitly zero-sized destination.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 2);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(0);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Runtime-sized destination (may be empty).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 3);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(runtime_n);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // fill_n with count 0.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 4);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::fill_n(owners.begin(), 0, p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // fill_n with runtime count (may be 0).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 5);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        (void)std::fill_n(owners.begin(), runtime_n, p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // fill with empty subrange [begin, begin + 0).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 6);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.begin() + 0, p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Co-owner cleared after p.reset().
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 7);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Co-owner resized to 0 after p.reset().
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 8);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners.resize(0);
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Co-owner overwritten by fill(..., nullptr) after p.reset().
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 9);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        std::fill(owners.begin(), owners.end(), std::shared_ptr<std::vector<int>>{});
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Single-element co-owner's only slot reset via owners[0].reset().
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 10);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners[0].reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Size-2 co-owner: both slots reset.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 11);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        owners[0].reset();
+        owners[1].reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Co-owner dies at inner scope exit before *it is used.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 12);
+        auto it = p->begin();
+        {
+            std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+            std::fill(owners.begin(), owners.end(), p);
+            p.reset();
+        }
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Mutation through installed co-owner invalidates *it even while p is alive.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 13);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::fill(owners.begin(), owners.end(), p);
+        owners[0]->clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Conditional algorithms (replace / replace_if / copy_if / replace_copy_if) cannot guarantee.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 14);
+        auto it = p->begin();
+        std::vector<R48SpBox> owners(1);
+        std::replace(owners.begin(), owners.end(), R48SpBox{}, R48SpBox{p});
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 15);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::replace_if(owners.begin(), owners.end(),
+                        [](const std::shared_ptr<std::vector<int>>&) { return true; }, p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 16);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_if(src.begin(), src.end(), dst.begin(),
+                           [](const std::shared_ptr<std::vector<int>>&) { return true; });
+        src.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 17);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::replace_copy_if(src.begin(), src.end(), dst.begin(),
+                                   [](const std::shared_ptr<std::vector<int>>&) { return false; },
+                                   std::shared_ptr<std::vector<int>>{});
+        src.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Branch where owners is populated on only one arm (CFG join must intersect non-emptiness).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 18);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners;
+        if (cond) {
+            owners.push_back(std::shared_ptr<std::vector<int>>{});
+        }
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Non-emptiness cleared by clear(), pop_back(), or opaque non-const call before fill.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 19);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners.clear();
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 20);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners.pop_back();
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 21);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        opaque_mutate_sp_vec(owners);
+        std::fill(owners.begin(), owners.end(), p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Copy destination cleared or dies at scope exit after src is cleared.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 22);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst;
+        (void)std::copy(src.begin(), src.end(), std::back_inserter(dst));
+        src.clear();
+        dst.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 23);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        {
+            std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+            (void)std::copy(src.begin(), src.end(), dst.begin());
+            src.clear();
+        }
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // copy_n with count 0, or count 1 missing element at index >= 1.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 24);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src;
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 0, dst.begin());
+        src.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 25);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src(2);
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 1, dst.begin());
+        src.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 26);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 2> src{std::shared_ptr<std::vector<int>>{}, p};
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy_n(src.begin(), 1, dst.begin());
+        src[1].reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Conditional generator cannot guarantee shared ownership.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 27);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::generate(owners.begin(), owners.end(), [&p, cond] {
+            if (cond) return p;
+            return std::shared_ptr<std::vector<int>>{};
+        });
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Zero-sized std::array::fill cannot guarantee ownership.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 28);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 0> owners;
+        owners.fill(p);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Named closure capturing an earlier empty shared_ptr by value does not observe later
+    // reassignment of the source variable.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 29);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        std::shared_ptr<std::vector<int>> q;
+        auto gen = [c = q] { return c; };
+        q = p;
+        std::generate(owners.begin(), owners.end(), gen);
+        p.reset();
+        q.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Partial self-copy overwriting the sole surviving shared_ptr element with an earlier slot.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 30);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[1] = p;
+        (void)std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 31);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+        owners[1] = p;
+        (void)std::copy_n(owners.begin(), 1, owners.begin() + 1);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 32);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        (void)std::copy(owners.begin(), owners.begin() + 1, owners.begin() + 1);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 33);
+        auto it = p->begin();
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::shared_ptr<std::vector<int>>{}, p};
+        (void)std::copy_n(owners.begin(), 1, owners.begin() + 1);
+        p.reset();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    // Partial subrange copy [begin, begin+1) from wildcard container of size >= 2 missing p.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 34);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> src(1);
+        src.push_back(p);
+        p.reset();
+        std::vector<std::shared_ptr<std::vector<int>>> dst(1);
+        (void)std::copy(src.begin(), src.begin() + 1, dst.begin());
+        src.clear();
+        use_int(*it); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+}
+
 }  // namespace lifetime_ext_tests

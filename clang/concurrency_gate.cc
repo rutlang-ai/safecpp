@@ -5044,6 +5044,26 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const auto cfg_it = cfg_arg_prov.find(arg);
         const bool has_cfg_prov = cfg_it != cfg_arg_prov.end();
 
+        const Expr* stripped = is_pthread_arg ? strip_void_ptr_casts(arg) : strip_wrappers(arg);
+        if (!stripped || stripped->isTypeDependent()) return;
+        const QualType ty = stripped->getType().getNonReferenceType();
+
+        // Explicit lvalue-reference parameter on SAFECPP_SPAWN_THREAD function:
+        // verify the referenced variable's lifetime and Sync-ness BEFORE any
+        // std::ref/pointer/handle/lambda value branch can return early, while still
+        // inspecting any pointee/handle/lambda properties below.
+        if (param_is_lval_ref) {
+            if (type_shares_not_sync(context, ty)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            if (check_stack &&
+                (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
+                              : (expr_is_local_stack_lvalue(arg) ||
+                                 expr_agg_carries_local_stack(stripped, context)))) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+            }
+        }
+
         // 1. std::ref(x) / std::cref(x)
         const Expr* ref_inner = nullptr;
         if (is_std_ref_or_cref_call(arg, ref_inner)) {
@@ -5062,26 +5082,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             return;
-        }
-
-        const Expr* stripped = is_pthread_arg ? strip_void_ptr_casts(arg) : strip_wrappers(arg);
-        if (!stripped || stripped->isTypeDependent()) return;
-        const QualType ty = stripped->getType().getNonReferenceType();
-
-        // Explicit lvalue-reference parameter on SAFECPP_SPAWN_THREAD function:
-        // verify the referenced variable's lifetime and Sync-ness BEFORE any
-        // pointer/handle/lambda value branch can return early, while still
-        // inspecting any pointee/handle/lambda properties below.
-        if (param_is_lval_ref) {
-            if (type_shares_not_sync(context, ty)) {
-                report(loc, range, DiagKind::NotSync, kDiagNotSync);
-            }
-            if (check_stack &&
-                (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
-                              : (expr_is_local_stack_lvalue(arg) ||
-                                 expr_agg_carries_local_stack(stripped, context)))) {
-                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
-            }
         }
 
         // 2. Lambda expression or variable holding a lambda closure.

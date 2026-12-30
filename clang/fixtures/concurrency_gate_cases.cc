@@ -8190,4 +8190,141 @@ void test_r24_raw_array_distinct_and_aliases_ok(std::mutex (&ms)[2],
     arr[static_cast<size_t>(runtime_idx)].unlock();
 }
 
+// ===========================================================================
+// Round 25: Check explicit reference lifetimes before std::ref/std::cref fast path
+// (Codex P2 PRRT_kwDOWaTJHM7KTvAf)
+// ===========================================================================
+
+namespace {
+
+static int r25_global_int = 11;
+
+struct SAFECPP_NOT_SYNC R25NotSync {
+    int v = 0;
+};
+
+static R25NotSync r25_global_not_sync{};
+
+SAFECPP_SPAWN_THREAD void r25_spawn_rw_ref(const std::reference_wrapper<int>& rw) { (void)rw; }
+SAFECPP_SPAWN_THREAD void r25_spawn_crw_ref(const std::reference_wrapper<const int>& rw) {
+    (void)rw;
+}
+SAFECPP_SPAWN_THREAD void r25_spawn_ns_rw_ref(const std::reference_wrapper<R25NotSync>& rw) {
+    (void)rw;
+}
+SAFECPP_SPAWN_THREAD void r25_spawn_rw_val(std::reference_wrapper<int> rw) { (void)rw; }
+SAFECPP_SPAWN_THREAD void r25_spawn_crw_val(std::reference_wrapper<const int> rw) { (void)rw; }
+SAFECPP_SPAWN_THREAD void r25_spawn_int_ref(const int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r25_spawn_sv_ref(const std::basic_string_view<char>& sv) { (void)sv; }
+SAFECPP_SPAWN_THREAD void r25_spawn_span_ref(const std::span<int>& sp) { (void)sp; }
+SAFECPP_SPAWN_THREAD void r25_spawn_ptr_ref(const int* const& p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r25_spawn_sp_ref(const std::shared_ptr<int>& sp) { (void)sp; }
+SAFECPP_SPAWN_THREAD void r25_spawn_default_rw_ref(
+    const std::reference_wrapper<int>& rw = std::ref(r25_global_int)) {
+    (void)rw;
+}
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r25_spawn_const_ref_tpl(const T& x) {
+    (void)x;
+}
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r25_spawn_fwd_tpl(T&& x) {
+    (void)x;
+}
+
+struct R25SpawnCtorRwRef {
+    SAFECPP_SPAWN_THREAD explicit R25SpawnCtorRwRef(const std::reference_wrapper<int>& rw) {
+        (void)rw;
+    }
+};
+
+void r25_thread_rw_fn(std::reference_wrapper<int> rw) { (void)rw; }
+
+}  // namespace
+
+void test_r25_std_ref_param_lval_ref_escape_bad() {
+    // Exact Codex repro: temporary std::ref(global) bound to const reference_wrapper&.
+    r25_spawn_rw_ref(std::ref(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_crw_ref(std::cref(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    static auto r25_static_rw = std::ref(r25_global_int);
+    r25_spawn_rw_ref(std::ref(r25_static_rw)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_crw_ref(std::cref(r25_static_rw)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Explicit const T& template and SAFECPP_SPAWN_THREAD constructor / default arg.
+    r25_spawn_const_ref_tpl(std::ref(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_const_ref_tpl(std::cref(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R25SpawnCtorRwRef ctor_rw(std::ref(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)ctor_rw;
+    r25_spawn_default_rw_ref(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Local wrapper variable, direct temporary wrapper, and automatic-lifetime ref.
+    auto rw = std::ref(r25_global_int);
+    r25_spawn_rw_ref(rw); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_rw_ref(std::reference_wrapper<int>(r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const std::reference_wrapper<int>& lrw = std::ref(r25_global_int);
+    r25_spawn_rw_ref(lrw); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Non-Sync target still diagnosed alongside or without stack-escape warning.
+    static const auto ns_srw = std::ref(r25_global_not_sync);
+    r25_spawn_ns_rw_ref(ns_srw); // expected-warning {{non-Sync type shared across thread boundary}}
+    r25_spawn_ns_rw_ref(std::ref(r25_global_not_sync)); // expected-warning {{non-Sync type shared across thread boundary}} expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // By-value std::reference_wrapper wrapping a local variable still diagnosed.
+    int local = 1;
+    r25_spawn_rw_val(std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_crw_val(std::cref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Sibling fast-path types bound to explicit const T& parameters.
+    r25_spawn_const_ref_tpl([]() {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto fn = []() {};
+    r25_spawn_const_ref_tpl(fn); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_sv_ref(std::basic_string_view<char>{"ok", 2}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::basic_string_view<char> lsv{"ok", 2};
+    r25_spawn_sv_ref(lsv); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_span_ref(std::span<int>{&r25_global_int, 1}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_ptr_ref(&r25_global_int); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const int* lp = &r25_global_int;
+    r25_spawn_ptr_ref(lp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r25_spawn_sp_ref(std::shared_ptr<int>(&r25_global_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::shared_ptr<int> lsp(&r25_global_int);
+    r25_spawn_sp_ref(lsp); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r25_std_ref_param_lval_ref_escape_ok() {
+    // Static storage wrappers and static lifetime-extended references are safe.
+    static const auto srw = std::ref(r25_global_int);
+    r25_spawn_rw_ref(srw);
+    static const auto scrw = std::cref(r25_global_int);
+    r25_spawn_crw_ref(scrw);
+    static const std::reference_wrapper<int>& grw = std::ref(r25_global_int);
+    r25_spawn_rw_ref(grw);
+    static const std::reference_wrapper<const int>& gcrw = std::cref(r25_global_int);
+    r25_spawn_crw_ref(gcrw);
+
+    // By-value parameters and forwarding / std::thread args remain exempt.
+    r25_spawn_rw_val(std::ref(r25_global_int));
+    r25_spawn_crw_val(std::cref(r25_global_int));
+    r25_spawn_fwd_tpl(std::ref(r25_global_int));
+    r25_spawn_fwd_tpl(std::cref(r25_global_int));
+    std::thread t(r25_thread_rw_fn, std::ref(r25_global_int));
+    t.detach();
+
+    // Implicit operator T&() binds directly to r25_global_int, not the temporary wrapper.
+    r25_spawn_int_ref(std::ref(r25_global_int));
+
+    // Sibling static-storage values bound to explicit const T& parameters are safe.
+    static const auto gfn = []() {};
+    r25_spawn_const_ref_tpl(gfn);
+    static const std::basic_string_view<char> gsv{"ok", 2};
+    r25_spawn_sv_ref(gsv);
+    static const std::span<int> gspan{&r25_global_int, 1};
+    r25_spawn_span_ref(gspan);
+    static const int* const gp = &r25_global_int;
+    r25_spawn_ptr_ref(gp);
+    static const std::shared_ptr<int> gsp(&r25_global_int);
+    r25_spawn_sp_ref(gsp);
+}
+
 #pragma clang diagnostic pop

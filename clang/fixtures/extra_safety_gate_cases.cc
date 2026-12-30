@@ -8719,3 +8719,220 @@ int good_builtin_unique_ptr_default_ctor_stays_pure() {
     (void)(u2 == nullptr);
     return *g_erased_opt;
 }
+
+// ============================================================================
+// 8v. Round-22: basic_string / basic_string_view char_traits purity checks
+// ============================================================================
+
+std::optional<int> g_r22_opt;
+
+struct R22MutatingTraits : std::char_traits<char> {
+    static char* copy(char* s1, const char* s2, std::size_t n) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::copy(s1, s2, n);
+    }
+    static char* move(char* s1, const char* s2, std::size_t n) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::move(s1, s2, n);
+    }
+    static char* assign(char* s, std::size_t n, char a) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::assign(s, n, a);
+    }
+    static void assign(char& r, const char& a) noexcept {
+        g_r22_opt.reset();
+        r = a;
+    }
+    static std::size_t length(const char* s) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::length(s);
+    }
+    static int compare(const char* s1, const char* s2, std::size_t n) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::compare(s1, s2, n);
+    }
+    static const char* find(const char* p, std::size_t n, const char& ch) {
+        g_r22_opt.reset();
+        return std::char_traits<char>::find(p, n, ch);
+    }
+    static bool eq(char a, char b) noexcept {
+        g_r22_opt.reset();
+        return a == b;
+    }
+    static bool lt(char a, char b) noexcept {
+        g_r22_opt.reset();
+        return a < b;
+    }
+};
+
+struct R22CustomChar {
+    char c;
+};
+
+namespace std {
+template <>
+struct char_traits<R22CustomChar> {
+    using char_type = R22CustomChar;
+    using int_type = int;
+    using off_type = streamoff;
+    using pos_type = streampos;
+    using state_type = mbstate_t;
+    static void assign(char_type& r, const char_type& a) noexcept {
+        g_r22_opt.reset();
+        r = a;
+    }
+    static bool eq(char_type a, char_type b) noexcept {
+        g_r22_opt.reset();
+        return a.c == b.c;
+    }
+    static bool lt(char_type a, char_type b) noexcept {
+        g_r22_opt.reset();
+        return a.c < b.c;
+    }
+    static int compare(const char_type*, const char_type*, std::size_t) {
+        g_r22_opt.reset();
+        return 0;
+    }
+    static std::size_t length(const char_type*) {
+        g_r22_opt.reset();
+        return 0;
+    }
+    static const char_type* find(const char_type*, std::size_t, const char_type&) {
+        g_r22_opt.reset();
+        return nullptr;
+    }
+    static char_type* move(char_type* s1, const char_type*, std::size_t) {
+        g_r22_opt.reset();
+        return s1;
+    }
+    static char_type* copy(char_type* s1, const char_type*, std::size_t) {
+        g_r22_opt.reset();
+        return s1;
+    }
+    static char_type* assign(char_type* s, std::size_t, char_type) {
+        g_r22_opt.reset();
+        return s;
+    }
+    static int_type not_eof(int_type c) noexcept { return c; }
+    static char_type to_char_type(int_type c) noexcept {
+        return R22CustomChar{static_cast<char>(c)};
+    }
+    static int_type to_int_type(char_type c) noexcept { return c.c; }
+    static bool eq_int_type(int_type c1, int_type c2) noexcept { return c1 == c2; }
+    static int_type eof() noexcept { return -1; }
+};
+}  // namespace std
+
+using R22MutStr = std::basic_string<char, R22MutatingTraits>;
+using R22MutSV = std::basic_string_view<char, R22MutatingTraits>;
+
+// Positive cases: custom Traits / user-specialized char_traits must invalidate global optional
+int bad_r22_basic_string_custom_traits_copy_ctor(const R22MutStr& source) {
+    g_r22_opt.emplace(1);
+    R22MutStr copy(source);
+    (void)copy;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_cstr_ctor(const char* cstr) {
+    g_r22_opt.emplace(1);
+    R22MutStr s(cstr);
+    (void)s;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_nch_ctor() {
+    g_r22_opt.emplace(1);
+    R22MutStr s(5, 'a');
+    (void)s;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_substr(const R22MutStr& source) {
+    g_r22_opt.emplace(1);
+    auto sub = source.substr(0, 1);
+    (void)sub;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_optional_basic_string_custom_traits_copy(
+    const std::optional<R22MutStr>& source) {
+    g_r22_opt.emplace(1);
+    auto copy = source;
+    (void)copy;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_view_custom_traits_cstr_ctor(const char* cstr) {
+    g_r22_opt.emplace(1);
+    R22MutSV sv(cstr);
+    (void)sv;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_eq_and_cmp(const R22MutStr& a, const R22MutStr& b) {
+    g_r22_opt.emplace(1);
+    (void)(a == b);
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_spaceship(const R22MutStr& a, const R22MutStr& b) {
+    g_r22_opt.emplace(1);
+    (void)(a <=> b);
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_std_swap(R22MutStr& a, R22MutStr& b) {
+    g_r22_opt.emplace(1);
+    std::swap(a, b);
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_user_char_traits_spec_copy(
+    const std::basic_string<R22CustomChar>& source) {
+    g_r22_opt.emplace(1);
+    std::basic_string<R22CustomChar> copy(source);
+    (void)copy;
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r22_basic_string_custom_traits_dtor() {
+    {
+        R22MutStr local;
+        g_r22_opt.emplace(1);
+        (void)local;
+    }
+    return *g_r22_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: standard std::string / std::string_view / wide strings stay 100% pure
+int good_r22_std_string_and_sv_ops_stay_pure(
+    const std::string& source,
+    const char* cstr,
+    const std::optional<std::string>& opt_source,
+    const std::wstring& ws,
+    const std::u8string& u8s,
+    const std::u16string& u16s,
+    const std::u32string& u32s) {
+    g_r22_opt.emplace(42);
+    std::string copy(source);
+    std::string from_cstr(cstr);
+    std::string from_nch(5, 'a');
+    auto sub = source.substr(0, 1);
+    std::string_view sv(cstr);
+    auto opt_copy = opt_source;
+    std::wstring ws_copy(ws);
+    std::u8string u8_copy(u8s);
+    std::u16string u16_copy(u16s);
+    std::u32string u32_copy(u32s);
+    (void)(copy == from_cstr);
+    (void)(copy <=> from_nch);
+    (void)sub;
+    (void)sv;
+    (void)opt_copy;
+    (void)ws_copy;
+    (void)u8_copy;
+    (void)u16_copy;
+    (void)u32_copy;
+    return *g_r22_opt;
+}

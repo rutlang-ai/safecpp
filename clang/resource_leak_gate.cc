@@ -130,22 +130,27 @@ struct FieldStep {
 };
 
 // A first-class resource storage location: either a root local variable `(var, {})`, a
-// nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`, or
-// a synthetic constant descriptor slot `(var == nullptr, const_fd >= 3)` created by dup2/dup3.
+// nested field path inside a tracked non-RAII local aggregate `(var, {f1, f2, ...})`, a
+// synthetic constant descriptor slot `(var == nullptr, const_fd >= 3)` created by dup2/dup3,
+// or a synthetic temporary descriptor slot `(var == nullptr, temp_expr != nullptr)` created
+// for an unslotted acquisition passed to fdopen/fdopendir.
 struct Slot {
     const VarDecl* var = nullptr;
     int64_t const_fd = -1;
+    const Expr* temp_expr = nullptr;
     llvm::SmallVector<FieldStep, 4> path;
     QualType type;
     uint32_t id = 0;
 
     bool is_const_fd() const { return !var && const_fd >= 0; }
+    bool is_temp_fd() const { return !var && temp_expr != nullptr; }
+    bool is_synthetic() const { return !var; }
     bool is_root() const { return path.empty(); }
     bool has_param_root() const { return var && isa<ParmVarDecl>(var); }
 
     bool has_prefix(const Slot* prefix) const {
         if (!prefix) return false;
-        if (is_const_fd() || prefix->is_const_fd()) return this == prefix;
+        if (is_synthetic() || prefix->is_synthetic()) return this == prefix;
         if (var != prefix->var) return false;
         if (prefix->path.size() > path.size()) return false;
         for (size_t i = 0; i < prefix->path.size(); ++i) {
@@ -160,6 +165,7 @@ class SlotPool {
     std::deque<Slot> storage;
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 4>> by_var;
     llvm::DenseMap<int64_t, const Slot*> by_const_fd;
+    llvm::DenseMap<const CallExpr*, const Slot*> by_temp_fd;
 
 public:
     const Slot* get_root(const VarDecl* var) {
@@ -171,7 +177,7 @@ public:
         if (fd < 3) return nullptr;
         if (auto it = by_const_fd.find(fd); it != by_const_fd.end()) return it->second;
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, fd, {}, int_ty, id});
+        storage.push_back(Slot{nullptr, fd, nullptr, {}, int_ty, id});
         const Slot* ptr = &storage.back();
         by_const_fd[fd] = ptr;
         return ptr;
@@ -181,6 +187,24 @@ public:
         if (fd < 3) return nullptr;
         auto it = by_const_fd.find(fd);
         return (it != by_const_fd.end()) ? it->second : nullptr;
+    }
+
+    const Slot* get_temp_fd(const CallExpr* call, const Expr* temp_expr, QualType int_ty) {
+        if (!call) return nullptr;
+        if (auto it = by_temp_fd.find(call); it != by_temp_fd.end()) return it->second;
+        const Expr* loc_expr =
+            (temp_expr && temp_expr->getBeginLoc().isValid()) ? temp_expr : call;
+        const uint32_t id = static_cast<uint32_t>(storage.size());
+        storage.push_back(Slot{nullptr, -1, loc_expr, {}, int_ty, id});
+        const Slot* ptr = &storage.back();
+        by_temp_fd[call] = ptr;
+        return ptr;
+    }
+
+    const Slot* find_temp_fd(const CallExpr* call) const {
+        if (!call) return nullptr;
+        auto it = by_temp_fd.find(call);
+        return (it != by_temp_fd.end()) ? it->second : nullptr;
     }
 
     const Slot* get_slot(const VarDecl* var,
@@ -204,8 +228,8 @@ public:
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{var, -1, llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()),
-                               ty, id});
+        storage.push_back(Slot{var, -1, nullptr,
+                               llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
         return ptr;
@@ -1886,6 +1910,22 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             }
             return;
         }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                if (in_cond) {
+                    escaped_exprs.insert(call);
+                }
+                collect_expr(call->getArg(2), false);
+                return;
+            }
+            if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                if (in_cond) {
+                    escaped_exprs.insert(call);
+                }
+                return;
+            }
+        }
         if (in_cond) {
             if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
                 if (extract_direct_slot(ref, fn, slots)) {
@@ -2425,6 +2465,12 @@ private:
             return (1ULL << 63) ^
                    (static_cast<uint64_t>(slot->const_fd) * 0x9e3779b97f4a7c15ULL);
         }
+        if (slot->is_temp_fd()) {
+            const auto& sm = context.getSourceManager();
+            const uint64_t loc_raw =
+                sm.getExpansionLoc(slot->temp_expr->getBeginLoc()).getRawEncoding();
+            return (1ULL << 62) ^ (loc_raw * 0x9e3779b97f4a7c15ULL);
+        }
         if (!slot->var) return 0;
         const auto& sm = context.getSourceManager();
         uint64_t h = sm.getExpansionLoc(slot->var->getLocation()).getRawEncoding();
@@ -2954,10 +3000,21 @@ private:
             escape_slot_if_open(cslot, state);
             return;
         }
-        if (const auto* call = dyn_cast<CallExpr>(expr);
-            call && is_dup_replace_fn(call->getDirectCallee()) && call->getNumArgs() >= 2) {
-            if (const Slot* cslot = find_const_fd_slot_for_expr(call->getArg(1))) {
-                escape_slot_if_open(cslot, state);
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                if (const Slot* cslot = find_const_fd_slot_for_expr(call->getArg(1))) {
+                    escape_slot_if_open(cslot, state);
+                    return;
+                }
+            }
+            if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
+                if (const Slot* stream_slot =
+                        extract_result_slot(call->getArg(2), fn, *current_slots, &state)) {
+                    escape_slot_if_open(stream_slot, state);
+                } else {
+                    escape_return_expr(call->getArg(2), fn, state, diagnose);
+                }
                 return;
             }
         }
@@ -3192,6 +3249,32 @@ private:
         }
     }
 
+    // Resolve the descriptor slot passed to `fdopen(arg0, ...)` / `fdopendir(arg0)`.
+    // Returns an existing tracked slot if one uniquely owns `arg0`. Otherwise sets
+    // `needs_temp_slot` when `arg0` may directly acquire an unslotted temporary descriptor.
+    const Slot* resolve_existing_adopted_fd_slot(const Expr* arg0,
+                                                 const FunctionDecl* fn,
+                                                 const CfgState& state,
+                                                 bool& needs_temp_slot) const {
+        needs_temp_slot = false;
+        if (!arg0) return nullptr;
+        if (const Slot* cslot = find_const_fd_slot_for_expr(arg0)) {
+            return cslot;
+        }
+        if (const Slot* direct = extract_result_slot(arg0, fn, *current_slots, &state)) {
+            return direct;
+        }
+        const RhsInfo info = compute_rhs(arg0, fn, state);
+        if (info.source_slot && !info.may_acquire_rebind) {
+            return info.source_slot;
+        }
+        if (info.has_resource && info.value.may_be_open() &&
+            (info.may_acquire_rebind || (!info.source_slot && info.open_alias_deps.empty()))) {
+            needs_temp_slot = true;
+        }
+        return nullptr;
+    }
+
     RhsInfo compute_rhs(const Expr* rhs,
                         const FunctionDecl* fn,
                         const CfgState& state,
@@ -3294,9 +3377,11 @@ private:
             if (!k.empty()) {
                 const Slot* adopted = nullptr;
                 if (is_fd_taking_wrapper(callee) && call->getNumArgs() >= 1) {
-                    adopted = find_const_fd_slot_for_expr(call->getArg(0));
-                    if (!adopted) {
-                        adopted = extract_result_slot(call->getArg(0), fn, *current_slots, &state);
+                    bool needs_temp_slot = false;
+                    adopted = resolve_existing_adopted_fd_slot(call->getArg(0), fn, state,
+                                                               needs_temp_slot);
+                    if (!adopted && needs_temp_slot) {
+                        adopted = current_slots->find_temp_fd(call);
                     }
                 }
                 return RhsInfo{ResourceValue::open(k), nullptr, adopted, true, false};
@@ -3335,9 +3420,11 @@ private:
                 source_slot = t.value.may_be_open() ? t.source_slot : f.source_slot;
             }
             const Slot* adopted = nullptr;
-            if (t.adopted_slot && !f.has_resource) {
+            if (t.adopted_slot &&
+                (!f.has_resource || (!f.adopted_slot && t.adopted_slot->is_temp_fd()))) {
                 adopted = t.adopted_slot;
-            } else if (f.adopted_slot && !t.has_resource) {
+            } else if (f.adopted_slot &&
+                       (!t.has_resource || (!t.adopted_slot && f.adopted_slot->is_temp_fd()))) {
                 adopted = f.adopted_slot;
             } else if (t.adopted_slot == f.adopted_slot) {
                 adopted = t.adopted_slot;
@@ -4800,9 +4887,22 @@ private:
                 const Expr* arg0 = call->getArg(0);
                 eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated,
                                  consumed_calls);
+                bool needs_temp_slot = false;
                 if (const Slot* fd_slot =
-                        extract_result_slot(arg0, fn, *current_slots, &state)) {
+                        resolve_existing_adopted_fd_slot(arg0, fn, state, needs_temp_slot)) {
                     check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
+                } else if (needs_temp_slot && consumed_calls.count(call)) {
+                    const Slot* temp_slot =
+                        current_slots->get_temp_fd(call, arg0, context.IntTy);
+                    if (state.get_slot(temp_slot).may_be_open() && diagnose) {
+                        emit_slot(temp_slot->temp_expr->getBeginLoc(), DiagKind::Leak, kDiagLeak,
+                                  temp_slot);
+                    }
+                    state.invalidate_adoptions_for(temp_slot);
+                    state.invalidate_pending_rebinds_for(temp_slot);
+                    state.break_aliases_for(temp_slot);
+                    state.invalidate_guards_for(temp_slot);
+                    state.vars[temp_slot] = ResourceValue::open("fd");
                 }
                 handled_arg[0] = true;
             }
@@ -5075,6 +5175,12 @@ private:
                 !consumed_calls.count(call)) {
                 if (diagnose) {
                     emit(call->getBeginLoc(), DiagKind::Leak, kDiagLeak, call->getBeginLoc());
+                }
+            }
+            if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(call)) {
+                if (callee && ((is_freopen_fn(callee) && call->getNumArgs() >= 3) ||
+                               (is_dup_replace_fn(callee) && call->getNumArgs() >= 2))) {
+                    escape_return_expr(call, fn, state, diagnose);
                 }
             }
             return;
@@ -5801,7 +5907,9 @@ private:
                 }
                 std::sort(open_slots.begin(), open_slots.end(), CfgState::slot_less);
                 for (const Slot* slot : open_slots) {
-                    emit_slot(body->getEndLoc(), DiagKind::Leak, kDiagLeak, slot);
+                    const SourceLocation loc =
+                        slot->is_temp_fd() ? slot->temp_expr->getBeginLoc() : body->getEndLoc();
+                    emit_slot(loc, DiagKind::Leak, kDiagLeak, slot);
                 }
             }
         }

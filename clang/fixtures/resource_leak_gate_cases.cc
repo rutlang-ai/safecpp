@@ -109,6 +109,15 @@ SAFECPP_ACQUIRE_RESOURCE("custom_id") int acquire_custom_id();
 void release_custom_id(SAFECPP_RELEASE_RESOURCE("custom_id") int id);
 
 void escape_fd(SAFECPP_ESCAPE_RESOURCE("fd") int fd);
+void escape_file(SAFECPP_ESCAPE_RESOURCE("FILE") FILE* f);
+
+struct FileGuard {
+    FILE* f;
+    explicit FileGuard(FILE* p) : f(p) {}
+    ~FileGuard() {
+        if (f) fclose(f);
+    }
+};
 
 struct GpuPool {
     SAFECPP_ACQUIRE_RESOURCE("gpu") GpuHandle* create();
@@ -533,6 +542,153 @@ void ok_freopen_alias_patterns(FILE* param_f) {
     // Temporary fopen consumed by freopen and stored into a local stream.
     FILE* ft = freopen("b", "r", fopen("a", "r"));
     if (ft) fclose(ft);
+}
+
+FILE* ok_return_freopen_direct() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return freopen("b", "r", f);
+}
+
+FILE* ok_return_freopen_null_path() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return freopen(nullptr, "rb", f);
+}
+
+FILE* ok_return_freopen_with_alias() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    FILE* alias = f;
+    (void)alias;
+    return freopen("b", "r", f);
+}
+
+FILE* ok_return_freopen_field() {
+    FdFilePair p{-1, fopen("a", "r")};
+    if (!p.file) return nullptr;
+    return freopen("b", "r", p.file);
+}
+
+FILE* ok_return_freopen_chained() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return freopen("c", "r", freopen("b", "r", f));
+}
+
+FdFilePair ok_return_freopen_in_init_list() {
+    FILE* f = fopen("a", "r");
+    if (!f) return FdFilePair{-1, nullptr};
+    return FdFilePair{-1, freopen("b", "r", f)};
+}
+
+FILE* ok_return_freopen_comma_cast() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return (do_log(), static_cast<FILE*>(freopen("b", "r", f)));
+}
+
+FILE* ok_return_freopen_ternary_both_escape(bool cond) {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return cond ? freopen("b", "r", f) : f;
+}
+
+FILE* ok_return_freopen_ternary_else_close(bool cond) {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return cond ? freopen("b", "r", f) : (fclose(f), static_cast<FILE*>(nullptr));
+}
+
+FILE* ok_return_freopen_of_fdopen() {
+    int fd = open("a", 0);
+    if (fd < 0) return nullptr;
+    FILE* f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return nullptr;
+    }
+    return freopen("b", "r", f);
+}
+
+FILE* ok_return_freopen_of_fopen() {
+    return freopen("b", "r", fopen("a", "r"));
+}
+
+void ok_escape_freopen_global_raii_param() {
+    FILE* f1 = fopen("a", "r");
+    if (f1) {
+        g_file = freopen("b", "r", f1);
+    }
+
+    FILE* f2 = fopen("c", "r");
+    if (f2) {
+        FileGuard guard(freopen("d", "r", f2));
+        (void)guard;
+    }
+
+    FILE* f3 = fopen("e", "r");
+    if (f3) {
+        escape_file(freopen("f", "r", f3));
+    }
+}
+
+void ok_fdopen_nested_acquire_noreturn_patterns(bool cond) {
+    FILE* f1 = fdopen(open("a", 0), "r");
+    if (!f1) fatal_trap("fdopen failed");
+    fclose(f1);
+
+    DIR* d1 = fdopendir(open(".", 0));
+    if (!d1) fatal_trap("fdopendir failed");
+    closedir(d1);
+
+    for (int i = 0; i < 2; ++i) {
+        FILE* fl = fdopen(open("a", 0), "r");
+        if (!fl) fatal_trap("fdopen loop failed");
+        fclose(fl);
+    }
+
+    FILE* fc = cond ? fdopen(open("a", 0), "r") : fopen("b", "r");
+    if (!fc) fatal_trap("open failed");
+    fclose(fc);
+
+    FILE* fa = fdopen(open("a", 0), "r");
+    FILE* fa2 = fa;
+    fa = nullptr;
+    if (!fa2) fatal_trap("fdopen alias failed");
+    fclose(fa2);
+
+    FILE* fr = fdopen(open("a", 0), "r");
+    if (!fr) fatal_trap("fdopen before freopen failed");
+    FILE* fr2 = freopen("b", "r", fr);
+    if (fr2) fclose(fr2);
+
+    FdFilePair p{-1, fdopen(open("a", 0), "r")};
+    if (!p.file) fatal_trap("struct fdopen failed");
+    fclose(p.file);
+
+    if (FILE* fi = fdopen(open("a", 0), "r")) {
+        fclose(fi);
+    } else {
+        fatal_trap("if-init fdopen failed");
+    }
+
+    int src = open("a", 0);
+    if (src < 0) return;
+    FILE* fd2 = fdopen(dup2(src, 110), "r");
+    if (!fd2) {
+        close(110);
+        close(src);
+        return;
+    }
+    fclose(fd2);
+    close(src);
+}
+
+FILE* ok_fdopen_nested_open_return_after_noreturn() {
+    FILE* f = fdopen(open("a", 0), "r");
+    if (!f) fatal_trap("fdopen failed");
+    return f;
 }
 
 void ok_signalfd_reconfig_patterns(int param_sfd, const void* mask1, const void* mask2) {
@@ -2223,6 +2379,148 @@ void bad_freopen_leak() {
 void bad_freopen_discarded_temp_leak() {
     freopen("b", "r", fopen("a", "r"));  // expected-warning {{resource handle leaked without release}}
 }
+
+FILE* bad_return_freopen_closed() {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    fclose(f);
+    return freopen("b", "r", f);  // expected-warning {{use of resource handle after close/release}}
+}
+
+FILE* bad_return_freopen_popen_mismatch() {
+    FILE* p = popen("ls", "r");
+    if (!p) return nullptr;
+    return freopen("b", "r", p);  // expected-warning {{resource handle released with mismatched releaser}}
+}
+
+FILE* bad_return_freopen_ternary_missing_else_close(bool cond) {
+    FILE* f = fopen("a", "r");
+    if (!f) return nullptr;
+    return cond ? freopen("b", "r", f) : nullptr;  // expected-warning {{resource handle leaked without release}}
+}
+
+FILE* bad_return_freopen_unreturned_sibling() {
+    FILE* f1 = fopen("a", "r");
+    if (!f1) return nullptr;
+    FILE* f2 = fopen("b", "r");
+    if (!f2) {
+        fclose(f1);
+        return nullptr;
+    }
+    return freopen("c", "r", f1);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_freopen_discarded_local_leak() {
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    freopen("b", "r", f);
+}  // expected-warning {{resource handle leaked without release}}
+
+FILE* bad_return_freopen_unvalidated_fdopen() {
+    int fd = open("a", 0);
+    if (fd < 0) return nullptr;
+    FILE* f = fdopen(fd, "r");
+    return freopen("b", "r", f);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_fdopen_nested_open_if_close() {
+    FILE* f = fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+void bad_fdopen_nested_open_early_return() {
+    FILE* f = fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+    if (!f) return;
+    fclose(f);
+}
+
+void bad_fdopendir_nested_open_if_close() {
+    DIR* d = fdopendir(open(".", 0));  // expected-warning {{resource handle leaked without release}}
+    if (d) closedir(d);
+}
+
+void bad_fdopen_nested_socket_if_close() {
+    FILE* f = fdopen(socket(2, 1, 0), "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+void bad_fdopen_nested_signalfd_if_close(const void* mask) {
+    FILE* f = fdopen(signalfd(-1, mask, 0), "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+void bad_fdopen_nested_comma_cast_if_close() {
+    FILE* f = fdopen((do_log(), static_cast<int>(open("a", 0))), "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+void bad_fdopen_nested_cond_arg_if_close(bool cond) {
+    FILE* f = fdopen(cond ? open("a", 0) : -1, "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+void bad_fdopen_nested_temp_member_if_close() {
+    FILE* f = fdopen(FdHolder{open("a", 0)}.fd, "r");  // expected-warning {{resource handle leaked without release}}
+    if (f) fclose(f);
+}
+
+FILE* bad_fdopen_nested_return_direct() {
+    return fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_fdopen_nested_discarded() {
+    fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_fdopen_nested_in_if_init() {
+    if (FILE* f = fdopen(open("a", 0), "r")) {  // expected-warning {{resource handle leaked without release}}
+        fclose(f);
+    }
+}
+
+void bad_fdopen_nested_in_struct_if_close() {
+    FdFilePair p{-1, fdopen(open("a", 0), "r")};  // expected-warning {{resource handle leaked without release}}
+    if (p.file) fclose(p.file);
+}
+
+void bad_fdopen_nested_dup2_const_missing_close() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    FILE* f = fdopen(dup2(src, 110), "r");
+    if (f) fclose(f);
+    close(src);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_fdopen_nested_loop_retry() {
+    while (true) {
+        FILE* f = fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+        if (f) {
+            fclose(f);
+            break;
+        }
+    }
+}
+
+void bad_fdopen_nested_unchecked_close() {
+    FILE* f = fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+    fclose(f);
+}
+
+FILE* bad_return_freopen_of_fdopen_nested_open() {
+    return freopen("b", "r", fdopen(open("a", 0), "r"));  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_fdopen_nested_bool_guard() {
+    FILE* f = fdopen(open("a", 0), "r");  // expected-warning {{resource handle leaked without release}}
+    bool ok = (f != nullptr);
+    if (ok) fclose(f);
+}
+
+void bad_fdopen_nested_open_checked_not_closed() {
+    FILE* f = fdopen(open("a", 0), "r");
+    if (!f) fatal_trap("fdopen failed");
+    (void)f;
+}  // expected-warning {{resource handle leaked without release}}
 
 void bad_inner_scope_alias_leak_outer() {
     int fd = open("a", 0);

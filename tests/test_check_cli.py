@@ -2707,6 +2707,459 @@ int ok_smart_ptr_move_and_release_safe() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_shared_ptr_aliasing_and_container_smart_ptrs_real_stl(self) -> None:
+        src = self.root / 'lifetime_ext_aliasing_and_container_smart_ptrs.cc'
+        src.write_text('''
+#include <deque>
+#include <forward_list>
+#include <list>
+#include <map>
+#include <memory>
+#include <set>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct Box {
+    std::vector<int> v{42};
+    std::vector<int> other{7};
+};
+
+#ifdef TEST_ALIAS_LVALUE_CLEAR_BAD
+int bad_alias_lvalue_clear() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(owner, &v);
+    alias->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_RVALUE_CLEAR_BAD
+int bad_alias_rvalue_clear() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(std::move(owner), &v);
+    alias->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_DEREF_PUSH_BACK_BAD
+int bad_alias_deref_push_back() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(owner, &v);
+    (*alias).push_back(99);
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_GET_CLEAR_BAD
+int bad_alias_get_clear() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(owner, &v);
+    alias.get()->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_COPY_MOVE_SWAP_BAD
+int bad_alias_copy_move_swap() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(owner, &v);
+    auto moved = std::move(alias);
+    auto other = std::make_shared<std::vector<int>>(1, 7);
+    std::swap(moved, other);
+    other->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_OWNED_MEMBER_BOTH_RESET_BAD
+int bad_alias_owned_member_both_reset() {
+    auto owner = std::make_shared<Box>();
+    auto it = owner->v.begin();
+    std::shared_ptr<std::vector<int>> alias(owner, &owner->v);
+    owner.reset();
+    alias.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_ALIAS_OWNED_MEMBER_RVALUE_RESET_BAD
+int bad_alias_owned_member_rvalue_reset() {
+    auto owner = std::make_shared<Box>();
+    auto it = owner->v.begin();
+    auto* vp = &owner->v;
+    std::shared_ptr<std::vector<int>> alias(std::move(owner), vp);
+    alias.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_PUSH_BACK_CLEAR_BAD
+int bad_vec_push_back_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_EMPLACE_BACK_POP_BACK_BAD
+int bad_vec_emplace_back_pop_back() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.emplace_back(std::move(p));
+    owners.pop_back();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_PUSH_BACK_ERASE_BAD
+int bad_vec_push_back_erase() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    owners.erase(owners.begin());
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_PUSH_BACK_SCOPE_EXIT_BAD
+int bad_vec_push_back_scope_exit() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    {
+        std::vector<std::unique_ptr<std::vector<int>>> owners;
+        owners.push_back(std::move(p));
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_REASSIGN_EMPTY_BAD
+int bad_vec_reassign_empty() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    owners = std::vector<std::unique_ptr<std::vector<int>>>{};
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_VEC_REASSIGN_BRACE_EMPTY_BAD
+int bad_sptr_vec_reassign_brace_empty() {
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    auto it = sp->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(sp));
+    owners = {};
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_RESIZE_ZERO_BAD
+int bad_vec_resize_zero() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    owners.resize(0);
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_AT_ASSIGN_CLEAR_BAD
+int bad_vec_at_assign_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners(1);
+    owners.at(0) = std::move(p);
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_FRONT_ASSIGN_CLEAR_BAD
+int bad_vec_front_assign_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners(1);
+    owners.front() = std::move(p);
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_EMPLACE_BACK_RELEASE_CLEAR_BAD
+int bad_vec_emplace_back_release_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.emplace_back(p.release());
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MAP_INSERT_PAIR_CLEAR_BAD
+int bad_map_insert_pair_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::map<int, std::unique_ptr<std::vector<int>>> m;
+    m.insert({1, std::move(p)});
+    m.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MAP_SUBSCRIPT_ASSIGN_CLEAR_BAD
+int bad_map_subscript_assign_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::map<int, std::unique_ptr<std::vector<int>>> m;
+    m[1] = std::move(p);
+    m.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_ERASE_IF_BAD
+int bad_std_erase_if() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    std::erase_if(owners, [](const auto&) { return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_VEC_SUBSCRIPT_AND_BACK_ASSIGN_CLEAR_BAD
+int bad_vec_back_assign_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners(1);
+    owners.back() = std::move(p);
+    owners.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DEQUE_PUSH_FRONT_POP_FRONT_BAD
+int bad_deque_push_front_pop_front() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::deque<std::unique_ptr<std::vector<int>>> dq;
+    dq.push_front(std::move(p));
+    dq.pop_front();
+    return *it;
+}
+#endif
+
+#ifdef TEST_LIST_EMPLACE_FRONT_CLEAR_BAD
+int bad_list_emplace_front_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::list<std::unique_ptr<std::vector<int>>> ls;
+    ls.emplace_front(std::move(p));
+    ls.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_FWD_LIST_PUSH_FRONT_POP_FRONT_BAD
+int bad_fwd_list_push_front_pop_front() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::forward_list<std::unique_ptr<std::vector<int>>> fl;
+    fl.push_front(std::move(p));
+    fl.pop_front();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MAP_TRY_EMPLACE_ERASE_BAD
+int bad_map_try_emplace_erase() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::map<int, std::unique_ptr<std::vector<int>>> m;
+    m.try_emplace(1, std::move(p));
+    m.erase(1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_UMAP_INSERT_OR_ASSIGN_CLEAR_BAD
+int bad_umap_insert_or_assign_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::unordered_map<int, std::unique_ptr<std::vector<int>>> m;
+    m.insert_or_assign(1, std::move(p));
+    m.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SET_EMPLACE_CLEAR_BAD
+int bad_set_emplace_clear() {
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::set<std::unique_ptr<std::vector<int>>> s;
+    s.emplace(std::move(p));
+    s.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_SPTR_VEC_COPY_RESET_CLEAR_BAD
+int bad_sptr_vec_copy_reset_clear() {
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    auto it = sp->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners;
+    owners.push_back(sp);
+    sp.reset();
+    owners.clear();
+    return *it;
+}
+#endif
+
+int ok_aliasing_and_container_smart_ptrs_safe() {
+    int acc = 0;
+
+    // Aliasing shared_ptr reset / scope exit does NOT invalidate separate live local v.
+    std::vector<int> v1{42};
+    auto it1 = v1.begin();
+    auto owner1 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias1(owner1, &v1);
+    alias1.reset();
+    acc += *it1;
+
+    std::vector<int> v2{42};
+    auto it2 = v2.begin();
+    {
+        auto owner2 = std::make_shared<int>(0);
+        std::shared_ptr<std::vector<int>> alias2(std::move(owner2), &v2);
+        alias2 = nullptr;
+    }
+    acc += *it2;
+
+    // Aliasing owned member keeps Box alive after owner.reset() while alias lives.
+    auto box = std::make_shared<Box>();
+    auto it_box = box->v.begin();
+    std::shared_ptr<std::vector<int>> alias_box(box, &box->v);
+    box.reset();
+    acc += *it_box;
+
+    // Container growth/reallocation MUST NOT invalidate heap pointee iterators.
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it_p = p->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners;
+    owners.push_back(std::move(p));
+    owners.reserve(100);
+    owners.push_back(std::make_unique<std::vector<int>>(1, 99));
+    owners.emplace_back(std::make_unique<std::vector<int>>(1, 100));
+    owners.shrink_to_fit();
+    p.reset();
+    acc += *it_p;
+
+    // shared_ptr copied into container stays alive when container is cleared.
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    auto it_sp = sp->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> sp_owners;
+    sp_owners.push_back(sp);
+    sp_owners.clear();
+    acc += *it_sp;
+
+    // shared_ptr copied into container stays alive when local sp is reset while container lives.
+    auto sp2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it_sp2 = sp2->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> sp_owners2;
+    sp_owners2.push_back(sp2);
+    sp2.reset();
+    acc += *it_sp2;
+
+    // Moving container transfers ownership cleanly; clearing moved-from container is safe.
+    auto p_mv = std::make_unique<std::vector<int>>(1, 42);
+    auto it_mv = p_mv->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners_mv1;
+    owners_mv1.push_back(std::move(p_mv));
+    auto owners_mv2 = std::move(owners_mv1);
+    owners_mv1.clear();
+    acc += *it_mv;
+    (void)owners_mv2;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_ALIAS_LVALUE_CLEAR_BAD',
+            '-DTEST_ALIAS_RVALUE_CLEAR_BAD',
+            '-DTEST_ALIAS_DEREF_PUSH_BACK_BAD',
+            '-DTEST_ALIAS_GET_CLEAR_BAD',
+            '-DTEST_ALIAS_COPY_MOVE_SWAP_BAD',
+            '-DTEST_ALIAS_OWNED_MEMBER_BOTH_RESET_BAD',
+            '-DTEST_ALIAS_OWNED_MEMBER_RVALUE_RESET_BAD',
+            '-DTEST_VEC_PUSH_BACK_CLEAR_BAD',
+            '-DTEST_VEC_EMPLACE_BACK_POP_BACK_BAD',
+            '-DTEST_VEC_PUSH_BACK_ERASE_BAD',
+            '-DTEST_VEC_PUSH_BACK_SCOPE_EXIT_BAD',
+            '-DTEST_VEC_REASSIGN_EMPTY_BAD',
+            '-DTEST_SPTR_VEC_REASSIGN_BRACE_EMPTY_BAD',
+            '-DTEST_VEC_RESIZE_ZERO_BAD',
+            '-DTEST_VEC_AT_ASSIGN_CLEAR_BAD',
+            '-DTEST_VEC_FRONT_ASSIGN_CLEAR_BAD',
+            '-DTEST_VEC_EMPLACE_BACK_RELEASE_CLEAR_BAD',
+            '-DTEST_MAP_INSERT_PAIR_CLEAR_BAD',
+            '-DTEST_MAP_SUBSCRIPT_ASSIGN_CLEAR_BAD',
+            '-DTEST_STD_ERASE_IF_BAD',
+            '-DTEST_VEC_SUBSCRIPT_AND_BACK_ASSIGN_CLEAR_BAD',
+            '-DTEST_DEQUE_PUSH_FRONT_POP_FRONT_BAD',
+            '-DTEST_LIST_EMPLACE_FRONT_CLEAR_BAD',
+            '-DTEST_FWD_LIST_PUSH_FRONT_POP_FRONT_BAD',
+            '-DTEST_MAP_TRY_EMPLACE_ERASE_BAD',
+            '-DTEST_UMAP_INSERT_OR_ASSIGN_CLEAR_BAD',
+            '-DTEST_SET_EMPLACE_CLEAR_BAD',
+            '-DTEST_SPTR_VEC_COPY_RESET_CLEAR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

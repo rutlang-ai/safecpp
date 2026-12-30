@@ -471,6 +471,7 @@ public:
     using const_iterator = TestIterator<const T>;
 
     vector() = default;
+    explicit vector(size_t n) : sz_(n) {}
     vector(size_t n, const T&) : sz_(n) {}
     ~vector() {}
     vector(const vector&) {}
@@ -522,6 +523,10 @@ public:
         if (sz_ > 0) --sz_;
     }
     iterator insert(iterator pos, const T&) {
+        ++sz_;
+        return pos;
+    }
+    iterator insert(iterator pos, T&&) {
         ++sz_;
         return pos;
     }
@@ -838,7 +843,9 @@ public:
     const T& back() const { return buf_[sz_ - 1]; }
     T& operator[](size_t i) { return buf_[i]; }
     void push_front(const T&) { ++sz_; }
+    void push_front(T&&) { ++sz_; }
     void push_back(const T&) { ++sz_; }
+    void push_back(T&&) { ++sz_; }
     template <typename... Args>
     T& emplace_front(Args&&...) {
         ++sz_;
@@ -859,6 +866,12 @@ public:
         ++sz_;
         return pos;
     }
+    iterator insert(iterator pos, T&&) {
+        ++sz_;
+        return pos;
+    }
+    void resize(size_t n) { sz_ = n; }
+    void shrink_to_fit() {}
     void clear() { sz_ = 0; }
     template <typename R>
     void prepend_range(R&&) {
@@ -980,7 +993,9 @@ public:
     size_t size() const { return sz_; }
 
     void push_back(const T&) { ++sz_; }
+    void push_back(T&&) { ++sz_; }
     void push_front(const T&) { ++sz_; }
+    void push_front(T&&) { ++sz_; }
     template <typename... Args>
     T& emplace_back(Args&&...) {
         ++sz_;
@@ -992,6 +1007,10 @@ public:
         return buf_[0];
     }
     iterator insert(iterator pos, const T&) {
+        ++sz_;
+        return pos;
+    }
+    iterator insert(iterator pos, T&&) {
         ++sz_;
         return pos;
     }
@@ -1089,12 +1108,17 @@ public:
     T& front() { return buf_[0]; }
 
     void push_front(const T&) { ++sz_; }
+    void push_front(T&&) { ++sz_; }
     template <typename... Args>
     T& emplace_front(Args&&...) {
         ++sz_;
         return buf_[0];
     }
     iterator insert_after(iterator pos, const T&) {
+        ++sz_;
+        return pos;
+    }
+    iterator insert_after(iterator pos, T&&) {
         ++sz_;
         return pos;
     }
@@ -1168,7 +1192,9 @@ public:
     V& operator[](K&&) { return *val_; }
     V& at(const K&) { return *val_; }
     pair<iterator, bool> insert(const pair<K, V>&) { return {iterator{val_}, true}; }
+    pair<iterator, bool> insert(pair<K, V>&&) { return {iterator{val_}, true}; }
     iterator insert(iterator pos, const pair<K, V>&) { return pos; }
+    iterator insert(iterator pos, pair<K, V>&&) { return pos; }
     template <typename R>
     void insert_range(R&&) {}
     template <typename... Args>
@@ -1220,6 +1246,7 @@ public:
     iterator end() { return iterator{val_}; }
     iterator find(const K&) { return iterator{val_}; }
     pair<iterator, bool> insert(const K&) { return {iterator{val_}, true}; }
+    pair<iterator, bool> insert(K&&) { return {iterator{val_}, true}; }
     template <typename R>
     void insert_range(R&&) {}
     template <typename... Args>
@@ -1253,6 +1280,7 @@ public:
     V& operator[](K&&) { return *val_; }
     V& at(const K&) { return *val_; }
     pair<iterator, bool> insert(const pair<K, V>&) { return {iterator{val_}, true}; }
+    pair<iterator, bool> insert(pair<K, V>&&) { return {iterator{val_}, true}; }
     template <typename R>
     void insert_range(R&&) {}
     template <typename... Args>
@@ -1288,6 +1316,27 @@ public:
         val_ = o.val_;
         o.val_ = p;
     }
+    void clear() {}
+};
+
+template <typename K>
+class [[clang::annotate("safecpp.allow_view_field")]] set {
+    K* val_ = nullptr;
+
+public:
+    using iterator = TestIterator<K>;
+    struct node_type {};
+    iterator begin() { return iterator{val_}; }
+    iterator end() { return iterator{val_}; }
+    iterator find(const K&) { return iterator{val_}; }
+    pair<iterator, bool> insert(const K&) { return {iterator{val_}, true}; }
+    pair<iterator, bool> insert(K&&) { return {iterator{val_}, true}; }
+    template <typename... Args>
+    pair<iterator, bool> emplace(Args&&...) {
+        return {iterator{val_}, true};
+    }
+    size_t erase(const K&) { return 0; }
+    iterator erase(iterator pos) { return pos; }
     void clear() {}
 };
 
@@ -1440,6 +1489,10 @@ public:
     shared_ptr(decltype(nullptr)) noexcept {}
     explicit shared_ptr(T* p) : __shared_ptr<T>(p) {}
     shared_ptr(unique_ptr<T>&& o) noexcept : __shared_ptr<T>(o.release()) {}
+    template <typename Y>
+    shared_ptr(const shared_ptr<Y>&, T* ptr) noexcept : __shared_ptr<T>(ptr) {}
+    template <typename Y>
+    shared_ptr(shared_ptr<Y>&&, T* ptr) noexcept : __shared_ptr<T>(ptr) {}
     shared_ptr(const shared_ptr&) = default;
     shared_ptr(shared_ptr&&) noexcept = default;
     shared_ptr& operator=(const shared_ptr&) = default;
@@ -16577,6 +16630,360 @@ int ok_r37_smart_ptr_move_swap_release_safe_patterns() {
     (void)std::shared_ptr<std::vector<int>>(sb_sp);
     std::shared_ptr<std::vector<int>>{sb_sp};
     acc += *sb_sp_it;
+
+    return acc;
+}
+
+// ============================================================================
+// Round 38 regression tests:
+//   1. std::shared_ptr aliasing constructors (lvalue & C++20 rvalue)
+//   2. Smart-pointer pointee ownership transferred into standard containers
+// ============================================================================
+
+struct AliasingBox {
+    std::vector<int> v;
+    std::vector<int> other;
+    int scalar = 42;
+};
+
+void bad_r38_shared_ptr_aliasing_ctor_mutations() {
+    // Direct lvalue aliasing ctor: mutating via alias->clear() invalidates v's iterator.
+    std::vector<int> v1(1, 42);
+    auto it1 = v1.begin();
+    auto owner1 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias1(owner1, &v1);
+    alias1->clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Dereference (*alias).push_back(...) and alias.get()->clear() also target v.
+    std::vector<int> v2(1, 42);
+    auto it2 = v2.begin();
+    auto owner2 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias2(owner2, &v2);
+    (*alias2).push_back(99);
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<int> v3(1, 42);
+    auto it3 = v3.begin();
+    auto owner3 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias3(owner3, &v3);
+    alias3.get()->clear();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue aliasing ctor: shared_ptr(shared_ptr<Y>&&, element_type*).
+    std::vector<int> v4(1, 42);
+    auto it4 = v4.begin();
+    auto owner4 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias4(std::move(owner4), &v4);
+    alias4->clear();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Copy, move, and swap preserve stored-pointer identity on aliasing shared_ptr.
+    std::vector<int> v5(1, 42);
+    auto it5 = v5.begin();
+    auto owner5 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias5(owner5, &v5);
+    auto alias5_copy = alias5;
+    alias5_copy->clear();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<int> v6(1, 42);
+    auto it6 = v6.begin();
+    auto owner6 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias6(owner6, &v6);
+    auto alias6_moved = std::move(alias6);
+    alias6_moved->clear();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<int> v7(1, 42);
+    auto it7 = v7.begin();
+    auto owner7 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias7(owner7, &v7);
+    auto other7 = std::make_shared<std::vector<int>>(1, 7);
+    std::swap(alias7, other7);
+    other7->clear();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Aliasing a member of an owned heap object: destroying both owner and alias destroys Box.
+    auto box8 = std::make_shared<AliasingBox>();
+    auto it8 = box8->v.begin();
+    std::shared_ptr<std::vector<int>> alias8(box8, &box8->v);
+    box8.reset();
+    use_int(*it8);
+    alias8.reset();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue aliasing ctor of owned member: alias alone owns Box; resetting alias destroys it.
+    auto box9 = std::make_shared<AliasingBox>();
+    auto it9 = box9->v.begin();
+    auto* vp9 = &box9->v;
+    std::shared_ptr<std::vector<int>> alias9(std::move(box9), vp9);
+    box9.reset();
+    use_int(*it9);
+    alias9.reset();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Mutating v directly invalidates iterators obtained through alias->begin().
+    std::vector<int> v10(1, 42);
+    auto owner10 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias10(owner10, &v10);
+    auto it10 = alias10->begin();
+    v10.clear();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Aliasing a local struct field &s.v.
+    AliasingBox s11;
+    auto it11 = s11.v.begin();
+    auto owner11 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias11(owner11, &s11.v);
+    alias11->clear();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r38_shared_ptr_aliasing_ctor_safe() {
+    int acc = 0;
+
+    // Resetting/nulling/destroying an aliasing shared_ptr pointing to a separate live local
+    // destroys only owner's control block, NOT v.
+    std::vector<int> v1(1, 42);
+    auto it1 = v1.begin();
+    auto owner1 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias1(owner1, &v1);
+    alias1.reset();
+    acc += *it1;
+
+    std::vector<int> v2(1, 42);
+    auto it2 = v2.begin();
+    {
+        auto owner2 = std::make_shared<int>(0);
+        std::shared_ptr<std::vector<int>> alias2(std::move(owner2), &v2);
+        auto it2_alias = alias2->begin();
+        alias2 = nullptr;
+        acc += *it2 + *it2_alias;
+    }
+    acc += *it2;
+
+    // Aliasing owner->v keeps Box alive after owner.reset() while alias lives.
+    auto box3 = std::make_shared<AliasingBox>();
+    auto it3 = box3->v.begin();
+    auto it3_other = box3->other.begin();
+    std::shared_ptr<std::vector<int>> alias3(box3, &box3->v);
+    box3.reset();
+    alias3->clear();
+    // Clearing alias3->v does NOT invalidate box3->other!
+    acc += *it3_other;
+    (void)it3;
+
+    // Aliasing ctor with independent vector does not mutate owner's vector.
+    auto owner4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = owner4->begin();
+    std::vector<int> separate4(1, 7);
+    std::shared_ptr<std::vector<int>> alias4(owner4, &separate4);
+    alias4->clear();
+    acc += *it4;
+
+    return acc;
+}
+
+void bad_r38_container_smart_ptr_ownership() {
+    // vector::push_back + clear
+    auto p1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners1;
+    owners1.push_back(std::move(p1));
+    owners1.clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // vector::emplace_back + pop_back
+    auto p2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners2;
+    owners2.emplace_back(std::move(p2));
+    owners2.pop_back();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // vector::insert + erase
+    auto p3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners3;
+    owners3.insert(owners3.begin(), std::move(p3));
+    owners3.erase(owners3.begin());
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // vector::push_back + resize(0)
+    auto p4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners4;
+    owners4.push_back(std::move(p4));
+    owners4.resize(0);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // vector::push_back + scope exit
+    auto p5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    {
+        std::vector<std::unique_ptr<std::vector<int>>> owners5;
+        owners5.push_back(std::move(p5));
+    }
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // vector reassignment `owners = {}`
+    auto p6 = std::make_unique<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners6;
+    owners6.push_back(std::move(p6));
+    owners6 = {};
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Element assignment via operator[], at(), front(), back() + clear
+    auto p7 = std::make_unique<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners7(1);
+    owners7[0] = std::move(p7);
+    owners7.clear();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p8 = std::make_unique<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners8(1);
+    owners8.back() = std::move(p8);
+    owners8.clear();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // deque push_front + pop_front
+    auto p9 = std::make_unique<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    std::deque<std::unique_ptr<std::vector<int>>> dq9;
+    dq9.push_front(std::move(p9));
+    dq9.pop_front();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // list emplace_front + clear
+    auto p10 = std::make_unique<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    std::list<std::unique_ptr<std::vector<int>>> ls10;
+    ls10.emplace_front(std::move(p10));
+    ls10.clear();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // forward_list push_front + pop_front
+    auto p11 = std::make_unique<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    std::forward_list<std::unique_ptr<std::vector<int>>> fl11;
+    fl11.push_front(std::move(p11));
+    fl11.pop_front();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // map emplace / try_emplace / insert_or_assign + erase / clear
+    auto p12 = std::make_unique<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    std::map<int, std::unique_ptr<std::vector<int>>> m12;
+    m12.try_emplace(1, std::move(p12));
+    m12.erase(1);
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p13 = std::make_unique<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    std::unordered_map<int, std::unique_ptr<std::vector<int>>> um13;
+    um13.insert_or_assign(1, std::move(p13));
+    um13.clear();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // set emplace + clear
+    auto p14 = std::make_unique<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    std::set<std::unique_ptr<std::vector<int>>> s14;
+    s14.emplace(std::move(p14));
+    s14.clear();
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // shared_ptr moved into container + clear (no remaining live owner)
+    auto sp15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = sp15->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> sp_owners15;
+    sp_owners15.push_back(std::move(sp15));
+    sp_owners15.clear();
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // shared_ptr copied into container, local reset, then container cleared
+    auto sp16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = sp16->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> sp_owners16;
+    sp_owners16.push_back(sp16);
+    sp16.reset();
+    use_int(*it16);
+    sp_owners16.clear();
+    use_int(*it16); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // shared_ptr vector::assign destroys previous elements
+    auto sp17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = sp17->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> sp_owners17;
+    sp_owners17.push_back(std::move(sp17));
+    sp_owners17.assign(1, std::make_shared<std::vector<int>>(1, 99));
+    use_int(*it17); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Mutating through stored element after push_back (`owners[0]->clear()` / `owners.back()->clear()`).
+    auto p18 = std::make_unique<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners18;
+    owners18.push_back(std::move(p18));
+    owners18[0]->clear();
+    use_int(*it18); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r38_container_smart_ptr_safe_patterns() {
+    int acc = 0;
+
+    // Reallocating / growing container operations MUST NOT invalidate heap pointee iterators!
+    auto p1 = std::make_unique<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners1;
+    owners1.push_back(std::move(p1));
+    owners1.reserve(100);
+    owners1.push_back(std::make_unique<std::vector<int>>(1, 99));
+    owners1.emplace_back(std::make_unique<std::vector<int>>(1, 100));
+    owners1.shrink_to_fit();
+    p1.reset();
+    acc += *it1;
+
+    // shared_ptr copied into container stays alive when container is cleared if local copy lives.
+    auto sp2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = sp2->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> owners2;
+    owners2.push_back(sp2);
+    owners2.clear();
+    acc += *it2;
+
+    // Moving container transfers ownership cleanly; clearing the moved-from container is safe.
+    auto p3 = std::make_unique<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners3;
+    owners3.push_back(std::move(p3));
+    auto owners3_dst = std::move(owners3);
+    owners3.clear();
+    acc += *it3;
+    (void)owners3_dst;
+
+    // Swapping containers transfers ownership; clearing the other container is safe.
+    auto p4 = std::make_unique<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    std::vector<std::unique_ptr<std::vector<int>>> owners4a;
+    std::vector<std::unique_ptr<std::vector<int>>> owners4b;
+    owners4a.push_back(std::move(p4));
+    std::swap(owners4a, owners4b);
+    owners4a.clear();
+    acc += *it4;
+    (void)owners4b;
+
+    // Map insertion of another key does not invalidate existing pointees.
+    auto p5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    std::unordered_map<int, std::unique_ptr<std::vector<int>>> m5;
+    m5.try_emplace(1, std::move(p5));
+    m5.reserve(64);
+    m5.insert_or_assign(2, std::make_unique<std::vector<int>>(1, 99));
+    acc += *it5;
 
     return acc;
 }

@@ -1598,6 +1598,11 @@ struct DmiParentInfo {
 };
 
 bool extract_this_field_path(const Expr* expr, llvm::SmallVectorImpl<FieldStep>& out);
+bool eval_const_bool_cond(const Expr* cond,
+                          const ASTContext& context,
+                          bool& result,
+                          unsigned depth = 0);
+const Expr* resolve_const_conditional_branch(const Expr* expr, const ASTContext& context);
 
 bool is_raii_class(const CXXRecordDecl* record) {
     if (!record || !record->hasDefinition()) return false;
@@ -1667,6 +1672,12 @@ bool expr_extends_temp_for(const Expr* expr, const VarDecl* var) {
             bin && bin->getOpcode() == BO_Comma) {
             expr = bin->getRHS();
             continue;
+        }
+        if (var) {
+            if (const Expr* sel = resolve_const_conditional_branch(expr, var->getASTContext())) {
+                expr = sel;
+                continue;
+            }
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             return expr_extends_temp_for(cond->getTrueExpr(), var) ||
@@ -1784,6 +1795,11 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
         op && op->getOperator() == OO_Equal && op->isGLValue() && op->getNumArgs() >= 1) {
         return resolve_local_ref_slot(op->getArg(0), fn, slots, visited);
+    }
+    if (fn) {
+        if (const Expr* sel = resolve_const_conditional_branch(expr, fn->getASTContext())) {
+            return resolve_local_ref_slot(sel, fn, slots, visited);
+        }
     }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
         llvm::SmallPtrSet<const VarDecl*, 4> visited_true(visited.begin(), visited.end());
@@ -1966,9 +1982,11 @@ bool is_fieldwise_identity_copy_or_move_ctor(
 
 // Resolve the Slot whose handle/value is produced by `expr` after its side effects
 // have been evaluated. Unwraps side-effecting expressions (`BO_Assign`, `OO_Equal`,
-// `BO_Comma`), non-void explicit casts, `ConditionalOperator` when both branches resolve
-// to the same or must-aliased slot, non-RAII copy/move constructors, direct-returning
-// tracked lambda calls, and non-arrow `MemberExpr` chains over tracked non-RAII local aggregates.
+// `BO_Comma`), non-void explicit casts, `ConditionalOperator` / `BinaryConditionalOperator`
+// (resolving only the selected branch for compile-time constant conditions, or when both
+// branches resolve to the same or must-aliased slot), non-RAII copy/move constructors,
+// direct-returning tracked lambda calls, and non-arrow `MemberExpr` chains over tracked
+// non-RAII local aggregates.
 const Slot* extract_result_slot(
     const Expr* expr,
     const FunctionDecl* fn,
@@ -2034,6 +2052,11 @@ const Slot* extract_result_slot(
             }
         }
     }
+    if (fn) {
+        if (const Expr* sel = resolve_const_conditional_branch(expr, fn->getASTContext())) {
+            return extract_result_slot(sel, fn, slots, state, lambda_summaries, dmi_this_slot);
+        }
+    }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
         const Slot* t = extract_result_slot(cond->getTrueExpr(), fn, slots, state,
                                             lambda_summaries, dmi_this_slot);
@@ -2075,6 +2098,11 @@ bool is_escaping_lhs(const Expr* lhs,
                      const Slot* dmi_this_slot = nullptr) {
     lhs = strip_wrappers(lhs);
     if (!lhs) return false;
+    if (fn) {
+        if (const Expr* sel = resolve_const_conditional_branch(lhs, fn->getASTContext())) {
+            return is_escaping_lhs(sel, fn, slots, dmi_this_slot);
+        }
+    }
     if (extract_direct_slot(lhs, fn, slots, dmi_this_slot)) return false;
     if (isa<MemberExpr>(lhs) || isa<ArraySubscriptExpr>(lhs)) return true;
     if (const auto* un = dyn_cast<UnaryOperator>(lhs); un && un->getOpcode() == UO_Deref) {
@@ -2092,8 +2120,8 @@ bool is_escaping_lhs(const Expr* lhs,
     return false;
 }
 
-bool eval_int_const_expr(const Expr* expr, ASTContext& ctx, int64_t& out) {
-    if (!expr) return false;
+bool eval_int_const_expr(const Expr* expr, ASTContext& ctx, int64_t& out, unsigned depth = 0) {
+    if (!expr || depth > 16 || expr->isValueDependent() || expr->isTypeDependent()) return false;
     expr = expr->IgnoreParenImpCasts();
     Expr::EvalResult res;
     if (expr->EvaluateAsInt(res, ctx)) {
@@ -2102,6 +2130,9 @@ bool eval_int_const_expr(const Expr* expr, ASTContext& ctx, int64_t& out) {
             out = val.getExtValue();
             return true;
         }
+    }
+    if (const Expr* sel = resolve_const_conditional_branch(expr, ctx)) {
+        return eval_int_const_expr(sel, ctx, out, depth + 1);
     }
     return false;
 }
@@ -2527,6 +2558,10 @@ void collect_param_indices_in_init_expr(const Expr* expr,
         collect_param_indices_in_init_expr(mem->getBase(), def, out, depth + 1);
         return;
     }
+    if (const Expr* sel = resolve_const_conditional_branch(expr, def->getASTContext())) {
+        collect_param_indices_in_init_expr(sel, def, out, depth + 1);
+        return;
+    }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
         collect_param_indices_in_init_expr(cond->getTrueExpr(), def, out, depth + 1);
         collect_param_indices_in_init_expr(cond->getFalseExpr(), def, out, depth + 1);
@@ -2787,7 +2822,7 @@ enum class ConstBranch { Unknown, ThenOnly, ElseOnly };
 bool eval_const_bool_cond(const Expr* cond,
                           const ASTContext& context,
                           bool& result,
-                          unsigned depth = 0) {
+                          unsigned depth) {
     if (!cond || depth > 16 || cond->isValueDependent() || cond->isTypeDependent()) return false;
     if (cond->EvaluateAsBooleanCondition(result, context)) return true;
     const Expr* stripped = cond->IgnoreParens()->IgnoreImplicit();
@@ -2833,8 +2868,35 @@ bool eval_const_bool_cond(const Expr* cond,
             return eval_const_bool_cond(cval ? cond_op->getTrueExpr() : cond_op->getFalseExpr(),
                                         context, result, depth + 1);
         }
+    } else if (const auto* bcond_op = dyn_cast<BinaryConditionalOperator>(stripped)) {
+        bool cval = false;
+        if (eval_const_bool_cond(bcond_op->getCommon(), context, cval, depth + 1)) {
+            if (cval) {
+                result = true;
+                return true;
+            }
+            return eval_const_bool_cond(bcond_op->getFalseExpr(), context, result, depth + 1);
+        }
     }
     return false;
+}
+
+const Expr* resolve_const_conditional_branch(const Expr* expr, const ASTContext& context) {
+    if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(expr)) {
+        bool cond_val = false;
+        if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+            return cond_val ? cond->getTrueExpr() : cond->getFalseExpr();
+        }
+        return nullptr;
+    }
+    if (const auto* bcond = dyn_cast_or_null<BinaryConditionalOperator>(expr)) {
+        bool cond_val = false;
+        if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+            return cond_val ? bcond->getCommon() : bcond->getFalseExpr();
+        }
+        return nullptr;
+    }
+    return nullptr;
 }
 
 bool eval_const_int(const Expr* expr,
@@ -3284,13 +3346,12 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
             }
             return;
         }
+        if (const Expr* sel =
+                resolve_const_conditional_branch(expr, ctor_def->getASTContext())) {
+            collect_expr_params(sel, out, allow_addr_of);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), ctor_def->getASTContext(), cond_val)) {
-                collect_expr_params(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out,
-                                    allow_addr_of);
-                return;
-            }
             collect_expr_params(cond->getTrueExpr(), out, allow_addr_of);
             collect_expr_params(cond->getFalseExpr(), out, allow_addr_of);
             return;
@@ -4013,6 +4074,10 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             mark_release_arg_commas(bin->getRHS(), allow_diff_cond_branches);
             return;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            mark_release_arg_commas(sel, allow_diff_cond_branches);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             if (allow_diff_cond_branches) {
                 mark_release_arg_commas(cond->getTrueExpr(), true);
@@ -4057,6 +4122,10 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             mark_iter_swap_arg_commas(bin->getRHS());
             return;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            mark_iter_swap_arg_commas(sel);
+            return;
+        }
         if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_AddrOf) {
             mark_release_arg_commas(un->getSubExpr(), /*allow_diff_cond_branches=*/true);
         }
@@ -4083,6 +4152,10 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             mark_void_discarded_leaves(bin->getRHS());
             return;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            mark_void_discarded_leaves(sel);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             mark_void_discarded_leaves(cond->getTrueExpr());
             mark_void_discarded_leaves(cond->getFalseExpr());
@@ -4106,6 +4179,9 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(base); bin && bin->getOpcode() == BO_Comma) {
             return mark_consumed_temp_member(bin->getRHS(), field, depth + 1);
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(base, context)) {
+            return mark_consumed_temp_member(sel, field, depth + 1);
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
             const bool t = mark_consumed_temp_member(cond->getTrueExpr(), field, depth + 1);
@@ -4278,6 +4354,10 @@ public:
         }
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
             consumed_inits.insert(dae);
+            return;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            mark_consumed_expr(sel);
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
@@ -4485,6 +4565,7 @@ public:
 // (ReturnStmt or assignment to an escaping LHS), so each branch escapes only its selected
 // handle on its own CFG path before the branches merge at the join block.
 class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchCollector> {
+    ASTContext& context;
     const FunctionDecl* fn;
     SlotPool& slots;
     llvm::DenseSet<const Stmt*>& escaped_exprs;
@@ -4493,6 +4574,10 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
     void collect_expr(const Expr* expr, bool in_cond) {
         expr = strip_wrappers(expr);
         if (!expr || unevaluated.count(expr)) return;
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            collect_expr(sel, in_cond);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             collect_expr(cond->getTrueExpr(), true);
             collect_expr(cond->getFalseExpr(), true);
@@ -4598,11 +4683,16 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
     }
 
 public:
-    EscapedCondBranchCollector(const FunctionDecl* fn,
+    EscapedCondBranchCollector(ASTContext& context,
+                               const FunctionDecl* fn,
                                SlotPool& slots,
                                llvm::DenseSet<const Stmt*>& escaped_exprs,
                                const llvm::DenseSet<const Stmt*>& unevaluated)
-        : fn(fn), slots(slots), escaped_exprs(escaped_exprs), unevaluated(unevaluated) {}
+        : context(context),
+          fn(fn),
+          slots(slots),
+          escaped_exprs(escaped_exprs),
+          unevaluated(unevaluated) {}
 
     bool TraverseLambdaExpr(LambdaExpr*) {
         // Do not descend into nested lambda bodies when analyzing enclosing function.
@@ -4851,12 +4941,10 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return resolve_local_slot(op->getArg(0), depth + 1);
         }
-        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                return resolve_local_slot(
-                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), depth + 1);
-            }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return resolve_local_slot(sel, depth + 1);
+        }
+        if (isa<ConditionalOperator>(expr)) {
             return nullptr;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -4938,12 +5026,10 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return snapshot_expr(op->getArg(0), depth + 1);
         }
-        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                return snapshot_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(),
-                                     depth + 1);
-            }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return snapshot_expr(sel, depth + 1);
+        }
+        if (isa<ConditionalOperator>(expr)) {
             return snap;
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -5116,12 +5202,11 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         expr = strip_wrappers(expr);
         if (!expr) return;
         mark_releasing_lambda_type(expr->getType());
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            mark_releasing_lambda_expr(sel);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                mark_releasing_lambda_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr());
-                return;
-            }
             mark_releasing_lambda_expr(cond->getTrueExpr());
             mark_releasing_lambda_expr(cond->getFalseExpr());
             return;
@@ -5173,11 +5258,10 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
             return resolve_tracked(op->getArg(0));
         }
-        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                return resolve_tracked(cond_val ? cond->getTrueExpr() : cond->getFalseExpr());
-            }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return resolve_tracked(sel);
+        }
+        if (isa<ConditionalOperator>(expr)) {
             return nullptr;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
@@ -5293,13 +5377,11 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
                 return;
             }
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            collect_tracked_in_expr(sel, out, allow_addr_of);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                collect_tracked_in_expr(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out,
-                                        allow_addr_of);
-                return;
-            }
             collect_tracked_in_expr(cond->getTrueExpr(), out, allow_addr_of);
             collect_tracked_in_expr(cond->getFalseExpr(), out, allow_addr_of);
             return;
@@ -5349,12 +5431,10 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
             return false;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return collect_direct_return_slots(sel, out);
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                return collect_direct_return_slots(
-                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), out);
-            }
             const bool t_ok = collect_direct_return_slots(cond->getTrueExpr(), out);
             const bool f_ok = collect_direct_return_slots(cond->getFalseExpr(), out);
             return t_ok && f_ok;
@@ -6584,6 +6664,9 @@ private:
                                        const FunctionDecl* fn) const {
         arg = strip_wrappers(arg);
         if (!arg || !param) return nullptr;
+        if (const Expr* sel = resolve_const_conditional_branch(arg, context)) {
+            return extract_out_param_slot(sel, param, fn);
+        }
         if (param->getType()->isReferenceType()) {
             return resolve_direct_slot(arg, fn);
         }
@@ -6651,6 +6734,9 @@ private:
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
             return signalfd_arg_may_acquire(bin->getRHS(), fn, state, depth + 1);
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return signalfd_arg_may_acquire(sel, fn, state, depth + 1);
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             return signalfd_arg_may_acquire(cond->getTrueExpr(), fn, state, depth + 1) ||
@@ -6789,6 +6875,9 @@ private:
                 if (from_direct_call) *from_direct_call = true;
                 return resolve_result_slot(call->getArg(2), fn, state);
             }
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return extract_checked_slot(sel, fn, state, from_direct_call);
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
             return extract_checked_slot(cast_expr->getSubExpr(), fn, state, from_direct_call);
@@ -7099,6 +7188,10 @@ private:
             }
             return;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            retire_consumed_exchange_slots(sel, fn, state, depth + 1);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             retire_consumed_exchange_slots(cond->getTrueExpr(), fn, state, depth + 1);
             retire_consumed_exchange_slots(cond->getFalseExpr(), fn, state, depth + 1);
@@ -7118,16 +7211,18 @@ private:
             }
             if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
                 const Expr* base = strip_wrappers(mem->getBase());
-                if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(base)) {
-                    auto retire_branch_field = [&](const Expr* branch) {
-                        if (const Slot* bslot = resolve_result_slot(branch, fn, &state);
-                            bslot && bslot->is_exchange_result() &&
-                            is_trackable_aggregate_type(bslot->type)) {
-                            if (const Slot* fslot = current_slots->get_field(bslot, field)) {
-                                retire_exchange_subtree(fslot, state);
-                            }
+                auto retire_branch_field = [&](const Expr* branch) {
+                    if (const Slot* bslot = resolve_result_slot(branch, fn, &state);
+                        bslot && bslot->is_exchange_result() &&
+                        is_trackable_aggregate_type(bslot->type)) {
+                        if (const Slot* fslot = current_slots->get_field(bslot, field)) {
+                            retire_exchange_subtree(fslot, state);
                         }
-                    };
+                    }
+                };
+                if (const Expr* sel = resolve_const_conditional_branch(base, context)) {
+                    retire_branch_field(sel);
+                } else if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(base)) {
                     retire_branch_field(cond->getTrueExpr());
                     retire_branch_field(cond->getFalseExpr());
                 }
@@ -7264,6 +7359,10 @@ private:
             if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 retire_consumed_init_obj_slots(cast_expr->getSubExpr(), fn, state, depth + 1);
             }
+            return;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            retire_consumed_init_obj_slots(sel, fn, state, depth + 1);
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
@@ -7419,13 +7518,11 @@ private:
         }
         expr = strip_wrappers(expr);
         if (!expr) return;
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            escape_lambda_releases_in_expr(sel, state);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                escape_lambda_releases_in_expr(
-                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), state);
-                return;
-            }
             escape_lambda_releases_in_expr(cond->getTrueExpr(), state);
             escape_lambda_releases_in_expr(cond->getFalseExpr(), state);
             return;
@@ -7524,6 +7621,10 @@ private:
             if (const Slot* slot = resolve_result_slot(expr, fn, &state)) {
                 escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             }
+            return;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            escape_return_expr(sel, fn, state, diagnose);
             return;
         }
         if (isa<ConditionalOperator>(expr)) {
@@ -7665,6 +7766,9 @@ private:
             }
             return nullptr;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            return resolve_rebind_release_slot(sel, fn, state, depth + 1);
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             const Slot* t =
                 resolve_rebind_release_slot(cond->getTrueExpr(), fn, state, depth + 1);
@@ -7755,14 +7859,11 @@ private:
             collect_cond_exchange_release_slots(bin->getRHS(), fn, state, out, depth + 1);
             return;
         }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            collect_cond_exchange_release_slots(sel, fn, state, out, depth + 1);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-            bool cond_val = false;
-            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
-                collect_cond_exchange_release_slots(
-                    cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn, state, out,
-                    depth + 1);
-                return;
-            }
             collect_cond_exchange_release_slots(cond->getTrueExpr(), fn, state, out, depth + 1);
             collect_cond_exchange_release_slots(cond->getFalseExpr(), fn, state, out, depth + 1);
             return;
@@ -8331,14 +8432,11 @@ private:
             return {};
         }
 
+        if (const Expr* sel = resolve_const_conditional_branch(rhs, context)) {
+            return compute_rhs(sel, fn, state, depth + 1, visited_default_inits, init_ctx);
+        }
+
         if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
-            bool cond_val = false;
-            if (cond->getCond() && !cond->getCond()->isValueDependent() &&
-                !cond->getCond()->HasSideEffects(context) &&
-                cond->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
-                return compute_rhs(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn,
-                                   state, depth + 1, visited_default_inits, init_ctx);
-            }
             const RhsInfo t = compute_rhs(cond->getTrueExpr(), fn, state, depth + 1,
                                           visited_default_inits, init_ctx);
             const RhsInfo f = compute_rhs(cond->getFalseExpr(), fn, state, depth + 1,
@@ -8755,15 +8853,11 @@ private:
             return collect_aggregate_rhs(op->getArg(0), fn, state, prefix, out, depth + 1,
                                          visited_default_inits, visited_ctors, init_ctx);
         }
+        if (const Expr* sel = resolve_const_conditional_branch(rhs, context)) {
+            return collect_aggregate_rhs(sel, fn, state, prefix, out, depth + 1,
+                                         visited_default_inits, visited_ctors, init_ctx);
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
-            bool cond_val = false;
-            if (cond->getCond() && !cond->getCond()->isValueDependent() &&
-                !cond->getCond()->HasSideEffects(context) &&
-                cond->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
-                return collect_aggregate_rhs(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(),
-                                             fn, state, prefix, out, depth + 1,
-                                             visited_default_inits, visited_ctors, init_ctx);
-            }
             llvm::SmallVector<FieldStep, 4> empty_prefix;
             llvm::SmallVector<SubSlotRhs, 4> t_subs;
             llvm::SmallVector<SubSlotRhs, 4> f_subs;
@@ -9892,6 +9986,31 @@ private:
                              consumed_calls);
             return;
         }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(arg)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                eval_stmt(cond->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                eval_release_arg(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn, state,
+                                 diagnose, cfg_stmts, unevaluated, consumed_calls);
+                return;
+            }
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(arg)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+                if (cond_val) {
+                    eval_release_arg(bcond->getCommon(), fn, state, diagnose, cfg_stmts,
+                                     unevaluated, consumed_calls);
+                } else {
+                    eval_stmt(bcond->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, true);
+                    eval_release_arg(bcond->getFalseExpr(), fn, state, diagnose, cfg_stmts,
+                                     unevaluated, consumed_calls);
+                }
+                return;
+            }
+        }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(arg)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
@@ -10768,12 +10887,35 @@ private:
                                          const llvm::DenseSet<const Stmt*>& unevaluated,
                                          const llvm::DenseSet<const CallExpr*>& consumed_calls) {
         const Expr* cur = strip_wrappers(arg);
-        while (const auto* bin = dyn_cast_or_null<BinaryOperator>(cur)) {
-            if (bin->getOpcode() == BO_Comma) {
+        while (cur) {
+            if (const auto* bin = dyn_cast<BinaryOperator>(cur);
+                bin && bin->getOpcode() == BO_Comma) {
                 eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
                 cur = strip_wrappers(bin->getRHS());
                 continue;
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(cur)) {
+                bool cond_val = false;
+                if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                    eval_stmt(cond->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, true);
+                    cur = strip_wrappers(cond_val ? cond->getTrueExpr() : cond->getFalseExpr());
+                    continue;
+                }
+            }
+            if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(cur)) {
+                bool cond_val = false;
+                if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+                    if (!cond_val) {
+                        eval_stmt(bcond->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false, true);
+                        cur = strip_wrappers(bcond->getFalseExpr());
+                    } else {
+                        cur = strip_wrappers(bcond->getCommon());
+                    }
+                    continue;
+                }
             }
             break;
         }
@@ -10799,9 +10941,9 @@ private:
             if (const auto* cond0 = dyn_cast_or_null<ConditionalOperator>(strip_wrappers(t0));
                 cond0 && !resolve_result_slot(t0, fn, &state, true)) {
                 bool cond_val = false;
-                if (cond0->getCond() && !cond0->getCond()->isValueDependent() &&
-                    !cond0->getCond()->HasSideEffects(context) &&
-                    cond0->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                if (eval_const_bool_cond(cond0->getCond(), context, cond_val)) {
+                    eval_stmt(cond0->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, true);
                     eval_swap_operands(cond_val ? cond0->getTrueExpr() : cond0->getFalseExpr(), t1,
                                        call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
                                        consumed_calls, depth + 1);
@@ -10821,12 +10963,27 @@ private:
                 state.join_from(f_state);
                 return;
             }
+            if (const auto* bcond0 =
+                    dyn_cast_or_null<BinaryConditionalOperator>(strip_wrappers(t0));
+                bcond0 && !resolve_result_slot(t0, fn, &state, true)) {
+                bool cond_val = false;
+                if (eval_const_bool_cond(bcond0->getCommon(), context, cond_val)) {
+                    if (!cond_val) {
+                        eval_stmt(bcond0->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false, true);
+                    }
+                    eval_swap_operands(cond_val ? bcond0->getCommon() : bcond0->getFalseExpr(), t1,
+                                       call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
+                                       consumed_calls, depth + 1);
+                    return;
+                }
+            }
             if (const auto* cond1 = dyn_cast_or_null<ConditionalOperator>(strip_wrappers(t1));
                 cond1 && !resolve_result_slot(t1, fn, &state, true)) {
                 bool cond_val = false;
-                if (cond1->getCond() && !cond1->getCond()->isValueDependent() &&
-                    !cond1->getCond()->HasSideEffects(context) &&
-                    cond1->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                if (eval_const_bool_cond(cond1->getCond(), context, cond_val)) {
+                    eval_stmt(cond1->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, true);
                     eval_swap_operands(t0, cond_val ? cond1->getTrueExpr() : cond1->getFalseExpr(),
                                        call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
                                        consumed_calls, depth + 1);
@@ -10845,6 +11002,21 @@ private:
                 state = std::move(t_state);
                 state.join_from(f_state);
                 return;
+            }
+            if (const auto* bcond1 =
+                    dyn_cast_or_null<BinaryConditionalOperator>(strip_wrappers(t1));
+                bcond1 && !resolve_result_slot(t1, fn, &state, true)) {
+                bool cond_val = false;
+                if (eval_const_bool_cond(bcond1->getCommon(), context, cond_val)) {
+                    if (!cond_val) {
+                        eval_stmt(bcond1->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false, true);
+                    }
+                    eval_swap_operands(t0, cond_val ? bcond1->getCommon() : bcond1->getFalseExpr(),
+                                       call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
+                                       consumed_calls, depth + 1);
+                    return;
+                }
             }
         }
 
@@ -11692,9 +11864,9 @@ private:
         // or default member initializers).
         if (const auto* cond_op = dyn_cast<ConditionalOperator>(s)) {
             bool cond_val = false;
-            if (cond_op->getCond() && !cond_op->getCond()->isValueDependent() &&
-                !cond_op->getCond()->HasSideEffects(context) &&
-                cond_op->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+            if (eval_const_bool_cond(cond_op->getCond(), context, cond_val)) {
+                eval_stmt(cond_op->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
                 eval_stmt(cond_val ? cond_op->getTrueExpr() : cond_op->getFalseExpr(), fn, state,
                           diagnose, cfg_stmts, unevaluated, consumed_calls, false, in_comparison);
                 return;
@@ -11714,6 +11886,37 @@ private:
                 eval_stmt(cond_op->getTrueExpr(), fn, t_state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false, in_comparison);
                 eval_stmt(cond_op->getFalseExpr(), fn, f_state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+                state = std::move(t_state);
+                state.join_from(f_state);
+            }
+            return;
+        }
+
+        // GNU binary conditional operator (`common ?: f`): prune constant-boolean dead branches
+        // and fork/join state during inline evaluation.
+        if (const auto* bcond_op = dyn_cast<BinaryConditionalOperator>(s)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(bcond_op->getCommon(), context, cond_val)) {
+                eval_stmt(bcond_op->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, cond_val ? in_comparison : true);
+                if (!cond_val) {
+                    eval_stmt(bcond_op->getFalseExpr(), fn, state, diagnose, cfg_stmts,
+                              unevaluated, consumed_calls, false, in_comparison);
+                }
+                return;
+            }
+            eval_stmt(bcond_op->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                      consumed_calls, false, in_comparison);
+            if (!in_inline_eval) {
+                eval_stmt(bcond_op->getFalseExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+            } else {
+                CfgState t_state = state;
+                CfgState f_state = state;
+                refine_cond_branch(bcond_op->getCommon(), true, fn, t_state, false);
+                refine_cond_branch(bcond_op->getCommon(), false, fn, f_state, false);
+                eval_stmt(bcond_op->getFalseExpr(), fn, f_state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false, in_comparison);
                 state = std::move(t_state);
                 state.join_from(f_state);
@@ -11960,6 +12163,28 @@ private:
                            const llvm::DenseSet<const CallExpr*>& consumed_calls) {
         lhs = strip_wrappers(lhs);
         if (!lhs) return;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(lhs)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                eval_stmt(cond->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                eval_lhs_subexprs(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn, state,
+                                  diagnose, cfg_stmts, unevaluated, consumed_calls);
+                return;
+            }
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(lhs)) {
+            bool cond_val = false;
+            if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+                if (!cond_val) {
+                    eval_stmt(bcond->getCommon(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, true);
+                }
+                eval_lhs_subexprs(cond_val ? bcond->getCommon() : bcond->getFalseExpr(), fn, state,
+                                  diagnose, cfg_stmts, unevaluated, consumed_calls);
+                return;
+            }
+        }
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(lhs)) {
             eval_stmt(sub->getBase(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false);
@@ -12246,7 +12471,8 @@ private:
             unevaluated);
         consumed_collector.TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
-        EscapedCondBranchCollector(fn, slots, escaped_cond_exprs, unevaluated).TraverseStmt(body);
+        EscapedCondBranchCollector(context, fn, slots, escaped_cond_exprs, unevaluated)
+            .TraverseStmt(body);
         llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary> lambda_summaries;
         LambdaSummaryCollector(context, fn, slots, lambda_summaries, unevaluated)
             .TraverseStmt(body);
@@ -12331,6 +12557,23 @@ private:
         const unsigned num_blocks = cfg->getNumBlockIDs();
         if (num_blocks == 0 || num_blocks > 4096) return;
 
+        auto is_const_pruned_cond_edge = [&](const CFGBlock* b, unsigned succ_idx) -> bool {
+            if (!b || succ_idx > 1) return false;
+            const Stmt* term_stmt = b->getTerminatorStmt();
+            if (!term_stmt) return false;
+            bool cond_val = false;
+            if (const auto* cond = dyn_cast<ConditionalOperator>(term_stmt)) {
+                if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(term_stmt)) {
+                if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            }
+            return false;
+        };
+
         // Compute reachable blocks from entry.
         llvm::BitVector reachable(num_blocks, false);
         llvm::SmallVector<const CFGBlock*, 64> stack;
@@ -12338,12 +12581,16 @@ private:
         reachable.set(cfg->getEntry().getBlockID());
         while (!stack.empty()) {
             const CFGBlock* b = stack.pop_back_val();
+            unsigned succ_idx = 0;
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                const CFGBlock* s = succ.getReachableBlock();
-                if (s && !reachable.test(s->getBlockID())) {
-                    reachable.set(s->getBlockID());
-                    stack.push_back(s);
+                if (!is_const_pruned_cond_edge(b, succ_idx)) {
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && !reachable.test(s->getBlockID())) {
+                        reachable.set(s->getBlockID());
+                        stack.push_back(s);
+                    }
                 }
+                ++succ_idx;
             }
         }
 
@@ -12400,15 +12647,17 @@ private:
             if (!b->hasNoReturnElement()) {
                 unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                    const CFGBlock* s = succ.getReachableBlock();
-                    if (s && reachable.test(s->getBlockID())) {
-                        CfgState edge = cur;
-                        refine_edge(b, succ_idx, fn, edge);
-                        const unsigned sid = s->getBlockID();
-                        if (in_states[sid].join_from(edge)) {
-                            if (!in_worklist.test(sid)) {
-                                in_worklist.set(sid);
-                                worklist.push_back(s);
+                    if (!is_const_pruned_cond_edge(b, succ_idx)) {
+                        const CFGBlock* s = succ.getReachableBlock();
+                        if (s && reachable.test(s->getBlockID())) {
+                            CfgState edge = cur;
+                            refine_edge(b, succ_idx, fn, edge);
+                            const unsigned sid = s->getBlockID();
+                            if (in_states[sid].join_from(edge)) {
+                                if (!in_worklist.test(sid)) {
+                                    in_worklist.set(sid);
+                                    worklist.push_back(s);
+                                }
                             }
                         }
                     }
@@ -12451,10 +12700,12 @@ private:
             if (!is_noreturn) {
                 unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                    const CFGBlock* s = succ.getReachableBlock();
-                    if (s && reachable.test(s->getBlockID())) {
-                        CfgState edge = cur;
-                        refine_edge(b, succ_idx, fn, edge, !s->hasNoReturnElement());
+                    if (!is_const_pruned_cond_edge(b, succ_idx)) {
+                        const CFGBlock* s = succ.getReachableBlock();
+                        if (s && reachable.test(s->getBlockID())) {
+                            CfgState edge = cur;
+                            refine_edge(b, succ_idx, fn, edge, !s->hasNoReturnElement());
+                        }
                     }
                     ++succ_idx;
                 }

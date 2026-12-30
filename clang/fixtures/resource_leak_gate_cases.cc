@@ -11577,3 +11577,504 @@ void bad_r27_unslotted_release_compat(bool cond) {
     };
     bad_lam();
 }
+
+// ============================================================================
+// Round 28: Compile-time constant ConditionalOperator / BinaryConditionalOperator
+// slot resolution, release, rebind, escape, swap, and mismatch checks.
+// ============================================================================
+
+struct HolderR28 {
+    int fd;
+};
+
+void escape_holder_r28(SAFECPP_ESCAPE_RESOURCE("fd") HolderR28 h);
+
+namespace {
+int g_fd_r28 = -1;
+void noop_r28() {}
+
+struct RaiiHolderGuardR28 {
+    HolderR28 h;
+    explicit RaiiHolderGuardR28(HolderR28 v) : h(v) {}
+    ~RaiiHolderGuardR28() {
+        if (h.fd >= 0) close(h.fd);
+    }
+};
+
+void ok_def_const_ternary_r28(SAFECPP_RELEASE_RESOURCE("fd") int fd,
+                              int = (true ? close(open("a", 0)) : -1),
+                              int = (false ? open("dead", 0) : -1)) {
+    constexpr bool enabled = true;
+    close(enabled ? fd : -1);
+}
+
+void ok_r28_const_ternary_release_exact() {
+    // Exact Codex repro from PRRT_kwDOWaTJHM7Kb3S4.
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    constexpr bool enabled = true;
+    close(enabled ? fd : -1);
+}
+
+void ok_r28_const_ternary_release_variants(bool runtime_flag) {
+    // Flipped branch: enabled == false selects false branch `fd`.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            close(enabled ? -1 : fd);
+        }
+    }
+    // Two tracked slots: enabled == true closes ONLY fd1; fd2 closed afterward cleanly.
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                constexpr bool enabled = true;
+                close(enabled ? fd1 : fd2);
+                close(fd2);
+            } else {
+                close(fd1);
+            }
+        }
+    }
+    // Dead branch already closed: must NOT trigger false double-close or use-after-close.
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                close(fd1);
+                constexpr bool enabled = true;
+                close(enabled ? fd2 : fd1);
+            } else {
+                close(fd1);
+            }
+        }
+    }
+    // std::exchange inside selected branch of constant ternary.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            close(enabled ? std::exchange(fd, -1) : -1);
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            close(enabled ? -1 : std::exchange(fd, -1));
+        }
+    }
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                constexpr bool enabled = true;
+                close(enabled ? std::exchange(fd1, -1) : std::exchange(fd2, -1));
+                close(fd2);
+            } else {
+                close(fd1);
+            }
+        }
+    }
+    // Dead branch mismatched acquirer/slot must NOT false-positive mismatch.
+    {
+        constexpr bool enabled = false;
+        fclose(enabled ? popen("true", "r") : fopen("a", "r"));
+    }
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            FILE* p = popen("true", "r");
+            if (p) {
+                constexpr bool enabled = false;
+                fclose(enabled ? p : f);
+                pclose(p);
+            } else {
+                fclose(f);
+            }
+        }
+    }
+    // Rebind calls inside constant ternary.
+    {
+        int src = open("a", 0);
+        if (src >= 0) {
+            int dst = open("b", 0);
+            if (dst >= 0) {
+                constexpr bool enabled = true;
+                int r = dup2(src, enabled ? dst : -1);
+                if (r >= 0) {
+                    close(dst);
+                } else {
+                    close(dst);
+                }
+            }
+            close(src);
+        }
+    }
+    {
+        int src = open("a", 0);
+        if (src >= 0) {
+            int dst = open("b", 0);
+            if (dst >= 0) {
+                constexpr bool enabled = true;
+                int r = dup2(src, dst);
+                if (r >= 0) {
+                    close(enabled ? r : -1);
+                } else {
+                    close(dst);
+                }
+            }
+            close(src);
+        }
+    }
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            constexpr bool enabled = true;
+            fclose(enabled ? freopen("b", "r", f) : nullptr);
+        }
+    }
+    // Nested constant ternary, dead-branch acquirer, and alias init from constant ternary.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool a = true;
+            constexpr bool b = false;
+            close(a ? (b ? -1 : fd) : -1);
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            close(enabled ? open("dead", 0) : fd);
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            int alias_fd = enabled ? fd : -1;
+            close(alias_fd);
+        }
+    }
+    // Local reference bound via constant ternary.
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                constexpr bool enabled = true;
+                int& ref = enabled ? fd1 : fd2;
+                close(ref);
+                close(fd2);
+            } else {
+                close(fd1);
+            }
+        }
+    }
+    // Constant ternary in swap and escaping contexts.
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                constexpr bool enabled = true;
+                std::swap(enabled ? fd1 : g_fd_r28, fd2);
+                close(fd1);
+                close(fd2);
+            } else {
+                close(fd1);
+            }
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            g_fd_r28 = enabled ? fd : -1;
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            int other = -1;
+            constexpr bool enabled = true;
+            (enabled ? g_fd_r28 : other) = fd;
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            escape_holder_r28(enabled ? HolderR28{fd} : HolderR28{-1});
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            RaiiHolderGuardR28 g(enabled ? HolderR28{fd} : HolderR28{-1});
+            (void)g;
+        }
+    }
+    // Side-effecting / short-circuit constant conditions.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close((noop_r28(), true) ? fd : -1);
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close((runtime_flag && false) ? -1 : fd);
+        }
+    }
+    // GNU BinaryConditionalOperator (`?:`) with constant falsy common.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr int kZero = 0;
+            close(kZero ?: fd);
+        }
+    }
+    // Runtime non-constant ternary: same slot on both branches & conditional std::exchange.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(runtime_flag ? fd : fd);
+        }
+    }
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(runtime_flag ? std::exchange(fd, -1) : -1);
+            if (fd >= 0) close(fd);
+        }
+    }
+    // Lambda capturing by-ref and releasing via constant ternary.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = true;
+            auto lam = [&fd]() { close(enabled ? fd : -1); };
+            lam();
+        }
+    }
+    // Default arg helper.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            ok_def_const_ternary_r28(fd);
+        }
+    }
+}
+
+int ok_r28_const_ternary_return_true() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr bool enabled = true;
+    return enabled ? fd : -1;
+}
+
+int ok_r28_const_ternary_return_false_flipped() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr bool enabled = false;
+    return enabled ? -1 : fd;
+}
+
+int ok_r28_const_ternary_return_exchange_true() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr bool enabled = true;
+    return enabled ? std::exchange(fd, -1) : -1;
+}
+
+int ok_r28_const_bcond_return_zero() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr int kZero = 0;
+    return kZero ?: fd;
+}
+
+void bad_r28_const_ternary_false_does_not_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    constexpr bool enabled = false;
+    close(enabled ? fd : -1);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r28_const_ternary_true_only_closes_selected() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    constexpr bool enabled = true;
+    close(enabled ? fd1 : fd2);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r28_const_ternary_double_close_no_dup_uac() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    close(fd);
+    constexpr bool enabled = true;
+    close(enabled ? fd : -1);  // expected-warning {{double release/close of resource handle}}
+}
+
+void bad_r28_const_ternary_exchange_false_leaks() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    constexpr bool enabled = false;
+    close(enabled ? std::exchange(fd, -1) : -1);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r28_const_ternary_exchange_two_slots_leaks_unselected() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    constexpr bool enabled = true;
+    close(enabled ? std::exchange(fd1, -1) : std::exchange(fd2, -1));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r28_const_ternary_mismatch_selected_branch() {
+    constexpr bool enabled = true;
+    fclose(enabled ? popen("true", "r") : fopen("a", "r"));  // expected-warning {{resource handle released with mismatched releaser}}
+
+    FILE* f = fopen("a", "r");
+    if (!f) return;
+    FILE* p = popen("true", "r");
+    if (!p) {
+        fclose(f);
+        return;
+    }
+    fclose(enabled ? p : f);  // expected-warning {{resource handle released with mismatched releaser}}
+    fclose(f);
+}
+
+int bad_r28_const_ternary_return_false_leaks() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr bool enabled = false;
+    return enabled ? fd : -1;  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_r28_const_ternary_return_exchange_false_leaks() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr bool enabled = false;
+    return enabled ? std::exchange(fd, -1) : -1;  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_r28_const_bcond_return_one_leaks() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    constexpr int kOne = 1;
+    return kOne ?: fd;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r28_const_ternary_misc_leaks(bool runtime_flag) {
+    // Escaping to global via false branch does NOT escape fd.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            g_fd_r28 = enabled ? fd : -1;
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // Escaping aggregate helper via false branch does NOT escape fd.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            escape_holder_r28(enabled ? HolderR28{fd} : HolderR28{-1});
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // Rebind release via false branch does NOT close f.
+    {
+        FILE* f = fopen("a", "r");
+        if (f) {
+            constexpr bool enabled = false;
+            fclose(enabled ? freopen("b", "r", f) : nullptr);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // Local reference bound via constant ternary only closes selected slot.
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                constexpr bool enabled = true;
+                int& ref = enabled ? fd1 : fd2;
+                close(ref);
+            } else {
+                close(fd1);
+            }
+        }  // expected-warning {{resource handle leaked without release}}
+    }
+    // Side-effecting false constant condition does NOT close fd.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close((noop_r28(), false) ? fd : -1);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // GNU BinaryConditionalOperator (`?:`) with truthy constant common does NOT close fd.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr int kOne = 1;
+            close(kOne ?: fd);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // Runtime non-constant condition MUST preserve existing sound leak diagnostics.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(runtime_flag ? fd : -1);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int fd2 = open("b", 0);
+            if (fd2 >= 0) {
+                close(runtime_flag ? fd1 : fd2);
+            } else {
+                close(fd1);
+            }
+        }  // expected-warning {{resource handle leaked without release}}
+    }  // expected-warning {{resource handle leaked without release}}
+    // Lambda with constant-false ternary must NOT falsely treat captured fd as released.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            auto lam = [&fd]() { close(enabled ? fd : -1); };
+            lam();
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    // Alias init from false constant ternary does NOT alias fd.
+    {
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            constexpr bool enabled = false;
+            int alias_fd = enabled ? fd : -1;
+            close(alias_fd);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+}
+}  // namespace

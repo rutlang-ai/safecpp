@@ -3849,6 +3849,171 @@ void test_r36_real_thread_array_bad(std::size_t idx) {
         self.assertIn('stack address or local reference passed across thread boundary',
                       out_r36_arr)
 
+    def test_round50_signal_streams_and_throws_real_stl(self):
+        r50_src = self.root / 'round50_signal_real.cc'
+        r50_src.write_text('''#include "safecpp/concurrency.h"
+#include <bitset>
+#include <cstddef>
+#include <csignal>
+#include <exception>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+std::string g_r50_s;
+std::vector<int> g_r50_v;
+std::map<int, int> g_r50_m;
+std::exception_ptr g_r50_ep;
+
+consteval int r50_consteval_ok(int x) {
+    if (x < 0) throw 1;
+    return x;
+}
+
+constexpr int r50_constexpr_ok(int x) {
+    if (x < 0) throw 1;
+    return x;
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_real_clean(int) {
+    (void)std::cout.good();
+    (void)std::cout.fail();
+    (void)std::cout.bad();
+    (void)std::cout.eof();
+    (void)std::cout.rdstate();
+    (void)std::cout.flags();
+    (void)std::cout.precision();
+    (void)std::cout.width();
+    (void)std::cout.tie();
+    (void)std::cout.rdbuf();
+    (void)static_cast<bool>(std::cout);
+    (void)!std::cout;
+    std::byte b = std::byte{1} << 2;
+    b = b >> 1;
+    (void)b;
+    std::bitset<8> bs{1};
+    bs = bs << 2;
+    bs = bs >> 1;
+    (void)bs;
+    (void)g_r50_s.size();
+    (void)g_r50_v.size();
+    (void)g_r50_m.empty();
+    try {
+        int ok = 1;
+        (void)ok;
+    } catch (...) {
+    }
+    if constexpr (false) {
+        throw 42;
+        std::cout << 42;
+    }
+    int ce = r50_consteval_ok(1);
+    constexpr int cx = r50_constexpr_ok(1);
+    (void)ce;
+    (void)cx;
+}
+
+void test_r50_non_signal_ok() {
+    std::cout << 42 << std::endl;
+    try {
+        throw 42;
+    } catch (...) {
+    }
+}
+
+#ifdef TEST_BAD_R50_STREAMS
+void r50_real_sig_cout(int) { std::cout << 42; }
+void r50_real_reg_stream() { std::signal(SIGINT, r50_real_sig_cout); }
+
+SAFECPP_SIGNAL_HANDLER void test_r50_real_streams_bad(int) {
+    std::cout << 42;
+    std::cout << "hi";
+    std::cout << 1 << " two " << std::endl;
+    std::cout.put('a');
+    std::cout.write("hi", 2);
+    std::cout.flush();
+    int x = 0;
+    std::cin >> x;
+    std::cin >> g_r50_s;
+    std::getline(std::cin, g_r50_s);
+    std::ostringstream oss;
+    oss << 1;
+    std::ifstream ifs("foo");
+    g_r50_s += "x";
+    g_r50_v.push_back(1);
+    g_r50_m[1] = 2;
+}
+#endif
+
+#ifdef TEST_BAD_R50_THROWS
+void r50_real_sig_throw(int) {
+    try {
+        throw 42;
+    } catch (...) {
+    }
+}
+void r50_real_reg_throw() { std::signal(SIGTERM, r50_real_sig_throw); }
+void r50_real_throw_helper() {
+    try {
+        throw 1;
+    } catch (...) {
+    }
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_real_throws_bad(int) {
+    try {
+        throw 42;
+    } catch (...) {
+        throw;
+    }
+    try {
+        throw std::runtime_error("boom");
+    } catch (...) {
+    }
+    r50_real_throw_helper();
+    []() { throw 1; }();
+    (void)std::current_exception();
+    (void)std::make_exception_ptr(42);
+    std::rethrow_exception(g_r50_ep);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r50_src)
+        out_streams = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r50_src, '--', '-DTEST_BAD_R50_STREAMS')
+        self.assertIn('concurrency=16', out_streams)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler',
+                      out_streams)
+        out_throws = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r50_src, '--', '-DTEST_BAD_R50_THROWS')
+        self.assertIn('concurrency=9', out_throws)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler',
+                      out_throws)
+
+        # Also verify against libc++ when installed.
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <iostream>\n#include <exception>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r50_src,
+                         '--', '-stdlib=libc++')
+            out_streams_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r50_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R50_STREAMS')
+            self.assertIn('concurrency=16', out_streams_libcxx)
+            out_throws_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r50_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R50_THROWS')
+            self.assertIn('concurrency=9', out_throws_libcxx)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

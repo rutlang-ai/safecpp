@@ -162,18 +162,25 @@ struct _Vector_impl_data {
 template <typename T, typename Alloc = allocator<T>>
 struct vector : _Vector_impl_data<T> {
     Alloc alloc{};
+    void push_back(const T&);
+    void reserve(size_t);
+    size_t size() const noexcept { return 0; }
+    bool empty() const noexcept { return true; }
+    T& operator[](size_t i) noexcept { return this->_M_start[i]; }
 };
 
 template <typename T, typename Alloc = allocator<T>>
 struct deque {
     T* _M_cur = nullptr;
     Alloc alloc{};
+    void push_front(const T&);
 };
 
 template <typename T, typename Alloc = allocator<T>>
 struct list {
     T* _M_node = nullptr;
     Alloc alloc{};
+    void push_back(const T&);
 };
 
 template <typename T, typename Alloc = allocator<T>>
@@ -187,6 +194,7 @@ struct set {
     K* _M_root = nullptr;
     Cmp cmp{};
     Alloc alloc{};
+    void insert(const K&);
 };
 
 template <typename K, typename Cmp = less<K>, typename Alloc = allocator<K>>
@@ -208,6 +216,9 @@ template <typename K, typename V, typename Cmp = less<K>, typename Alloc = alloc
 struct map {
     K* _M_k = nullptr;
     V* _M_v = nullptr;
+    V& operator[](const K&);
+    size_t size() const noexcept { return 0; }
+    bool empty() const noexcept { return true; }
 };
 
 template <typename K, typename V, typename Cmp = less<K>, typename Alloc = allocator<K>>
@@ -221,6 +232,7 @@ template <typename K, typename V, typename H = hash<K>, typename Eq = equal_to<K
 struct unordered_map {
     K* _M_k = nullptr;
     V* _M_v = nullptr;
+    V& operator[](const K&);
 };
 
 template <typename K, typename V, typename H = hash<K>, typename Eq = equal_to<K>,
@@ -437,8 +449,18 @@ tuple<Ts&&...> forward_as_tuple(Ts&&...) noexcept;
 template <typename CharT, typename Traits = char_traits<CharT>, typename Alloc = allocator<CharT>>
 struct basic_string {
     CharT* _M_p = nullptr;
+    basic_string& operator+=(const CharT*);
+    basic_string& append(const CharT*);
+    basic_string& assign(const CharT*);
+    size_t size() const noexcept { return 0; }
+    bool empty() const noexcept { return true; }
+    const CharT* c_str() const noexcept { return _M_p; }
+    CharT& operator[](size_t i) noexcept { return _M_p[i]; }
 };
 using string = basic_string<char>;
+template <typename CharT, typename Traits, typename Alloc>
+basic_string<CharT, Traits, Alloc> operator+(const basic_string<CharT, Traits, Alloc>&,
+                                             const CharT*);
 
 template <typename T, size_t Extent = static_cast<size_t>(-1)>
 struct span {
@@ -18460,6 +18482,544 @@ void test_r49_atomic_wait_and_flag_orders_clean(
         flag.clear(std::memory_order_acquire);
     }
     (void)noexcept(a.wait(0, std::memory_order_release));
+}
+
+// ===========================================================================
+// Round 50: Signal handler validation for standard streams, container mutators,
+// exception throw expressions, and exception runtime functions
+// ===========================================================================
+
+namespace std {
+enum class byte : unsigned char {};
+constexpr byte operator<<(byte b, int shift) noexcept {
+    return static_cast<byte>(static_cast<unsigned char>(b) << shift);
+}
+constexpr byte operator>>(byte b, int shift) noexcept {
+    return static_cast<byte>(static_cast<unsigned char>(b) >> shift);
+}
+
+template <size_t N>
+struct bitset {
+    unsigned long bits = 0;
+    bitset operator<<(size_t n) const noexcept { return {bits << n}; }
+    bitset operator>>(size_t n) const noexcept { return {bits >> n}; }
+};
+
+struct locale {};
+
+struct ios_base {
+    using fmtflags = unsigned;
+    using iostate = unsigned;
+    using openmode = unsigned;
+    static constexpr iostate goodbit = 0;
+    static constexpr iostate failbit = 1;
+    struct Init {
+        Init();
+        ~Init();
+    };
+    fmtflags flags() const noexcept;
+    fmtflags flags(fmtflags);
+    long precision() const noexcept;
+    long precision(long);
+    long width() const noexcept;
+    long width(long);
+    locale imbue(const locale&);
+    locale getloc() const;
+    static bool sync_with_stdio(bool = true);
+    static int xalloc();
+    long& iword(int);
+    void*& pword(int);
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_streambuf {
+    basic_streambuf();
+    ~basic_streambuf();
+    int sputc(CharT);
+    long sputn(const CharT*, long);
+    int sgetc();
+    int pubsync();
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_ios : ios_base {
+    bool good() const noexcept;
+    bool eof() const noexcept;
+    bool fail() const noexcept;
+    bool bad() const noexcept;
+    iostate rdstate() const noexcept;
+    void clear(iostate = goodbit);
+    void setstate(iostate);
+    iostate exceptions() const noexcept;
+    void exceptions(iostate);
+    CharT fill() const;
+    CharT fill(CharT);
+    basic_streambuf<CharT, Traits>* rdbuf() const noexcept;
+    basic_streambuf<CharT, Traits>* rdbuf(basic_streambuf<CharT, Traits>*);
+    explicit operator bool() const noexcept;
+    bool operator!() const noexcept;
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_ostream : basic_ios<CharT, Traits> {
+    struct sentry {
+        explicit sentry(basic_ostream&);
+        ~sentry();
+    };
+    basic_ostream& operator<<(int);
+    basic_ostream& operator<<(double);
+    basic_ostream& operator<<(basic_ostream& (*)(basic_ostream&));
+    basic_ostream& put(CharT);
+    basic_ostream& write(const CharT*, long);
+    basic_ostream& flush();
+    basic_ostream& seekp(long);
+    long tellp();
+    basic_ostream* tie() const noexcept;
+    basic_ostream* tie(basic_ostream*);
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_istream : basic_ios<CharT, Traits> {
+    struct sentry {
+        explicit sentry(basic_istream&);
+        ~sentry();
+    };
+    basic_istream& operator>>(int&);
+    int get();
+    basic_istream& getline(CharT*, long);
+    basic_istream& read(CharT*, long);
+    int peek();
+    basic_istream& ignore(long = 1);
+    int sync();
+    long gcount() const noexcept;
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_iostream : basic_istream<CharT, Traits>, basic_ostream<CharT, Traits> {};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_ostringstream : basic_ostream<CharT, Traits> {
+    basic_ostringstream();
+    ~basic_ostringstream();
+    basic_string<CharT, Traits> str() const;
+    void str(const basic_string<CharT, Traits>&);
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_ifstream : basic_istream<CharT, Traits> {
+    basic_ifstream();
+    explicit basic_ifstream(const char*);
+    ~basic_ifstream();
+    void open(const char*);
+    void close();
+    bool is_open() const noexcept;
+};
+
+template <typename CharT, typename Traits = char_traits<CharT>>
+struct basic_osyncstream : basic_ostream<CharT, Traits> {
+    explicit basic_osyncstream(basic_ostream<CharT, Traits>&);
+    ~basic_osyncstream();
+    void emit();
+};
+
+using ostream = basic_ostream<char>;
+using istream = basic_istream<char>;
+using ostringstream = basic_ostringstream<char>;
+using ifstream = basic_ifstream<char>;
+using osyncstream = basic_osyncstream<char>;
+
+extern ostream cout;
+extern ostream cerr;
+extern istream cin;
+
+template <typename CharT, typename Traits>
+basic_ostream<CharT, Traits>& operator<<(basic_ostream<CharT, Traits>&, const CharT*);
+template <typename CharT, typename Traits, typename Alloc>
+basic_ostream<CharT, Traits>& operator<<(basic_ostream<CharT, Traits>&,
+                                         const basic_string<CharT, Traits, Alloc>&);
+template <typename Ostream, typename T>
+Ostream&& operator<<(Ostream&&, const T&);
+template <typename CharT, typename Traits, typename Alloc>
+basic_istream<CharT, Traits>& operator>>(basic_istream<CharT, Traits>&,
+                                         basic_string<CharT, Traits, Alloc>&);
+
+template <typename CharT, typename Traits, typename Alloc>
+basic_istream<CharT, Traits>& getline(basic_istream<CharT, Traits>&,
+                                      basic_string<CharT, Traits, Alloc>&);
+template <typename CharT, typename Traits>
+basic_ostream<CharT, Traits>& endl(basic_ostream<CharT, Traits>&);
+template <typename CharT, typename Traits>
+basic_ostream<CharT, Traits>& ends(basic_ostream<CharT, Traits>&);
+template <typename CharT, typename Traits>
+basic_ostream<CharT, Traits>& flush(basic_ostream<CharT, Traits>&);
+template <typename CharT, typename Traits>
+basic_istream<CharT, Traits>& ws(basic_istream<CharT, Traits>&);
+
+template <typename... Args>
+void print(const char*, Args&&...);
+template <typename... Args>
+void println(const char*, Args&&...);
+template <typename... Args>
+string format(const char*, Args&&...);
+template <typename OutIt, typename... Args>
+OutIt format_to(OutIt, const char*, Args&&...);
+string to_string(int);
+int stoi(const string&);
+
+namespace chrono {
+struct seconds {
+    long count = 0;
+};
+template <typename CharT, typename Traits>
+basic_ostream<CharT, Traits>& operator<<(basic_ostream<CharT, Traits>&, seconds);
+}  // namespace chrono
+
+struct exception {};
+struct runtime_error : exception {
+    explicit runtime_error(const char*);
+};
+struct exception_ptr {};
+exception_ptr current_exception() noexcept;
+template <typename E>
+exception_ptr make_exception_ptr(E) noexcept;
+[[noreturn]] void rethrow_exception(exception_ptr);
+template <typename T>
+[[noreturn]] void throw_with_nested(T&&);
+template <typename T>
+void rethrow_if_nested(const T&);
+}  // namespace std
+
+std::string g_r50_str{};
+std::vector<int> g_r50_vec{};
+std::deque<int> g_r50_deq{};
+std::list<int> g_r50_lst{};
+std::map<int, int> g_r50_map{};
+std::unordered_map<int, int> g_r50_umap{};
+std::set<int> g_r50_set{};
+std::exception_ptr g_r50_eptr{};
+std::runtime_error g_r50_err("err");
+
+struct R50MyStream : std::ostream {};
+struct R50StreamHolder {
+    std::ostringstream os;
+};
+struct R50CustomVal {
+    int v;
+};
+inline std::ostream& operator<<(std::ostream& os, const R50CustomVal& c) {
+    return os << c.v;
+}
+
+struct R50ThrowCtor {
+    R50ThrowCtor() { throw 1; }
+};
+struct R50ThrowDtor {
+    ~R50ThrowDtor() noexcept(false) { throw 1; }
+};
+struct R50ThrowDefaultInit {
+    int x = (throw 1, 0);
+};
+void r50_default_arg_throw(int x = (throw 1, 0)) {
+    (void)x;
+}
+void r50_helper_cout() {
+    std::cout << 42;
+}
+void r50_helper_throw() {
+    try {
+        throw 42;
+    } catch (...) {
+    }
+}
+template <typename T>
+void r50_tmpl_log(const T& v) {
+    std::cout << v;
+}
+template <typename T>
+void r50_tmpl_throw(T v) {
+    throw v;
+}
+
+consteval int r50_consteval_checked(int x) {
+    if (x < 0) throw 1;
+    return x;
+}
+constexpr int r50_constexpr_checked(int x) {
+    if (x < 0) throw 1;
+    return x;
+}
+
+void r50_registered_stream_handler(int) {
+    std::cout << 42; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+void r50_registered_throw_handler(int) {
+    try {
+        throw 42; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+}
+void r50_register_signals() {
+    signal(2, r50_registered_stream_handler);
+    struct sigaction sa{};
+    sa.sa_handler = r50_registered_throw_handler;
+    (void)sa;
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_signal_streams_bad(int, std::ifstream& ext_ifs,
+                                                        R50MyStream& my_os) {
+    // Member and free operator<< / operator>> (including chained ops and sub-namespace)
+    std::cout << 42; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << "hello"; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << std::endl; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << 1 << " two " << 3.14 << std::endl; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << 1 << malloc(4); // expected-warning 2 {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << malloc(4) << 1; // expected-warning 2 {{call to non-async-signal-safe operation inside signal handler}}
+    std::cerr << g_r50_str; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout << std::chrono::seconds{1}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    my_os << "derived"; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    R50CustomVal cv{7};
+    std::cout << cv; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    int x = 0;
+    std::cin >> x; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cin >> g_r50_str; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cin >> x >> x; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Stream and streambuf member methods
+    std::cout.put('a'); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.write("hi", 2); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.flush(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.seekp(0); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.tellp(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.clear(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.setstate(std::ios_base::failbit); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.fill(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.flags(1u); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.precision(4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.width(4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cout.exceptions(std::ios_base::failbit); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.tie(&std::cerr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.rdbuf(nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.getloc(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.imbue(std::locale{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ios_base::sync_with_stdio(false); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::ios_base::xalloc(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.rdbuf()->sputc('a'); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cout.rdbuf()->pubsync(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cin.get(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    char buf[8];
+    std::cin.getline(buf, 8); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cin.read(buf, 4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cin.peek(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cin.ignore(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::cin.sync(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ext_ifs.open("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ext_ifs.close(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Free stream / manipulator / formatting / conversion functions
+    std::getline(std::cin, g_r50_str); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::endl(std::cout); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ends(std::cout); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::flush(std::cout); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ws(std::cin); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::print("x={}", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::println("x={}", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::format("x={}", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::format_to(buf, "x={}", 1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::to_string(42); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::stoi(g_r50_str); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Stream construction / destruction / aux types / rvalue stream insertion
+    {
+        std::ostringstream oss; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        oss << 1; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)oss.str(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    {
+        std::ifstream ifs("foo"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    {
+        std::osyncstream sync_out(std::cout); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        sync_out.emit(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    {
+        std::ostream::sentry s(std::cout); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)s;
+    }
+    {
+        std::ios_base::Init init; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)init;
+    }
+    {
+        R50StreamHolder holder; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)holder;
+    }
+    (void)std::ifstream("temp"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ostringstream() << 42; // expected-warning 2 {{call to non-async-signal-safe operation inside signal handler}}
+
+    // PMF, std::invoke, helper recursion, template helper
+    constexpr auto kFlush = &std::ostream::flush;
+    (std::cout.*kFlush)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(&std::ostream::put, std::cout, 'z'); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(static_cast<std::ostream& (std::ostream::*)(int)>(&std::ostream::operator<<), std::cout, 7); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r50_helper_cout(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r50_tmpl_log(42); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_signal_containers_bad(int) {
+    g_r50_str += "x"; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_str.append("y"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_str.assign("z"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)(g_r50_str + "w"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_vec.push_back(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_vec.reserve(8); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_deq.push_front(2); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_lst.push_back(3); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_map[1] = 2; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_umap[1] = 2; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    g_r50_set.insert(4); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_signal_throws_bad(int sig) {
+    // Direct throw, locally caught throw, and rethrow
+    try {
+        throw 42; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+        throw; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    }
+    try {
+        throw std::runtime_error("boom"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+
+    // Transitive throws: helpers, templates, lambdas, std::invoke, ctors/dtors/default inits/args
+    r50_helper_throw(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    r50_tmpl_throw(sig); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    []() { throw 1; }(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke([]() { throw 1; }); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    constexpr void (*kThrowFn)() = &r50_helper_throw;
+    kThrowFn(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    {
+        R50ThrowCtor tc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)tc;
+    }
+    {
+        R50ThrowDtor td; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)td;
+    }
+    {
+        R50ThrowDefaultInit tdi{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)tdi;
+    }
+    r50_default_arg_throw(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto cap_throw = [v = (throw 1, 0)]() { (void)v; }; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)cap_throw;
+    // Runtime call to constexpr function containing throw
+    int rt_val = r50_constexpr_checked(sig); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)rt_val;
+
+    // Exception runtime free functions
+    (void)std::current_exception(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::make_exception_ptr(42); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::rethrow_exception(g_r50_eptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    try {
+        std::throw_with_nested(42); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+    try {
+        std::rethrow_if_nested(g_r50_err); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_signal_func_try_throw_bad(int) try {
+    throw 7; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+} catch (...) {
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r50_signal_streams_and_try_clean(int, std::ifstream& ext_ifs) {
+    // Pure stream state queries and stream pointers/references
+    (void)std::cout.good();
+    (void)std::cout.fail();
+    (void)std::cout.bad();
+    (void)std::cout.eof();
+    (void)std::cout.rdstate();
+    (void)std::cout.flags();
+    (void)std::cout.precision();
+    (void)std::cout.width();
+    (void)std::cout.exceptions();
+    (void)std::cout.tie();
+    (void)std::cout.rdbuf();
+    (void)std::cin.gcount();
+    (void)ext_ifs.is_open();
+    (void)static_cast<bool>(std::cout);
+    (void)!std::cout;
+    std::ostream& os_ref = std::cout;
+    std::ostream* os_ptr = &std::cout;
+    (void)os_ref.good();
+    (void)os_ptr->fail();
+
+    // Non-stream operator<< / operator>> (bitwise shifts on std::byte and std::bitset)
+    std::byte b = std::byte{1} << 2;
+    b = b >> 1;
+    (void)b;
+    std::bitset<8> bs{1};
+    bs = bs << 2;
+    bs = bs >> 1;
+    (void)bs;
+
+    // Read-only container queries and non-allocating types
+    (void)g_r50_str.size();
+    (void)g_r50_str.empty();
+    (void)g_r50_str.c_str();
+    (void)g_r50_str[0];
+    (void)g_r50_vec.size();
+    (void)g_r50_vec.empty();
+    (void)g_r50_vec[0];
+    (void)g_r50_map.size();
+    (void)g_r50_map.empty();
+
+    // try/catch with no throw or unsafe calls must not warn
+    try {
+        int safe_v = 1;
+        (void)safe_v;
+    } catch (...) {
+    }
+
+    // Discarded branches, unevaluated contexts, uninvoked lambdas, and compile-time-only calls
+    if constexpr (false) {
+        throw 42;
+        std::cout << 42;
+    }
+    if consteval {
+        throw 42;
+        std::cout << 42;
+    }
+    (void)noexcept(throw 42);
+    (void)noexcept(std::cout << 42);
+    using T = decltype(throw 42);
+    (void)sizeof(T*);
+    constexpr bool kCanThrow = requires { throw 42; };
+    (void)kCanThrow;
+    int ce_val = r50_consteval_checked(42);
+    constexpr int cx_val = r50_constexpr_checked(42);
+    (void)ce_val;
+    (void)cx_val;
+    auto uninvoked = []() {
+        throw 42;
+        std::cout << 42;
+    };
+    (void)uninvoked;
+}
+
+void test_r50_non_signal_handler_clean() {
+    std::cout << 42 << std::endl;
+    try {
+        throw 42;
+    } catch (...) {
+    }
+    g_r50_str += "ok";
+    g_r50_map[1] = 2;
 }
 
 #pragma clang diagnostic pop

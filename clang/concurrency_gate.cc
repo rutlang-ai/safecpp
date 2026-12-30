@@ -7684,14 +7684,94 @@ bool is_std_callable_wrapper_record(const CXXRecordDecl* rd) {
            name == "copyable_function" || name == "packaged_task";
 }
 
+bool is_in_std_or_subnamespace(const DeclContext* dc) {
+    while (dc) {
+        if (const auto* ls = dyn_cast<LinkageSpecDecl>(dc)) {
+            dc = ls->getParent();
+            continue;
+        }
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isStdNamespace()) return true;
+            dc = ns->getParent();
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 bool is_std_condvar_record(const CXXRecordDecl* rd) {
     return is_std_record_named(rd, "condition_variable") ||
            is_std_record_named(rd, "condition_variable_any") ||
            is_std_record_named(rd, "__condvar");
 }
 
+bool is_std_stream_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    if (!is_in_std_namespace(rd->getDeclContext())) return false;
+    const llvm::StringRef name = rd->getName();
+    return name == "ios_base" || name == "basic_ios" || name == "basic_streambuf" ||
+           name == "basic_istream" || name == "basic_ostream" || name == "basic_iostream" ||
+           name == "basic_stringbuf" || name == "basic_istringstream" ||
+           name == "basic_ostringstream" || name == "basic_stringstream" ||
+           name == "basic_filebuf" || name == "basic_ifstream" || name == "basic_ofstream" ||
+           name == "basic_fstream" || name == "basic_syncbuf" || name == "basic_osyncstream" ||
+           name == "basic_spanbuf" || name == "basic_ispanstream" ||
+           name == "basic_ospanstream" || name == "basic_spanstream" ||
+           name == "strstreambuf" || name == "istrstream" || name == "ostrstream" ||
+           name == "strstream";
+}
+
+bool is_std_stream_aux_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    const auto* parent = dyn_cast_or_null<CXXRecordDecl>(rd->getDeclContext());
+    if (!parent) return false;
+    const llvm::StringRef name = rd->getName();
+    if (name == "sentry" && (is_std_record_named(parent, "basic_ostream") ||
+                             is_std_record_named(parent, "basic_istream"))) {
+        return true;
+    }
+    if (name == "Init" && is_std_record_named(parent, "ios_base")) {
+        return true;
+    }
+    return false;
+}
+
+bool is_or_derives_from_std_stream_impl(
+    const CXXRecordDecl* rd,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited) {
+    if (!rd) return false;
+    const CXXRecordDecl* canon = rd->getCanonicalDecl();
+    if (!visited.insert(canon).second) return false;
+    if (is_std_stream_record(rd)) return true;
+    const CXXRecordDecl* def = rd->getDefinition();
+    if (!def) return false;
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+            if (is_or_derives_from_std_stream_impl(base_rd, visited)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_or_derives_from_std_stream(const CXXRecordDecl* rd) {
+    if (!rd) return false;
+    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+    return is_or_derives_from_std_stream_impl(rd, visited);
+}
+
+bool is_std_stream_type(QualType ty) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    ty = ty.getNonReferenceType();
+    const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+    return is_or_derives_from_std_stream(rd);
+}
+
 bool is_signal_unsafe_std_dtor_record(const CXXRecordDecl* rd) {
-    return is_std_condvar_record(rd) || is_std_record_named(rd, "jthread") ||
+    return is_std_condvar_record(rd) || is_std_stream_record(rd) ||
+           is_std_stream_aux_record(rd) || is_std_record_named(rd, "jthread") ||
            is_std_record_named(rd, "promise") || is_std_record_named(rd, "future") ||
            is_std_record_named(rd, "shared_future") || is_std_record_named(rd, "packaged_task") ||
            is_std_record_named(rd, "stop_source") || is_std_record_named(rd, "stop_callback");
@@ -7701,7 +7781,10 @@ bool is_signal_unsafe_std_ctor(const CXXConstructorDecl* cd, const CXXConstructE
     if (!cd || !ctor) return false;
     const CXXRecordDecl* parent = cd->getParent();
     if (!parent) return false;
-    if (is_std_condvar_record(parent) || is_std_record_named(parent, "stop_callback")) return true;
+    if (is_std_condvar_record(parent) || is_std_stream_record(parent) ||
+        is_std_stream_aux_record(parent) || is_std_record_named(parent, "stop_callback")) {
+        return true;
+    }
     if (is_std_thread_record(parent) && !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
         return true;
     }
@@ -7724,9 +7807,113 @@ bool is_signal_unsafe_std_method(const CXXMethodDecl* md) {
     const CXXRecordDecl* parent = md->getParent();
     if (!parent) return false;
 
-    if (md->getOverloadedOperator() == OO_Call && is_std_record_named(parent, "packaged_task")) {
+    const OverloadedOperatorKind op = md->getOverloadedOperator();
+
+    if (op == OO_Call && is_std_record_named(parent, "packaged_task")) {
         return true;
     }
+
+    // Standard I/O streams and stream buffers: classify I/O, formatting, buffer,
+    // locale, file, state-mutating, and assignment operations directly (including
+    // overloaded `operator<<` / `operator>>`, which have no identifier), while
+    // allowing pure read-only state queries (good/fail/bad/eof/rdstate/etc.).
+    if (is_std_stream_record(parent)) {
+        if (op == OO_LessLess || op == OO_GreaterGreater || op == OO_Equal) {
+            return true;
+        }
+        if (op == OO_Exclaim || isa<CXXConversionDecl>(md)) {
+            return false;
+        }
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        if (mname == "good" || mname == "eof" || mname == "fail" || mname == "bad" ||
+            mname == "rdstate" || mname == "gcount" || mname == "is_open" ||
+            mname == "get_wrapped" || mname == "get_allocator") {
+            return false;
+        }
+        if (md->getNumParams() == 0 &&
+            (mname == "flags" || mname == "precision" || mname == "width" ||
+             mname == "exceptions" || mname == "tie" || mname == "rdbuf" || mname == "view" ||
+             mname == "span")) {
+            return false;
+        }
+        return mname == "put" || mname == "write" || mname == "flush" || mname == "seekp" ||
+               mname == "tellp" || mname == "emit" || mname == "get" || mname == "getline" ||
+               mname == "read" || mname == "readsome" || mname == "peek" || mname == "unget" ||
+               mname == "putback" || mname == "ignore" || mname == "sync" || mname == "seekg" ||
+               mname == "tellg" || mname == "open" || mname == "close" || mname == "str" ||
+               mname == "imbue" || mname == "getloc" || mname == "copyfmt" || mname == "clear" ||
+               mname == "setstate" || mname == "swap" || mname == "move" || mname == "narrow" ||
+               mname == "widen" || mname == "setf" || mname == "unsetf" ||
+               mname == "sync_with_stdio" || mname == "xalloc" || mname == "iword" ||
+               mname == "pword" || mname == "register_callback" || mname == "set_emit_on_sync" ||
+               mname == "flags" || mname == "precision" || mname == "width" || mname == "fill" ||
+               mname == "exceptions" || mname == "tie" || mname == "rdbuf" || mname == "span" ||
+               mname == "sputc" || mname == "sputn" || mname == "sgetc" || mname == "sbumpc" ||
+               mname == "snextc" || mname == "sgetn" || mname == "sputbackc" ||
+               mname == "sungetc" || mname == "pubsync" || mname == "pubimbue" ||
+               mname == "pubsetbuf" || mname == "pubseekoff" || mname == "pubseekpos" ||
+               mname == "in_avail" || mname == "overflow" || mname == "underflow" ||
+               mname == "uflow" || mname == "xsgetn" || mname == "xsputn" ||
+               mname == "showmanyc" || mname == "pbackfail" || mname == "setbuf" ||
+               mname == "seekoff" || mname == "seekpos" || mname == "init";
+    }
+
+    // Standard dynamic containers / strings: allocating or node-mutating operations
+    // (including overloaded `operator+=`, `operator=`, and associative `operator[]`).
+    if (is_std_record_named(parent, "basic_string")) {
+        if (op == OO_PlusEqual || op == OO_Equal) return true;
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        return mname == "append" || mname == "assign" || mname == "push_back" ||
+               mname == "insert" || mname == "replace" || mname == "resize" ||
+               mname == "resize_and_overwrite" || mname == "reserve" ||
+               mname == "shrink_to_fit";
+    }
+    if (is_std_record_named(parent, "vector") || is_std_record_named(parent, "deque")) {
+        if (op == OO_Equal) return true;
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        return mname == "push_back" || mname == "push_front" || mname == "emplace_back" ||
+               mname == "emplace_front" || mname == "insert" || mname == "insert_range" ||
+               mname == "emplace" || mname == "assign" || mname == "assign_range" ||
+               mname == "append_range" || mname == "prepend_range" || mname == "resize" ||
+               mname == "reserve" || mname == "shrink_to_fit";
+    }
+    if (is_std_record_named(parent, "list") || is_std_record_named(parent, "forward_list")) {
+        if (op == OO_Equal) return true;
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        return mname == "push_back" || mname == "push_front" || mname == "emplace_back" ||
+               mname == "emplace_front" || mname == "insert" || mname == "insert_after" ||
+               mname == "insert_range" || mname == "insert_range_after" || mname == "emplace" ||
+               mname == "emplace_after" || mname == "assign" || mname == "assign_range" ||
+               mname == "append_range" || mname == "prepend_range" || mname == "resize" ||
+               mname == "erase" || mname == "erase_after" || mname == "clear" ||
+               mname == "pop_back" || mname == "pop_front" || mname == "remove" ||
+               mname == "remove_if" || mname == "unique";
+    }
+    if (is_std_record_named(parent, "map") || is_std_record_named(parent, "unordered_map")) {
+        if (op == OO_Subscript || op == OO_Equal) return true;
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        return mname == "insert" || mname == "insert_or_assign" || mname == "insert_range" ||
+               mname == "emplace" || mname == "emplace_hint" || mname == "try_emplace" ||
+               mname == "erase" || mname == "clear" || mname == "rehash" || mname == "reserve" ||
+               mname == "merge";
+    }
+    if (is_std_record_named(parent, "set") || is_std_record_named(parent, "multiset") ||
+        is_std_record_named(parent, "multimap") || is_std_record_named(parent, "unordered_set") ||
+        is_std_record_named(parent, "unordered_multiset") ||
+        is_std_record_named(parent, "unordered_multimap")) {
+        if (op == OO_Equal) return true;
+        if (!md->getIdentifier()) return false;
+        const llvm::StringRef mname = md->getName();
+        return mname == "insert" || mname == "insert_range" || mname == "emplace" ||
+               mname == "emplace_hint" || mname == "erase" || mname == "clear" ||
+               mname == "rehash" || mname == "reserve" || mname == "merge";
+    }
+
     if (!md->getIdentifier()) return false;
     const llvm::StringRef mname = md->getName();
 
@@ -7782,6 +7969,66 @@ bool is_signal_unsafe_std_method(const CXXMethodDecl* md) {
         return mname == "make_ready_at_thread_exit" || mname == "reset" || mname == "get_future";
     }
     return false;
+}
+
+bool is_signal_unsafe_std_free_fn(const FunctionDecl* fn,
+                                  const CallExpr* call,
+                                  unsigned arg_offset) {
+    if (!fn) return false;
+    const OverloadedOperatorKind op = fn->getOverloadedOperator();
+
+    // Standard stream insertion/extraction free operators (e.g. `std::operator<<(ostream&,
+    // const char*)`, `std::operator>>(istream&, string&)`, rvalue stream insertion, and
+    // sub-namespace stream operators like `std::chrono::operator<<` / `std::filesystem::operator<<`).
+    // Distinguishes stream I/O from bitwise shift operators like `std::byte::operator<<`.
+    if (op == OO_LessLess || op == OO_GreaterGreater) {
+        if (is_in_std_or_subnamespace(fn->getDeclContext())) {
+            if (fn->getNumParams() >= 1 && is_std_stream_type(fn->getParamDecl(0)->getType())) {
+                return true;
+            }
+            if (call && arg_offset < call->getNumArgs() &&
+                is_std_stream_type(call->getArg(arg_offset)->getType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // String concatenation `std::operator+(basic_string, ...)` allocates a new string.
+    if (op == OO_Plus && is_in_std_namespace(fn->getDeclContext())) {
+        const QualType ret_ty = fn->getReturnType();
+        if (!ret_ty.isNull() && !ret_ty->isDependentType() &&
+            is_std_record_named(ret_ty.getNonReferenceType()->getAsCXXRecordDecl(),
+                                "basic_string")) {
+            return true;
+        }
+        return false;
+    }
+
+    if (!fn->getIdentifier()) return false;
+    const llvm::StringRef fname = fn->getName();
+
+    if (is_in_std_or_subnamespace(fn->getDeclContext())) {
+        if (fname == "rethrow_exception" || fname == "current_exception" ||
+            fname == "make_exception_ptr" || fname == "throw_with_nested" ||
+            fname == "rethrow_if_nested") {
+            return true;
+        }
+    }
+
+    if (!is_in_std_namespace(fn->getDeclContext())) return false;
+
+    return fname == "lock" || fname == "try_lock" || fname == "call_once" ||
+           fname == "notify_all_at_thread_exit" || fname == "async" || fname == "getline" ||
+           fname == "endl" || fname == "ends" || fname == "flush" || fname == "ws" ||
+           fname == "emit_on_flush" || fname == "noemit_on_flush" || fname == "flush_emit" ||
+           fname == "print" || fname == "println" || fname == "vprint_unicode" ||
+           fname == "vprint_nonunicode" || fname == "vprint_unicode_buffered" ||
+           fname == "vprint_nonunicode_buffered" || fname == "format" || fname == "format_to" ||
+           fname == "format_to_n" || fname == "formatted_size" || fname == "vformat" ||
+           fname == "vformat_to" || fname == "to_string" || fname == "to_wstring" ||
+           fname == "stoi" || fname == "stol" || fname == "stoll" || fname == "stoul" ||
+           fname == "stoull" || fname == "stof" || fname == "stod" || fname == "stold";
 }
 
 enum class AtomicSignalSafety {
@@ -15184,7 +15431,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             SourceLocation root_loc,
                             SourceRange root_range,
                             llvm::SmallPtrSetImpl<const FunctionDecl*>& active) {
-        if (!fn || depth > 4) return false;
+        if (!fn || depth > 4 || fn->isConsteval()) return false;
         const FunctionDecl* def = fn->getDefinition();
         if (!def) return false;
         const auto* ctor_def = dyn_cast<CXXConstructorDecl>(def);
@@ -15201,6 +15448,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
             llvm::SmallPtrSet<const Expr*, 8> handled_temps;
             llvm::SmallPtrSet<const CXXConstructExpr*, 8> handled_ctors;
+            llvm::SmallPtrSet<const CallExpr*, 8> chained_stream_ops;
             llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
             llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
             bool found_unsafe = false;
@@ -15263,6 +15511,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
             bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
             bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+            bool TraverseConstantExpr(ConstantExpr* ce) {
+                if (!ce || ce->isImmediateInvocation() || ce->hasAPValueResult()) return true;
+                return RecursiveASTVisitor<BodyScanner>::TraverseConstantExpr(ce);
+            }
+            bool TraverseVarDecl(VarDecl* vd) {
+                if (!vd) return true;
+                if (vd->isConstexpr()) {
+                    return VisitVarDecl(vd);
+                }
+                return RecursiveASTVisitor<BodyScanner>::TraverseVarDecl(vd);
+            }
 
             // Skip discarded `if constexpr` branches and compile-time-only `if consteval`
             // branches (a signal handler only ever executes at runtime).
@@ -15477,21 +15736,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool VisitMaterializeTemporaryExpr(const MaterializeTemporaryExpr* mte) {
                 if (!mte) return true;
                 mark_elided_temp_init(mte->getSubExpr());
-                return check_dtor_for_type(mte->getType(), mte->getBeginLoc(),
-                                           mte->getSourceRange());
+                bool dtor_unsafe = false;
+                const bool cont = check_dtor_for_type(mte->getType(), mte->getBeginLoc(),
+                                                      mte->getSourceRange(), &dtor_unsafe);
+                if (dtor_unsafe) {
+                    if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(
+                            strip_wrappers(mte->getSubExpr()));
+                        ctor && is_signal_unsafe_std_ctor(ctor->getConstructor(), ctor)) {
+                        handled_ctors.insert(ctor);
+                    }
+                }
+                return cont;
             }
 
             bool VisitCXXBindTemporaryExpr(const CXXBindTemporaryExpr* bte) {
                 if (!bte || handled_temps.count(bte)) return true;
                 mark_elided_temp_init(bte->getSubExpr());
-                return check_dtor_for_type(bte->getType(), bte->getBeginLoc(),
-                                           bte->getSourceRange());
+                bool dtor_unsafe = false;
+                const bool cont = check_dtor_for_type(bte->getType(), bte->getBeginLoc(),
+                                                      bte->getSourceRange(), &dtor_unsafe);
+                if (dtor_unsafe) {
+                    if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(
+                            strip_wrappers(bte->getSubExpr()));
+                        ctor && is_signal_unsafe_std_ctor(ctor->getConstructor(), ctor)) {
+                        handled_ctors.insert(ctor);
+                    }
+                }
+                return cont;
             }
 
             bool VisitCXXTemporaryObjectExpr(const CXXTemporaryObjectExpr* toe) {
                 if (!toe || handled_temps.count(toe)) return true;
-                return check_dtor_for_type(toe->getType(), toe->getBeginLoc(),
-                                           toe->getSourceRange());
+                bool dtor_unsafe = false;
+                const bool cont = check_dtor_for_type(toe->getType(), toe->getBeginLoc(),
+                                                      toe->getSourceRange(), &dtor_unsafe);
+                if (dtor_unsafe && is_signal_unsafe_std_ctor(toe->getConstructor(), toe)) {
+                    handled_ctors.insert(toe);
+                }
+                return cont;
             }
 
             bool VisitCXXNewExpr(const CXXNewExpr* ne) {
@@ -15503,10 +15785,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return report_unsafe(de->getBeginLoc(), de->getSourceRange());
             }
 
+            bool VisitCXXThrowExpr(const CXXThrowExpr* te) {
+                if (!te) return true;
+                return report_unsafe(te->getThrowLoc(), te->getSourceRange());
+            }
+
             bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
                 if (!ctor || handled_ctors.count(ctor)) return true;
                 const CXXConstructorDecl* cd = ctor->getConstructor();
-                if (!cd) return true;
+                if (!cd || cd->isConsteval()) return true;
                 if (is_signal_unsafe_std_ctor(cd, ctor)) {
                     return report_unsafe(ctor->getBeginLoc(), ctor->getSourceRange());
                 }
@@ -15608,7 +15895,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                               const CallExpr* call = nullptr,
                               unsigned arg_offset = 0,
                               const CXXRecordDecl* receiver_rd = nullptr) {
-                if (!callee) return true;
+                if (!callee || callee->isConsteval()) return true;
 
                 // Explicit destructor call (e.g. `p->~T()`): inspect both body and subobjects.
                 if (const auto* dtor = dyn_cast<CXXDestructorDecl>(callee)) {
@@ -15661,13 +15948,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (atomic_safety == AtomicSignalSafety::Safe) {
                         return true;
                     }
+                    if (is_signal_unsafe_std_free_fn(callee, call, arg_offset)) {
+                        flagged_this_call = true;
+                        return report_unsafe(call_loc, call_range);
+                    }
                     if (callee->getIdentifier() &&
                         is_global_or_std_context(callee->getDeclContext())) {
                         const llvm::StringRef fname = callee->getName();
-                        if (is_non_async_signal_safe_fn(fname) ||
-                            (is_in_std_namespace(callee->getDeclContext()) &&
-                             (fname == "lock" || fname == "try_lock" || fname == "call_once" ||
-                              fname == "notify_all_at_thread_exit" || fname == "async"))) {
+                        if (is_non_async_signal_safe_fn(fname)) {
                             flagged_this_call = true;
                             return report_unsafe(call_loc, call_range);
                         }
@@ -15687,7 +15975,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return true;
             }
 
+            static bool is_stream_shift_op_call(const CallExpr* call) {
+                const auto* oce = dyn_cast_or_null<CXXOperatorCallExpr>(call);
+                if (!oce || oce->getNumArgs() < 2) return false;
+                const OverloadedOperatorKind op = oce->getOperator();
+                if (op != OO_LessLess && op != OO_GreaterGreater) return false;
+                return is_std_stream_type(oce->getArg(0)->getType());
+            }
+
+            void mark_chained_stream_lhs(const CallExpr* call) {
+                if (!call || call->getNumArgs() < 1) return;
+                const Expr* lhs = strip_wrappers(call->getArg(0));
+                if (const auto* inner = dyn_cast_or_null<CallExpr>(lhs);
+                    inner && is_stream_shift_op_call(inner)) {
+                    chained_stream_ops.insert(inner);
+                }
+            }
+
             bool VisitCallExpr(const CallExpr* call) {
+                if (chained_stream_ops.count(call)) {
+                    mark_chained_stream_lhs(call);
+                    return true;
+                }
                 const SourceLocation call_loc = call->getExprLoc();
                 const SourceRange call_range = call->getSourceRange();
                 const FunctionDecl* callee = call->getDirectCallee();
@@ -15761,8 +16070,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
 
                 bool flagged = false;
-                return check_callee(callee, call_loc, call_range, flagged, call, /*arg_offset=*/0,
-                                    recv_rd);
+                const bool cont = check_callee(callee, call_loc, call_range, flagged, call,
+                                               /*arg_offset=*/0, recv_rd);
+                if (flagged && is_stream_shift_op_call(call)) {
+                    mark_chained_stream_lhs(call);
+                }
+                return cont;
             }
         };
 

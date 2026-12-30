@@ -12749,4 +12749,347 @@ bool ok_libcpp_style_bitset_bit_reference_assign_reset_set() {
     return r;
 }
 
+// --- std::exchange pointer-to-container and pointer-to-alias bindings ---
+
+int bad_exchange_container_ptr_old_clear_invalidates_iter() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, &b);
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_container_ptr_b_clear_does_not_invalidate_old_iter() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto* p = &a;
+    auto* old = std::exchange(p, &b);
+    auto it_old = old->begin();
+    b.clear();
+    return *it_old;
+}
+
+int ok_exchange_container_ptr_p_clear_does_not_invalidate_a_iter() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, &b);
+    p->clear();
+    (void)old;
+    return *it;
+}
+
+int bad_exchange_container_ptr_rebound_p_clear_invalidates_b_iter() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, &b);
+    p->clear();
+    (void)old;
+    return *it_b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_direct_arrow_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    std::exchange(p, &b)->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_direct_arrow_begin_a_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto* p = &a;
+    auto it2 = std::exchange(p, &b)->begin();
+    a.clear();
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_container_ptr_direct_arrow_begin_b_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto* p = &a;
+    auto it2 = std::exchange(p, &b)->begin();
+    b.clear();
+    return *it2;
+}
+
+int bad_exchange_container_ptr_to_nullptr_old_clear() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, nullptr);
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_self_exchange_addr() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, &a);
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_self_exchange_var_p_clear() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = std::exchange(p, p);
+    p->clear();
+    (void)old;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_lvalue_q_preserves_q_and_p() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* q = &b;
+    auto* old = std::exchange(p, q);
+    q->clear();
+    (void)old;
+    return *it_b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_lvalue_q_p_clear_invalidates_b() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* q = &b;
+    auto* old = std::exchange(p, q);
+    p->clear();
+    (void)old;
+    return *it_b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_nested_container_elem_ptr_old_clear() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>());
+    vv[0].push_back(1);
+    std::vector<int> b;
+    b.push_back(2);
+    auto it = vv[0].begin();
+    auto* p = &vv[0];
+    auto* old = std::exchange(p, &b);
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+std::size_t bad_exchange_nested_container_elem_ptr_outer_push_invalidates_old() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>());
+    vv[0].push_back(1);
+    std::vector<int> b;
+    b.push_back(2);
+    auto* p = &vv[0];
+    auto* old = std::exchange(p, &b);
+    vv.push_back(std::vector<int>());
+    return old->size(); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_nested_container_elem_ptr_b_clear_safe() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>());
+    vv[0].push_back(1);
+    std::vector<int> b;
+    b.push_back(2);
+    auto it = vv[0].begin();
+    auto* p = &vv[0];
+    auto* old = std::exchange(p, &b);
+    b.clear();
+    (void)old;
+    return *it;
+}
+
+std::size_t ok_exchange_nested_container_elem_ptr_outer_push_rebound_p_safe() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>());
+    vv[0].push_back(1);
+    std::vector<int> b;
+    b.push_back(2);
+    auto* p = &vv[0];
+    auto* old = std::exchange(p, &b);
+    vv.push_back(std::vector<int>());
+    (void)old;
+    return p->size();
+}
+
+int bad_exchange_container_ptr_conditional_old_clear(bool cond) {
+    std::vector<int> a, b, c;
+    a.push_back(1);
+    b.push_back(2);
+    c.push_back(3);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = cond ? std::exchange(p, &b) : &c;
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_container_ptr_conditional_b_survives_old_clear(bool cond) {
+    std::vector<int> a, b, c;
+    a.push_back(1);
+    b.push_back(2);
+    c.push_back(3);
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* old = cond ? std::exchange(p, &b) : &c;
+    old->clear();
+    return *it_b;
+}
+
+int bad_exchange_container_ptr_comma_old_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* old = ((void)0, std::exchange(p, &b));
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_nested_exchange_chain() {
+    std::vector<int> a, b, c;
+    a.push_back(1);
+    b.push_back(2);
+    c.push_back(3);
+    auto it_b = b.begin();
+    auto* p = &a;
+    auto* q = &b;
+    auto* old = std::exchange(p, std::exchange(q, &c));
+    p->clear();
+    (void)old;
+    return *it_b; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_alias_ptr_old_deref_after_a_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto it2 = b.begin();
+    auto* pit = &it;
+    auto* old_pit = std::exchange(pit, &it2);
+    a.clear();
+    return **old_pit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_exchange_alias_ptr_old_deref_after_b_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto it2 = b.begin();
+    auto* pit = &it;
+    auto* old_pit = std::exchange(pit, &it2);
+    b.clear();
+    return **old_pit;
+}
+
+int ok_exchange_alias_ptr_rebound_pit_survives_a_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto it2 = b.begin();
+    auto* pit = &it;
+    auto* old_pit = std::exchange(pit, &it2);
+    a.clear();
+    (void)old_pit;
+    return **pit;
+}
+
+int bad_exchange_alias_ptr_direct_deref() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto it2 = b.begin();
+    auto* pit = &it;
+    a.clear();
+    return **std::exchange(pit, &it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_alias_ptr_self_exchange() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    auto* pit = &it;
+    auto* old_pit = std::exchange(pit, pit);
+    a.clear();
+    (void)old_pit;
+    return **pit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_ptr_to_container_ptr_old_deref_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* q = &b;
+    auto** pp = &p;
+    auto** old_pp = std::exchange(pp, &q);
+    (*old_pp)->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_ptr_to_container_ptr_direct_deref_clear() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto* q = &b;
+    auto** pp = &p;
+    (*std::exchange(pp, &q))->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_from_nullptr_rebind() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    std::vector<int>* p = nullptr;
+    auto* old = std::exchange(p, &a);
+    p->clear();
+    (void)old;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_exchange_container_ptr_via_ref_alias() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto* p = &a;
+    auto*& rp = p;
+    auto* old = std::exchange(rp, &b);
+    old->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
 }  // namespace lifetime_ext_tests

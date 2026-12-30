@@ -1595,11 +1595,13 @@ struct CfgState {
     // Maps local pointer aliases (`auto* p = &v;`, `std::addressof(v)`, `q = p`) to possible storage keys.
     llvm::DenseMap<const ValueDecl*, TrackedKeySet> ptr_aliases;
 
-    // Check (b): pre-update alias and tuple-element alias state preserved for
+    // Check (b): pre-update alias, tuple-element alias, and pointer-target state preserved for
     // `std::exchange(obj, new_val)` call expressions so enclosing initializers/assignments/
     // dereferences observe `obj`'s pre-exchange state.
     llvm::DenseMap<const CallExpr*, ExchangeAliasState> exchange_aliases;
     llvm::DenseMap<const CallExpr*, TupleElementAliasList> exchange_tuple_elem_aliases;
+    llvm::DenseMap<const CallExpr*, TrackedKeySet> exchange_ptr_aliases;
+    llvm::DenseMap<const CallExpr*, AliasVarTargetSet> exchange_alias_ptrs;
 
     // Check (c): local variables currently holding a ref/this-capturing lambda closure or callback.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
@@ -1790,6 +1792,10 @@ struct CfgState {
             transfer_strict_child_keys(entry.second, src_cks, dst_cks, erase_first_const_index,
                                        replace_source);
         }
+        for (auto& entry : exchange_ptr_aliases) {
+            transfer_strict_child_keys(entry.second, src_cks, dst_cks, erase_first_const_index,
+                                       replace_source);
+        }
     }
 
     bool join_from(const CfgState& other) {
@@ -1803,6 +1809,8 @@ struct CfgState {
             tuple_elem_container_refs = other.tuple_elem_container_refs;
             exchange_aliases = other.exchange_aliases;
             exchange_tuple_elem_aliases = other.exchange_tuple_elem_aliases;
+            exchange_ptr_aliases = other.exchange_ptr_aliases;
+            exchange_alias_ptrs = other.exchange_alias_ptrs;
             alias_refs = other.alias_refs;
             alias_ptrs = other.alias_ptrs;
             container_refs = other.container_refs;
@@ -1893,6 +1901,24 @@ struct CfgState {
                         changed = true;
                     }
                 }
+            }
+        }
+        for (const auto& entry : other.exchange_ptr_aliases) {
+            auto it = exchange_ptr_aliases.find(entry.first);
+            if (it == exchange_ptr_aliases.end()) {
+                exchange_ptr_aliases[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+        for (const auto& entry : other.exchange_alias_ptrs) {
+            auto it = exchange_alias_ptrs.find(entry.first);
+            if (it == exchange_alias_ptrs.end()) {
+                exchange_alias_ptrs[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
             }
         }
 
@@ -2276,6 +2302,17 @@ private:
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
+                const QualType ty = uo->getType().getNonReferenceType().getCanonicalType();
+                if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+                    TrackedKeySet ptr_info;
+                    extract_container_ptr_keys(uo, st, ptr_info);
+                    if (!ptr_info.keys.empty()) {
+                        for (const ContainerKey& ck : ptr_info.keys) {
+                            add_unique_container_key(out, ck);
+                        }
+                        return;
+                    }
+                }
                 extract_container_keys(uo->getSubExpr(), st, out);
                 return;
             }
@@ -2394,6 +2431,26 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto expit = st.exchange_ptr_aliases.find(call);
+            if (expit != st.exchange_ptr_aliases.end()) {
+                for (const ContainerKey& ck : expit->second.keys) {
+                    add_unique_container_key(out, ck);
+                }
+                return;
+            }
+            const auto exit = st.exchange_aliases.find(call);
+            if (exit != st.exchange_aliases.end()) {
+                const QualType cty =
+                    call->getType().getNonReferenceType().getCanonicalType();
+                if (const auto* pt = cty->getAs<PointerType>()) {
+                    const QualType pointee = pt->getPointeeType().getCanonicalType();
+                    if (is_container_record_type(pointee) && !exit->second.info.origins.empty()) {
+                        append_container_step(exit->second.info.origins,
+                                              ContainerStep::make_wildcard(false), out);
+                        return;
+                    }
+                }
+            }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call)) {
                     extract_container_keys(call->getArg(0), st, out);
@@ -2597,6 +2654,10 @@ private:
         e = strip_place_casts(e);
         if (!e) return true;
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto expit = st.exchange_ptr_aliases.find(call);
+            if (expit != st.exchange_ptr_aliases.end()) {
+                return expit->second.may_be_unknown;
+            }
             if (is_std_identity_ref_call(call)) {
                 return expr_container_may_be_unknown(call->getArg(0), st);
             }
@@ -2840,6 +2901,11 @@ private:
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto expit = st.exchange_ptr_aliases.find(call);
+            if (expit != st.exchange_ptr_aliases.end()) {
+                out.join_from(expit->second);
+                return;
+            }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                     extract_container_ptr_keys(call->getArg(0), st, out);
@@ -6314,11 +6380,36 @@ private:
                 extract_alias_var_targets(uo->getSubExpr(), st, out);
                 return;
             }
+            if (uo->getOpcode() == UO_Deref) {
+                const AliasVarTargets ptr_targets =
+                    resolve_alias_var_ptr_targets(uo->getSubExpr(), st);
+                if (!ptr_targets.targets.empty()) {
+                    if (!ptr_targets.is_must_alias) out.may_be_unknown = true;
+                    for (const AliasTarget& at : ptr_targets.targets) {
+                        if (at.tuple_index) {
+                            out.may_be_unknown = true;
+                            continue;
+                        }
+                        const auto pit = st.alias_ptrs.find(at.var);
+                        if (pit != st.alias_ptrs.end() && !pit->second.targets.empty()) {
+                            out.join_from(pit->second);
+                        } else {
+                            out.may_be_unknown = true;
+                        }
+                    }
+                    return;
+                }
+            }
             out.may_be_unknown = true;
             return;
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
+            const auto expit = st.exchange_alias_ptrs.find(call);
+            if (expit != st.exchange_alias_ptrs.end()) {
+                out.join_from(expit->second);
+                return;
+            }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
                     extract_alias_var_ptr_targets(call->getArg(0), st, out);
@@ -9663,13 +9754,15 @@ private:
                 }
             }
 
-            // Capture incoming MoveState and pre-exchange callback/borrow/alias state for
+            // Capture incoming MoveState and pre-exchange callback/borrow/alias/pointer state for
             // `std::exchange(obj, new_val)` BEFORE `consume_moved_expr` or updating `obj`.
             MoveState exchange_incoming = MoveState::Valid;
             bool exchange_old_ref_lambda = false;
             bool exchange_old_local_borrow = false;
             std::optional<ExchangeAliasState> exchange_old_alias;
             TupleElementAliasList exchange_old_tuple_elems;
+            TrackedKeySet exchange_old_ptr_keys;
+            AliasVarTargetSet exchange_old_alias_ptrs;
             if (is_std_exchange) {
                 const Expr* ex_arg0 = call->getArg(0);
                 exchange_old_ref_lambda = find_escaping_lambda(ex_arg0, st).has_value();
@@ -9677,6 +9770,10 @@ private:
 
                 const QualType ex_arg0_ty =
                     ex_arg0->getType().getNonReferenceType().getCanonicalType();
+                if (ex_arg0_ty->isPointerType() && !ex_arg0_ty->isFunctionPointerType()) {
+                    extract_container_ptr_keys(ex_arg0, st, exchange_old_ptr_keys);
+                    extract_alias_var_ptr_targets(ex_arg0, st, exchange_old_alias_ptrs);
+                }
                 const bool ex_arg0_can_alias =
                     can_hold_container_alias(ex_arg0_ty) || expr_produces_iterator(ex_arg0, st);
                 if (ex_arg0_can_alias) {
@@ -9752,7 +9849,7 @@ private:
                         consume_moved_expr(call->getArg(i), st);
                     }
                     apply_out_param_effect(callee, i, call->getArg(i), st);
-                    if (!is_ref_tuple_factory) {
+                    if (!is_ref_tuple_factory && !is_std_exchange) {
                         invalidate_mut_ptr_ref_arg(param, call->getArg(i), st);
                     }
                 }
@@ -9780,6 +9877,16 @@ private:
                     st.exchange_tuple_elem_aliases[call] = std::move(exchange_old_tuple_elems);
                 } else {
                     st.exchange_tuple_elem_aliases.erase(call);
+                }
+                if (!exchange_old_ptr_keys.keys.empty()) {
+                    st.exchange_ptr_aliases[call] = std::move(exchange_old_ptr_keys);
+                } else {
+                    st.exchange_ptr_aliases.erase(call);
+                }
+                if (!exchange_old_alias_ptrs.targets.empty()) {
+                    st.exchange_alias_ptrs[call] = std::move(exchange_old_alias_ptrs);
+                } else {
+                    st.exchange_alias_ptrs.erase(call);
                 }
                 const CallbackVarTargets ex_targets =
                     resolve_callback_targets(call->getArg(0), st);

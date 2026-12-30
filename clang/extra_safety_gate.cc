@@ -222,24 +222,62 @@ std::optional<unsigned> scanf_format_arg_index(llvm::StringRef name) {
     return std::nullopt;
 }
 
+struct ResolvedFormatLiteral {
+    const StringLiteral* literal = nullptr;
+    int64_t offset = 0;
+};
+
 bool is_immutable_format_var(const VarDecl* vd) {
     if (!vd || isa<ParmVarDecl>(vd)) return false;
     if (vd->isConstexpr()) return true;
     const QualType ty = vd->getType();
-    if (ty.isNull()) return false;
+    if (ty.isNull() || ty.isVolatileQualified()) return false;
     if (ty->isArrayType()) {
         return ty.isConstQualified();
     }
     if (ty->isPointerType()) {
-        return ty.isConstQualified() && ty->getPointeeType().isConstQualified();
+        return ty.isConstQualified() && ty->getPointeeType().isConstQualified() &&
+               !ty->getPointeeType().isVolatileQualified();
     }
     return false;
 }
 
-void collect_format_literals(const Expr* expr,
-                             llvm::SmallVectorImpl<const StringLiteral*>& out,
-                             unsigned depth = 0) {
-    if (!expr || depth > 16) return;
+bool is_char_pointer_type(const ASTContext& context, QualType ty) {
+    if (ty.isNull()) return false;
+    ty = ty.getCanonicalType();
+    if (!ty->isPointerType()) return false;
+    const QualType pointee = ty->getPointeeType().getCanonicalType().getUnqualifiedType();
+    if (pointee->isIncompleteType() || pointee->isDependentType() || pointee->isVoidType()) {
+        return false;
+    }
+    return pointee->isCharType() && context.getTypeSizeInChars(pointee).getQuantity() == 1;
+}
+
+bool add_checked_format_offset(int64_t base,
+                               const llvm::APSInt& delta_aps,
+                               bool is_sub,
+                               int64_t& out) {
+    int64_t delta = 0;
+    if (delta_aps.isUnsigned()) {
+        if (delta_aps.getActiveBits() > 63) return false;
+        delta = static_cast<int64_t>(delta_aps.getZExtValue());
+    } else {
+        if (delta_aps.getSignificantBits() > 64) return false;
+        delta = delta_aps.getSExtValue();
+    }
+    if (is_sub) {
+        return !__builtin_sub_overflow(base, delta, &out);
+    }
+    return !__builtin_add_overflow(base, delta, &out);
+}
+
+void collect_format_literals(const ASTContext& context,
+                             const Expr* expr,
+                             llvm::SmallVectorImpl<ResolvedFormatLiteral>& out,
+                             int64_t offset,
+                             unsigned depth,
+                             llvm::SmallPtrSetImpl<const VarDecl*>& active_vars) {
+    if (!expr || depth > 32) return;
     expr = expr->IgnoreParenImpCasts();
     if (!expr) return;
     while (expr) {
@@ -250,8 +288,8 @@ void collect_format_literals(const Expr* expr,
                 if (expr) expr = expr->IgnoreParenImpCasts();
                 continue;
             }
-        } else if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
-            expr = clean->getSubExpr();
+        } else if (const auto* fe = dyn_cast<FullExpr>(expr)) {
+            expr = fe->getSubExpr();
             if (expr) expr = expr->IgnoreParenImpCasts();
             continue;
         } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(expr)) {
@@ -267,48 +305,111 @@ void collect_format_literals(const Expr* expr,
     }
     if (!expr) return;
     if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
-        collect_format_literals(dae->getExpr(), out, depth + 1);
+        collect_format_literals(context, dae->getExpr(), out, offset, depth + 1, active_vars);
         return;
     }
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
-        collect_format_literals(die->getExpr(), out, depth + 1);
+        collect_format_literals(context, die->getExpr(), out, offset, depth + 1, active_vars);
         return;
     }
     if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
-        collect_format_literals(ove->getSourceExpr(), out, depth + 1);
+        collect_format_literals(context, ove->getSourceExpr(), out, offset, depth + 1, active_vars);
         return;
     }
     if (const auto* lit = dyn_cast<StringLiteral>(expr)) {
-        out.push_back(lit);
+        out.push_back(ResolvedFormatLiteral{lit, offset});
         return;
     }
     if (const auto* ile = dyn_cast<InitListExpr>(expr)) {
         if (ile->getNumInits() == 1) {
-            collect_format_literals(ile->getInit(0), out, depth + 1);
+            collect_format_literals(context, ile->getInit(0), out, offset, depth + 1, active_vars);
         }
         return;
     }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-        collect_format_literals(cond->getTrueExpr(), out, depth + 1);
-        collect_format_literals(cond->getFalseExpr(), out, depth + 1);
+        collect_format_literals(context, cond->getTrueExpr(), out, offset, depth + 1, active_vars);
+        collect_format_literals(context, cond->getFalseExpr(), out, offset, depth + 1, active_vars);
         return;
     }
     if (const auto* bco = dyn_cast<BinaryConditionalOperator>(expr)) {
-        collect_format_literals(bco->getCommon(), out, depth + 1);
-        collect_format_literals(bco->getFalseExpr(), out, depth + 1);
+        collect_format_literals(context, bco->getCommon(), out, offset, depth + 1, active_vars);
+        collect_format_literals(context, bco->getFalseExpr(), out, offset, depth + 1, active_vars);
         return;
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
-        if (bo->getOpcode() == BO_Comma) {
-            collect_format_literals(bo->getRHS(), out, depth + 1);
+        const BinaryOperatorKind op = bo->getOpcode();
+        if (op == BO_Comma) {
+            collect_format_literals(context, bo->getRHS(), out, offset, depth + 1, active_vars);
+            return;
+        }
+        if (op == BO_Add || op == BO_Sub) {
+            const Expr* lhs = bo->getLHS();
+            const Expr* rhs = bo->getRHS();
+            const Expr* ptr_op = nullptr;
+            const Expr* int_op = nullptr;
+            if (lhs && rhs) {
+                if (rhs->getType()->isIntegerType() &&
+                    is_char_pointer_type(context, lhs->getType())) {
+                    ptr_op = lhs;
+                    int_op = rhs;
+                } else if (op == BO_Add && lhs->getType()->isIntegerType() &&
+                           is_char_pointer_type(context, rhs->getType())) {
+                    ptr_op = rhs;
+                    int_op = lhs;
+                }
+            }
+            if (ptr_op && int_op && !int_op->isTypeDependent() && !int_op->isValueDependent()) {
+                if (const auto val = int_op->getIntegerConstantExpr(context)) {
+                    int64_t next_offset = 0;
+                    if (add_checked_format_offset(offset, *val, op == BO_Sub, next_offset)) {
+                        collect_format_literals(
+                            context, ptr_op, out, next_offset, depth + 1, active_vars);
+                    }
+                }
+            }
+            return;
+        }
+        return;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            const Expr* sub = uo->getSubExpr();
+            if (sub) sub = sub->IgnoreParenImpCasts();
+            if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(sub)) {
+                const Expr* base = ase->getBase();
+                const Expr* idx = ase->getIdx();
+                const QualType elem_ty = ase->getType().getCanonicalType().getUnqualifiedType();
+                if (base && idx && !idx->isTypeDependent() && !idx->isValueDependent() &&
+                    elem_ty->isCharType() && is_char_pointer_type(context, base->getType())) {
+                    if (const auto val = idx->getIntegerConstantExpr(context)) {
+                        int64_t next_offset = 0;
+                        if (add_checked_format_offset(
+                                offset, *val, /*is_sub=*/false, next_offset)) {
+                            collect_format_literals(
+                                context, base, out, next_offset, depth + 1, active_vars);
+                        }
+                    }
+                }
+            } else if (const auto* deref = dyn_cast_or_null<UnaryOperator>(sub);
+                       deref && deref->getOpcode() == UO_Deref) {
+                const Expr* ptr = deref->getSubExpr();
+                if (ptr && is_char_pointer_type(context, ptr->getType())) {
+                    collect_format_literals(context, ptr, out, offset, depth + 1, active_vars);
+                }
+            }
         }
         return;
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             if (is_immutable_format_var(vd)) {
-                if (const Expr* init = vd->getAnyInitializer()) {
-                    collect_format_literals(init, out, depth + 1);
+                const VarDecl* canon = vd->getCanonicalDecl();
+                if (active_vars.insert(canon).second) {
+                    if (const Expr* init = vd->getAnyInitializer()) {
+                        collect_format_literals(
+                            context, init, out, offset, depth + 1, active_vars);
+                    }
+                    active_vars.erase(canon);
                 }
             }
         }
@@ -317,8 +418,13 @@ void collect_format_literals(const Expr* expr,
     if (const auto* me = dyn_cast<MemberExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
             if (is_immutable_format_var(vd)) {
-                if (const Expr* init = vd->getAnyInitializer()) {
-                    collect_format_literals(init, out, depth + 1);
+                const VarDecl* canon = vd->getCanonicalDecl();
+                if (active_vars.insert(canon).second) {
+                    if (const Expr* init = vd->getAnyInitializer()) {
+                        collect_format_literals(
+                            context, init, out, offset, depth + 1, active_vars);
+                    }
+                    active_vars.erase(canon);
                 }
             }
         }
@@ -4775,12 +4881,24 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const Expr* fmt_arg = call->getArg(arg_idx);
         if (!fmt_arg || fmt_arg->isTypeDependent() || fmt_arg->isValueDependent()) return;
 
-        llvm::SmallVector<const StringLiteral*, 4> literals;
-        collect_format_literals(fmt_arg, literals);
+        llvm::SmallVector<ResolvedFormatLiteral, 4> literals;
+        llvm::SmallPtrSet<const VarDecl*, 8> active_vars;
+        collect_format_literals(
+            context, fmt_arg, literals, /*offset=*/0, /*depth=*/0, active_vars);
 
-        for (const StringLiteral* lit : literals) {
-            if (lit->getCharByteWidth() != 1) continue;
-            if (has_unbounded_scanf_specifier(lit->getString())) {
+        for (const ResolvedFormatLiteral& resolved : literals) {
+            const StringLiteral* lit = resolved.literal;
+            if (!lit || lit->getCharByteWidth() != 1) continue;
+            if (resolved.offset < 0) continue;
+            const llvm::StringRef raw = lit->getString();
+            const uint64_t off = static_cast<uint64_t>(resolved.offset);
+            if (off > raw.size()) continue;
+            llvm::StringRef suffix = raw.drop_front(static_cast<size_t>(off));
+            const size_t nul_pos = suffix.find('\0');
+            if (nul_pos != llvm::StringRef::npos) {
+                suffix = suffix.take_front(nul_pos);
+            }
+            if (has_unbounded_scanf_specifier(suffix)) {
                 report(call->getExprLoc(),
                        call->getSourceRange(),
                        kUnboundedScanf,

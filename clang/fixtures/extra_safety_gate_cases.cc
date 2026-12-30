@@ -424,6 +424,132 @@ void test_scanf_default_param_not_treated_as_literal(const char* const fmt = "%s
     std::scanf(fmt, buf);
 }
 
+struct ScanfOffsetFmtHolder {
+    static constexpr char kFmt[] = "prefix%s";
+    static constexpr const char* kPtr = kFmt + 2;
+};
+
+void test_scanf_constant_format_offsets(const char* input,
+                                        const char* dyn_fmt,
+                                        bool cond,
+                                        std::size_t runtime_off,
+                                        CustomScanner& cs) {
+    char dst[16];
+
+    // Positive: constant offsets resolving to unbounded %s / %[...] suffixes must warn.
+    constexpr char fmt[] = "prefix%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, fmt + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, 6 + fmt, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, &fmt[6], dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, &6[fmt], dst);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wstring-plus-int"
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, "prefix%s" + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, 6 + "prefix%s", dst);
+#pragma clang diagnostic pop
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, &"prefix%s"[6], dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, (&fmt[8]) - 2, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, (fmt + 2) + 4, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, &(fmt + 2)[4], dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, cond ? fmt + 6 : "%3s", dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, (cond ? fmt : "abcdef%3s") + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, dyn_fmt ?: fmt + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, (scanf_side_effect(), fmt + 6), dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, static_cast<const char*>(fmt) + 6, dst);
+
+    static constexpr char static_fmt[] = "prefix%s";
+    constexpr const char* p_from_arr = static_fmt + 2;
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, p_from_arr + 4, dst);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wstring-plus-int"
+    constexpr const char* p_from_lit = "prefix%s" + 2;
+#pragma clang diagnostic pop
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, p_from_lit + 4, dst);
+
+    const char* const p_local = fmt + 2;
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, p_local + 4, dst);
+
+    ScanfOffsetFmtHolder holder{};
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, ScanfOffsetFmtHolder::kFmt + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, ScanfOffsetFmtHolder::kPtr + 4, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, holder.kFmt + 6, dst);
+
+    const char const_fmt[] = "prefix%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, const_fmt + 6, dst);
+
+    static const char static_const_fmt[] = "prefix%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, static_const_fmt + 6, dst);
+
+    constexpr char scanset_fmt[] = "hdr:%[a-z]";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, scanset_fmt + 4, dst);
+
+    constexpr char neg_scanset_fmt[] = "hdr:%[^\n]";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, &neg_scanset_fmt[4], dst);
+
+    constexpr char nul_then_bad[] = "safe\0%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, nul_then_bad + 5, dst);
+
+    constexpr char escaped_pct[] = "%%s";
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    std::sscanf(input, escaped_pct + 1, dst);
+
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    custom_fmt_scan(fmt + 6, dst);
+    // expected-warning@+1 {{unbounded string specifier in scanf-family function}}
+    cs.scan(scanset_fmt + 4, dst);
+
+    // Negative: offset skipping into bounded or safe suffix, embedded NUL, empty suffix,
+    // mutable array, or runtime offset must stay clean.
+    constexpr char skip_bad[] = "%s%3s";
+    std::sscanf(input, skip_bad + 2, dst);
+    std::sscanf(input, (&skip_bad[4]) - 2, dst);
+
+    constexpr char bounded_suffix[] = "abc%7s";
+    std::sscanf(input, bounded_suffix + 3, dst);
+    std::sscanf(input, &bounded_suffix[3], dst);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat"
+    constexpr char bad_then_nul_safe[] = "%s\0safe";
+    std::sscanf(input, bad_then_nul_safe + 3, dst);
+
+    std::sscanf(input, nul_then_bad, dst);
+    std::sscanf(input, fmt + 8, dst);
+    std::sscanf(input, cond ? fmt + 8 : "%3s", dst);
+#pragma clang diagnostic pop
+
+    char mutable_fmt[] = "prefix%s";
+    std::sscanf(input, mutable_fmt + 6, dst);
+    std::sscanf(input, fmt + runtime_off, dst);
+}
+
 // ============================================================================
 // 5. Weak PRNG
 // ============================================================================

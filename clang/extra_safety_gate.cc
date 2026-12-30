@@ -5797,6 +5797,110 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
+    bool std_pure_observer_reads_external(const CXXRecordDecl* rd,
+                                          const CXXMethodDecl* md) {
+        if (!rd || !md) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        const OverloadedOperatorKind ook = md->getOverloadedOperator();
+        if (is_std_iterator_record(def)) {
+            if (ook == OO_Star || ook == OO_Arrow || ook == OO_Subscript) {
+                return true;
+            }
+        }
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef cls = def->getName();
+        if (cls == "reference_wrapper") {
+            return true;
+        }
+        if (cls == "unique_ptr" || cls == "shared_ptr" || cls == "weak_ptr") {
+            if (ook == OO_Star || ook == OO_Arrow || ook == OO_Subscript) {
+                return true;
+            }
+            if (md->getIdentifier()) {
+                const llvm::StringRef name = md->getName();
+                if (name == "use_count" || name == "expired" || name == "unique") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (cls == "span") {
+            if (ook == OO_Subscript) return true;
+            if (md->getIdentifier()) {
+                const llvm::StringRef name = md->getName();
+                if (name == "front" || name == "back" || name == "at") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (cls == "basic_string_view") {
+            if (ook == OO_Subscript) return true;
+            if (md->getIdentifier()) {
+                const llvm::StringRef name = md->getName();
+                if (name == "front" || name == "back" || name == "at" ||
+                    name == "find" || name == "rfind" ||
+                    name == "find_first_of" || name == "find_last_of" ||
+                    name == "find_first_not_of" || name == "find_last_not_of" ||
+                    name == "contains" || name == "starts_with" ||
+                    name == "ends_with" || name == "compare") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (cls == "optional" && (ook == OO_Star || ook == OO_Arrow)) {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                    targs[0].getAsType()->isReferenceType()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool type_reads_external_on_comparison(QualType qt, unsigned depth = 0) const {
+        if (qt.isNull() || depth > 8) return false;
+        qt = context.getBaseElementType(qt.getNonReferenceType());
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        const llvm::StringRef cls = def->getName();
+        if (cls == "basic_string_view" || cls == "reference_wrapper") {
+            return true;
+        }
+        if (cls == "optional" || cls == "expected" || cls == "unexpected" ||
+            cls == "variant" || cls == "pair" || cls == "tuple" || cls == "array" ||
+            cls == "vector" || cls == "deque" || cls == "list" || cls == "forward_list" ||
+            cls == "set" || cls == "multiset" || cls == "map" || cls == "multimap" ||
+            cls == "unordered_set" || cls == "unordered_multiset" ||
+            cls == "unordered_map" || cls == "unordered_multimap") {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                for (const TemplateArgument& targ : spec->getTemplateArgs().asArray()) {
+                    if (targ.getKind() == TemplateArgument::Type) {
+                        if (type_reads_external_on_comparison(targ.getAsType(), depth + 1)) {
+                            return true;
+                        }
+                    } else if (targ.getKind() == TemplateArgument::Pack) {
+                        for (const TemplateArgument& pt : targ.pack_elements()) {
+                            if (pt.getKind() == TemplateArgument::Type &&
+                                type_reads_external_on_comparison(pt.getAsType(), depth + 1)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     bool is_strictly_readonly_custom_opt_observer_body(
         const Stmt* s,
         unsigned depth,
@@ -6056,6 +6160,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 obj, depth + 1, call_depth, visited, reads_external)) {
                     return false;
                 }
+                const auto* callee_me =
+                    dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                if (reads_external &&
+                    ((callee_me && callee_me->isArrow()) || obj->getType()->isPointerType()) &&
+                    !isa_and_nonnull<CXXThisExpr>(strip_place_casts(obj))) {
+                    *reads_external = true;
+                }
                 const CXXMethodDecl* cmd = mcall->getMethodDecl();
                 if (!cmd || cmd->isVirtual()) return false;
                 for (const Expr* arg : mcall->arguments()) {
@@ -6073,7 +6184,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         (cmd->getIdentifier() && cmd->getName() == "has_value") ||
                         (isa<CXXConversionDecl>(cmd) && cmd->getReturnType()->isBooleanType()) ||
                         ook == OO_Star || ook == OO_Arrow;
-                    if (is_std_opt_readonly) return true;
+                    if (is_std_opt_readonly) {
+                        if (reads_external &&
+                            std_pure_observer_reads_external(cmd->getParent(), cmd)) {
+                            *reads_external = true;
+                        }
+                        return true;
+                    }
                 }
                 const CXXRecordDecl* eff_rd =
                     !eff_obj_ty.isNull() ? eff_obj_ty->getAsCXXRecordDecl()
@@ -6081,6 +6198,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 llvm::SmallVector<const Expr*, 4> call_args;
                 for (const Expr* arg : mcall->arguments()) call_args.push_back(arg);
                 if (eff_rd && is_std_pure_const_observer(eff_rd, cmd, call_args)) {
+                    if (reads_external && std_pure_observer_reads_external(eff_rd, cmd)) {
+                        *reads_external = true;
+                    }
                     return true;
                 }
             } else {
@@ -6091,6 +6211,31 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     }
                 }
                 if (is_pure_const_observer_op(call, callee)) {
+                    if (reads_external) {
+                        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+                            const OverloadedOperatorKind ook = ocall->getOperator();
+                            if (ook == OO_Star || ook == OO_Arrow || ook == OO_Subscript) {
+                                if (const auto* md = dyn_cast<CXXMethodDecl>(callee)) {
+                                    if (std_pure_observer_reads_external(md->getParent(), md)) {
+                                        *reads_external = true;
+                                    }
+                                }
+                            } else if (ocall->getNumArgs() == 2) {
+                                const QualType t0 =
+                                    ocall->getArg(0)->getType().getNonReferenceType();
+                                const QualType t1 =
+                                    ocall->getArg(1)->getType().getNonReferenceType();
+                                const bool is_null_or_nullopt_cmp =
+                                    t0->isNullPtrType() || t1->isNullPtrType() ||
+                                    is_std_nullopt_tag_type(t0) || is_std_nullopt_tag_type(t1);
+                                if (!is_null_or_nullopt_cmp &&
+                                    (type_reads_external_on_comparison(t0) ||
+                                     type_reads_external_on_comparison(t1))) {
+                                    *reads_external = true;
+                                }
+                            }
+                        }
+                    }
                     return true;
                 }
                 if (const auto* cmd = dyn_cast<CXXMethodDecl>(callee); cmd && cmd->isVirtual()) {
@@ -13401,6 +13546,19 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
     }
 
+    void maybe_invalidate_external_backed_for_mutated_obj(const Expr* raw_obj, OptCfgState& st) {
+        if (st.external_backed_places.empty()) return;
+        if (!is_plain_local_non_ref_write_target(raw_obj, st)) {
+            st.invalidate_external_backed_places();
+            return;
+        }
+        if (auto pk = extract_opt_place(raw_obj, true, st)) {
+            if (st.escaped_places.count(*pk)) {
+                st.invalidate_external_backed_places();
+            }
+        }
+    }
+
     bool invalidate_custom_opt_observer_receiver(const Expr* raw_obj,
                                                  const CXXMethodDecl* md,
                                                  QualType eff_obj_ty,
@@ -13658,6 +13816,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     const QualType rhs_ty =
                         !rhs_unwrapped.isNull() ? rhs_unwrapped : rhs->getType();
                     const bool is_std_opt_assign = is_std_opt;
+                    maybe_invalidate_external_backed_for_mutated_obj(
+                        mcall->getImplicitObjectArgument(), st);
                     invalidate_or_escape_enclosing_custom_opts(mcall->getImplicitObjectArgument(),
                                                                st, /*invalidate_now=*/true,
                                                                /*mark_escaped=*/!is_std_opt_assign);
@@ -13715,6 +13875,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (md->getIdentifier()) {
                         const llvm::StringRef name = md->getName();
                         if (name == "reset") {
+                            maybe_invalidate_external_backed_for_mutated_obj(
+                                mcall->getImplicitObjectArgument(), st);
                             invalidate_or_escape_enclosing_custom_opts(
                                 mcall->getImplicitObjectArgument(), st, /*invalidate_now=*/true,
                                 /*mark_escaped=*/!is_std_opt);
@@ -13738,6 +13900,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             return;
                         }
                         if (name == "emplace") {
+                            maybe_invalidate_external_backed_for_mutated_obj(
+                                mcall->getImplicitObjectArgument(), st);
                             invalidate_or_escape_enclosing_custom_opts(
                                 mcall->getImplicitObjectArgument(), st, /*invalidate_now=*/true,
                                 /*mark_escaped=*/!is_std_opt);
@@ -13763,6 +13927,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             return;
                         }
                         if (name == "swap") {
+                            maybe_invalidate_external_backed_for_mutated_obj(
+                                mcall->getImplicitObjectArgument(), st);
+                            if (call->getNumArgs() == 1) {
+                                maybe_invalidate_external_backed_for_mutated_obj(call->getArg(0),
+                                                                                 st);
+                            }
                             invalidate_or_escape_enclosing_custom_opts(
                                 mcall->getImplicitObjectArgument(), st, /*invalidate_now=*/true,
                                 /*mark_escaped=*/!is_std_opt);
@@ -13791,6 +13961,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 } else if (is_std_opt && md->getIdentifier() && md->getName() == "reset" &&
                            mcall->getNumArgs() == 0) {
                     const Expr* recv = mcall->getImplicitObjectArgument();
+                    maybe_invalidate_external_backed_for_mutated_obj(recv, st);
                     invalidate_or_escape_enclosing_custom_opts(recv, st, /*invalidate_now=*/true,
                                                                /*mark_escaped=*/false);
                     if (invalidate_receiver_object(recv, st)) {
@@ -13823,6 +13994,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return;
             }
             if (rd && md && is_std_benign_scalar_container_mutator(rd, md, args)) {
+                maybe_invalidate_external_backed_for_mutated_obj(
+                    mcall->getImplicitObjectArgument(), st);
                 invalidate_or_escape_enclosing_custom_opts(mcall->getImplicitObjectArgument(), st,
                                                            /*invalidate_now=*/true,
                                                            /*mark_escaped=*/false);
@@ -13931,6 +14104,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (is_optional_like_type(lhs_ty)) {
                     const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
                     const bool is_std_opt_assign = is_std_optional_method_on_receiver(lhs_ty, md);
+                    maybe_invalidate_external_backed_for_mutated_obj(lhs, st);
                     invalidate_or_escape_enclosing_custom_opts(lhs, st, /*invalidate_now=*/true,
                                                                /*mark_escaped=*/!is_std_opt_assign);
                     if (auto pk = extract_opt_place(lhs, true, st)) {
@@ -14061,6 +14235,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             st.invalidate_escaped_bools();
             st.invalidate_escaped_places();
             st.invalidate_globals();
+        } else {
+            maybe_invalidate_external_backed_for_mutated_obj(args[0], st);
+            maybe_invalidate_external_backed_for_mutated_obj(args[1], st);
         }
     }
 

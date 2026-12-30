@@ -21280,6 +21280,631 @@ int bad_r56_nested_side_effects_and_custom_opt(int i) {
 
 }  // namespace r56_array_init
 
+namespace r57_external_receiver_observers {
+
+void clear_backing();
+
+struct PtrOptProxy {
+    std::optional<int>* p;
+    bool has_value() const { return p->has_value(); }
+    int& operator*();
+};
+
+struct PtrBoolArrowProxy {
+    std::optional<int>* p;
+    bool has_value() const { return p->has_value(); }
+    explicit operator bool() const { return p->has_value(); }
+    int& operator*();
+};
+
+struct PtrBoolDerefProxy {
+    std::optional<int>* p;
+    bool has_value() const { return p->has_value(); }
+    explicit operator bool() const { return static_cast<bool>(*p); }
+    int& operator*();
+};
+
+struct PtrNotArrowProxy {
+    std::optional<int>* p;
+    bool has_value() const { return p->has_value(); }
+    bool operator!() const { return !p->has_value(); }
+    int& operator*();
+};
+
+struct RefOptProxy {
+    std::optional<int>& r;
+    bool has_value() const { return r.has_value(); }
+    int& operator*();
+};
+
+struct UniquePtrArrowProxy {
+    std::unique_ptr<std::optional<int>> up;
+    bool has_value() const { return up && up->has_value(); }
+    int& operator*();
+};
+
+struct UniquePtrDerefProxy {
+    std::unique_ptr<std::optional<int>> up;
+    bool has_value() const { return up && (*up).has_value(); }
+    int& operator*();
+};
+
+struct UniquePtrGetArrowProxy {
+    std::unique_ptr<std::optional<int>> up;
+    bool has_value() const { return up.get() != nullptr && up.get()->has_value(); }
+    int& operator*();
+};
+
+struct SharedPtrArrowProxy {
+    std::shared_ptr<std::optional<int>> sp;
+    bool has_value() const { return sp && sp->has_value(); }
+    int& operator*();
+};
+
+struct SharedPtrDerefProxy {
+    std::shared_ptr<std::optional<int>> sp;
+    bool has_value() const { return sp && (*sp).has_value(); }
+    int& operator*();
+};
+
+struct WeakPtrExpiredProxy {
+    std::weak_ptr<int> wp;
+    int fallback = 0;
+    bool has_value() const { return !wp.expired(); }
+    int& operator*();
+};
+
+struct RefWrapGetProxy {
+    std::reference_wrapper<std::optional<int>> rw;
+    bool has_value() const { return rw.get().has_value(); }
+    int& operator*();
+};
+
+struct RefWrapConvProxy {
+    std::reference_wrapper<std::optional<int>> rw;
+    bool has_value() const {
+        const std::optional<int>& ref = rw;
+        return ref.has_value();
+    }
+    int& operator*();
+};
+
+struct PtrHolder {
+    std::optional<int>* p;
+};
+
+struct NestedHolderPtrProxy {
+    PtrHolder h;
+    bool has_value() const { return h.p->has_value(); }
+    int& operator*();
+};
+
+struct ValHolder {
+    std::optional<int> v;
+};
+
+struct PtrToValHolderProxy {
+    ValHolder* h;
+    bool has_value() const { return h->v.has_value(); }
+    int& operator*();
+};
+
+struct BackingState {
+    bool ready = false;
+    int val = 0;
+    bool is_ready() const { return ready; }
+};
+
+struct HelperMethodPtrProxy {
+    BackingState* b;
+    bool has_value() const { return b->is_ready(); }
+    int& operator*();
+};
+
+struct GetterPtrProxy {
+    std::optional<int>* p;
+    std::optional<int>* get_ptr() const { return p; }
+    bool has_value() const { return get_ptr()->has_value(); }
+    int& operator*();
+};
+
+struct CustomSmartPtr {
+    std::optional<int>* p;
+    std::optional<int>* operator->() const { return p; }
+    std::optional<int>& operator*() const { return *p; }
+};
+
+struct CustomSmartArrowProxy {
+    CustomSmartPtr cp;
+    bool has_value() const { return cp->has_value(); }
+    int& operator*();
+};
+
+struct CustomSmartDerefProxy {
+    CustomSmartPtr cp;
+    bool has_value() const { return (*cp).has_value(); }
+    int& operator*();
+};
+
+struct ExpectedPtrProxy {
+    std::expected<int, int>* p;
+    bool has_value() const { return p->has_value(); }
+    int& operator*();
+};
+
+struct VecPtrProxy {
+    std::vector<int>* vp;
+    bool has_value() const { return !vp->empty(); }
+    int& operator*();
+};
+
+struct SpanIndexProxy {
+    std::span<std::optional<int>> s;
+    bool has_value() const { return !s.empty() && s[0].has_value(); }
+    int& operator*();
+};
+
+struct SpanFrontProxy {
+    std::span<std::optional<int>> s;
+    bool has_value() const { return !s.empty() && s.front().has_value(); }
+    int& operator*();
+};
+
+struct SpanIterArrowProxy {
+    std::span<std::optional<int>> s;
+    bool has_value() const { return !s.empty() && s.begin()->has_value(); }
+    int& operator*();
+};
+
+struct SpanIterDerefProxy {
+    std::span<std::optional<int>> s;
+    bool has_value() const { return !s.empty() && (*s.begin()).has_value(); }
+    int& operator*();
+};
+
+struct VecIterDerefProxy {
+    std::vector<std::optional<int>>::const_iterator it;
+    bool has_value() const { return (*it).has_value(); }
+    int& operator*();
+};
+
+struct StringViewCharProxy {
+    std::string_view sv;
+    int val = 0;
+    bool has_value() const { return !sv.empty() && sv[0] == '1'; }
+    int& operator*();
+};
+
+struct StringViewCmpProxy {
+    std::string_view sv;
+    int val = 0;
+    bool has_value() const { return sv == "ready"; }
+    int& operator*();
+};
+
+struct StringViewStartsWithProxy {
+    std::string_view sv;
+    int val = 0;
+    bool has_value() const { return sv.starts_with("ok"); }
+    int& operator*();
+};
+
+// Negative-control value-owning custom optionals (no external dereference in observer).
+struct OwnOpt {
+    std::optional<int> v;
+    bool has_value() const { return v.has_value(); }
+    explicit operator bool() const { return static_cast<bool>(v); }
+    int& operator*();
+};
+
+struct OwnExpected {
+    std::expected<int, int> v;
+    bool has_value() const { return v.has_value(); }
+    int& operator*();
+};
+
+struct OwnVecOpt {
+    std::vector<int> v;
+    bool has_value() const { return !v.empty(); }
+    int& operator*();
+};
+
+struct OwnUniquePtrNonNull {
+    std::unique_ptr<int> up;
+    bool has_value() const { return static_cast<bool>(up); }
+    int& operator*();
+};
+
+struct OwnUniquePtrGetNonNull {
+    std::unique_ptr<int> up;
+    bool has_value() const { return up.get() != nullptr; }
+    int& operator*();
+};
+
+struct OwnStringViewNonEmpty {
+    std::string_view sv;
+    int val = 0;
+    bool has_value() const { return !sv.empty(); }
+    int& operator*();
+};
+
+struct BaseOwnOpt {
+    std::optional<int> v;
+    bool base_has() const { return v.has_value(); }
+};
+
+struct DerivedOwnOpt : BaseOwnOpt {
+    bool has_value() const { return this->base_has(); }
+    int& operator*();
+};
+
+int bad_r57_codex_exact_ptr_proxy(std::optional<int>& backing) {
+    PtrOptProxy probe{&backing};
+    if (probe.has_value()) {
+        clear_backing();
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r57_bool_and_not_proxies(std::optional<int>& backing) {
+    int sum = 0;
+    {
+        PtrBoolArrowProxy probe{&backing};
+        if (probe) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrBoolDerefProxy probe{&backing};
+        if (probe) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrNotArrowProxy probe{&backing};
+        if (!probe) {
+            return sum;
+        }
+        clear_backing();
+        sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r57_ref_and_smart_ptr_proxies(std::optional<int>& backing,
+                                      std::shared_ptr<std::optional<int>> sp_in,
+                                      std::weak_ptr<int> wp_in) {
+    int sum = 0;
+    {
+        RefOptProxy probe{backing};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        UniquePtrArrowProxy probe{std::make_unique<std::optional<int>>(42)};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        UniquePtrDerefProxy probe{std::make_unique<std::optional<int>>(42)};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        UniquePtrGetArrowProxy probe{std::make_unique<std::optional<int>>(42)};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SharedPtrArrowProxy probe{sp_in};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SharedPtrDerefProxy probe{sp_in};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SharedPtrArrowProxy probe{sp_in};
+        if (probe.has_value()) {
+            sp_in->reset();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        WeakPtrExpiredProxy probe{wp_in};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        RefWrapGetProxy probe{std::ref(backing)};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        RefWrapConvProxy probe{std::ref(backing)};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return sum;
+}
+
+int bad_r57_nested_custom_expected_container_view_proxies(std::optional<int>& backing,
+                                                          ValHolder& vh,
+                                                          BackingState& bs,
+                                                          std::expected<int, int>& exp_backing,
+                                                          std::vector<int>& vec_backing,
+                                                          std::span<std::optional<int>> spn,
+                                                          std::string_view sv) {
+    int sum = 0;
+    {
+        NestedHolderPtrProxy probe{PtrHolder{&backing}};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrToValHolderProxy probe{&vh};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        HelperMethodPtrProxy probe{&bs};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        GetterPtrProxy probe{&backing};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        CustomSmartArrowProxy probe{CustomSmartPtr{&backing}};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        CustomSmartDerefProxy probe{CustomSmartPtr{&backing}};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        ExpectedPtrProxy probe{&exp_backing};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        VecPtrProxy probe{&vec_backing};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        VecPtrProxy probe{&vec_backing};
+        if (probe.has_value()) {
+            vec_backing.clear();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SpanIndexProxy probe{spn};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SpanFrontProxy probe{spn};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SpanIterArrowProxy probe{spn};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        SpanIterDerefProxy probe{spn};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        std::vector<std::optional<int>> ov{std::optional<int>(1)};
+        VecIterDerefProxy probe{ov.cbegin()};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        StringViewCharProxy probe{sv};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        StringViewCmpProxy probe{sv};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        StringViewStartsWithProxy probe{sv};
+        if (probe.has_value()) {
+            clear_backing();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return sum;
+}
+
+int bad_r57_direct_backing_mutations_and_saved_bool(std::optional<int>& backing) {
+    int sum = 0;
+    {
+        PtrOptProxy probe{&backing};
+        if (probe.has_value()) {
+            backing.reset();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrOptProxy probe{&backing};
+        if (probe.has_value()) {
+            backing = std::nullopt;
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrOptProxy probe{&backing};
+        std::optional<int> empty;
+        if (probe.has_value()) {
+            std::swap(backing, empty);
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        std::optional<int> local_backing = 7;
+        PtrOptProxy probe{&local_backing};
+        if (probe.has_value()) {
+            local_backing.reset();
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    {
+        PtrOptProxy probe{&backing};
+        bool ok = probe.has_value();
+        clear_backing();
+        if (ok) {
+            sum += *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return sum;
+}
+
+int ok_r57_value_owning_and_rechecked(std::optional<int>& backing, std::string_view sv) {
+    int sum = 0;
+    {
+        OwnOpt own{std::optional<int>(10)};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnOpt own{std::optional<int>(10)};
+        if (own) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnExpected own{std::expected<int, int>(11)};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnVecOpt own{std::vector<int>{12}};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnUniquePtrNonNull own{std::make_unique<int>(13)};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnUniquePtrGetNonNull own{std::make_unique<int>(14)};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        OwnStringViewNonEmpty own{sv};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        DerivedOwnOpt own{{std::optional<int>(15)}};
+        if (own.has_value()) {
+            clear_backing();
+            sum += *own;
+        }
+    }
+    {
+        PtrOptProxy probe{&backing};
+        if (probe.has_value()) {
+            clear_backing();
+            if (probe.has_value()) {
+                sum += *probe;
+            }
+        }
+    }
+    {
+        PtrOptProxy probe{&backing};
+        std::optional<int> unrelated = 1;
+        if (probe.has_value()) {
+            unrelated.reset();
+            sum += *probe;
+        }
+    }
+    return sum;
+}
+
+}  // namespace r57_external_receiver_observers
+
 
 
 

@@ -4521,6 +4521,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool tu_has_replacement_global_array_new = false;
     bool tu_has_replacement_global_delete = false;
     bool tu_has_replacement_global_array_delete = false;
+    struct UserComparisonOp {
+        OverloadedOperatorKind op = OO_None;
+        const FunctionDecl* fn = nullptr;
+        const FunctionTemplateDecl* ftd = nullptr;
+        const CXXRecordDecl* friend_class = nullptr;
+    };
+    llvm::SmallVector<UserComparisonOp, 32> tu_user_cmp_ops;
+    bool scanned_tu_user_cmp_ops = false;
     const FunctionDecl* current_opt_fn = nullptr;
     unsigned opt_default_expr_depth = 0;
     SourceLocation opt_diag_loc_override;
@@ -6582,8 +6590,17 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!rd || !rd->isInStdNamespace()) return false;
         const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd);
         if (!spec) return true;
-        if (!spec->isExplicitSpecialization()) return true;
-        return context.getSourceManager().isInSystemHeader(spec->getLocation());
+        const auto& sm = context.getSourceManager();
+        if (spec->isExplicitSpecialization()) {
+            const SourceLocation loc = spec->getLocation();
+            return loc.isValid() && sm.isInSystemHeader(sm.getExpansionLoc(loc));
+        }
+        if (const auto* partial = llvm::dyn_cast<ClassTemplatePartialSpecializationDecl*>(
+                spec->getSpecializedTemplateOrPartial())) {
+            const SourceLocation loc = partial->getLocation();
+            return loc.isValid() && sm.isInSystemHeader(sm.getExpansionLoc(loc));
+        }
+        return true;
     }
 
     static bool is_std_from_range_t(QualType qt) {
@@ -7004,7 +7021,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool is_std_pure_hash_key_type(QualType qt) const {
         if (qt.isNull()) return false;
         qt = qt.getNonReferenceType().getCanonicalType();
-        if (qt->isArithmeticType() || qt->isPointerType() || qt->isNullPtrType()) {
+        if (qt->isArithmeticType() || qt->isEnumeralType() || qt->isPointerType() ||
+            qt->isNullPtrType()) {
             return true;
         }
         const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
@@ -7111,13 +7129,379 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
+    static bool is_comparison_operator_kind(OverloadedOperatorKind ook) {
+        switch (ook) {
+            case OO_EqualEqual:
+            case OO_ExclaimEqual:
+            case OO_Less:
+            case OO_LessEqual:
+            case OO_Greater:
+            case OO_GreaterEqual:
+            case OO_Spaceship:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool is_system_header_loc(SourceLocation loc) const {
+        if (loc.isInvalid()) return false;
+        const auto& sm = context.getSourceManager();
+        return sm.isInSystemHeader(sm.getExpansionLoc(loc));
+    }
+
+    static bool is_template_constrained(const FunctionTemplateDecl* ftd) {
+        if (!ftd) return false;
+        if (const TemplateParameterList* tpl = ftd->getTemplateParameters()) {
+            if (tpl->hasAssociatedConstraints()) return true;
+            for (const NamedDecl* tp : *tpl) {
+                if (const auto* ttpd = dyn_cast<TemplateTypeParmDecl>(tp)) {
+                    if (ttpd->hasTypeConstraint()) return true;
+                    if (ttpd->hasDefaultArgument()) {
+                        auto is_dep_default = [](const auto& def_arg) -> bool {
+                            using DefTy = std::decay_t<decltype(def_arg)>;
+                            if constexpr (std::is_same_v<DefTy, QualType>) {
+                                return !def_arg.isNull() && def_arg->isDependentType();
+                            } else {
+                                const TemplateArgument& ta = def_arg.getArgument();
+                                return ta.getKind() == TemplateArgument::Type &&
+                                       !ta.getAsType().isNull() &&
+                                       ta.getAsType()->isDependentType();
+                            }
+                        };
+                        if (is_dep_default(ttpd->getDefaultArgument())) return true;
+                    }
+                } else if (const auto* nttp = dyn_cast<NonTypeTemplateParmDecl>(tp)) {
+                    if (nttp->getType()->isDependentType()) return true;
+                }
+            }
+        }
+        if (const FunctionDecl* tfn = ftd->getTemplatedDecl()) {
+            if (static_cast<bool>(tfn->getTrailingRequiresClause())) return true;
+            const QualType rty = tfn->getReturnType();
+            if (!rty.isNull() && rty->isDependentType() && !isa<AutoType>(rty.getTypePtr())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void collect_record_friend_comparison_ops(const CXXRecordDecl* rd) {
+        if (!rd || !rd->isThisDeclarationADefinition()) return;
+        const CXXRecordDecl* canon_rd = rd->getCanonicalDecl();
+        for (const FriendDecl* fr : rd->friends()) {
+            const NamedDecl* fnd = fr->getFriendDecl();
+            if (!fnd) continue;
+            if (const auto* fn = dyn_cast<FunctionDecl>(fnd)) {
+                if (isa<CXXMethodDecl>(fn) || fn->isImplicit()) continue;
+                const OverloadedOperatorKind ook = fn->getOverloadedOperator();
+                if (is_comparison_operator_kind(ook) && !is_system_header_loc(fn->getLocation())) {
+                    tu_user_cmp_ops.push_back({ook, fn, nullptr, canon_rd});
+                }
+            } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(fnd)) {
+                const FunctionDecl* tfn = ftd->getTemplatedDecl();
+                if (!tfn || isa<CXXMethodDecl>(tfn)) continue;
+                const OverloadedOperatorKind ook = tfn->getOverloadedOperator();
+                if (is_comparison_operator_kind(ook) && !is_system_header_loc(ftd->getLocation())) {
+                    tu_user_cmp_ops.push_back({ook, nullptr, ftd, canon_rd});
+                }
+            }
+        }
+    }
+
+    void collect_user_comparison_ops_in_dc(const DeclContext* dc,
+                                           llvm::DenseSet<const Decl*>& visited) {
+        if (!dc) return;
+        for (const Decl* d : dc->decls()) {
+            if (!d) continue;
+            if (const auto* nsd = dyn_cast<NamespaceDecl>(d)) {
+                if (is_system_header_loc(nsd->getLocation())) continue;
+                collect_user_comparison_ops_in_dc(nsd, visited);
+                continue;
+            }
+            if (isa<LinkageSpecDecl>(d) || isa<ExportDecl>(d)) {
+                if (is_system_header_loc(d->getLocation())) continue;
+                collect_user_comparison_ops_in_dc(cast<DeclContext>(d), visited);
+                continue;
+            }
+            if (const auto* ctd = dyn_cast<ClassTemplateDecl>(d)) {
+                if (is_system_header_loc(ctd->getLocation())) continue;
+                for (const ClassTemplateSpecializationDecl* spec : ctd->specializations()) {
+                    if (!spec || !spec->isThisDeclarationADefinition()) continue;
+                    if (is_system_header_loc(spec->getLocation())) continue;
+                    if (!visited.insert(spec).second) continue;
+                    collect_record_friend_comparison_ops(spec);
+                    collect_user_comparison_ops_in_dc(spec, visited);
+                }
+                continue;
+            }
+            if (const auto* rd = dyn_cast<CXXRecordDecl>(d)) {
+                if (!rd->isThisDeclarationADefinition()) continue;
+                if (is_system_header_loc(rd->getLocation())) continue;
+                if (!visited.insert(rd).second) continue;
+                collect_record_friend_comparison_ops(rd);
+                collect_user_comparison_ops_in_dc(rd, visited);
+                continue;
+            }
+            if (const auto* fn = dyn_cast<FunctionDecl>(d)) {
+                if (isa<CXXMethodDecl>(fn) || fn->isImplicit()) continue;
+                const OverloadedOperatorKind ook = fn->getOverloadedOperator();
+                if (is_comparison_operator_kind(ook) && !is_system_header_loc(fn->getLocation())) {
+                    tu_user_cmp_ops.push_back({ook, fn, nullptr, nullptr});
+                }
+                continue;
+            }
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                const FunctionDecl* tfn = ftd->getTemplatedDecl();
+                if (!tfn || isa<CXXMethodDecl>(tfn)) continue;
+                const OverloadedOperatorKind ook = tfn->getOverloadedOperator();
+                if (is_comparison_operator_kind(ook) && !is_system_header_loc(ftd->getLocation())) {
+                    tu_user_cmp_ops.push_back({ook, nullptr, ftd, nullptr});
+                }
+                continue;
+            }
+        }
+    }
+
+    void scan_tu_user_comparison_ops() {
+        if (scanned_tu_user_cmp_ops) return;
+        scanned_tu_user_cmp_ops = true;
+        const TranslationUnitDecl* tu = context.getTranslationUnitDecl();
+        if (!tu) return;
+        llvm::DenseSet<const Decl*> visited;
+        collect_user_comparison_ops_in_dc(tu, visited);
+    }
+
+    static bool is_enclosing_class_of_enum(const CXXRecordDecl* cls, const EnumDecl* ed) {
+        if (!cls || !ed) return false;
+        const CXXRecordDecl* canon_cls = cls->getCanonicalDecl();
+        for (const DeclContext* dc = ed->getDeclContext(); dc; dc = dc->getParent()) {
+            const auto* rd = dyn_cast<CXXRecordDecl>(dc);
+            if (!rd) break;
+            if (rd->getCanonicalDecl() == canon_cls) return true;
+        }
+        return false;
+    }
+
+    static void collect_enum_associated_namespaces(
+        const EnumDecl* ed,
+        llvm::SmallVectorImpl<const DeclContext*>& out) {
+        if (!ed) return;
+        const DeclContext* ns = ed->getEnclosingNamespaceContext();
+        while (ns) {
+            out.push_back(ns->getPrimaryContext());
+            if (const auto* nsd = dyn_cast<NamespaceDecl>(ns); nsd && nsd->isInline()) {
+                ns = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext() : nullptr;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool enum_pair_comparison_may_have_side_effects(QualType lhs,
+                                                    QualType rhs,
+                                                    bool is_ordering) {
+        if (lhs.isNull() || rhs.isNull()) return true;
+        lhs = lhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        rhs = rhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (lhs.isNull() || rhs.isNull()) return true;
+
+        scan_tu_user_comparison_ops();
+
+        const EnumDecl* lhs_ed = lhs->getAsEnumDecl();
+        const EnumDecl* rhs_ed = rhs->getAsEnumDecl();
+        if (!lhs_ed && !rhs_ed) return false;
+
+        llvm::SmallVector<const DeclContext*, 4> assoc_nss;
+        collect_enum_associated_namespaces(lhs_ed, assoc_nss);
+        if (rhs_ed && rhs_ed != lhs_ed) {
+            collect_enum_associated_namespaces(rhs_ed, assoc_nss);
+        }
+
+        auto op_matches_category = [&](OverloadedOperatorKind ook) -> bool {
+            if (is_ordering) {
+                return ook == OO_Less || ook == OO_LessEqual || ook == OO_Greater ||
+                       ook == OO_GreaterEqual || ook == OO_Spaceship;
+            }
+            return ook == OO_EqualEqual || ook == OO_ExclaimEqual;
+        };
+
+        auto is_non_enum_arithmetic = [](QualType qt) -> bool {
+            return qt->isArithmeticType() && !qt->isEnumeralType();
+        };
+
+        auto concrete_param_can_accept = [&](QualType param_ty, QualType arg_ty) -> bool {
+            if (param_ty.isNull() || arg_ty.isNull()) return false;
+            const QualType p =
+                param_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+            if (p == arg_ty) return true;
+            if (arg_ty->isEnumeralType() && !arg_ty->isScopedEnumeralType()) {
+                return is_non_enum_arithmetic(p);
+            }
+            if (is_non_enum_arithmetic(arg_ty)) {
+                return is_non_enum_arithmetic(p);
+            }
+            return false;
+        };
+
+        auto concrete_fn_matches = [&](const FunctionDecl* fn) -> bool {
+            if (!fn || fn->getNumParams() != 2) return false;
+            const QualType p0 = fn->getParamDecl(0)->getType();
+            const QualType p1 = fn->getParamDecl(1)->getType();
+            if (concrete_param_can_accept(p0, lhs) && concrete_param_can_accept(p1, rhs)) {
+                return true;
+            }
+            if (lhs != rhs && concrete_param_can_accept(p0, rhs) &&
+                concrete_param_can_accept(p1, lhs)) {
+                return true;
+            }
+            return false;
+        };
+
+        auto template_param_can_accept = [&](QualType param_ty, QualType arg_ty) -> bool {
+            if (param_ty.isNull() || arg_ty.isNull()) return false;
+            const QualType nr = param_ty.getNonReferenceType();
+            if (!nr->isDependentType()) {
+                return concrete_param_can_accept(nr, arg_ty);
+            }
+            const Type* t = nr.getCanonicalType().getTypePtr();
+            if (isa<PointerType, MemberPointerType, ArrayType, FunctionType, RecordType,
+                    TemplateSpecializationType, InjectedClassNameType>(t)) {
+                return false;
+            }
+            return true;
+        };
+
+        auto is_enclosing_cls = [&](const CXXRecordDecl* cls) -> bool {
+            return is_enclosing_class_of_enum(cls, lhs_ed) ||
+                   is_enclosing_class_of_enum(cls, rhs_ed);
+        };
+
+        auto ftd_reachable_from_enum = [&](const FunctionTemplateDecl* ftd,
+                                           const CXXRecordDecl* friend_cls,
+                                           OverloadedOperatorKind ook) -> bool {
+            if (friend_cls) {
+                return is_enclosing_cls(friend_cls);
+            }
+            const DeclContext* ns =
+                ftd->getDeclContext() ? ftd->getDeclContext()->getEnclosingNamespaceContext()
+                                      : nullptr;
+            while (ns) {
+                const DeclContext* prim = ns->getPrimaryContext();
+                if (prim->isTranslationUnit()) return true;
+                for (const DeclContext* ans : assoc_nss) {
+                    if (ans == prim) return true;
+                }
+                if (const auto* nsd = dyn_cast<NamespaceDecl>(ns); nsd && nsd->isInline()) {
+                    ns = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext()
+                                          : nullptr;
+                } else {
+                    break;
+                }
+            }
+            const DeclarationName dn = context.DeclarationNames.getCXXOperatorName(ook);
+            const Decl* canon_ftd = ftd->getCanonicalDecl();
+            for (const DeclContext* ans : assoc_nss) {
+                for (const NamedDecl* nd : ans->lookup(dn)) {
+                    if (const auto* usd = dyn_cast<UsingShadowDecl>(nd)) {
+                        if (usd->getUnderlyingDecl()->getCanonicalDecl() == canon_ftd) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto check_op = [&](const UserComparisonOp& op) -> bool {
+            if (!op_matches_category(op.op)) return false;
+            if (op.friend_class && !is_enclosing_cls(op.friend_class)) return false;
+            if (op.fn) {
+                return concrete_fn_matches(op.fn);
+            }
+            if (op.ftd) {
+                for (const FunctionDecl* spec : op.ftd->specializations()) {
+                    if (concrete_fn_matches(spec)) return true;
+                }
+                const FunctionDecl* tfn = op.ftd->getTemplatedDecl();
+                if (!tfn || tfn->getNumParams() != 2) return false;
+                const QualType p0 = tfn->getParamDecl(0)->getType();
+                const QualType p1 = tfn->getParamDecl(1)->getType();
+                const bool fwd_ok = template_param_can_accept(p0, lhs) &&
+                                    template_param_can_accept(p1, rhs);
+                const bool rev_ok = lhs != rhs && template_param_can_accept(p0, rhs) &&
+                                    template_param_can_accept(p1, lhs);
+                if (!fwd_ok && !rev_ok) return false;
+                const QualType p0_nr = p0.getNonReferenceType();
+                const QualType p1_nr = p1.getNonReferenceType();
+                const bool names_concrete_enum =
+                    (!p0_nr->isDependentType() && p0_nr->isEnumeralType()) ||
+                    (!p1_nr->isDependentType() && p1_nr->isEnumeralType());
+                if (names_concrete_enum) return true;
+                if (!is_template_constrained(op.ftd) &&
+                    ftd_reachable_from_enum(op.ftd, op.friend_class, op.op)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (const UserComparisonOp& op : tu_user_cmp_ops) {
+            if (check_op(op)) return true;
+        }
+
+        // Also inspect enclosing record friends directly for local enums inside function bodies.
+        auto check_local_enclosing_friends = [&](const EnumDecl* ed) -> bool {
+            if (!ed) return false;
+            for (const DeclContext* dc = ed->getDeclContext(); dc; dc = dc->getParent()) {
+                const auto* rd = dyn_cast<CXXRecordDecl>(dc);
+                if (!rd) break;
+                const CXXRecordDecl* def = rd->getDefinition();
+                if (!def) continue;
+                const CXXRecordDecl* canon_rd = def->getCanonicalDecl();
+                for (const FriendDecl* fr : def->friends()) {
+                    const NamedDecl* fnd = fr->getFriendDecl();
+                    if (!fnd) continue;
+                    if (const auto* fn = dyn_cast<FunctionDecl>(fnd)) {
+                        if (isa<CXXMethodDecl>(fn) || fn->isImplicit()) continue;
+                        const OverloadedOperatorKind ook = fn->getOverloadedOperator();
+                        if (is_comparison_operator_kind(ook) &&
+                            !is_system_header_loc(fn->getLocation()) &&
+                            check_op({ook, fn, nullptr, canon_rd})) {
+                            return true;
+                        }
+                    } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(fnd)) {
+                        const FunctionDecl* tfn = ftd->getTemplatedDecl();
+                        if (!tfn || isa<CXXMethodDecl>(tfn)) continue;
+                        const OverloadedOperatorKind ook = tfn->getOverloadedOperator();
+                        if (is_comparison_operator_kind(ook) &&
+                            !is_system_header_loc(ftd->getLocation()) &&
+                            check_op({ook, nullptr, ftd, canon_rd})) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        if (check_local_enclosing_friends(lhs_ed) ||
+            (rhs_ed && rhs_ed != lhs_ed && check_local_enclosing_friends(rhs_ed))) {
+            return true;
+        }
+        return false;
+    }
+
     bool type_comparison_may_have_side_effects(QualType qt,
                                                bool is_ordering,
                                                unsigned depth = 0) {
         if (qt.isNull() || depth > 8) return true;
         qt = context.getBaseElementType(qt.getNonReferenceType());
         if (qt.isNull()) return false;
-        if (is_trivial_non_ptr_scalar(qt) || qt->isPointerType() || qt->isMemberPointerType()) {
+        if (qt->isEnumeralType()) {
+            return enum_pair_comparison_may_have_side_effects(qt, qt, is_ordering);
+        }
+        if ((qt->isArithmeticType() && !qt->isEnumeralType()) || qt->isNullPtrType() ||
+            qt->isPointerType() || qt->isMemberPointerType()) {
             return false;
         }
         const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
@@ -7426,30 +7810,39 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return type_comparison_may_have_side_effects(lhs, is_ordering, depth);
         }
 
-        // Built-in arithmetic/pointer/nullptr_t/array-to-pointer comparisons, plus unscoped
-        // enum vs arithmetic. Scoped enums and distinct enum pairs never have safe built-in
-        // heterogeneous comparisons (any overload is user-defined).
-        auto is_builtin_non_enum_scalar_or_ptr = [](QualType qt) -> bool {
-            return qt->isArithmeticType() || qt->isNullPtrType() || qt->isPointerType() ||
+        // Built-in non-enum arithmetic/pointer/nullptr_t/array-to-pointer comparisons can
+        // never invoke overloaded operators. Unscoped enum vs non-enum arithmetic can invoke
+        // user-defined comparison operators. Scoped enums and distinct enum pairs never have
+        // safe built-in heterogeneous comparisons.
+        auto is_non_enum_arithmetic = [](QualType qt) -> bool {
+            return qt->isArithmeticType() && !qt->isEnumeralType();
+        };
+        auto is_builtin_non_enum_scalar_or_ptr = [&](QualType qt) -> bool {
+            return is_non_enum_arithmetic(qt) || qt->isNullPtrType() || qt->isPointerType() ||
                    qt->isMemberPointerType() || qt->isArrayType();
         };
         auto is_unscoped_enum = [](QualType qt) -> bool {
             return qt->isEnumeralType() && !qt->isScopedEnumeralType();
         };
-        if ((is_builtin_non_enum_scalar_or_ptr(lhs) && is_builtin_non_enum_scalar_or_ptr(rhs)) ||
-            (is_unscoped_enum(lhs) && rhs->isArithmeticType()) ||
-            (is_unscoped_enum(rhs) && lhs->isArithmeticType())) {
+        if (is_builtin_non_enum_scalar_or_ptr(lhs) && is_builtin_non_enum_scalar_or_ptr(rhs)) {
             return false;
+        }
+        if ((is_unscoped_enum(lhs) && is_non_enum_arithmetic(rhs)) ||
+            (is_unscoped_enum(rhs) && is_non_enum_arithmetic(lhs))) {
+            return enum_pair_comparison_may_have_side_effects(lhs, rhs, is_ordering);
         }
 
         // Standard comparison category tags (e.g., strong_ordering vs 0 / __unspec).
+        auto is_non_enum_integer = [](QualType qt) -> bool {
+            return qt->isIntegerType() && !qt->isEnumeralType();
+        };
         if (is_std_ordering_or_cmp_cat_type(lhs) &&
             (is_std_ordering_or_cmp_cat_type(rhs) || rhs->isNullPtrType() ||
-             rhs->isIntegerType())) {
+             is_non_enum_integer(rhs))) {
             return false;
         }
         if (is_std_ordering_or_cmp_cat_type(rhs) &&
-            (lhs->isNullPtrType() || lhs->isIntegerType())) {
+            (lhs->isNullPtrType() || is_non_enum_integer(lhs))) {
             return false;
         }
 
@@ -8055,12 +8448,93 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return has_custom_adl_swap_in_ns(def->getEnclosingNamespaceContext(), def);
     }
 
+    bool enum_has_custom_swap(const EnumDecl* ed) const {
+        if (!ed) return false;
+        const EnumDecl* canon_ed = ed->getCanonicalDecl();
+        auto fn_swaps_enum = [&](const FunctionDecl* fd) -> bool {
+            if (!fd || fd->getNumParams() < 2) return false;
+            const QualType p0 = fd->getParamDecl(0)->getType().getNonReferenceType();
+            const EnumDecl* p0_ed = p0->getAsEnumDecl();
+            return p0_ed && p0_ed->getCanonicalDecl() == canon_ed;
+        };
+        auto ftd_swaps_enum = [&](const FunctionTemplateDecl* ftd) -> bool {
+            if (!ftd) return false;
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                if (fn_swaps_enum(spec)) return true;
+            }
+            const FunctionDecl* tfn = ftd->getTemplatedDecl();
+            if (!tfn || tfn->getNumParams() < 2) return false;
+            const QualType p0 = tfn->getParamDecl(0)->getType().getNonReferenceType();
+            const QualType p1 = tfn->getParamDecl(1)->getType().getNonReferenceType();
+            auto param_ok = [&](QualType qt) -> bool {
+                if (!qt->isDependentType()) {
+                    const EnumDecl* ped = qt->getAsEnumDecl();
+                    return ped && ped->getCanonicalDecl() == canon_ed;
+                }
+                const Type* t = qt.getCanonicalType().getTypePtr();
+                return !isa<PointerType, MemberPointerType, ArrayType, FunctionType, RecordType,
+                            TemplateSpecializationType, InjectedClassNameType>(t);
+            };
+            if (!param_ok(p0) || !param_ok(p1)) return false;
+            if ((!p0->isDependentType() && p0->isEnumeralType()) ||
+                (!p1->isDependentType() && p1->isEnumeralType())) {
+                return true;
+            }
+            return !is_template_constrained(ftd);
+        };
+
+        for (const DeclContext* dc = ed->getDeclContext(); dc; dc = dc->getParent()) {
+            const auto* rd = dyn_cast<CXXRecordDecl>(dc);
+            if (!rd) break;
+            const CXXRecordDecl* def = rd->getDefinition();
+            if (!def) continue;
+            for (const FriendDecl* fr : def->friends()) {
+                const NamedDecl* fnd = fr->getFriendDecl();
+                if (!fnd || !fnd->getIdentifier() || fnd->getName() != "swap") continue;
+                if (is_system_header_loc(fnd->getLocation())) continue;
+                if (const auto* fd = dyn_cast<FunctionDecl>(fnd)) {
+                    if (fn_swaps_enum(fd)) return true;
+                } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(fnd)) {
+                    if (ftd_swaps_enum(ftd)) return true;
+                }
+            }
+        }
+
+        const IdentifierInfo& swap_id = context.Idents.get("swap");
+        const DeclarationName swap_name(&swap_id);
+        for (const DeclContext* cur = ed->getEnclosingNamespaceContext(); cur;) {
+            if (cur->isStdNamespace()) break;
+            for (const NamedDecl* nd : cur->lookup(swap_name)) {
+                const NamedDecl* target = nd;
+                if (const auto* usd = dyn_cast<UsingShadowDecl>(target)) {
+                    target = usd->getUnderlyingDecl();
+                }
+                if (!target || is_system_header_loc(target->getLocation())) continue;
+                if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+                    if (ftd_swaps_enum(ftd)) return true;
+                } else if (const auto* fd = dyn_cast<FunctionDecl>(target)) {
+                    if (fn_swaps_enum(fd)) return true;
+                }
+            }
+            if (const auto* nsd = dyn_cast<NamespaceDecl>(cur); nsd && nsd->isInline()) {
+                cur = nsd->getParent() ? nsd->getParent()->getEnclosingNamespaceContext() : nullptr;
+            } else {
+                break;
+            }
+        }
+        return false;
+    }
+
     bool type_swap_may_have_side_effects(QualType qt, unsigned depth = 0) {
         if (qt.isNull() || depth > 8) return true;
         if (type_ops_may_have_side_effects(qt, depth)) return true;
         qt = context.getBaseElementType(qt.getNonReferenceType());
         if (qt.isNull()) return false;
-        if (is_trivial_non_ptr_scalar(qt) || qt->isPointerType() || qt->isMemberPointerType()) {
+        if (qt->isEnumeralType()) {
+            return enum_has_custom_swap(qt->getAsEnumDecl());
+        }
+        if ((qt->isArithmeticType() && !qt->isEnumeralType()) || qt->isNullPtrType() ||
+            qt->isPointerType() || qt->isMemberPointerType()) {
             return false;
         }
         const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();

@@ -34,9 +34,11 @@
 #include <strings.h>
 #include <system_error>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 extern "C" {
@@ -12590,6 +12592,539 @@ void bad_r34_member_array_beyond_64(const R34Batch65& batch65,
     std::memcpy(buf, reinterpret_cast<const char*>(&ubatch) + 64 * sizeof(R34Packet) + 1, 1);
     // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
     std::memcpy(buf, reinterpret_cast<const char*>(&ushort) + 64 * sizeof(R34Packet), 1);
+}
+
+// ============================================================================
+// Round 35 regression tests: PRRT_kwDOWaTJHM7KaTAT
+// Overloaded enum comparisons, custom enum std::hash specializations, and
+// custom ADL enum swap must invalidate global/escaped engagement state while
+// plain enums with no overloaded operators remain pure (zero false positives).
+// ============================================================================
+
+static std::optional<int> g_r35_opt;
+
+// 1. Homogeneous scoped enum with overloaded operator== (exact Codex repro + wrappers).
+enum class R35EqEnum { A = 0, B = 1 };
+bool operator==(R35EqEnum a, R35EqEnum b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) == static_cast<int>(b);
+}
+
+struct R35DefaultEqBox {
+    R35EqEnum e = R35EqEnum::A;
+    bool operator==(const R35DefaultEqBox&) const = default;
+};
+
+// 2. Scoped enum with overloaded operator!= only.
+enum class R35NeEnum { A = 0, B = 1 };
+bool operator!=(R35NeEnum a, R35NeEnum b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) != static_cast<int>(b);
+}
+
+// 3. Scoped enum with overloaded operator< (ordering & ordered associative containers).
+enum class R35LtEnum { A = 0, B = 1 };
+bool operator<(R35LtEnum a, R35LtEnum b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) < static_cast<int>(b);
+}
+
+// 4. Scoped enum with overloaded operator<=> (C++20 synthesized <, <=, >, >=).
+enum class R35SpaceEnum { A = 0, B = 1 };
+std::strong_ordering operator<=>(R35SpaceEnum a, R35SpaceEnum b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) <=> static_cast<int>(b);
+}
+
+struct R35DefaultSpaceBox {
+    R35SpaceEnum e = R35SpaceEnum::A;
+    auto operator<=>(const R35DefaultSpaceBox&) const = default;
+};
+
+// 5. Inline namespace (both directions) and using-declaration ADL overloads.
+namespace r35_inline_outer {
+inline namespace v1 {
+enum class E { A = 0, B = 1 };
+}
+bool operator==(E a, E b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) == static_cast<int>(b);
+}
+}  // namespace r35_inline_outer
+
+namespace r35_inline_inner {
+enum class E { A = 0, B = 1 };
+inline namespace v1 {
+bool operator==(E a, E b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) == static_cast<int>(b);
+}
+}  // namespace v1
+}  // namespace r35_inline_inner
+
+namespace r35_using_ns {
+enum class E { A = 0, B = 1 };
+}
+namespace r35_using_ops {
+bool operator==(r35_using_ns::E a, r35_using_ns::E b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) == static_cast<int>(b);
+}
+}  // namespace r35_using_ops
+namespace r35_using_ns {
+using r35_using_ops::operator==;
+}
+
+// 6. Hidden friend inside enclosing class and class template.
+struct R35OuterClass {
+    enum class E { A = 0, B = 1 };
+    friend bool operator==(E a, E b) {
+        g_r35_opt.reset();
+        return static_cast<int>(a) == static_cast<int>(b);
+    }
+};
+
+template <class T>
+struct R35OuterTmpl {
+    enum class E { A = 0, B = 1 };
+    friend bool operator==(E a, E b) {
+        g_r35_opt.reset();
+        return static_cast<int>(a) == static_cast<int>(b);
+    }
+};
+
+struct R35NestedOuter {
+    struct Inner {
+        enum class E { A = 0, B = 1 };
+        friend bool operator==(E a, E b) {
+            g_r35_opt.reset();
+            return static_cast<int>(a) == static_cast<int>(b);
+        }
+    };
+};
+
+// 7. Heterogeneous unscoped enum vs arithmetic (non-template, constrained template, <=>, distinct enums).
+enum R35UnscopedIntEq { R35_UIE_0 = 0, R35_UIE_1 = 1 };
+bool operator==(R35UnscopedIntEq e, int v) {
+    g_r35_opt.reset();
+    return static_cast<int>(e) == v;
+}
+
+enum R35UnscopedTmpl { R35_UT_0 = 0, R35_UT_1 = 1 };
+template <class T>
+    requires std::is_same_v<T, R35UnscopedTmpl>
+bool operator==(T e, int v) {
+    g_r35_opt.reset();
+    return static_cast<int>(e) == v;
+}
+
+enum R35UnscopedOrd { R35_UO_0 = 0, R35_UO_1 = 1 };
+std::strong_ordering operator<=>(R35UnscopedOrd e, int v) {
+    g_r35_opt.reset();
+    return static_cast<int>(e) <=> v;
+}
+
+enum R35DistinctUE1 { R35_DUE1_0 = 0 };
+enum R35DistinctUE2 { R35_DUE2_0 = 0 };
+bool operator==(R35DistinctUE1 a, R35DistinctUE2 b) {
+    g_r35_opt.reset();
+    return static_cast<int>(a) == static_cast<int>(b);
+}
+
+// 8. Custom std::hash explicit & partial specializations for enums.
+enum class R35BadHashEnum { A = 0, B = 1 };
+enum class R35BadPartialHashEnum { A = 0, B = 1 };
+
+template <>
+struct std::hash<R35BadHashEnum> {
+    std::size_t operator()(R35BadHashEnum e) const {
+        g_r35_opt.reset();
+        return static_cast<std::size_t>(e);
+    }
+};
+
+template <class T>
+    requires std::is_same_v<T, R35BadPartialHashEnum>
+struct std::hash<T> {
+    std::size_t operator()(T e) const {
+        g_r35_opt.reset();
+        return static_cast<std::size_t>(e);
+    }
+};
+
+// 9. Custom ADL swap on enum.
+namespace r35_swap_ns {
+enum class E { A = 0, B = 1 };
+void swap(E& a, E& b) {
+    g_r35_opt.reset();
+    E tmp = a;
+    a = b;
+    b = tmp;
+}
+}  // namespace r35_swap_ns
+
+// 10. Plain enums with NO overloaded operators / custom hash / custom swap.
+enum class R35PlainStatus { Ok = 0, Err = 1 };
+enum R35PlainUnscoped { R35_PU_0 = 0, R35_PU_1 = 1 };
+
+struct R35PlainBox {
+    R35PlainStatus s = R35PlainStatus::Ok;
+    auto operator<=>(const R35PlainBox&) const = default;
+};
+
+// Positive cases (MUST warn): overloaded enum comparisons, custom hash, and ADL swap.
+
+int bad_r35_optional_enum_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35EqEnum> a(R35EqEnum::A), b(R35EqEnum::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_ne_synthesized() {
+    g_r35_opt.emplace(1);
+    std::optional<R35EqEnum> a(R35EqEnum::A), b(R35EqEnum::A);
+    (void)(a != b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_eq_value() {
+    g_r35_opt.emplace(1);
+    std::optional<R35EqEnum> a(R35EqEnum::A);
+    (void)(a == R35EqEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_ne_direct() {
+    g_r35_opt.emplace(1);
+    std::optional<R35NeEnum> a(R35NeEnum::A), b(R35NeEnum::A);
+    (void)(a != b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_vector_enum_eq(const std::vector<R35EqEnum>& a, const std::vector<R35EqEnum>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_array_enum_eq(const std::array<R35EqEnum, 2>& a, const std::array<R35EqEnum, 2>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_pair_enum_eq(const std::pair<R35EqEnum, int>& a, const std::pair<R35EqEnum, int>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_tuple_enum_eq(const std::tuple<R35EqEnum, int>& a,
+                          const std::tuple<R35EqEnum, int>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_variant_enum_eq(const std::variant<int, R35EqEnum>& a,
+                            const std::variant<int, R35EqEnum>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_expected_enum_val_eq(const std::expected<R35EqEnum, int>& a,
+                                 const std::expected<R35EqEnum, int>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_expected_enum_err_eq(const std::expected<int, R35EqEnum>& a,
+                                 const std::expected<int, R35EqEnum>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unordered_set_enum_eq_find(const std::unordered_set<R35EqEnum>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35EqEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_defaulted_struct_enum_eq(const R35DefaultEqBox& a, const R35DefaultEqBox& b) {
+    g_r35_opt.emplace(1);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_lt() {
+    g_r35_opt.emplace(1);
+    std::optional<R35LtEnum> a(R35LtEnum::A), b(R35LtEnum::B);
+    (void)(a < b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_vector_enum_lt(const std::vector<R35LtEnum>& a, const std::vector<R35LtEnum>& b) {
+    g_r35_opt.emplace(1);
+    (void)(a < b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_set_enum_lt_find(const std::set<R35LtEnum>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35LtEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_map_enum_lt_find(const std::map<R35LtEnum, int>& m) {
+    g_r35_opt.emplace(1);
+    (void)m.find(R35LtEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_spaceship_lt() {
+    g_r35_opt.emplace(1);
+    std::optional<R35SpaceEnum> a(R35SpaceEnum::A), b(R35SpaceEnum::B);
+    (void)(a < b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_spaceship_ge() {
+    g_r35_opt.emplace(1);
+    std::optional<R35SpaceEnum> a(R35SpaceEnum::A), b(R35SpaceEnum::B);
+    (void)(a >= b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_spaceship_3way() {
+    g_r35_opt.emplace(1);
+    std::optional<R35SpaceEnum> a(R35SpaceEnum::A), b(R35SpaceEnum::B);
+    (void)(a <=> b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_set_enum_spaceship_find(const std::set<R35SpaceEnum>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35SpaceEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_defaulted_struct_enum_spaceship(const R35DefaultSpaceBox& a,
+                                            const R35DefaultSpaceBox& b) {
+    g_r35_opt.emplace(1);
+    (void)(a < b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_inline_ns_outer_op() {
+    g_r35_opt.emplace(1);
+    std::optional<r35_inline_outer::E> a(r35_inline_outer::E::A), b(r35_inline_outer::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_inline_ns_inner_op() {
+    g_r35_opt.emplace(1);
+    std::optional<r35_inline_inner::E> a(r35_inline_inner::E::A), b(r35_inline_inner::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_using_decl_adl_op() {
+    g_r35_opt.emplace(1);
+    std::optional<r35_using_ns::E> a(r35_using_ns::E::A), b(r35_using_ns::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_hidden_friend_class_enum() {
+    g_r35_opt.emplace(1);
+    std::optional<R35OuterClass::E> a(R35OuterClass::E::A), b(R35OuterClass::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_hidden_friend_class_tmpl_enum() {
+    g_r35_opt.emplace(1);
+    std::optional<R35OuterTmpl<int>::E> a(R35OuterTmpl<int>::E::A), b(R35OuterTmpl<int>::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_nested_class_hidden_friend_enum() {
+    g_r35_opt.emplace(1);
+    std::optional<R35NestedOuter::Inner::E> a(R35NestedOuter::Inner::E::A),
+        b(R35NestedOuter::Inner::E::A);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unscoped_enum_vs_int_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedIntEq> a(R35_UIE_0);
+    (void)(a == 0);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_int_vs_unscoped_enum_reversed_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedIntEq> a(R35_UIE_0);
+    (void)(0 == a);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_int_vs_unscoped_enum_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<int> a(0);
+    (void)(a == R35_UIE_0);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_unscoped_vs_optional_int_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedIntEq> a(R35_UIE_0);
+    std::optional<int> b(0);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unscoped_enum_constrained_tmpl_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedTmpl> a(R35_UT_0);
+    (void)(a == 0);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unscoped_enum_constrained_tmpl_reversed_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedTmpl> a(R35_UT_0);
+    (void)(0 == a);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unscoped_enum_vs_int_spaceship_lt() {
+    g_r35_opt.emplace(1);
+    std::optional<R35UnscopedOrd> a(R35_UO_0);
+    (void)(a < 0);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_set_transparent_find_unscoped_ord(const std::set<int, std::less<>>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35_UO_0);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_distinct_unscoped_enums_eq() {
+    g_r35_opt.emplace(1);
+    std::optional<R35DistinctUE1> a(R35_DUE1_0);
+    std::optional<R35DistinctUE2> b(R35_DUE2_0);
+    (void)(a == b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unordered_set_explicit_hash_spec(const std::unordered_set<R35BadHashEnum>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35BadHashEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_unordered_set_partial_hash_spec(const std::unordered_set<R35BadPartialHashEnum>& s) {
+    g_r35_opt.emplace(1);
+    (void)s.find(R35BadPartialHashEnum::A);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_member_swap() {
+    g_r35_opt.emplace(1);
+    std::optional<r35_swap_ns::E> a(r35_swap_ns::E::A), b(r35_swap_ns::E::B);
+    a.swap(b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r35_optional_enum_std_swap() {
+    g_r35_opt.emplace(1);
+    std::optional<r35_swap_ns::E> a(r35_swap_ns::E::A), b(r35_swap_ns::E::B);
+    std::swap(a, b);
+    return *g_r35_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn): plain enums with no overloaded operators remain pure.
+
+int good_r35_plain_enums_and_non_overlapping_ops(
+    std::optional<R35PlainStatus> ps1,
+    std::optional<R35PlainStatus> ps2,
+    std::optional<R35PlainUnscoped> pu1,
+    std::optional<R35PlainUnscoped> pu2,
+    const std::vector<R35PlainStatus>& pv1,
+    const std::vector<R35PlainStatus>& pv2,
+    const std::array<R35PlainStatus, 2>& pa1,
+    const std::array<R35PlainStatus, 2>& pa2,
+    const std::pair<R35PlainStatus, int>& pp1,
+    const std::pair<R35PlainStatus, int>& pp2,
+    const std::tuple<R35PlainStatus, int>& pt1,
+    const std::tuple<R35PlainStatus, int>& pt2,
+    const std::variant<int, R35PlainStatus>& pvar1,
+    const std::variant<int, R35PlainStatus>& pvar2,
+    const std::expected<R35PlainStatus, int>& pexp1,
+    const std::expected<R35PlainStatus, int>& pexp2,
+    const std::set<R35PlainStatus>& pset,
+    const std::map<R35PlainStatus, int>& pmap,
+    const std::unordered_set<R35PlainStatus>& puset,
+    const R35PlainBox& pb1,
+    const R35PlainBox& pb2,
+    std::optional<R35EqEnum> oeq1,
+    std::optional<R35EqEnum> oeq2,
+    std::optional<R35SpaceEnum> osp1,
+    std::optional<R35SpaceEnum> osp2) {
+    g_r35_opt.emplace(42);
+
+    // Plain scoped enum wrappers, containers, defaulted comparisons, and swap.
+    (void)(ps1 == ps2);
+    (void)(ps1 != ps2);
+    (void)(ps1 < ps2);
+    (void)(ps1 <= ps2);
+    (void)(ps1 > ps2);
+    (void)(ps1 >= ps2);
+    (void)(ps1 <=> ps2);
+    (void)(ps1 == R35PlainStatus::Ok);
+    ps1.swap(ps2);
+    std::swap(ps1, ps2);
+    (void)(pv1 == pv2);
+    (void)(pv1 < pv2);
+    (void)(pa1 == pa2);
+    (void)(pp1 == pp2);
+    (void)(pt1 == pt2);
+    (void)(pvar1 == pvar2);
+    (void)(pexp1 == pexp2);
+    (void)pset.find(R35PlainStatus::Ok);
+    (void)pmap.find(R35PlainStatus::Ok);
+    (void)puset.find(R35PlainStatus::Ok);
+    (void)(pb1 == pb2);
+    (void)(pb1 < pb2);
+
+    // Plain unscoped enum homogeneous & vs-int comparisons.
+    (void)(pu1 == pu2);
+    (void)(pu1 != pu2);
+    (void)(pu1 < pu2);
+    (void)(pu1 == 0);
+    (void)(0 == pu1);
+    (void)(pu1 < 1);
+    (void)(pu1 == std::optional<int>(0));
+
+    // Comparing optional<BadCmpEnum> with std::nullopt never invokes enum comparison.
+    (void)(oeq1 == std::nullopt);
+    (void)(std::nullopt != oeq1);
+
+    // Non-overlapping operator categories stay pure:
+    // R35EqEnum only overloads == (not <), R35SpaceEnum only overloads <=> (not ==).
+    (void)(oeq1 < oeq2);
+    (void)(osp1 == osp2);
+
+    return *g_r35_opt;
 }
 
 

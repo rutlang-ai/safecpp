@@ -4227,6 +4227,548 @@ int ok_round41_safe_cases(bool cond) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round42_live_temp_shared_ptr_ownership_real_stl(self):
+        src = self.root / 'r42_temp_shared_ptr_ownership.cc'
+        src.write_text(r'''
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
+
+struct CastBase {
+    std::vector<int> v{42};
+    virtual ~CastBase() = default;
+};
+
+struct CastDerived : CastBase {};
+
+struct Holder {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct PairHolder {
+    std::shared_ptr<std::vector<int>> a;
+    std::shared_ptr<std::vector<int>> b;
+};
+
+struct NestedHolder {
+    PairHolder inner;
+};
+
+struct Resettable {
+    std::shared_ptr<std::vector<int>> a;
+    void drop();
+    int peek() const;
+};
+
+struct DropBox {
+    explicit DropBox(std::shared_ptr<std::vector<int>>) {}
+    ~DropBox() {}
+};
+
+void take_shared(std::shared_ptr<std::vector<int>>);
+void opaque_lref(std::shared_ptr<std::vector<int>>&);
+void opaque_rref(std::shared_ptr<std::vector<int>>&&);
+void opaque_cref(const std::shared_ptr<std::vector<int>>&);
+
+int bad_cases(bool cond, std::size_t n) {
+    int acc = 0;
+
+#ifdef TEST_AFTER_SEMICOLON_DIRECT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (std::shared_ptr<std::vector<int>>(p), p.reset());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_AFTER_SEMICOLON_TWO_TEMPS_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (std::shared_ptr<std::vector<int>>(p), std::shared_ptr<std::vector<int>>(p), p.reset());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_AFTER_SEMICOLON_HOLDER_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (Holder{p}, p.reset());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_AFTER_SEMICOLON_LAMBDA_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        ([p] {}, p.reset());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_AFTER_SEMICOLON_VECTOR_INIT_LIST_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (std::vector<std::shared_ptr<std::vector<int>>>{p}, p.reset());
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_CONDITIONAL_TERNARY_TEMP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((cond ? (void)std::shared_ptr<std::vector<int>>(p) : (void)0), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_CONDITIONAL_SHORT_CIRCUIT_TEMP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((cond && (std::shared_ptr<std::vector<int>>(p), true)), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_DYNAMIC_CAST_TEMP_BAD
+    {
+        auto p = std::make_shared<CastBase>();
+        auto it = p->v.begin();
+        int v = (std::dynamic_pointer_cast<CastDerived>(p), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_WEAK_LOCK_TEMP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::weak_ptr<std::vector<int>> w = p;
+        auto it = p->begin();
+        int v = (w.lock(), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_CONSUMED_BY_VALUE_TEMP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (take_shared(std::shared_ptr<std::vector<int>>(p)), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_TEMP_RESET_SELF_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::shared_ptr<std::vector<int>>(std::move(p)).reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_TEMP_OPTIONAL_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::optional<std::shared_ptr<std::vector<int>>>(std::move(p)).reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_TEMP_VECTOR_MOVE_CLEAR_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> vec;
+        vec.push_back(std::move(p));
+        int v = (std::vector<std::shared_ptr<std::vector<int>>>(std::move(vec)).clear(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_TEMP_VECTOR_FILL_COUNT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::vector<std::shared_ptr<std::vector<int>>>(n, p), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_TEMP_DROP_BOX_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (DropBox(p), (p.reset(), *it));
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPT_ARROW_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::optional<std::shared_ptr<std::vector<int>>>(p)->reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPT_STAR_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((*std::optional<std::shared_ptr<std::vector<int>>>(p)).reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPT_VALUE_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::optional<std::shared_ptr<std::vector<int>>>(p).value().reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_ARRAY_SUBSCRIPT_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::array<std::shared_ptr<std::vector<int>>, 1>{p}[0].reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_ARRAY_FRONT_ASSIGN_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((std::array<std::shared_ptr<std::vector<int>>, 1>{p}.front() = nullptr), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_NESTED_HOLDER_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (NestedHolder{PairHolder{p, nullptr}}.inner.a.reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPT_SWAP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::optional<std::shared_ptr<std::vector<int>>> empty_opt;
+        int v = (std::optional<std::shared_ptr<std::vector<int>>>(p).swap(empty_opt),
+                 empty_opt.reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_VEC_SWAP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::shared_ptr<std::vector<int>>> v;
+        v.push_back(p);
+        std::vector<std::shared_ptr<std::vector<int>>> empty_vec;
+        int res = (std::vector<std::shared_ptr<std::vector<int>>>(std::move(v)).swap(empty_vec),
+                   empty_vec.clear(), p.reset(), *it);
+        acc += res;
+    }
+#endif
+
+#ifdef TEST_HOLDER_FIELD_SWAP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::shared_ptr<std::vector<int>> empty;
+        int v = (Holder{p}.sp.swap(empty), empty.reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_STD_SWAP_ARRAY_ELEM_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::shared_ptr<std::vector<int>> empty;
+        int v = (std::swap(empty, std::array<std::shared_ptr<std::vector<int>>, 1>{p}[0]),
+                 empty.reset(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_STD_EXCHANGE_ARRAY_ELEM_RESET_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (std::exchange(std::array<std::shared_ptr<std::vector<int>>, 1>{p}[0], nullptr).reset(),
+                 p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPT_ASSIGN_NULLOPT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((std::optional<std::shared_ptr<std::vector<int>>>(p) = std::nullopt), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_VARIANT_ASSIGN_INT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((std::variant<int, std::shared_ptr<std::vector<int>>>(p) = 0), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_PAIR_ASSIGN_EMPTY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((std::pair<std::shared_ptr<std::vector<int>>, int>(p, 0) = {}), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_RESETTABLE_ASSIGN_EMPTY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ((Resettable{p} = {}), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_RESETTABLE_DROP_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (Resettable{p}.drop(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_CALL_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = ([p]() mutable { p.reset(); }(), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPAQUE_LREF_ARRAY_ELEM_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (opaque_lref(std::array<std::shared_ptr<std::vector<int>>, 1>{p}[0]), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+#ifdef TEST_OPAQUE_RREF_OPT_DEREF_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        int v = (opaque_rref(*std::optional<std::shared_ptr<std::vector<int>>>(p)), p.reset(), *it);
+        acc += v;
+    }
+#endif
+
+    (void)cond;
+    (void)n;
+    return acc;
+}
+
+int ok_cases(bool cond, std::shared_ptr<std::vector<int>> param_p) {
+    int acc = 0;
+
+    // Exact Codex P2 repro: live temporary shared_ptr keeps vector alive across p.reset().
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    int v1 = (std::shared_ptr<std::vector<int>>(p1), (p1.reset(), *it1));
+    acc += v1;
+
+    // Parameter shared_ptr kept alive by temporary copy.
+    auto it2 = param_p->begin();
+    int v2 = (std::shared_ptr<std::vector<int>>(param_p), (param_p.reset(), *it2));
+    acc += v2;
+
+    // Two live temporaries.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    int v3 = (std::shared_ptr<std::vector<int>>(p3), std::shared_ptr<std::vector<int>>(p3),
+              (p3.reset(), *it3));
+    acc += v3;
+
+    // Composite temporaries: aggregate, std::pair, std::tuple, std::array, lambda,
+    // std::optional, std::vector initializer_list, and std::exchange.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    int v4 = ((void)Holder{p4}, (p4.reset(), *it4));
+    acc += v4;
+
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    int v5 = (std::pair{p5, 0}, (p5.reset(), *it5));
+    acc += v5;
+
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    int v6 = (std::tuple{p6, 0}, (p6.reset(), *it6));
+    acc += v6;
+
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    int v7 = ((void)std::array<std::shared_ptr<std::vector<int>>, 1>{p7}, (p7.reset(), *it7));
+    acc += v7;
+
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    int v8 = ((void)[p8] {}, (p8.reset(), *it8));
+    acc += v8;
+
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    int v9 = (std::optional<std::shared_ptr<std::vector<int>>>(p9), (p9.reset(), *it9));
+    acc += v9;
+
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    int v10 = (std::vector<std::shared_ptr<std::vector<int>>>{p10}, (p10.reset(), *it10));
+    acc += v10;
+
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    int v11 = ((void)std::exchange(p11, nullptr), *it11);
+    acc += v11;
+
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    int v12 = cond ? (std::shared_ptr<std::vector<int>>(p12), (p12.reset(), *it12)) : 0;
+    acc += v12;
+
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    int v13 = (PairHolder{p13, p13}.a.reset(), (p13.reset(), *it13));
+    acc += v13;
+
+    // std::initializer_list backing array holds a shared_ptr copy until the semicolon,
+    // so clearing the temporary vector still keeps the pointee alive until full-expr end.
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    int v14 = (std::vector<std::shared_ptr<std::vector<int>>>{std::move(p14)}.clear(), *it14);
+    acc += v14;
+
+    // Const accessors, const-ref observer, and swapping sole owner into live optional stay clean.
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    int v15 = ((void)Resettable{p15}.peek(), (p15.reset(), *it15));
+    acc += v15;
+
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = p16->begin();
+    int v16 = (opaque_cref(std::array<std::shared_ptr<std::vector<int>>, 1>{p16}[0]),
+               (p16.reset(), *it16));
+    acc += v16;
+
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    std::optional<std::shared_ptr<std::vector<int>>> dst_opt17;
+    std::optional<std::shared_ptr<std::vector<int>>>(std::move(p17)).swap(dst_opt17);
+    acc += *it17;
+
+    auto p18 = std::make_shared<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    int v18 = ((void)std::optional<std::shared_ptr<std::vector<int>>>(p18).has_value(),
+               (p18.reset(), *it18));
+    acc += v18;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_AFTER_SEMICOLON_DIRECT_BAD',
+            '-DTEST_AFTER_SEMICOLON_TWO_TEMPS_BAD',
+            '-DTEST_AFTER_SEMICOLON_HOLDER_BAD',
+            '-DTEST_AFTER_SEMICOLON_LAMBDA_BAD',
+            '-DTEST_AFTER_SEMICOLON_VECTOR_INIT_LIST_BAD',
+            '-DTEST_CONDITIONAL_TERNARY_TEMP_BAD',
+            '-DTEST_CONDITIONAL_SHORT_CIRCUIT_TEMP_BAD',
+            '-DTEST_DYNAMIC_CAST_TEMP_BAD',
+            '-DTEST_WEAK_LOCK_TEMP_BAD',
+            '-DTEST_CONSUMED_BY_VALUE_TEMP_BAD',
+            '-DTEST_TEMP_RESET_SELF_BAD',
+            '-DTEST_TEMP_OPTIONAL_RESET_BAD',
+            '-DTEST_TEMP_VECTOR_MOVE_CLEAR_BAD',
+            '-DTEST_TEMP_VECTOR_FILL_COUNT_BAD',
+            '-DTEST_TEMP_DROP_BOX_BAD',
+            '-DTEST_OPT_ARROW_RESET_BAD',
+            '-DTEST_OPT_STAR_RESET_BAD',
+            '-DTEST_OPT_VALUE_RESET_BAD',
+            '-DTEST_ARRAY_SUBSCRIPT_RESET_BAD',
+            '-DTEST_ARRAY_FRONT_ASSIGN_BAD',
+            '-DTEST_NESTED_HOLDER_RESET_BAD',
+            '-DTEST_OPT_SWAP_BAD',
+            '-DTEST_VEC_SWAP_BAD',
+            '-DTEST_HOLDER_FIELD_SWAP_BAD',
+            '-DTEST_STD_SWAP_ARRAY_ELEM_BAD',
+            '-DTEST_STD_EXCHANGE_ARRAY_ELEM_RESET_BAD',
+            '-DTEST_OPT_ASSIGN_NULLOPT_BAD',
+            '-DTEST_VARIANT_ASSIGN_INT_BAD',
+            '-DTEST_PAIR_ASSIGN_EMPTY_BAD',
+            '-DTEST_RESETTABLE_ASSIGN_EMPTY_BAD',
+            '-DTEST_RESETTABLE_DROP_BAD',
+            '-DTEST_MUTABLE_LAMBDA_CALL_BAD',
+            '-DTEST_OPAQUE_LREF_ARRAY_ELEM_BAD',
+            '-DTEST_OPAQUE_RREF_OPT_DEREF_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

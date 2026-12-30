@@ -18244,4 +18244,371 @@ int ok_r41_weak_ptr_safe() {
     return acc;
 }
 
+struct R42PairHolder {
+    std::shared_ptr<std::vector<int>> a;
+    std::shared_ptr<std::vector<int>> b;
+};
+
+struct R42NestedHolder {
+    R42PairHolder inner;
+};
+
+struct R42Resettable {
+    std::shared_ptr<std::vector<int>> a;
+    void drop();
+    int peek() const;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R42RefHolder {
+    std::shared_ptr<std::vector<int>>& sp;
+};
+
+struct R42DropBox {
+    explicit R42DropBox(std::shared_ptr<std::vector<int>>) {}
+    ~R42DropBox() {}
+};
+
+void r42_take_shared(std::shared_ptr<std::vector<int>>);
+void r42_opaque_lref(std::shared_ptr<std::vector<int>>&);
+void r42_opaque_rref(std::shared_ptr<std::vector<int>>&&);
+void r42_opaque_cref(const std::shared_ptr<std::vector<int>>&);
+
+int ok_r42_temp_shared_ptr_keeps_alive(bool cond, std::shared_ptr<std::vector<int>> param_p) {
+    int acc = 0;
+
+    // Direct Codex P2 repro: live temporary shared_ptr keeps vector alive across p.reset().
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    int v1 = (std::shared_ptr<std::vector<int>>(p1), (p1.reset(), *it1));
+    acc += v1;
+
+    // Parameter shared_ptr kept alive by live temporary copy across param_p.reset().
+    auto it2 = param_p->begin();
+    int v2 = (std::shared_ptr<std::vector<int>>(param_p), (param_p.reset(), *it2));
+    acc += v2;
+
+    // Two live temporaries keep vector alive across p.reset() inside full-expression.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    int v3 = (std::shared_ptr<std::vector<int>>(p3), std::shared_ptr<std::vector<int>>(p3),
+              (p3.reset(), *it3));
+    acc += v3;
+
+    // Composite aggregate temporary holding shared_ptr keeps vector alive until semicolon.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    int v4 = ((void)R41Holder{p4}, (p4.reset(), *it4));
+    acc += v4;
+
+    // Composite std::pair and std::array temporaries holding shared_ptr.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    int v5 = ((void)std::pair<std::shared_ptr<std::vector<int>>, int>(p5, 0), (p5.reset(), *it5));
+    acc += v5;
+
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    int v6 = ((void)std::array<std::shared_ptr<std::vector<int>>, 1>{p6}, (p6.reset(), *it6));
+    acc += v6;
+
+    // Lambda closure capturing shared_ptr by value keeps vector alive until semicolon.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    int v7 = ((void)[p7] {}, (p7.reset(), *it7));
+    acc += v7;
+
+    // Multi-capture lambda temporary survives an inner branch join without losing ownership.
+    auto p8a = std::make_shared<std::vector<int>>(1, 42);
+    auto p8b = std::make_shared<std::vector<int>>(1, 99);
+    auto it8 = p8a->begin();
+    int v8 = ((void)[p8a, p8b] {}, (void)(cond ? 1 : 2), (p8a.reset(), *it8));
+    acc += v8;
+
+    // Temporary vector copy from a container with guaranteed ownership keeps vector alive.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> vec9;
+    vec9.push_back(p9);
+    int v9 = (std::vector<std::shared_ptr<std::vector<int>>>(vec9), (vec9.clear(), p9.reset(), *it9));
+    acc += v9;
+
+    // std::exchange returns a temporary shared_ptr keeping old pointee alive until semicolon.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    int v10 = (std::exchange(p10, nullptr), *it10);
+    acc += v10;
+
+    // Temporary created unconditionally on the branch where p.reset() and *it execute.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    int v11 = cond ? (std::shared_ptr<std::vector<int>>(p11), (p11.reset(), *it11)) : 0;
+    acc += v11;
+
+    // Aliasing shared_ptr temporary shares control block and keeps pointee alive.
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    int dummy12 = 0;
+    int v12 = (std::shared_ptr<int>(p12, &dummy12), (p12.reset(), *it12));
+    acc += v12;
+
+    // Two-field composite temporary: resetting field `a` leaves field `b` owning `p13`.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    int v13 = (R42PairHolder{p13, p13}.a.reset(), (p13.reset(), *it13));
+    acc += v13;
+
+    // Const method / const-ref observer / non-mutable lambda call do not downgrade temporary.
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    int v14 = ((void)R42Resettable{p14}.peek(), (p14.reset(), *it14));
+    acc += v14;
+
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    int v15 = (r42_opaque_cref(std::array<std::shared_ptr<std::vector<int>>, 1>{p15}[0]),
+               (p15.reset(), *it15));
+    acc += v15;
+
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = p16->begin();
+    int v16 = ((void)[p16]() { return p16->size(); }(), (p16.reset(), *it16));
+    acc += v16;
+
+    // Swapping one field of a two-field composite temporary keeps sibling field `b` alive.
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    std::shared_ptr<std::vector<int>> empty17;
+    int v17 = (R42PairHolder{p17, p17}.a.swap(empty17), empty17.reset(), p17.reset(), *it17);
+    acc += v17;
+
+    return acc;
+}
+
+void bad_r42_temp_shared_ptr_ownership(bool cond, std::size_t n) {
+    // Temporary dies at semicolon; dereference after semicolon MUST still warn.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    (std::shared_ptr<std::vector<int>>(p1), p1.reset());
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Two temporaries both die at semicolon; second dtor excludes itself and invalidates.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    (std::shared_ptr<std::vector<int>>(p2), std::shared_ptr<std::vector<int>>(p2), p2.reset());
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Composite aggregate temporary dies at semicolon; dereference after semicolon warns.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    ((void)R41Holder{p3}, p3.reset());
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Composite lambda temporary dies at semicolon; dereference after semicolon warns.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    ((void)[p4] {}, p4.reset());
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Conditional temporary on only ONE arm of ternary must NOT count as guaranteed owner.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    int v5 = ((cond ? (void)std::shared_ptr<std::vector<int>>(p5) : (void)0),
+              (p5.reset(), *it5)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v5);
+
+    // Conditional temporary inside short-circuit && must NOT count as guaranteed owner.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    int v6 = ((void)(cond && (std::shared_ptr<std::vector<int>>(p6), true)),
+              (p6.reset(), *it6)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v6);
+
+    // Composite temporary initialized with conditional field must NOT guarantee ownership.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    int v7 = ((void)R41Holder{cond ? p7 : std::shared_ptr<std::vector<int>>{}},
+              (p7.reset(), *it7)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v7);
+
+    // Potentially empty dynamic_pointer_cast temporary must NOT suppress invalidation.
+    auto p8 = std::make_shared<CastBase>();
+    auto it8 = p8->v.begin();
+    int v8 = (std::dynamic_pointer_cast<CastDerived>(p8),
+              (p8.reset(), *it8)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v8);
+
+    // Potentially empty weak_ptr::lock() temporary must NOT suppress invalidation.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w9 = p9;
+    auto it9 = p9->begin();
+    int v9 = (w9.lock(),
+              (p9.reset(), *it9)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v9);
+
+    // Consumed temporary (passed by value) is no longer guaranteed live at p.reset().
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    int v10 = (r42_take_shared(std::shared_ptr<std::vector<int>>(p10)),
+               (p10.reset(), *it10)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v10);
+
+    // Resetting the sole temporary owner invalidates immediately.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    int v11 = (std::shared_ptr<std::vector<int>>(std::move(p11)).reset(),
+               *it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v11);
+
+    // Resetting the temporary copy before p.reset() leaves no live owner at p.reset().
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    int v12 = (std::shared_ptr<std::vector<int>>(p12).reset(),
+               (p12.reset(), *it12)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v12);
+
+    // Assigning nullptr to the temporary copy before p.reset() leaves no live owner.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    int v13 = ((std::shared_ptr<std::vector<int>>(p13) = nullptr),
+               (p13.reset(), *it13)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v13);
+
+    // Resetting the sole subobject field of a composite temporary invalidates immediately.
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    int v14 = (R41Holder{std::move(p14)}.sp.reset(),
+               *it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v14);
+
+    // Non-owning temporaries (weak_ptr, ref-capturing lambda, ref-field holder, dropping ctor).
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    int v15 = (std::weak_ptr<std::vector<int>>(p15),
+               (p15.reset(), *it15)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v15);
+
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = p16->begin();
+    int v16 = ((void)[&p16] {},
+               (p16.reset(), *it16)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v16);
+
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    int v17 = ((void)R42RefHolder{p17},
+               (p17.reset(), *it17)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v17);
+
+    auto p18 = std::make_shared<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    int v18 = (R42DropBox(p18),
+               (p18.reset(), *it18)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v18);
+
+    // Fill vector temporary with runtime count `n` (could be 0) cannot guarantee ownership.
+    auto p19 = std::make_shared<std::vector<int>>(1, 42);
+    auto it19 = p19->begin();
+    int v19 = (std::vector<std::shared_ptr<std::vector<int>>>(n, p19),
+               (p19.reset(), *it19)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v19);
+
+    // Copied vector temporary after pop_back() cannot guarantee ownership.
+    auto p20 = std::make_shared<std::vector<int>>(1, 42);
+    auto it20 = p20->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> vec20;
+    vec20.push_back(p20);
+    vec20.pop_back();
+    int v20 = (std::vector<std::shared_ptr<std::vector<int>>>(vec20),
+               (p20.reset(), *it20)); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v20);
+
+    // Accessor / nested subobject .reset() and operator= on temporaries.
+    auto p21 = std::make_shared<std::vector<int>>(1, 42);
+    auto it21 = p21->begin();
+    int v21 = (std::array<std::shared_ptr<std::vector<int>>, 1>{p21}[0].reset(),
+               p21.reset(), *it21); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v21);
+
+    auto p22 = std::make_shared<std::vector<int>>(1, 42);
+    auto it22 = p22->begin();
+    int v22 = ((std::array<std::shared_ptr<std::vector<int>>, 1>{p22}.front() = nullptr),
+               p22.reset(), *it22); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v22);
+
+    auto p23 = std::make_shared<std::vector<int>>(1, 42);
+    auto it23 = p23->begin();
+    int v23 = (R42NestedHolder{R42PairHolder{p23, nullptr}}.inner.a.reset(),
+               p23.reset(), *it23); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v23);
+
+    // Subobject/composite .swap(), std::swap(), and std::exchange() on temporaries.
+    auto p24 = std::make_shared<std::vector<int>>(1, 42);
+    auto it24 = p24->begin();
+    std::shared_ptr<std::vector<int>> empty24;
+    int v24 = (R41Holder{p24}.sp.swap(empty24), empty24.reset(),
+               p24.reset(), *it24); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v24);
+
+    auto p25 = std::make_shared<std::vector<int>>(1, 42);
+    auto it25 = p25->begin();
+    std::shared_ptr<std::vector<int>> empty25;
+    int v25 = (std::swap(empty25, std::array<std::shared_ptr<std::vector<int>>, 1>{p25}[0]),
+               empty25.reset(), p25.reset(), *it25); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v25);
+
+    auto p26 = std::make_shared<std::vector<int>>(1, 42);
+    auto it26 = p26->begin();
+    int v26 = (std::exchange(std::array<std::shared_ptr<std::vector<int>>, 1>{p26}[0], nullptr).reset(),
+               p26.reset(), *it26); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v26);
+
+    auto p27 = std::make_shared<std::vector<int>>(1, 42);
+    auto it27 = p27->begin();
+    std::vector<std::shared_ptr<std::vector<int>>> vec27;
+    vec27.push_back(p27);
+    std::vector<std::shared_ptr<std::vector<int>>> empty_vec27;
+    int v27 = (std::vector<std::shared_ptr<std::vector<int>>>(std::move(vec27)).swap(empty_vec27),
+               empty_vec27.clear(), p27.reset(), *it27); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v27);
+
+    // Whole-object operator= on composite temporaries.
+    auto p28 = std::make_shared<std::vector<int>>(1, 42);
+    auto it28 = p28->begin();
+    int v28 = ((std::pair<std::shared_ptr<std::vector<int>>, int>(p28, 0) = {}),
+               p28.reset(), *it28); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v28);
+
+    auto p29 = std::make_shared<std::vector<int>>(1, 42);
+    auto it29 = p29->begin();
+    int v29 = ((R42Resettable{p29} = {}),
+               p29.reset(), *it29); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v29);
+
+    // Non-const opaque method and mutable lambda call on composite temporaries.
+    auto p30 = std::make_shared<std::vector<int>>(1, 42);
+    auto it30 = p30->begin();
+    int v30 = (R42Resettable{p30}.drop(),
+               p30.reset(), *it30); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v30);
+
+    auto p31 = std::make_shared<std::vector<int>>(1, 42);
+    auto it31 = p31->begin();
+    int v31 = ([p31]() mutable { p31.reset(); }(),
+               p31.reset(), *it31); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v31);
+
+    // Mutable lvalue/rvalue ref arguments rooted at temporary subobjects/elements.
+    auto p32 = std::make_shared<std::vector<int>>(1, 42);
+    auto it32 = p32->begin();
+    int v32 = (r42_opaque_lref(std::array<std::shared_ptr<std::vector<int>>, 1>{p32}[0]),
+               p32.reset(), *it32); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v32);
+
+    auto p33 = std::make_shared<std::vector<int>>(1, 42);
+    auto it33 = p33->begin();
+    int v33 = (r42_opaque_rref(std::move(std::array<std::shared_ptr<std::vector<int>>, 1>{p33}[0])),
+               p33.reset(), *it33); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v33);
+}
+
 }  // namespace lifetime_ext_tests

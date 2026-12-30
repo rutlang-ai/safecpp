@@ -6,6 +6,7 @@
 #include "safecpp/trap.h"
 
 #include <array>
+#include <bit>
 #include <bitset>
 #include <compare>
 #include <cstdarg>
@@ -11703,6 +11704,440 @@ int good_r32_no_replacement_global_alloc_keeps_containers_pure(
         (void)local_s;
     }
     return *g_r32_opt;
+}
+
+// ============================================================================
+// Round 33 regression tests: PRRT_kwDOWaTJHM7KZLKO
+// Restrict OutParamAnalyzer bool_guards to unescaped automatic non-volatile
+// locals owned by the current function so externally mutable/global/static/
+// thread_local/volatile/reference/captured booleans cannot preserve stale
+// conditional initialization facts across calls or reads.
+// ============================================================================
+
+bool g_r33_success = false;
+static bool g_r33_static_success = false;
+extern bool g_r33_extern_success;
+thread_local bool g_r33_tl_success = false;
+
+void r33_set_success();
+
+struct R33BoolState {
+    static bool s_ok;
+};
+bool R33BoolState::s_ok = false;
+
+// Positive cases (MUST warn)
+
+// Exact Codex repro: global bool assigned try_fill(out), mutated by opaque call, returned.
+bool bad_r33_global_bool_mutated_by_call(SAFECPP_OUT_PARAM int* out) {
+    g_r33_success = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return g_r33_success;
+}
+
+void bad_r33_void_global_bool_mutated_by_call(SAFECPP_OUT_PARAM int* out) {
+    g_r33_success = r31_try_fill(out);
+    r33_set_success();
+    if (g_r33_success) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *out = 0;
+}
+
+bool bad_r33_global_bool_no_call(SAFECPP_OUT_PARAM int* out) {
+    g_r33_success = r31_try_fill(out);
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return g_r33_success;
+}
+
+bool bad_r33_static_global_bool(SAFECPP_OUT_PARAM int* out) {
+    g_r33_static_success = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return g_r33_static_success;
+}
+
+bool bad_r33_extern_global_bool(SAFECPP_OUT_PARAM int* out) {
+    g_r33_extern_success = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return g_r33_extern_success;
+}
+
+bool bad_r33_class_static_bool(SAFECPP_OUT_PARAM int* out) {
+    R33BoolState::s_ok = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return R33BoolState::s_ok;
+}
+
+bool bad_r33_static_local_bool_assign(SAFECPP_OUT_PARAM int* out) {
+    static bool ok = false;
+    ok = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+bool bad_r33_static_local_bool_init(SAFECPP_OUT_PARAM int* out) {
+    static bool ok = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+bool bad_r33_thread_local_global_bool(SAFECPP_OUT_PARAM int* out) {
+    g_r33_tl_success = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return g_r33_tl_success;
+}
+
+bool bad_r33_thread_local_local_bool(SAFECPP_OUT_PARAM int* out) {
+    thread_local bool ok = false;
+    ok = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+bool bad_r33_volatile_local_bool(SAFECPP_OUT_PARAM int* out) {
+    volatile bool ok = r31_try_fill(out);
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-volatile"
+bool bad_r33_volatile_assign_expr_return(SAFECPP_OUT_PARAM int* out) {
+    volatile bool ok = false;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return (ok = r31_try_fill(out));
+}
+#pragma clang diagnostic pop
+
+bool bad_r33_ref_param_bool(bool& ok, SAFECPP_OUT_PARAM int* out) {
+    ok = r31_try_fill(out);
+    r33_set_success();
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+bool bad_r33_rvalue_ref_escaped_local_bool(SAFECPP_OUT_PARAM int* out) {
+    bool ok = r31_try_fill(out);
+    bool&& rr = std::move(ok);
+    rr = true;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+void bad_r33_lambda_captured_outer_bool(int* out) {
+    bool ok = false;
+    auto lam = [&](SAFECPP_OUT_PARAM int* p) -> bool {
+        ok = r31_try_fill(p);
+        r33_set_success();
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return ok;
+    };
+    (void)lam(out);
+}
+
+void bad_r33_lambda_init_capture_bool(int* out) {
+    auto lam = [ok = false](SAFECPP_OUT_PARAM int* p) mutable -> bool {
+        ok = r31_try_fill(p);
+        r33_set_success();
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return ok;
+    };
+    (void)lam(out);
+}
+
+bool bad_r33_global_bool_comma_after_call(SAFECPP_OUT_PARAM int* out) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ((g_r33_success = r31_try_fill(out)), r33_set_success(), g_r33_success);
+}
+
+// Negative cases (MUST NOT warn)
+
+bool good_r33_local_bool_across_opaque_call(SAFECPP_OUT_PARAM int* out) {
+    bool ok = r31_try_fill(out);
+    r33_set_success();
+    return ok;
+}
+
+bool good_r33_const_local_bool_across_opaque_call(SAFECPP_OUT_PARAM int* out) {
+    const bool ok = r31_try_fill(out);
+    r33_set_success();
+    return ok;
+}
+
+bool good_r33_value_param_bool_across_opaque_call(bool ok, SAFECPP_OUT_PARAM int* out) {
+    ok = r31_try_fill(out);
+    r33_set_success();
+    return ok;
+}
+
+bool good_r33_local_copy_of_global_assign_before_call(SAFECPP_OUT_PARAM int* out) {
+    bool ok = (g_r33_success = r31_try_fill(out));
+    r33_set_success();
+    return ok;
+}
+
+bool good_r33_direct_return_nonvolatile_global_assign(SAFECPP_OUT_PARAM int* out) {
+    return (g_r33_success = r31_try_fill(out));
+}
+
+void good_r33_lambda_own_local_bool(int* out) {
+    auto lam = [](SAFECPP_OUT_PARAM int* p) -> bool {
+        bool ok = r31_try_fill(p);
+        r33_set_success();
+        return ok;
+    };
+    (void)lam(out);
+}
+
+// ============================================================================
+// Round 33 regression tests: PRRT_kwDOWaTJHM7KZLKT
+// Preserve array extent when checking padding byte ranges across 1D/multi-D
+// C arrays and std::array, while keeping unknown-extent pointers conservative.
+// ============================================================================
+
+void good_r33_padding_array_extent_safe(int fd,
+                                        std::FILE* fp,
+                                        const R31Packet* unknown_ptr,
+                                        const R31Packet (*row_ptr)[3],
+                                        const std::array<R31Packet, 3>* arr_ptr,
+                                        size_t dyn_idx) {
+    R31Packet packets[2]{{'a', 1}, {'b', 2}};
+    R31Packet grid[2][3]{{{'a', 1}, {'b', 2}, {'c', 3}}, {{'d', 4}, {'e', 5}, {'f', 6}}};
+    std::array<R31Packet, 2> arr{{{'a', 1}, {'b', 2}}};
+    std::array<std::array<R31Packet, 3>, 2> sgrid{
+        {{{{'a', 1}, {'b', 2}, {'c', 3}}}, {{{'d', 4}, {'e', 5}, {'f', 6}}}}};
+    std::array<R31Packet, 100> big{};
+    R31Trailing tr[2]{{1, 'x'}, {2, 'y'}};
+    char buf[64]{};
+
+    // Exact Codex repro: copying packets[1].tag via byte offset past first element.
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + sizeof(R31Packet),
+                sizeof(packets[1].tag));
+    std::memmove(buf, reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1);
+    (void)std::memcmp(packets, reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1);
+    (void)write(fd, reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1);
+    (void)send(fd, reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1, 0);
+    (void)sendto(fd, reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1, 0, nullptr, 0);
+    (void)std::fwrite(reinterpret_cast<const char*>(packets) + sizeof(R31Packet), 1, 1, fp);
+
+    // Later-element fields via various pointer / subscript / bit_cast / std::byte forms.
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(packets) + sizeof(R31Packet) +
+                    offsetof(R31Packet, value),
+                sizeof(packets[1].value));
+    std::memcpy(buf, &packets[1], sizeof(packets[1].tag));
+    std::memcpy(buf, packets + 1, sizeof(packets[1].tag));
+    std::memcpy(buf, 1 + packets, sizeof(packets[1].tag));
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets[0]) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(std::data(packets)) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const std::byte*>(packets) + sizeof(R31Packet), 1);
+    std::memcpy(buf, std::bit_cast<const char*>(static_cast<const R31Packet*>(packets)) +
+                         sizeof(R31Packet),
+                1);
+    std::memcpy(buf, __builtin_bit_cast(const char*, static_cast<const R31Packet*>(packets)) +
+                         sizeof(R31Packet),
+                1);
+    std::memcpy(buf, &reinterpret_cast<const char*>(packets)[sizeof(R31Packet)], 1);
+
+    const char* const raw_packets = reinterpret_cast<const char*>(packets);
+    std::memcpy(buf, raw_packets + sizeof(R31Packet), 1);
+    const R31Packet* const p1 = &packets[1];
+    std::memcpy(buf, reinterpret_cast<const char*>(p1) + offsetof(R31Packet, value),
+                sizeof(int));
+
+    // Spanning non-padding boundary between packets[0].value and packets[1].tag.
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + offsetof(R31Packet, value),
+                sizeof(int) + sizeof(char));
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets[1]) - 1, 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets[1]) - sizeof(R31Packet), 1);
+
+    // Trailing-padding struct: copying initialized fields of element 1.
+    std::memcpy(buf, reinterpret_cast<const char*>(tr) + sizeof(R31Trailing),
+                sizeof(tr[1].id) + sizeof(tr[1].tag));
+
+    // Multi-dimensional C arrays.
+    std::memcpy(buf, reinterpret_cast<const char*>(grid) + 4 * sizeof(R31Packet), 1);
+    std::memcpy(buf,
+                reinterpret_cast<const char*>(&grid) + 5 * sizeof(R31Packet) +
+                    offsetof(R31Packet, value),
+                sizeof(int));
+    std::memcpy(buf, reinterpret_cast<const char*>(grid[1]) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(grid + 1) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&grid[1][2]) + offsetof(R31Packet, value),
+                sizeof(int));
+    std::memcpy(buf, reinterpret_cast<const char*>(grid[dyn_idx]) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(row_ptr) + sizeof(R31Packet), 1);
+
+    // std::array (1D, 2D, and >64 elements).
+    std::memcpy(buf, reinterpret_cast<const char*>(arr.data()) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&arr) + sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&arr[1]) + offsetof(R31Packet, value),
+                sizeof(int));
+    std::memcpy(buf, reinterpret_cast<const char*>(std::data(arr)) + sizeof(R31Packet), 1);
+    std::memcpy(buf, arr.data() + 1, 1);
+    std::memcpy(buf, &arr.front() + 1, 1);
+    std::memcpy(buf, &arr.back(), 1);
+    std::memcpy(buf, &arr.back() - 1, 1);
+    std::memcpy(buf, &arr.at(1), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(sgrid.data()) + 4 * sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&sgrid[1][2]) + offsetof(R31Packet, value),
+                sizeof(int));
+    std::memcpy(buf, reinterpret_cast<const char*>(big.data()) + 80 * sizeof(R31Packet), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(&big) + 80 * sizeof(R31Packet), 1);
+
+    // Zero-length copies are always safe even with out-of-bounds or negative offsets.
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + 2 * sizeof(R31Packet), 0);
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) - 1, 0);
+
+    // Unknown-extent pointer: safe within the pointed-to element or row.
+    std::memcpy(buf, unknown_ptr, 1);
+    std::memcpy(buf, unknown_ptr + 1, 1);
+    std::memcpy(buf, &unknown_ptr[1], 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(unknown_ptr + 1) + offsetof(R31Packet, value),
+                sizeof(int));
+    std::memcpy(buf, row_ptr[1], 1);
+    std::memcpy(buf, row_ptr + 1, 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(row_ptr[1]) + sizeof(R31Packet), 1);
+    std::memcpy(buf, arr_ptr[1].data(), 1);
+    std::memcpy(buf, (arr_ptr + 1)->data(), 1);
+    std::memcpy(buf, reinterpret_cast<const char*>(arr_ptr[1].data()) + sizeof(R31Packet), 1);
+    std::memcpy(buf, &arr_ptr[1].back(), 1);
+}
+
+void bad_r33_padding_array_extent_leaks(std::FILE* fp,
+                                        const R31Packet* unknown_ptr,
+                                        const R31Packet (*row_ptr)[3],
+                                        const std::array<R31Packet, 3>* arr_ptr,
+                                        size_t dyn_idx) {
+    R31Packet pkt{'a', 1};
+    R31Packet row[3]{{'a', 1}, {'b', 2}, {'c', 3}};
+    R31Packet packets[2]{{'a', 1}, {'b', 2}};
+    R31Packet packets3[3]{{'a', 1}, {'b', 2}, {'c', 3}};
+    R31Packet grid[2][3]{{{'a', 1}, {'b', 2}, {'c', 3}}, {{'d', 4}, {'e', 5}, {'f', 6}}};
+    std::array<R31Packet, 2> arr{{{'a', 1}, {'b', 2}}};
+    std::array<R31Packet, 3> arr3{{{'a', 1}, {'b', 2}, {'c', 3}}};
+    std::array<std::array<R31Packet, 3>, 2> sgrid{
+        {{{{'a', 1}, {'b', 2}, {'c', 3}}}, {{{'d', 4}, {'e', 5}, {'f', 6}}}}};
+    std::array<R31Packet, 100> big{};
+    R31Trailing tr[2]{{1, 'x'}, {2, 'y'}};
+    char buf[64]{};
+
+    // Hitting element 1's internal padding.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + sizeof(R31Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, packets + 1, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &packets[1], 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(packets, reinterpret_cast<const char*>(packets) + sizeof(R31Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(reinterpret_cast<const char*>(packets) + sizeof(R31Packet) + 1, 1, 1, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, std::bit_cast<const char*>(static_cast<const R31Packet*>(packets)) +
+                         sizeof(R31Packet) + 1,
+                1);
+
+    // Spanning element 0's trailing padding into element 1.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(tr) + sizeof(R31Trailing) - 1, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&tr[1]) - 1, 1);
+
+    // Spanning from element 0's value across element 1's tag into element 1's internal padding.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + offsetof(R31Packet, value),
+                sizeof(int) + sizeof(char) + 1);
+
+    // Spanning across a full intermediate element (element 1).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets3) + offsetof(R31Packet, value),
+                sizeof(int) + sizeof(R31Packet) + sizeof(char));
+
+    // Exceeding total array extent or negative offset.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + 2 * sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) + 2 * sizeof(R31Packet) - 1, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, packets + 2, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &packets[2], 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(packets) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets[1]) - sizeof(R31Packet) - 1, 1);
+
+    // Multi-dimensional C array padding and out-of-bounds.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(grid) + 4 * sizeof(R31Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(grid) + 6 * sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, grid + 2, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(grid[dyn_idx]) + 3 * sizeof(R31Packet), 1);
+
+    // std::array padding, out-of-bounds, and negative offset.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(arr.data()) + sizeof(R31Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(arr.data()) + 2 * sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(arr.data()) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr.back() + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(big.data()) + 80 * sizeof(R31Packet) + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(sgrid.data()) + 6 * sizeof(R31Packet), 1);
+
+    // Single object / concrete array out-of-bounds and unknown-extent pointers (conservative).
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &row + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &arr3 + 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, (&arr3 + 1)->data(), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, grid[1] + 4, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(row_ptr[1]) + 3 * sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(row_ptr + 1) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(arr_ptr[1].data()) + 3 * sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>((arr_ptr + 1)->data()) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(unknown_ptr) + sizeof(R31Packet), 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(unknown_ptr) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(unknown_ptr + 1) - 1, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&packets[dyn_idx]) + sizeof(R31Packet), 1);
+}
+
+static R31Packet g_r33_default_packets[2]{{'a', 1}, {'b', 2}};
+
+void bad_r33_default_param_ptr_not_followed(const R31Packet* const p = g_r33_default_packets) {
+    char buf[16]{};
+    // Default argument must not be treated as a guaranteed 2-element extent.
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(p) + sizeof(R31Packet), 1);
 }
 
 

@@ -12328,4 +12328,303 @@ void bad_r29_bco_same_slot_double_close() {
         fclose(p);  // expected-warning {{double release/close of resource handle}}
     }
 }
+
+// ============================================================================
+// Round 30: Prune constant short-circuit & conditional outcomes after side effects
+// ============================================================================
+
+extern "C" void tick_r30();
+
+// Default argument helpers (side-effecting constant short-circuit & conditionals).
+void sink_land_false_r30(bool = ((tick_r30(), false) && (open("a", 0) >= 0))) {}
+void sink_lor_true_r30(bool = ((tick_r30(), true) || (open("a", 0) >= 0))) {}
+void sink_land_int_zero_r30(bool = ((tick_r30(), 0) && (open("a", 0) >= 0))) {}
+void sink_lor_int_one_r30(bool = ((tick_r30(), 1) || (open("a", 0) >= 0))) {}
+void sink_nested_land_r30(bool = (((tick_r30(), true) && (tick_r30(), false)) &&
+                                  (open("a", 0) >= 0))) {}
+void sink_nested_lor_r30(bool = (((tick_r30(), true) && (tick_r30(), true)) ||
+                                 (open("a", 0) >= 0))) {}
+void sink_nested_lor_false_r30(bool = (((tick_r30(), false) || (tick_r30(), false)) &&
+                                       (open("a", 0) >= 0))) {}
+void sink_cond_false_r30(int = ((tick_r30(), false) ? open("a", 0) : -1)) {}
+void sink_cond_true_r30(int = ((tick_r30(), true) ? -1 : open("a", 0))) {}
+void sink_cond_int_zero_r30(int = ((tick_r30(), 0) ? open("a", 0) : -1)) {}
+void sink_bco_one_r30(int = ((tick_r30(), 1) ?: open("a", 0))) {}
+void sink_lnot_comma_r30(bool = (!(tick_r30(), true) && (open("a", 0) >= 0))) {}
+void sink_bool_cast_comma_r30(bool = (static_cast<bool>((tick_r30(), 0)) && (open("a", 0) >= 0))) {}
+void sink_nested_cond_land_r30(
+    bool = ((tick_r30(), true) ? ((tick_r30(), false) && (open("a", 0) >= 0))
+                               : (open("b", 0) >= 0))) {}
+
+void sink_land_true_leak_r30(bool = ((tick_r30(), true) && (open("a", 0) >= 0))) {}
+void sink_lor_false_leak_r30(bool = ((tick_r30(), false) || (open("a", 0) >= 0))) {}
+void sink_lhs_open_land_false_r30(bool = ((open("a", 0), false) && (open("b", 0) >= 0))) {}
+void sink_lhs_open_lor_true_r30(bool = ((open("a", 0), true) || (open("b", 0) >= 0))) {}
+void sink_cond_true_leak_r30(int = ((tick_r30(), true) ? open("a", 0) : -1)) {}
+void sink_cond_false_leak_r30(int = ((tick_r30(), false) ? -1 : open("a", 0))) {}
+void sink_bco_zero_leak_r30(int = ((tick_r30(), 0) ?: open("a", 0))) {}
+void sink_lnot_false_leak_r30(bool = (!(tick_r30(), false) && (open("a", 0) >= 0))) {}
+
+// Default member initializer structs.
+struct DmiSafeShortCircuitR30 {
+    bool b1 = ((tick_r30(), false) && (open("a", 0) >= 0));
+    bool b2 = ((tick_r30(), true) || (open("a", 0) >= 0));
+    int fd1 = ((tick_r30(), false) ? open("a", 0) : -1);
+    int fd2 = ((tick_r30(), true) ? -1 : open("a", 0));
+    int fd3 = ((tick_r30(), 1) ?: open("a", 0));
+};
+
+struct DmiCloseInLhsLandR30 {
+    int fd = open("a", 0);
+    bool done = ((close(fd), false) && (open("b", 0) >= 0));
+};
+
+struct DmiCloseInLhsLorR30 {
+    int fd = open("a", 0);
+    bool done = ((close(fd), true) || (open("b", 0) >= 0));
+};
+
+struct DmiCloseInRhsLandTrueR30 {
+    int fd = open("a", 0);
+    bool done = ((tick_r30(), true) && (close(fd), true));
+};
+
+struct DmiCloseInRhsLorFalseR30 {
+    int fd = open("a", 0);
+    bool done = ((tick_r30(), false) || (close(fd), false));
+};
+
+struct DmiLeakLandTrueR30 {
+    bool b = ((tick_r30(), true) && (open("a", 0) >= 0));
+};
+
+struct DmiLeakLorFalseR30 {
+    bool b = ((tick_r30(), false) || (open("a", 0) >= 0));
+};
+
+struct DmiLeakLhsOnlyR30 {
+    bool b = ((open("a", 0), false) && (open("b", 0) >= 0));
+};
+
+struct DmiLeakBcoZeroR30 {
+    int fd = ((tick_r30(), 0) ?: open("a", 0));
+};
+
+void ok_r30_side_effect_const_pruning_default_args_and_dmis() {
+    // Exact Codex repro and all safe default argument variants.
+    sink_land_false_r30();
+    sink_lor_true_r30();
+    sink_land_int_zero_r30();
+    sink_lor_int_one_r30();
+    sink_nested_land_r30();
+    sink_nested_lor_r30();
+    sink_nested_lor_false_r30();
+    sink_cond_false_r30();
+    sink_cond_true_r30();
+    sink_cond_int_zero_r30();
+    sink_bco_one_r30();
+    sink_lnot_comma_r30();
+    sink_bool_cast_comma_r30();
+    sink_nested_cond_land_r30();
+
+    // Default member initializers: dead branches skipped, live side effects evaluated.
+    DmiSafeShortCircuitR30 d1;
+    DmiCloseInLhsLandR30 d2;
+    DmiCloseInLhsLorR30 d3;
+    DmiCloseInRhsLandTrueR30 d4;
+    DmiCloseInRhsLorFalseR30 d5;
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    (void)d4;
+    (void)d5;
+
+    // Local struct DMI with GNU statement expression containing IfStmt.
+    struct LocalDmiStmtExprSafeR30 {
+        bool b1 = ({
+            if ((tick_r30(), false)) (void)open("b", 0);
+            true;
+        });
+        bool b2 = ({
+            if ((tick_r30(), true)) {
+                tick_r30();
+            } else {
+                (void)open("c", 0);
+            }
+            true;
+        });
+    };
+    LocalDmiStmtExprSafeR30 ld;
+    (void)ld;
+}
+
+void ok_r30_side_effect_const_pruning_ordinary_and_lambda() {
+    // Ordinary bodies: dead RHS / branches skipped after evaluating side effects.
+    {
+        bool b1 = (tick_r30(), false) && (open("a", 0) >= 0);
+        bool b2 = (tick_r30(), true) || (open("a", 0) >= 0);
+        bool b3 = (tick_r30(), 0) && (open("a", 0) >= 0);
+        bool b4 = (tick_r30(), 1) || (open("a", 0) >= 0);
+        int fd1 = (tick_r30(), false) ? open("a", 0) : -1;
+        int fd2 = (tick_r30(), true) ? -1 : open("a", 0);
+        int fd3 = (tick_r30(), 1) ?: open("a", 0);
+        if ((tick_r30(), false)) (void)open("a", 0);
+        if ((tick_r30(), 0)) (void)open("a", 0);
+        while ((tick_r30(), false)) (void)open("a", 0);
+        for (; (tick_r30(), false);) (void)open("a", 0);
+        (void)b1;
+        (void)b2;
+        (void)b3;
+        (void)b4;
+        (void)fd1;
+        (void)fd2;
+        (void)fd3;
+    }
+    // Ordinary bodies: close in LHS or guaranteed RHS closes handle without false leak.
+    {
+        int fd = open("a", 0);
+        bool b = (close(fd), false) && (open("b", 0) >= 0);
+        (void)b;
+    }
+    {
+        int fd = open("a", 0);
+        bool b = (close(fd), true) || (open("b", 0) >= 0);
+        (void)b;
+    }
+    {
+        int fd = open("a", 0);
+        bool b = (tick_r30(), true) && (close(fd), true);
+        (void)b;
+    }
+    {
+        int fd = open("a", 0);
+        bool b = (tick_r30(), false) || (close(fd), false);
+        (void)b;
+    }
+    {
+        int fd = open("a", 0);
+        if ((tick_r30(), true)) {
+            close(fd);
+        }
+    }
+    {
+        int fd = (tick_r30(), 0) ?: open("a", 0);
+        if (fd >= 0) close(fd);
+    }
+    {
+        do {
+            int fd = open("a", 0);
+            if (fd >= 0) close(fd);
+        } while ((tick_r30(), false));
+    }
+    // Lambdas: close in LHS/live RHS releases captured fd, dead open skipped.
+    {
+        int fd = open("a", 0);
+        auto lam = [&fd] {
+            (void)((close(fd), false) && (open("b", 0) >= 0));
+        };
+        lam();
+    }
+    {
+        int fd = open("a", 0);
+        auto lam = [&fd] {
+            (void)((tick_r30(), true) && (close(fd), true));
+        };
+        lam();
+    }
+    {
+        auto lam = [] {
+            (void)((tick_r30(), false) && (open("b", 0) >= 0));
+            (void)((tick_r30(), true) || (open("b", 0) >= 0));
+        };
+        lam();
+    }
+}
+
+void bad_r30_default_arg_leaks() {
+    sink_land_true_leak_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_lor_false_leak_r30();  // expected-warning {{resource handle leaked without release}}
+    // LHS open("a", 0) leaks (1 warning), unreachable RHS open("b", 0) is skipped.
+    sink_lhs_open_land_false_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_lhs_open_lor_true_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_cond_true_leak_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_cond_false_leak_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_bco_zero_leak_r30();  // expected-warning {{resource handle leaked without release}}
+    sink_lnot_false_leak_r30();  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r30_dmi_leaks() {
+    DmiLeakLandTrueR30 d1;  // expected-warning {{resource handle leaked without release}}
+    DmiLeakLorFalseR30 d2;  // expected-warning {{resource handle leaked without release}}
+    // LHS open("a", 0) leaks (1 warning), unreachable RHS open("b", 0) is skipped.
+    DmiLeakLhsOnlyR30 d3;  // expected-warning {{resource handle leaked without release}}
+    (void)d1;
+    (void)d2;
+    (void)d3;
+
+    struct LocalDmiStmtExprLeakR30 {
+        bool b = ({
+            if ((tick_r30(), true)) (void)open("a", 0);
+            true;
+        });
+    };
+    LocalDmiStmtExprLeakR30 ld;  // expected-warning {{resource handle leaked without release}}
+    (void)ld;
+}
+
+void bad_r30_dmi_bco_zero_leak() {
+    DmiLeakBcoZeroR30 d;
+    (void)d;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r30_ordinary_body_leaks() {
+    bool b1 = (tick_r30(), true) && (open("a", 0) >= 0);  // expected-warning {{resource handle leaked without release}}
+    bool b2 = (tick_r30(), false) || (open("a", 0) >= 0);  // expected-warning {{resource handle leaked without release}}
+    // Only LHS open("a", 0) leaks; unreachable RHS open("b", 0) must not emit a second warning.
+    bool b3 =
+        (open("a", 0), false) &&  // expected-warning {{resource handle leaked without release}}
+        (open("b", 0) >= 0);
+    int fd1 = (tick_r30(), 0) ?: open("a", 0);
+    (void)b1;
+    (void)b2;
+    (void)b3;
+    (void)fd1;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r30_dead_close_in_short_circuit_and_if() {
+    int fd1 = open("a", 0);
+    (void)((tick_r30(), false) && (close(fd1), true));
+    int fd2 = open("b", 0);
+    if ((tick_r30(), false)) {
+        close(fd2);
+    }
+    int fd3 = open("c", 0);
+    (void)((tick_r30(), false) ? (close(fd3), -1) : -1);
+    int fd4 = open("d", 0);
+    (void)((tick_r30(), 1) ?: (close(fd4), 0));
+}  // expected-warning 4 {{resource handle leaked without release}}
+
+int ok_r30_return_close_in_cond_ternary() {
+    int fd = open("a", 0);
+    return (close(fd), false) ? -1 : open("b", 0);
+}
+
+void bad_r30_lambda_dead_close_and_live_open() {
+    int fd1 = open("a", 0);
+    auto lam1 = [&fd1] {
+        (void)((tick_r30(), false) && (close(fd1), true));
+    };
+    lam1();
+
+    int fd2 = open("b", 0);
+    auto lam2 = [&fd2] {
+        (void)((tick_r30(), true) || (close(fd2), true));
+    };
+    lam2();
+
+    auto lam3 = [] {
+        (void)((tick_r30(), true) && (open("c", 0) >= 0));  // expected-warning {{resource handle leaked without release}}
+    };
+    lam3();
+}  // expected-warning 2 {{resource handle leaked without release}}
 }  // namespace

@@ -2873,10 +2873,15 @@ bool eval_const_bool_cond(const Expr* cond,
                           unsigned depth) {
     if (!cond || depth > 16 || cond->isValueDependent() || cond->isTypeDependent()) return false;
     if (cond->EvaluateAsBooleanCondition(result, context)) return true;
-    const Expr* stripped = cond->IgnoreParens()->IgnoreImplicit();
-    while (const auto* ove = dyn_cast_or_null<OpaqueValueExpr>(stripped)) {
-        if (!ove->getSourceExpr()) break;
-        stripped = ove->getSourceExpr()->IgnoreParens()->IgnoreImplicit();
+    const Expr* stripped = cond;
+    while (stripped) {
+        const Expr* next = stripped->IgnoreParens()->IgnoreImplicit();
+        if (const auto* ove = dyn_cast_or_null<OpaqueValueExpr>(next);
+            ove && ove->getSourceExpr()) {
+            next = ove->getSourceExpr();
+        }
+        if (next == stripped) break;
+        stripped = next;
     }
     if (!stripped) return false;
     if (const auto* bin = dyn_cast<BinaryOperator>(stripped)) {
@@ -2884,22 +2889,30 @@ bool eval_const_bool_cond(const Expr* cond,
             return eval_const_bool_cond(bin->getRHS(), context, result, depth + 1);
         }
         if (bin->getOpcode() == BO_LAnd) {
-            bool sub = false;
-            if (eval_const_bool_cond(bin->getLHS(), context, sub, depth + 1) && !sub) {
-                result = false;
-                return true;
+            bool lhs_val = false;
+            if (eval_const_bool_cond(bin->getLHS(), context, lhs_val, depth + 1)) {
+                if (!lhs_val) {
+                    result = false;
+                    return true;
+                }
+                return eval_const_bool_cond(bin->getRHS(), context, result, depth + 1);
             }
-            if (eval_const_bool_cond(bin->getRHS(), context, sub, depth + 1) && !sub) {
+            bool rhs_val = false;
+            if (eval_const_bool_cond(bin->getRHS(), context, rhs_val, depth + 1) && !rhs_val) {
                 result = false;
                 return true;
             }
         } else if (bin->getOpcode() == BO_LOr) {
-            bool sub = false;
-            if (eval_const_bool_cond(bin->getLHS(), context, sub, depth + 1) && sub) {
-                result = true;
-                return true;
+            bool lhs_val = false;
+            if (eval_const_bool_cond(bin->getLHS(), context, lhs_val, depth + 1)) {
+                if (lhs_val) {
+                    result = true;
+                    return true;
+                }
+                return eval_const_bool_cond(bin->getRHS(), context, result, depth + 1);
             }
-            if (eval_const_bool_cond(bin->getRHS(), context, sub, depth + 1) && sub) {
+            bool rhs_val = false;
+            if (eval_const_bool_cond(bin->getRHS(), context, rhs_val, depth + 1) && rhs_val) {
                 result = true;
                 return true;
             }
@@ -2920,6 +2933,14 @@ bool eval_const_bool_cond(const Expr* cond,
             return eval_const_bool_cond(cval ? cond_op->getTrueExpr() : cond_op->getFalseExpr(),
                                         context, result, depth + 1);
         }
+        bool tval = false;
+        bool fval = false;
+        if (eval_const_bool_cond(cond_op->getTrueExpr(), context, tval, depth + 1) &&
+            eval_const_bool_cond(cond_op->getFalseExpr(), context, fval, depth + 1) &&
+            tval == fval) {
+            result = tval;
+            return true;
+        }
     } else if (const auto* bcond_op = dyn_cast<BinaryConditionalOperator>(stripped)) {
         bool cval = false;
         if (eval_const_bool_cond(bcond_op->getCommon(), context, cval, depth + 1)) {
@@ -2928,6 +2949,11 @@ bool eval_const_bool_cond(const Expr* cond,
                 return true;
             }
             return eval_const_bool_cond(bcond_op->getFalseExpr(), context, result, depth + 1);
+        }
+        bool fval = false;
+        if (eval_const_bool_cond(bcond_op->getFalseExpr(), context, fval, depth + 1) && fval) {
+            result = true;
+            return true;
         }
     }
     return false;
@@ -11616,27 +11642,28 @@ private:
             const bool is_cmp = bin->isComparisonOp() || bin->isLogicalOp();
             eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, is_cmp);
-            if (bin->isLogicalOp() && !bin->getLHS()->isValueDependent() &&
-                !bin->getLHS()->HasSideEffects(context)) {
+            if (bin->isLogicalOp()) {
                 bool lhs_val = false;
-                if (bin->getLHS()->EvaluateAsBooleanCondition(lhs_val, context)) {
-                    if ((bin->getOpcode() == BO_LAnd && !lhs_val) ||
-                        (bin->getOpcode() == BO_LOr && lhs_val)) {
-                        return;
+                if (eval_const_bool_cond(bin->getLHS(), context, lhs_val)) {
+                    const bool rhs_executed = (bin->getOpcode() == BO_LAnd) ? lhs_val : !lhs_val;
+                    if (rhs_executed) {
+                        eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                                  consumed_calls, false, is_cmp);
                     }
+                    return;
                 }
-            }
-            if (in_inline_eval && bin->isLogicalOp()) {
-                const bool rhs_on_true = (bin->getOpcode() == BO_LAnd);
-                CfgState rhs_state = state;
-                refine_cond_branch(bin->getLHS(), rhs_on_true, fn, rhs_state, false);
-                eval_stmt(bin->getRHS(), fn, rhs_state, diagnose, cfg_stmts, unevaluated,
-                          consumed_calls, false, is_cmp);
-                CfgState sc_state = state;
-                refine_cond_branch(bin->getLHS(), !rhs_on_true, fn, sc_state, false);
-                state = std::move(rhs_state);
-                state.join_from(sc_state);
-                return;
+                if (in_inline_eval) {
+                    const bool rhs_on_true = (bin->getOpcode() == BO_LAnd);
+                    CfgState rhs_state = state;
+                    refine_cond_branch(bin->getLHS(), rhs_on_true, fn, rhs_state, false);
+                    eval_stmt(bin->getRHS(), fn, rhs_state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false, is_cmp);
+                    CfgState sc_state = state;
+                    refine_cond_branch(bin->getLHS(), !rhs_on_true, fn, sc_state, false);
+                    state = std::move(rhs_state);
+                    state.join_from(sc_state);
+                    return;
+                }
             }
             eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, is_cmp);
@@ -12288,6 +12315,69 @@ private:
                           consumed_calls, false, in_comparison);
                 state = std::move(t_state);
                 state.join_from(f_state);
+            }
+            return;
+        }
+
+        // Inline `if` statement (e.g. inside GNU statement expressions in default arguments or
+        // default member initializers): evaluate init/condition side effects, then prune
+        // constant-boolean dead branches or fork/join state when unknown.
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            if (!ifs->isConsteval()) {
+                if (const Stmt* init = ifs->getInit()) {
+                    eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                if (const Stmt* cond_var = ifs->getConditionVariableDeclStmt()) {
+                    eval_stmt(cond_var, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                if (const Expr* cond = ifs->getCond()) {
+                    eval_stmt(cond, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false, true);
+                }
+            }
+            const ConstBranch branch = classify_if_stmt(ifs, fn, context);
+            if (branch == ConstBranch::ThenOnly) {
+                if (const Stmt* th = ifs->getThen()) {
+                    eval_stmt(th, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                return;
+            }
+            if (branch == ConstBranch::ElseOnly) {
+                if (const Stmt* el = ifs->getElse()) {
+                    eval_stmt(el, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                return;
+            }
+            if (in_inline_eval) {
+                CfgState t_state = state;
+                CfgState f_state = state;
+                if (const Expr* cond = ifs->getCond()) {
+                    refine_cond_branch(cond, true, fn, t_state, false);
+                    refine_cond_branch(cond, false, fn, f_state, false);
+                }
+                if (const Stmt* th = ifs->getThen()) {
+                    eval_stmt(th, fn, t_state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                if (const Stmt* el = ifs->getElse()) {
+                    eval_stmt(el, fn, f_state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                state = std::move(t_state);
+                state.join_from(f_state);
+            } else {
+                if (const Stmt* th = ifs->getThen()) {
+                    eval_stmt(th, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
+                if (const Stmt* el = ifs->getElse()) {
+                    eval_stmt(el, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                              false);
+                }
             }
             return;
         }
@@ -12947,6 +13037,27 @@ private:
                 }
             } else if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(term_stmt)) {
                 if (eval_const_bool_cond(bcond->getCommon(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            } else if (const auto* bin = dyn_cast<BinaryOperator>(term_stmt);
+                       bin && bin->isLogicalOp()) {
+                if (eval_const_bool_cond(bin->getLHS(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            } else if (const auto* ifs = dyn_cast<IfStmt>(term_stmt)) {
+                const ConstBranch branch = classify_if_stmt(ifs, fn, context);
+                if (branch == ConstBranch::ThenOnly) return succ_idx == 1;
+                if (branch == ConstBranch::ElseOnly) return succ_idx == 0;
+            } else if (const auto* ws = dyn_cast<WhileStmt>(term_stmt)) {
+                if (eval_const_bool_cond(ws->getCond(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            } else if (const auto* fs = dyn_cast<ForStmt>(term_stmt)) {
+                if (fs->getCond() && eval_const_bool_cond(fs->getCond(), context, cond_val)) {
+                    return (succ_idx == 0) != cond_val;
+                }
+            } else if (const auto* ds = dyn_cast<DoStmt>(term_stmt)) {
+                if (eval_const_bool_cond(ds->getCond(), context, cond_val)) {
                     return (succ_idx == 0) != cond_val;
                 }
             }

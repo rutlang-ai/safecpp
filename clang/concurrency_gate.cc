@@ -4126,10 +4126,13 @@ void for_each_thread_subobject_init(const Expr* init,
     }
 }
 
-ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
-                                      const Expr* expr,
-                                      llvm::SmallPtrSetImpl<const VarDecl*>& visited,
-                                      unsigned depth) {
+ThreadSlotKey extract_thread_key_impl(
+    const ASTContext& ctx,
+    const Expr* expr,
+    llvm::SmallPtrSetImpl<const VarDecl*>& visited,
+    unsigned depth,
+    const std::map<const VarDecl*, std::set<ThreadSlotKey>>* rw_aliases = nullptr,
+    const llvm::SmallPtrSetImpl<const VarDecl*>* unknown_rws = nullptr) {
     ThreadSlotKey key;
     if (!expr || depth > 16) return key;
 
@@ -4185,6 +4188,12 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
             if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
                 assign.call && assign.lhs && is_std_thread_record(assign.lhs_record)) {
                 e = assign.lhs;
+                continue;
+            }
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.rhs &&
+                is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+                e = assign.rhs;
                 continue;
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
@@ -4511,7 +4520,8 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
     if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(expr)) {
         if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
             if (const Expr* binding = bd->getBinding()) {
-                ThreadSlotKey resolved = extract_thread_key_impl(ctx, binding, visited, depth + 1);
+                ThreadSlotKey resolved = extract_thread_key_impl(
+                    ctx, binding, visited, depth + 1, rw_aliases, unknown_rws);
                 if (resolved.is_valid()) {
                     if (merge_resolved(std::move(resolved))) return key;
                 }
@@ -4520,6 +4530,19 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
         }
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             const VarDecl* canon = vd->getCanonicalDecl();
+            if (!vd->getType()->isReferenceType() && is_tracked_rw_type(vd->getType())) {
+                if (unknown_rws && unknown_rws->count(canon)) {
+                    return {};
+                }
+                if (rw_aliases) {
+                    if (auto it = rw_aliases->find(canon); it != rw_aliases->end()) {
+                        if (it->second.size() == 1) {
+                            if (merge_resolved(*it->second.begin())) return key;
+                        }
+                        return {};
+                    }
+                }
+            }
             if (!isa<ParmVarDecl>(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
                     const QualType vty = vd->getType();
@@ -4538,8 +4561,8 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
                             has_unknown_ptr_offset = true;
                             ptr_offset = 0;
                         }
-                        ThreadSlotKey resolved =
-                            extract_thread_key_impl(ctx, init, visited, depth + 1);
+                        ThreadSlotKey resolved = extract_thread_key_impl(
+                            ctx, init, visited, depth + 1, rw_aliases, unknown_rws);
                         visited.erase(canon);
                         if (resolved.is_valid()) {
                             if (merge_resolved(std::move(resolved))) return key;
@@ -4562,9 +4585,13 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
     return {};
 }
 
-ThreadSlotKey extract_thread_key(const ASTContext& ctx, const Expr* expr) {
+ThreadSlotKey extract_thread_key(
+    const ASTContext& ctx,
+    const Expr* expr,
+    const std::map<const VarDecl*, std::set<ThreadSlotKey>>* rw_aliases = nullptr,
+    const llvm::SmallPtrSetImpl<const VarDecl*>* unknown_rws = nullptr) {
     llvm::SmallPtrSet<const VarDecl*, 8> visited;
-    return extract_thread_key_impl(ctx, expr, visited, /*depth=*/0);
+    return extract_thread_key_impl(ctx, expr, visited, /*depth=*/0, rw_aliases, unknown_rws);
 }
 
 // Fallback collector used only if CFG construction fails or exceeds the block cap.
@@ -7454,12 +7481,39 @@ BoolGuardTarget resolve_bool_guard_target(const Expr* e, bool allow_lval_to_rval
     return resolve_bool_guard_target_impl(e, allow_lval_to_rval, /*depth=*/0);
 }
 
+bool is_ptr_or_ref_wrapper_type(QualType ty) {
+    if (ty.isNull()) return false;
+    ty = ty.getNonReferenceType();
+    return ty->isPointerType() ||
+           get_std_template_first_type_arg(ty, "reference_wrapper").has_value();
+}
+
+bool is_std_mutex_rw_type(QualType ty, bool& is_recursive) {
+    if (ty.isNull()) return false;
+    auto inner = get_std_template_first_type_arg(ty.getNonReferenceType(), "reference_wrapper");
+    if (!inner) return false;
+    return is_std_mutex_type(*inner, is_recursive) || is_std_mutex_ptr_type(*inner, is_recursive);
+}
+
+bool is_trackable_rw_type_for_mutex(QualType ty) {
+    if (ty.isNull()) return false;
+    auto inner = get_std_template_first_type_arg(ty.getNonReferenceType(), "reference_wrapper");
+    if (!inner) return false;
+    QualType it = inner->getNonReferenceType();
+    return it->isRecordType() || it->isArrayType();
+}
+
+bool is_trackable_mutex_alias_type(QualType ty) {
+    if (ty.isNull()) return false;
+    bool is_rec = false;
+    return is_std_mutex_ptr_type(ty, is_rec) || is_trackable_rw_type_for_mutex(ty);
+}
+
 const VarDecl* resolve_local_mutex_ptr_var(const Expr* e, unsigned depth = 0);
 
 const VarDecl* resolve_local_mutex_ptr_var_decl(const VarDecl* vd, unsigned depth = 0) {
     if (!vd || depth > 16) return nullptr;
-    bool is_rec = false;
-    if (!is_std_mutex_ptr_type(vd->getType(), is_rec)) return nullptr;
+    if (!is_trackable_mutex_alias_type(vd->getType())) return nullptr;
     const VarDecl* canon = vd->getCanonicalDecl();
     if (vd->getType()->isReferenceType() && !isa<ParmVarDecl>(vd)) {
         if (const Expr* init = vd->getAnyInitializer()) {
@@ -7475,6 +7529,26 @@ const VarDecl* resolve_local_mutex_ptr_var(const Expr* e, unsigned depth) {
     if (!e || depth > 16) return nullptr;
     e = strip_wrappers(e);
     if (!e) return nullptr;
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            mce->getNumArgs() == 0 &&
+            ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+            const Expr* obj = strip_wrappers(mce->getImplicitObjectArgument());
+            const Expr* ref_inner = nullptr;
+            if (obj && is_std_ref_or_cref_call(obj, ref_inner) && ref_inner &&
+                !is_tracked_rw_type(ref_inner->getType())) {
+                return resolve_local_mutex_ptr_var(ref_inner, depth + 1);
+            }
+            if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(obj)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() >= 1 && !is_tracked_rw_type(ctor->getArg(0)->getType())) {
+                    return resolve_local_mutex_ptr_var(ctor->getArg(0), depth + 1);
+                }
+            }
+        }
+    }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         int64_t idx = 0;
         if (extract_std_get_index(call, idx)) {
@@ -7509,8 +7583,7 @@ const VarDecl* resolve_local_mutex_ptr_var(const Expr* e, unsigned depth) {
 
 bool is_trackable_local_mutex_ptr(const VarDecl* vd) {
     if (!vd || !vd->hasLocalStorage()) return false;
-    bool is_rec = false;
-    return is_std_mutex_ptr_type(vd->getType(), is_rec);
+    return is_trackable_mutex_alias_type(vd->getType());
 }
 
 bool is_lifetime_extended_local_ref(const VarDecl* vd) {
@@ -7716,7 +7789,7 @@ MutexKey extract_mutex_key_impl(
     MutexKey key;
     if (!expr || depth > 16) return key;
 
-    auto unwrap_keep_decay = [](const Expr* e) -> const Expr* {
+    auto unwrap_keep_decay = [&ctx](const Expr* e) -> const Expr* {
         while (e) {
             if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
                 e = ewc->getSubExpr();
@@ -7743,6 +7816,12 @@ MutexKey extract_mutex_key_impl(
                 e = cc->getSubExpr();
                 continue;
             }
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+                if (is_tracked_rw_type(fce->getType())) {
+                    e = fce->getSubExpr();
+                    continue;
+                }
+            }
             if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
                 if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
                     e = uo->getSubExpr();
@@ -7756,13 +7835,45 @@ MutexKey extract_mutex_key_impl(
                     continue;
                 }
             }
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.rhs &&
+                is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+                e = assign.rhs;
+                continue;
+            }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+                const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+                if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                    mce->getNumArgs() == 0 &&
+                    ((md->getIdentifier() && md->getName() == "get") ||
+                     isa<CXXConversionDecl>(md))) {
+                    e = get_member_call_receiver(mce);
+                    continue;
+                }
+            }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
                     fn && fn->getIdentifier() &&
                     (fn->getName() == "addressof" || fn->getName() == "move" ||
-                     fn->getName() == "forward") &&
+                     fn->getName() == "forward" || fn->getName() == "ref" ||
+                     fn->getName() == "cref") &&
                     is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
                     e = call->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() >= 1) {
+                    e = ctor->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                    e = sem->getInit(0);
                     continue;
                 }
             }
@@ -8018,7 +8129,7 @@ MutexKey extract_mutex_key_impl(
                 if (const Expr* init = vd->getAnyInitializer()) {
                     const bool is_mutated_ptr_ref =
                         vd->getType()->isReferenceType() &&
-                        vd->getType().getNonReferenceType()->isPointerType() && mutated_ptrs &&
+                        is_ptr_or_ref_wrapper_type(vd->getType()) && mutated_ptrs &&
                         vd->hasLocalStorage() && mutated_ptrs->count(canon) &&
                         resolve_local_mutex_ptr_var_decl(vd) == canon;
                     const bool is_ref_alias = vd->getType()->isReferenceType() && !is_mutated_ptr_ref;
@@ -8026,7 +8137,13 @@ MutexKey extract_mutex_key_impl(
                         vd->getType()->isPointerType() &&
                         (vd->getType().isConstQualified() ||
                          (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
-                    if ((is_ref_alias || is_const_ptr_alias) && visited.insert(canon).second) {
+                    const bool is_const_rw_alias =
+                        is_tracked_rw_type(vd->getType()) && !vd->getType()->isReferenceType() &&
+                        !vd->getType().isVolatileQualified() &&
+                        (vd->getType().isConstQualified() || vd->isConstexpr() ||
+                         (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
+                    if ((is_ref_alias || is_const_ptr_alias || is_const_rw_alias) &&
+                        visited.insert(canon).second) {
                         MutexKey resolved = extract_mutex_key_impl(
                             ctx, init, mutated_ptrs, state, expr_mutex_ptrs, reject_null_ptr,
                             out_is_rec, visited, depth + 1);
@@ -8068,6 +8185,7 @@ bool extract_mutex_ptr(
     const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
     AdoptedMutex& out) {
+    const bool orig_is_trackable_rw = expr && is_trackable_rw_type_for_mutex(expr->getType());
     while (expr) {
         if (const auto* ewc = dyn_cast<ExprWithCleanups>(expr)) {
             expr = ewc->getSubExpr();
@@ -8094,18 +8212,55 @@ bool extract_mutex_ptr(
             expr = cc->getSubExpr();
             continue;
         }
+        if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(expr)) {
+            if (is_tracked_rw_type(fce->getType())) {
+                expr = fce->getSubExpr();
+                continue;
+            }
+        }
         if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
             if (bo->getOpcode() == BO_Assign || bo->getOpcode() == BO_Comma) {
                 expr = bo->getRHS();
                 continue;
             }
         }
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, expr);
+            assign.call && assign.rhs &&
+            is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+            expr = assign.rhs;
+            continue;
+        }
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+            if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                mce->getNumArgs() == 0 &&
+                ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+                expr = get_member_call_receiver(mce);
+                continue;
+            }
+        }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (const FunctionDecl* fn = call->getDirectCallee();
                 fn && fn->getIdentifier() &&
-                (fn->getName() == "move" || fn->getName() == "forward") &&
+                (fn->getName() == "move" || fn->getName() == "forward" || fn->getName() == "ref" ||
+                 fn->getName() == "cref") &&
                 is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
                 expr = call->getArg(0);
+                continue;
+            }
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                ctor->getNumArgs() >= 1) {
+                expr = ctor->getArg(0);
+                continue;
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                expr = sem->getInit(0);
                 continue;
             }
         }
@@ -8115,14 +8270,15 @@ bool extract_mutex_ptr(
     bool is_rec = false;
     const bool is_mutex_or_ptr =
         is_std_mutex_type(expr->getType(), is_rec) ||
-        is_std_mutex_ptr_type(expr->getType(), is_rec);
-    if (!is_mutex_or_ptr) return false;
+        is_std_mutex_ptr_type(expr->getType(), is_rec) ||
+        is_std_mutex_rw_type(expr->getType(), is_rec);
+    if (!is_mutex_or_ptr && !orig_is_trackable_rw) return false;
 
     llvm::SmallPtrSet<const VarDecl*, 8> visited;
     MutexKey key = extract_mutex_key_impl(ctx, expr, mutated_ptrs, &state, &expr_mutex_ptrs,
                                           /*reject_null_ptr=*/true, &is_rec, visited, /*depth=*/0);
     auto has_mutated_ptr_base = [&](const MutexKey& k) {
-        return k.base_var && k.base_var->getType().getNonReferenceType()->isPointerType() &&
+        return k.base_var && is_ptr_or_ref_wrapper_type(k.base_var->getType()) &&
                mutated_ptrs && mutated_ptrs->count(k.base_var);
     };
     if (key.is_valid() && !has_mutated_ptr_base(key)) {
@@ -8135,16 +8291,29 @@ bool extract_mutex_ptr(
 const VarDecl* extract_guard_var(const Expr* e,
                                  const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
                                  unsigned depth = 0,
-                                 const ASTContext* ctx = nullptr) {
+                                 const ASTContext* ctx = nullptr,
+                                 const MutexCfgState* state = nullptr) {
     if (!e || depth > 16) return nullptr;
     while (e) {
         e = strip_wrappers(e);
         if (!e) return nullptr;
+        if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            if (is_tracked_rw_type(fce->getType())) {
+                e = fce->getSubExpr();
+                continue;
+            }
+        }
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
                 e = uo->getSubExpr();
                 continue;
             }
+        }
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(ctx, e);
+            assign.call && assign.rhs &&
+            is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+            e = assign.rhs;
+            continue;
         }
         if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(ctx, e);
             assign.call && assign.lhs && assign.call->isLValue() &&
@@ -8158,9 +8327,21 @@ const VarDecl* extract_guard_var(const Expr* e,
                 continue;
             }
         }
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md =
+                ctx ? resolve_definite_member_call_method(*ctx, mce) : mce->getMethodDecl();
+            if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                mce->getNumArgs() == 0 &&
+                ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+                e = get_member_call_receiver(mce);
+                continue;
+            }
+        }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (const FunctionDecl* fn = call->getDirectCallee();
-                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                fn && fn->getIdentifier() &&
+                (fn->getName() == "addressof" || fn->getName() == "ref" ||
+                 fn->getName() == "cref") &&
                 is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
                 e = call->getArg(0);
                 continue;
@@ -8177,16 +8358,44 @@ const VarDecl* extract_guard_var(const Expr* e,
                 }
             }
         }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                ctor->getNumArgs() >= 1) {
+                e = ctor->getArg(0);
+                continue;
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                e = sem->getInit(0);
+                continue;
+            }
+        }
         break;
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
             return bd->getBinding()
-                       ? extract_guard_var(bd->getBinding(), mutated_ptrs, depth + 1, ctx)
+                       ? extract_guard_var(bd->getBinding(), mutated_ptrs, depth + 1, ctx, state)
                        : nullptr;
         }
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             const VarDecl* canon = vd->getCanonicalDecl();
+            if (state && is_tracked_rw_type(vd->getType())) {
+                const VarDecl* alias_key = resolve_local_mutex_ptr_var_decl(vd);
+                if (!alias_key) alias_key = canon;
+                if (auto it = state->ptr_aliases.find(alias_key);
+                    it != state->ptr_aliases.end()) {
+                    const MutexKey& target = it->second.key;
+                    if (target.base_var && !target.base_this && target.path.empty() &&
+                        !is_ptr_or_ref_wrapper_type(target.base_var->getType())) {
+                        return target.base_var;
+                    }
+                    return nullptr;
+                }
+            }
             if (!isa<ParmVarDecl>(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
                     const bool is_ref_alias =
@@ -8195,16 +8404,21 @@ const VarDecl* extract_guard_var(const Expr* e,
                         vd->getType()->isPointerType() &&
                         (vd->getType().isConstQualified() ||
                          (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
-                    if (is_ref_alias || is_ptr_alias) {
+                    const bool is_rw_alias =
+                        is_tracked_rw_type(vd->getType()) && !vd->getType()->isReferenceType() &&
+                        !vd->getType().isVolatileQualified() &&
+                        (vd->getType().isConstQualified() || vd->isConstexpr() ||
+                         (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
+                    if (is_ref_alias || is_ptr_alias || is_rw_alias) {
                         if (const VarDecl* resolved =
-                                extract_guard_var(init, mutated_ptrs, depth + 1, ctx)) {
+                                extract_guard_var(init, mutated_ptrs, depth + 1, ctx, state)) {
                             return resolved;
                         }
                         if (is_ref_alias) return nullptr;
                     }
                 }
             }
-            if (vd->getType()->isPointerType()) return nullptr;
+            if (vd->getType()->isPointerType() || is_tracked_rw_type(vd->getType())) return nullptr;
             return canon;
         }
     }
@@ -8214,7 +8428,8 @@ const VarDecl* extract_guard_var(const Expr* e,
 const VarDecl* extract_moved_guard_var(
     const Expr* e,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
-    const ASTContext* ctx = nullptr) {
+    const ASTContext* ctx = nullptr,
+    const MutexCfgState* state = nullptr) {
     while (e) {
         e = strip_wrappers(e);
         if (!e) return nullptr;
@@ -8238,7 +8453,7 @@ const VarDecl* extract_moved_guard_var(
                 }
             }
         }
-        if (const VarDecl* vd = extract_guard_var(e, mutated_ptrs, /*depth=*/0, ctx)) {
+        if (const VarDecl* vd = extract_guard_var(e, mutated_ptrs, /*depth=*/0, ctx, state)) {
             return vd;
         }
         break;
@@ -8256,7 +8471,8 @@ const VarDecl* extract_member_guard_impl(
     llvm::SmallVectorImpl<GuardSubobjectPath::Step>& rev_steps,
     int64_t& ptr_offset,
     bool& dynamic_ptr_offset,
-    bool& saw_dynamic_index) {
+    bool& saw_dynamic_index,
+    const MutexCfgState* state = nullptr) {
     if (!expr || depth > 16) return nullptr;
 
     auto unwrap_keep_decay = [&ctx, unwrap_move](const Expr* e) -> const Expr* {
@@ -8287,7 +8503,8 @@ const VarDecl* extract_member_guard_impl(
                 continue;
             }
             if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e);
-                fce && (unwrap_move || fce->getCastKind() == CK_NoOp)) {
+                fce && (unwrap_move || fce->getCastKind() == CK_NoOp ||
+                        is_tracked_rw_type(fce->getType()))) {
                 e = fce->getSubExpr();
                 continue;
             }
@@ -8308,6 +8525,12 @@ const VarDecl* extract_member_guard_impl(
                 continue;
             }
             if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.rhs &&
+                is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+                e = assign.rhs;
+                continue;
+            }
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
                 assign.call && assign.lhs && assign.call->isLValue() &&
                 (is_unique_or_shared_lock_record(assign.lhs_record) ||
                  (assign.method && assign.method->isMoveAssignmentOperator()))) {
@@ -8319,16 +8542,41 @@ const VarDecl* extract_member_guard_impl(
                     continue;
                 }
             }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+                const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+                if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                    mce->getNumArgs() == 0 &&
+                    ((md->getIdentifier() && md->getName() == "get") ||
+                     isa<CXXConversionDecl>(md))) {
+                    e = get_member_call_receiver(mce);
+                    continue;
+                }
+            }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
                     fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
                     call->getNumArgs() == 1) {
                     const llvm::StringRef name = fn->getName();
-                    if (name == "addressof" ||
+                    if (name == "addressof" || name == "ref" || name == "cref" ||
                         (unwrap_move && (name == "move" || name == "forward"))) {
                         e = call->getArg(0);
                         continue;
                     }
+                }
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() >= 1) {
+                    e = ctor->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                    e = sem->getInit(0);
+                    continue;
                 }
             }
             break;
@@ -8568,12 +8816,33 @@ const VarDecl* extract_member_guard_impl(
             if (const Expr* binding = bd->getBinding()) {
                 return extract_member_guard_impl(ctx, binding, mutated_ptrs, unwrap_move, visited,
                                                  depth + 1, rev_steps, ptr_offset,
-                                                 dynamic_ptr_offset, saw_dynamic_index);
+                                                 dynamic_ptr_offset, saw_dynamic_index, state);
             }
             return nullptr;
         }
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             const VarDecl* canon = vd->getCanonicalDecl();
+            if (state && is_tracked_rw_type(vd->getType())) {
+                const VarDecl* alias_key = resolve_local_mutex_ptr_var_decl(vd);
+                if (!alias_key) alias_key = canon;
+                if (auto it = state->ptr_aliases.find(alias_key);
+                    it != state->ptr_aliases.end()) {
+                    const MutexKey& target = it->second.key;
+                    if (!target.base_var || target.base_this ||
+                        is_ptr_or_ref_wrapper_type(target.base_var->getType()) ||
+                        ptr_offset != 0 || dynamic_ptr_offset) {
+                        return nullptr;
+                    }
+                    for (const MutexKey::PathStep& step : target.path) {
+                        if (step.field) {
+                            rev_steps.push_back(GuardSubobjectPath::Step::make_field(step.field));
+                        } else {
+                            rev_steps.push_back(GuardSubobjectPath::Step::make_index(step.index));
+                        }
+                    }
+                    return target.base_var;
+                }
+            }
             if (!isa<ParmVarDecl>(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
                     const bool is_ref_alias =
@@ -8582,16 +8851,23 @@ const VarDecl* extract_member_guard_impl(
                         vd->getType()->isPointerType() &&
                         (vd->getType().isConstQualified() ||
                          (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
-                    if ((is_ref_alias || is_ptr_alias) && visited.insert(canon).second) {
+                    const bool is_rw_alias =
+                        is_tracked_rw_type(vd->getType()) && !vd->getType()->isReferenceType() &&
+                        !vd->getType().isVolatileQualified() &&
+                        (vd->getType().isConstQualified() || vd->isConstexpr() ||
+                         (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
+                    if ((is_ref_alias || is_ptr_alias || is_rw_alias) &&
+                        visited.insert(canon).second) {
                         const VarDecl* resolved = extract_member_guard_impl(
                             ctx, init, mutated_ptrs, unwrap_move, visited, depth + 1, rev_steps,
-                            ptr_offset, dynamic_ptr_offset, saw_dynamic_index);
+                            ptr_offset, dynamic_ptr_offset, saw_dynamic_index, state);
                         visited.erase(canon);
                         return resolved;
                     }
                 }
             }
-            if (vd->getType()->isPointerType() || ptr_offset != 0 || dynamic_ptr_offset) {
+            if (vd->getType()->isPointerType() || is_tracked_rw_type(vd->getType()) ||
+                ptr_offset != 0 || dynamic_ptr_offset) {
                 return nullptr;
             }
             return canon;
@@ -8604,7 +8880,8 @@ MemberGuardRef extract_member_guard(
     const ASTContext& ctx,
     const Expr* e,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
-    bool unwrap_move = false) {
+    bool unwrap_move = false,
+    const MutexCfgState* state = nullptr) {
     if (!e) return {};
     llvm::SmallPtrSet<const VarDecl*, 8> visited;
     llvm::SmallVector<GuardSubobjectPath::Step, 4> rev_steps;
@@ -8613,7 +8890,7 @@ MemberGuardRef extract_member_guard(
     bool saw_dynamic_index = false;
     const VarDecl* owner = extract_member_guard_impl(
         ctx, e, mutated_ptrs, unwrap_move, visited, /*depth=*/0, rev_steps, ptr_offset,
-        dynamic_ptr_offset, saw_dynamic_index);
+        dynamic_ptr_offset, saw_dynamic_index, state);
     if (!owner) return {};
     if (rev_steps.empty() && !saw_dynamic_index) return {};
     GuardSubobjectPath path;
@@ -8677,9 +8954,10 @@ GuardCtorKind classify_lock_guard_ctor(
                 }
             }
         } else if (is_unique_or_shared_lock_record(ard)) {
-            const VarDecl* inner_vd = extract_guard_var(a, mutated_ptrs);
+            const VarDecl* inner_vd = extract_guard_var(a, mutated_ptrs, 0, &ctx, &state);
             const MemberGuardRef inner_mref =
-                inner_vd ? MemberGuardRef{} : extract_member_guard(ctx, a, mutated_ptrs);
+                inner_vd ? MemberGuardRef{}
+                         : extract_member_guard(ctx, a, mutated_ptrs, /*unwrap_move=*/false, &state);
             const VarDecl* lookup_var =
                 inner_vd ? inner_vd : (inner_mref.is_exact() ? inner_mref.owner_var : nullptr);
             const GuardSubobjectPath lookup_path =
@@ -8832,13 +9110,6 @@ TempGuardTarget extract_temp_member_guard(const ASTContext& ctx, const Expr* e) 
         }
     }
     return {};
-}
-
-bool is_ptr_or_ref_wrapper_type(QualType ty) {
-    if (ty.isNull()) return false;
-    ty = ty.getNonReferenceType();
-    return ty->isPointerType() ||
-           get_std_template_first_type_arg(ty, "reference_wrapper").has_value();
 }
 
 class MutexOpDetector : public RecursiveASTVisitor<MutexOpDetector> {
@@ -9057,15 +9328,19 @@ public:
                 return true;
             }
             if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 2) {
-                if (const CXXMethodDecl* md = resolve_definite_const_method(ctx, call->getArg(0));
-                    md && md->getIdentifier()) {
-                    bool is_rec = false;
-                    const llvm::StringRef mname = md->getName();
-                    if (is_std_mutex_record(md->getParent(), is_rec) &&
-                        is_std_mutex_op_method_name(mname)) {
-                        if (is_std_mutex_acquire_method_name(mname)) {
-                            found = true;
+                if (const CXXMethodDecl* md = resolve_definite_const_method(ctx, call->getArg(0))) {
+                    if (md->getIdentifier()) {
+                        bool is_rec = false;
+                        const llvm::StringRef mname = md->getName();
+                        if (is_std_mutex_record(md->getParent(), is_rec) &&
+                            is_std_mutex_op_method_name(mname)) {
+                            if (is_std_mutex_acquire_method_name(mname)) {
+                                found = true;
+                            }
+                            return true;
                         }
+                    }
+                    if (is_unique_or_shared_lock_record(md->getParent())) {
                         return true;
                     }
                 }
@@ -9316,6 +9591,9 @@ struct ThreadCfgState {
     bool initialized = false;
     std::map<ThreadSlotKey, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> var_ctors;
     std::map<const CallExpr*, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> expr_ctors;
+    std::map<const VarDecl*, std::set<ThreadSlotKey>> rw_aliases;
+    llvm::SmallPtrSet<const VarDecl*, 8> escaped_rws;
+    llvm::SmallPtrSet<const VarDecl*, 8> unknown_rws;
 
     bool join_from(const ThreadCfgState& other) {
         if (!other.initialized) return false;
@@ -9340,6 +9618,25 @@ struct ThreadCfgState {
                 if (dst.insert(c).second) {
                     changed = true;
                 }
+            }
+        }
+        for (const auto& [vd, keys] : other.rw_aliases) {
+            if (keys.empty()) continue;
+            auto& dst = rw_aliases[vd];
+            for (const ThreadSlotKey& k : keys) {
+                if (dst.insert(k).second) {
+                    changed = true;
+                }
+            }
+        }
+        for (const VarDecl* vd : other.escaped_rws) {
+            if (escaped_rws.insert(vd).second) {
+                changed = true;
+            }
+        }
+        for (const VarDecl* vd : other.unknown_rws) {
+            if (unknown_rws.insert(vd).second) {
+                changed = true;
             }
         }
         return changed;
@@ -9433,6 +9730,128 @@ void record_thread_rhs_ctors(const ASTContext& ctx,
     }
 }
 
+// Populates `out` with known ThreadSlotKey targets of a reference_wrapper
+// expression. Returns true if the expression may also refer to an unknown
+// target (so callers must not treat `out` as an exhaustive/definite target set).
+bool extract_thread_rw_targets(const ASTContext& ctx,
+                               const Expr* e,
+                               const ThreadCfgState& state,
+                               std::set<ThreadSlotKey>& out,
+                               unsigned depth = 0) {
+    if (!e || depth > 16) return true;
+    const Expr* orig_e = e;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+        return extract_thread_rw_targets(ctx, ref_inner, state, out, depth + 1);
+    }
+    e = strip_wrappers(e);
+    if (!e) return true;
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        return extract_thread_rw_targets(ctx, fce->getSubExpr(), state, out, depth + 1);
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        const bool u1 = extract_thread_rw_targets(ctx, co->getTrueExpr(), state, out, depth + 1);
+        const bool u2 = extract_thread_rw_targets(ctx, co->getFalseExpr(), state, out, depth + 1);
+        return u1 || u2;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        return extract_thread_rw_targets(ctx, bo->getRHS(), state, out, depth + 1);
+    }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.rhs &&
+        is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+        return extract_thread_rw_targets(ctx, assign.rhs, state, out, depth + 1);
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            mce->getNumArgs() == 0 &&
+            ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+            return extract_thread_rw_targets(ctx, get_member_call_receiver(mce), state, out,
+                                             depth + 1);
+        }
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+            call->getNumArgs() == 1 && (fn->getName() == "move" || fn->getName() == "forward")) {
+            return extract_thread_rw_targets(ctx, call->getArg(0), state, out, depth + 1);
+        }
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+            ctor->getNumArgs() >= 1) {
+            return extract_thread_rw_targets(ctx, ctor->getArg(0), state, out, depth + 1);
+        }
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+            return extract_thread_rw_targets(ctx, sem->getInit(0), state, out, depth + 1);
+        }
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            const QualType vty = vd->getType();
+            if (vty->isReferenceType() && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+                return extract_thread_rw_targets(ctx, vd->getInit(), state, out, depth + 1);
+            }
+            if (!vty->isReferenceType() && is_tracked_rw_type(vty)) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                const bool is_unknown = state.unknown_rws.count(canon) != 0;
+                if (auto it = state.rw_aliases.find(canon);
+                    it != state.rw_aliases.end() && !it->second.empty()) {
+                    for (const ThreadSlotKey& k : it->second) out.insert(k);
+                    return is_unknown;
+                }
+                return true;
+            }
+        }
+    }
+    if (ThreadSlotKey key = extract_thread_key(ctx, orig_e, &state.rw_aliases, &state.unknown_rws);
+        key.is_valid()) {
+        out.insert(std::move(key));
+        return false;
+    }
+    return true;
+}
+
+const VarDecl* resolve_local_thread_rw_var(const Expr* e, unsigned depth = 0);
+
+const VarDecl* resolve_local_thread_rw_var_decl(const VarDecl* vd, unsigned depth = 0) {
+    if (!vd || depth > 16 || !is_tracked_rw_type(vd->getType())) return nullptr;
+    if (vd->getType()->isReferenceType() && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+        if (const VarDecl* resolved = resolve_local_thread_rw_var(vd->getInit(), depth + 1)) {
+            return resolved;
+        }
+    }
+    return vd->hasLocalStorage() ? vd->getCanonicalDecl() : nullptr;
+}
+
+const VarDecl* resolve_local_thread_rw_var(const Expr* e, unsigned depth) {
+    if (!e || depth > 16) return nullptr;
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                if (const VarDecl* resolved = resolve_local_thread_rw_var(binding, depth + 1)) {
+                    return resolved;
+                }
+            }
+            if (const VarDecl* hv = bd->getHoldingVar()) {
+                return resolve_local_thread_rw_var_decl(hv, depth + 1);
+            }
+            return nullptr;
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            return resolve_local_thread_rw_var_decl(vd, depth + 1);
+        }
+    }
+    return nullptr;
+}
+
 void extract_thread_rhs(const ASTContext& ctx,
                         const Expr* e,
                         const ThreadCfgState& state,
@@ -9457,11 +9876,18 @@ void extract_thread_rhs(const ASTContext& ctx,
         extract_thread_rhs(ctx, assign.lhs, state, out, is_conditional, depth + 1);
         return;
     }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.rhs &&
+        is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+        extract_thread_rhs(ctx, assign.rhs, state, out, is_conditional, depth + 1);
+        return;
+    }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
-        const CXXMethodDecl* md = mce->getMethodDecl();
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
         if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            mce->getNumArgs() == 0 &&
             ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
-            extract_thread_rhs(ctx, mce->getImplicitObjectArgument(), state, out, is_conditional,
+            extract_thread_rhs(ctx, get_member_call_receiver(mce), state, out, is_conditional,
                                depth + 1);
             return;
         }
@@ -9524,21 +9950,62 @@ void extract_thread_rhs(const ASTContext& ctx,
             }
             return;
         }
-        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-            vd && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             const QualType vty = vd->getType();
-            if (vty->isReferenceType() && is_std_thread_type(vty)) {
-                extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
-                return;
+            if (!vty->isReferenceType() && is_tracked_rw_type(vty)) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                const bool is_unknown = state.unknown_rws.count(canon) != 0;
+                if (auto it = state.rw_aliases.find(canon);
+                    it != state.rw_aliases.end() && !it->second.empty()) {
+                    const bool single = !is_unknown && (it->second.size() == 1);
+                    for (const ThreadSlotKey& key : it->second) {
+                        if (key.is_exact()) {
+                            if (auto vit = state.var_ctors.find(key); vit != state.var_ctors.end()) {
+                                for (const CXXConstructExpr* c : vit->second) {
+                                    out.ctors.insert(c);
+                                }
+                            }
+                            for (const auto& [k, ctors] : state.var_ctors) {
+                                if (k.has_wildcard && key.unifies_with(k)) {
+                                    for (const CXXConstructExpr* c : ctors) {
+                                        out.ctors.insert(c);
+                                    }
+                                }
+                            }
+                            if (single && !is_conditional) {
+                                out.definite_keys.push_back(key);
+                            }
+                        } else {
+                            for (const auto& [k, ctors] : state.var_ctors) {
+                                if (key.unifies_with(k)) {
+                                    for (const CXXConstructExpr* c : ctors) {
+                                        out.ctors.insert(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (is_unknown) {
+                    return;
+                }
             }
-            if ((vd->isConstexpr() || vty.isConstQualified()) &&
-                !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
-                extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
-                return;
+            if (!isa<ParmVarDecl>(vd) && vd->hasInit()) {
+                if (vty->isReferenceType() &&
+                    (is_std_thread_type(vty) || is_tracked_rw_type(vty))) {
+                    extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
+                    return;
+                }
+                if ((vd->isConstexpr() || vty.isConstQualified()) &&
+                    !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
+                    extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
+                    return;
+                }
             }
         }
     }
-    ThreadSlotKey key = extract_thread_key(ctx, orig_e);
+    ThreadSlotKey key = extract_thread_key(ctx, orig_e, &state.rw_aliases, &state.unknown_rws);
     if (key.is_valid()) {
         if (key.is_exact()) {
             if (auto it = state.var_ctors.find(key); it != state.var_ctors.end()) {
@@ -9573,65 +10040,95 @@ void extract_thread_rhs(const ASTContext& ctx,
     }
 }
 
-ThreadSlotKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned depth = 0) {
+ThreadSlotKey extract_thread_lhs_key(
+    const ASTContext& ctx,
+    const Expr* e,
+    unsigned depth = 0,
+    const std::map<const VarDecl*, std::set<ThreadSlotKey>>* rw_aliases = nullptr,
+    const llvm::SmallPtrSetImpl<const VarDecl*>* unknown_rws = nullptr) {
     if (!e || depth > 16) return {};
     const Expr* orig_e = e;
     const Expr* ref_inner = nullptr;
     if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
-        return extract_thread_lhs_key(ctx, ref_inner, depth + 1);
+        return extract_thread_lhs_key(ctx, ref_inner, depth + 1, rw_aliases, unknown_rws);
     }
     e = strip_wrappers(e);
     if (!e) return {};
     if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
-        return extract_thread_lhs_key(ctx, fce->getSubExpr(), depth + 1);
+        return extract_thread_lhs_key(ctx, fce->getSubExpr(), depth + 1, rw_aliases, unknown_rws);
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Comma) {
-            return extract_thread_lhs_key(ctx, bo->getRHS(), depth + 1);
+            return extract_thread_lhs_key(ctx, bo->getRHS(), depth + 1, rw_aliases, unknown_rws);
         }
     }
     if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
         assign.call && assign.lhs && is_std_thread_record(assign.lhs_record)) {
-        return extract_thread_lhs_key(ctx, assign.lhs, depth + 1);
+        return extract_thread_lhs_key(ctx, assign.lhs, depth + 1, rw_aliases, unknown_rws);
+    }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.rhs &&
+        is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+        return extract_thread_lhs_key(ctx, assign.rhs, depth + 1, rw_aliases, unknown_rws);
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
-        const CXXMethodDecl* md = mce->getMethodDecl();
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
         if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            mce->getNumArgs() == 0 &&
             ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
-            return extract_thread_lhs_key(ctx, mce->getImplicitObjectArgument(), depth + 1);
+            return extract_thread_lhs_key(ctx, get_member_call_receiver(mce), depth + 1,
+                                          rw_aliases, unknown_rws);
         }
     }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
             ctor->getNumArgs() >= 1) {
-            return extract_thread_lhs_key(ctx, ctor->getArg(0), depth + 1);
+            return extract_thread_lhs_key(ctx, ctor->getArg(0), depth + 1, rw_aliases,
+                                          unknown_rws);
         }
     }
     if (const auto* ile = dyn_cast<InitListExpr>(e)) {
         const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
         if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
-            return extract_thread_lhs_key(ctx, sem->getInit(0), depth + 1);
+            return extract_thread_lhs_key(ctx, sem->getInit(0), depth + 1, rw_aliases,
+                                          unknown_rws);
         }
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
-            return bd->getBinding() ? extract_thread_lhs_key(ctx, bd->getBinding(), depth + 1)
-                                    : ThreadSlotKey{};
+            return bd->getBinding()
+                       ? extract_thread_lhs_key(ctx, bd->getBinding(), depth + 1, rw_aliases,
+                                                unknown_rws)
+                       : ThreadSlotKey{};
         }
-        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-            vd && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             const QualType vty = vd->getType();
-            if (vty->isReferenceType() && is_std_thread_type(vty)) {
-                return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1);
+            if (!vty->isReferenceType() && is_tracked_rw_type(vty)) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                if (unknown_rws && unknown_rws->count(canon)) return {};
+                if (rw_aliases) {
+                    if (auto it = rw_aliases->find(canon); it != rw_aliases->end()) {
+                        if (it->second.size() == 1) return *it->second.begin();
+                        return {};
+                    }
+                }
             }
-            if ((vd->isConstexpr() || vty.isConstQualified()) &&
-                !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
-                return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1);
+            if (!isa<ParmVarDecl>(vd) && vd->hasInit()) {
+                if (vty->isReferenceType() &&
+                    (is_std_thread_type(vty) || is_tracked_rw_type(vty))) {
+                    return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1, rw_aliases,
+                                                  unknown_rws);
+                }
+                if ((vd->isConstexpr() || vty.isConstQualified()) &&
+                    !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
+                    return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1, rw_aliases,
+                                                  unknown_rws);
+                }
             }
         }
     }
-    return extract_thread_key(ctx, orig_e);
+    return extract_thread_key(ctx, orig_e, rw_aliases, unknown_rws);
 }
 
 void collect_sub_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
@@ -16133,7 +16630,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         // 1. Owned by-value captures on the closure object (only mutable when the
         //    call operator's implicit/explicit object parameter is non-const).
         if (!lambda_call_op_is_const_self(md)) {
-            if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
+            if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs, 0, &context, &state)) {
                 if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
                     apply_to_adopted_guard(it->second, vd, GuardSubobjectPath{},
                                            /*use_aggregate_bits=*/false);
@@ -16142,7 +16639,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
             } else if (const MemberGuardRef mref =
-                           extract_member_guard(context, receiver, &mutated_ptrs);
+                           extract_member_guard(context, receiver, &mutated_ptrs,
+                                                /*unwrap_move=*/false, &state);
                        mref.is_exact()) {
                 if (auto it = state.adopted_guards.find(mref.owner_var);
                     it != state.adopted_guards.end()) {
@@ -16291,11 +16789,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         return;
                     }
                 }
-                if (const VarDecl* vd = extract_guard_var(e, &mutated_ptrs, 0, &context)) {
+                if (const VarDecl* vd = extract_guard_var(e, &mutated_ptrs, 0, &context, &state)) {
                     out.push_back(EnclosingGuardBase{vd, GuardSubobjectPath{}, false});
                     return;
                 }
-                if (const MemberGuardRef mref = extract_member_guard(context, e, &mutated_ptrs);
+                if (const MemberGuardRef mref =
+                        extract_member_guard(context, e, &mutated_ptrs,
+                                             /*unwrap_move=*/false, &state);
                     mref.owner_var) {
                     out.push_back(EnclosingGuardBase{mref.owner_var, mref.path,
                                                      mref.has_dynamic_index});
@@ -16534,17 +17034,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
 
         if (gname == "swap" && swap_arg) {
-            const VarDecl* lhs = extract_guard_var(receiver, &mutated_ptrs, 0, &context);
+            const VarDecl* lhs = extract_guard_var(receiver, &mutated_ptrs, 0, &context, &state);
             const MemberGuardRef lhs_mref =
-                lhs ? MemberGuardRef{} : extract_member_guard(context, receiver, &mutated_ptrs);
-            const VarDecl* rhs = extract_guard_var(swap_arg, &mutated_ptrs, 0, &context);
+                lhs ? MemberGuardRef{}
+                    : extract_member_guard(context, receiver, &mutated_ptrs,
+                                           /*unwrap_move=*/false, &state);
+            const VarDecl* rhs = extract_guard_var(swap_arg, &mutated_ptrs, 0, &context, &state);
             const MemberGuardRef rhs_mref =
-                rhs ? MemberGuardRef{} : extract_member_guard(context, swap_arg, &mutated_ptrs);
+                rhs ? MemberGuardRef{}
+                    : extract_member_guard(context, swap_arg, &mutated_ptrs,
+                                           /*unwrap_move=*/false, &state);
             swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
             return;
         }
 
-        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs, 0, &context)) {
+        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs, 0, &context, &state)) {
             auto it = state.adopted_guards.find(vd);
             if (it != state.adopted_guards.end()) {
                 if (is_bool_conv || gname == "owns_lock") {
@@ -16687,8 +17191,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
             }
-        } else if (const MemberGuardRef mref =
-                       extract_member_guard(context, receiver, &mutated_ptrs);
+        } else if (const MemberGuardRef mref = extract_member_guard(
+                       context, receiver, &mutated_ptrs, /*unwrap_move=*/false, &state);
                    mref.is_exact()) {
             auto it = state.adopted_guards.find(mref.owner_var);
             if (it != state.adopted_guards.end()) {
@@ -16976,8 +17480,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 pty.getNonReferenceType().isConstQualified()) {
                 continue;
             }
-            if (const VarDecl* moved_vd =
-                    extract_moved_guard_var(call->getArg(i), &mutated_ptrs)) {
+            if (const VarDecl* moved_vd = extract_moved_guard_var(
+                    call->getArg(i), &mutated_ptrs, &context, &state)) {
                 auto it = state.adopted_guards.find(moved_vd);
                 if (it == state.adopted_guards.end()) continue;
                 if (get_rvalue_param_effect(callee, param_idx) !=
@@ -16989,7 +17493,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 state.adopted_guards.erase(it);
                 detach_guard_var_from_try_guards(state, expr_guards, moved_vd);
             } else if (const MemberGuardRef moved_mref = extract_member_guard(
-                           context, call->getArg(i), &mutated_ptrs, /*unwrap_move=*/true);
+                           context, call->getArg(i), &mutated_ptrs, /*unwrap_move=*/true, &state);
                        moved_mref.is_exact()) {
                 auto it = state.adopted_guards.find(moved_mref.owner_var);
                 if (it == state.adopted_guards.end()) continue;
@@ -17662,14 +18166,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 bool is_rec_var = false;
                 const bool is_mutex_ptr_var =
-                    vd->hasLocalStorage() && vd->getType()->isPointerType() &&
-                    is_std_mutex_ptr_type(vd->getType(), is_rec_var);
+                    vd->hasLocalStorage() && !vd->getType()->isReferenceType() &&
+                    is_trackable_mutex_alias_type(vd->getType());
                 const bool is_mutex_ref_var =
                     vd->hasLocalStorage() && vd->getType()->isReferenceType() &&
                     is_std_mutex_type(vd->getType(), is_rec_var);
                 const bool is_ptr_ref_var =
                     vd->hasLocalStorage() && vd->getType()->isReferenceType() &&
-                    is_std_mutex_ptr_type(vd->getType(), is_rec_var);
+                    is_trackable_mutex_alias_type(vd->getType());
                 const bool is_temp_mutex_ptr_ref_var =
                     is_ptr_ref_var &&
                     (vd->getType().getNonReferenceType().isConstQualified() ||
@@ -17715,13 +18219,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         const bool hv_is_mutex_ref =
                             hv->hasLocalStorage() && hv->getType()->isReferenceType() &&
                             is_std_mutex_type(hv->getType(), hv_is_rec);
+                        const bool hv_is_mutex_alias_val =
+                            hv->hasLocalStorage() && !hv->getType()->isReferenceType() &&
+                            is_trackable_mutex_alias_type(hv->getType());
                         const bool hv_is_ptr_ref =
                             hv->hasLocalStorage() && hv->getType()->isReferenceType() &&
-                            is_std_mutex_ptr_type(hv->getType(), hv_is_rec);
+                            is_trackable_mutex_alias_type(hv->getType());
                         const bool hv_is_own_ptr_slot =
                             hv_is_ptr_ref && resolve_local_mutex_ptr_var_decl(hv) == hv_canon;
                         AdoptedMutex hv_target;
-                        if ((hv_is_mutex_ref || hv_is_own_ptr_slot) &&
+                        if ((hv_is_mutex_ref || hv_is_mutex_alias_val || hv_is_own_ptr_slot) &&
                             extract_mutex_ptr(context, hv_init, state, expr_mutex_ptrs,
                                               &mutated_ptrs, hv_target)) {
                             state.ptr_aliases[hv_canon] = std::move(hv_target);
@@ -17752,8 +18259,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                    cd && cd->isMoveConstructor() &&
                                    is_unique_or_shared_lock_record(cd->getParent()) &&
                                    ctor->getNumArgs() == 1) {
-                            if (const VarDecl* src =
-                                    extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
+                            if (const VarDecl* src = extract_moved_guard_var(
+                                    ctor->getArg(0), &mutated_ptrs, &context, &state)) {
                                 invalidate_temp_moved_from(state, src);
                                 if (auto it = state.adopted_guards.find(src);
                                     it != state.adopted_guards.end()) {
@@ -17764,7 +18271,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 }
                             } else if (const MemberGuardRef mref = extract_member_guard(
                                            context, ctor->getArg(0), &mutated_ptrs,
-                                           /*unwrap_move=*/true);
+                                           /*unwrap_move=*/true, &state);
                                        mref.is_exact()) {
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
@@ -17810,8 +18317,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             const Expr* src_expr =
                                 aile->getCommonExpr() ? aile->getCommonExpr()->getSourceExpr()
                                                       : nullptr;
-                            if (const VarDecl* src =
-                                    extract_moved_guard_var(src_expr, &mutated_ptrs);
+                            if (const VarDecl* src = extract_moved_guard_var(
+                                    src_expr, &mutated_ptrs, &context, &state);
                                 src && src != canon) {
                                 invalidate_temp_moved_from(state, src);
                                 if (auto it = state.adopted_guards.find(src);
@@ -17824,7 +18331,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 detach_guard_var_from_try_guards(state, expr_guards, src);
                             } else if (const MemberGuardRef mref = extract_member_guard(
                                            context, src_expr, &mutated_ptrs,
-                                           /*unwrap_move=*/true);
+                                           /*unwrap_move=*/true, &state);
                                        mref.is_exact()) {
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
@@ -17991,17 +18498,46 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             };
             const CXXRecordDecl* lhs_rd = assign.lhs_record;
+            if (is_std_record_named(lhs_rd, "reference_wrapper")) {
+                eval_assign_children();
+                if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(assign.lhs)) {
+                    if (is_trackable_local_mutex_ptr(ptr_vd)) {
+                        AdoptedMutex ptr_target;
+                        if (extract_mutex_ptr(context, assign.rhs, state, expr_mutex_ptrs,
+                                              &mutated_ptrs, ptr_target)) {
+                            state.ptr_aliases[ptr_vd] = std::move(ptr_target);
+                        } else {
+                            state.ptr_aliases.erase(ptr_vd);
+                        }
+                    }
+                } else if (assign.lhs && is_trackable_rw_type_for_mutex(assign.lhs->getType())) {
+                    invalidate_escaped_ptrs(state);
+                    const Expr* lhs_stripped = strip_wrappers(assign.lhs);
+                    if (const auto* co = dyn_cast_or_null<ConditionalOperator>(lhs_stripped)) {
+                        if (const VarDecl* tv = resolve_local_mutex_ptr_var(co->getTrueExpr())) {
+                            state.ptr_aliases.erase(tv);
+                        }
+                        if (const VarDecl* fv = resolve_local_mutex_ptr_var(co->getFalseExpr())) {
+                            state.ptr_aliases.erase(fv);
+                        }
+                    }
+                }
+                return;
+            }
             if (is_unique_or_shared_lock_record(lhs_rd)) {
                 eval_assign_children();
-                const VarDecl* lhs = extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context);
+                const VarDecl* lhs =
+                    extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context, &state);
                 const MemberGuardRef lhs_mref =
                     lhs ? MemberGuardRef{}
-                        : extract_member_guard(context, assign.lhs, &mutated_ptrs);
-                const VarDecl* src = extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context);
+                        : extract_member_guard(context, assign.lhs, &mutated_ptrs,
+                                               /*unwrap_move=*/false, &state);
+                const VarDecl* src =
+                    extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context, &state);
                 const MemberGuardRef src_mref =
                     src ? MemberGuardRef{}
                         : extract_member_guard(context, assign.rhs, &mutated_ptrs,
-                                               /*unwrap_move=*/true);
+                                               /*unwrap_move=*/true, &state);
                 if (lhs && src && src == lhs) return;
                 if (lhs_mref.is_exact() && src_mref.is_exact() &&
                     lhs_mref.owner_var == src_mref.owner_var &&
@@ -18218,10 +18754,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 !assign.method->isMoveAssignmentOperator() && assign.rhs &&
                 assign.rhs->getType()->isNullPtrType()) {
                 eval_assign_children();
-                const VarDecl* lhs = extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context);
+                const VarDecl* lhs =
+                    extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context, &state);
                 const MemberGuardRef lhs_mref =
                     lhs ? MemberGuardRef{}
-                        : extract_member_guard(context, assign.lhs, &mutated_ptrs);
+                        : extract_member_guard(context, assign.lhs, &mutated_ptrs,
+                                               /*unwrap_move=*/false, &state);
                 invalidate_temp_moved_from(state, lhs);
                 if (lhs) {
                     if (auto it = state.adopted_guards.find(lhs);
@@ -18257,15 +18795,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (assign.method &&
                 (assign.method->isMoveAssignmentOperator() || is_callable_wrapper_rref_assign)) {
                 eval_assign_children();
-                const VarDecl* lhs = extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context);
+                const VarDecl* lhs =
+                    extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context, &state);
                 const MemberGuardRef lhs_mref =
                     lhs ? MemberGuardRef{}
-                        : extract_member_guard(context, assign.lhs, &mutated_ptrs);
-                const VarDecl* src = extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context);
+                        : extract_member_guard(context, assign.lhs, &mutated_ptrs,
+                                               /*unwrap_move=*/false, &state);
+                const VarDecl* src =
+                    extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context, &state);
                 const MemberGuardRef src_mref =
                     src ? MemberGuardRef{}
                         : extract_member_guard(context, assign.rhs, &mutated_ptrs,
-                                               /*unwrap_move=*/true);
+                                               /*unwrap_move=*/true, &state);
                 const CXXBindTemporaryExpr* rhs_bte =
                     (src || src_mref.owner_var)
                         ? nullptr
@@ -18416,6 +18957,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_child(a);
             }
             if (const CXXConstructorDecl* cd = ctor->getConstructor()) {
+                if (is_std_record_named(cd->getParent(), "reference_wrapper")) {
+                    if (!cd->isCopyOrMoveConstructor() && ctor->getNumArgs() >= 1) {
+                        const Expr* arg0 = ctor->getArg(0);
+                        if (arg0 && !is_tracked_rw_type(arg0->getType())) {
+                            if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(arg0)) {
+                                state.escaped_ptrs.insert(ptr_vd);
+                            }
+                            if (ctor->getNumArgs() >= 1 && cd->getNumParams() >= 1) {
+                                const QualType pty = cd->getParamDecl(0)->getType();
+                                if (pty->isReferenceType() &&
+                                    !pty.getNonReferenceType().isConstQualified()) {
+                                    escape_bool_guard_expr(arg0, state, /*erase_now=*/false);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 const bool is_guard_or_tag =
                     is_std_lock_guard_record(cd->getParent()) ||
                     is_std_record_named(cd->getParent(), "adopt_lock_t") ||
@@ -18448,7 +19007,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     pair_field ? ctor_temp.path.with_field(pair_field)
                                                : ctor_temp.path;
                                 if (const VarDecl* moved_vd = extract_moved_guard_var(
-                                        ctor->getArg(i), &mutated_ptrs)) {
+                                        ctor->getArg(i), &mutated_ptrs, &context, &state)) {
                                     auto it = state.adopted_guards.find(moved_vd);
                                     if (it != state.adopted_guards.end()) {
                                         const RValueParamEffect eff =
@@ -18489,7 +19048,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     }
                                 } else if (const MemberGuardRef moved_mref = extract_member_guard(
                                                context, ctor->getArg(i), &mutated_ptrs,
-                                               /*unwrap_move=*/true);
+                                               /*unwrap_move=*/true, &state);
                                            moved_mref.is_exact()) {
                                     auto it = state.adopted_guards.find(moved_mref.owner_var);
                                     if (it != state.adopted_guards.end()) {
@@ -18710,7 +19269,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return prepend_path_to_adopted_guard(std::move(g), dst_path,
                                                          /*clear_branch_vals=*/true);
                 };
-                if (const VarDecl* src = extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
+                if (const VarDecl* src = extract_moved_guard_var(
+                        ctor->getArg(0), &mutated_ptrs, &context, &state)) {
                     invalidate_temp_moved_from(state, src);
                     if (auto it = state.adopted_guards.find(src);
                         it != state.adopted_guards.end()) {
@@ -18734,7 +19294,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     detach_guard_var_from_try_guards(state, expr_guards, src);
                 } else if (const MemberGuardRef mref = extract_member_guard(
-                               context, ctor->getArg(0), &mutated_ptrs, /*unwrap_move=*/true);
+                               context, ctor->getArg(0), &mutated_ptrs, /*unwrap_move=*/true,
+                               &state);
                            mref.is_exact()) {
                     if (auto it = state.adopted_guards.find(mref.owner_var);
                         it != state.adopted_guards.end()) {
@@ -18828,6 +19389,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
 
             const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
+            if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                mce->getNumArgs() == 0 &&
+                ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+                return;
+            }
             if (md && is_std_array_record(md->getParent())) {
                 if ((md->getOverloadedOperator() == OO_Subscript ||
                      (md->getIdentifier() &&
@@ -18875,14 +19441,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return;
                 }
                 if (fname == "swap" && call->getNumArgs() == 2) {
-                    const VarDecl* lhs = extract_guard_var(call->getArg(0), &mutated_ptrs);
+                    const VarDecl* lhs =
+                        extract_guard_var(call->getArg(0), &mutated_ptrs, 0, &context, &state);
                     const MemberGuardRef lhs_mref =
                         lhs ? MemberGuardRef{}
-                            : extract_member_guard(context, call->getArg(0), &mutated_ptrs);
-                    const VarDecl* rhs = extract_guard_var(call->getArg(1), &mutated_ptrs);
+                            : extract_member_guard(context, call->getArg(0), &mutated_ptrs,
+                                                   /*unwrap_move=*/false, &state);
+                    const VarDecl* rhs =
+                        extract_guard_var(call->getArg(1), &mutated_ptrs, 0, &context, &state);
                     const MemberGuardRef rhs_mref =
                         rhs ? MemberGuardRef{}
-                            : extract_member_guard(context, call->getArg(1), &mutated_ptrs);
+                            : extract_member_guard(context, call->getArg(1), &mutated_ptrs,
+                                                   /*unwrap_move=*/false, &state);
                     if ((is_unique_or_shared_lock_type(call->getArg(0)->getType()) &&
                          is_unique_or_shared_lock_type(call->getArg(1)->getType())) ||
                         (lhs && state.adopted_guards.count(lhs)) ||
@@ -18892,10 +19462,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
                         return;
                     }
-                    bool rec0 = false;
-                    bool rec1 = false;
-                    if (is_std_mutex_ptr_type(call->getArg(0)->getType(), rec0) &&
-                        is_std_mutex_ptr_type(call->getArg(1)->getType(), rec1)) {
+                    if (is_trackable_mutex_alias_type(call->getArg(0)->getType()) &&
+                        is_trackable_mutex_alias_type(call->getArg(1)->getType())) {
                         const VarDecl* v0 = resolve_local_mutex_ptr_var(call->getArg(0));
                         const VarDecl* v1 = resolve_local_mutex_ptr_var(call->getArg(1));
                         if (v0 && v1 && v0 == v1) return;
@@ -18929,8 +19497,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (fname == "exchange" && call->getNumArgs() == 2) {
                     const Expr* arg0 = call->getArg(0);
                     const Expr* arg1 = call->getArg(1);
-                    bool rec0 = false;
-                    if (is_std_mutex_ptr_type(arg0->getType(), rec0)) {
+                    if (is_trackable_mutex_alias_type(arg0->getType())) {
                         AdoptedMutex old_target;
                         if (extract_mutex_ptr(context, arg0, state, expr_mutex_ptrs, &mutated_ptrs,
                                               old_target)) {
@@ -18952,14 +19519,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         return;
                     }
 
-                    const VarDecl* lhs = extract_guard_var(arg0, &mutated_ptrs, 0, &context);
+                    const VarDecl* lhs = extract_guard_var(arg0, &mutated_ptrs, 0, &context, &state);
                     const MemberGuardRef lhs_mref =
-                        lhs ? MemberGuardRef{} : extract_member_guard(context, arg0, &mutated_ptrs);
-                    const VarDecl* src = extract_moved_guard_var(arg1, &mutated_ptrs, &context);
+                        lhs ? MemberGuardRef{}
+                            : extract_member_guard(context, arg0, &mutated_ptrs,
+                                                   /*unwrap_move=*/false, &state);
+                    const VarDecl* src =
+                        extract_moved_guard_var(arg1, &mutated_ptrs, &context, &state);
                     const MemberGuardRef src_mref =
                         src ? MemberGuardRef{}
                             : extract_member_guard(context, arg1, &mutated_ptrs,
-                                                   /*unwrap_move=*/true);
+                                                   /*unwrap_move=*/true, &state);
                     const CXXBindTemporaryExpr* rhs_bte =
                         (src || src_mref.owner_var)
                             ? nullptr
@@ -19199,7 +19769,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         return;
                     }
-                } else if ((fname == "move" || fname == "forward") && call->getNumArgs() == 1) {
+                } else if ((fname == "move" || fname == "forward" || fname == "cref") &&
+                           call->getNumArgs() == 1) {
+                    return;
+                } else if (fname == "ref" && call->getNumArgs() == 1) {
+                    const Expr* arg0 = call->getArg(0);
+                    if (arg0 && !is_tracked_rw_type(arg0->getType())) {
+                        if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(arg0)) {
+                            state.escaped_ptrs.insert(ptr_vd);
+                        }
+                        escape_bool_guard_expr(arg0, state, /*erase_now=*/false);
+                    }
                     return;
                 } else if (fname == "addressof" && call->getNumArgs() == 1) {
                     if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(call->getArg(0))) {
@@ -19237,7 +19817,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.locks[resolved.key] = prev.on_lock(/*is_shared=*/false);
                             }
                         } else if (is_unique_or_shared_lock_type(arg->getType())) {
-                            if (const VarDecl* vd = extract_guard_var(arg, &mutated_ptrs)) {
+                            if (const VarDecl* vd =
+                                    extract_guard_var(arg, &mutated_ptrs, 0, &context, &state)) {
                                 invalidate_temp_moved_from(state, vd);
                                 if (auto it = state.adopted_guards.find(vd);
                                     it != state.adopted_guards.end()) {
@@ -19269,8 +19850,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         }
                                     }
                                 }
-                            } else if (const MemberGuardRef mref =
-                                           extract_member_guard(context, arg, &mutated_ptrs);
+                            } else if (const MemberGuardRef mref = extract_member_guard(
+                                           context, arg, &mutated_ptrs, /*unwrap_move=*/false,
+                                           &state);
                                        mref.is_exact()) {
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
@@ -19447,14 +20029,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     succ_locks[resolved.key].on_lock(/*is_shared=*/false);
                             }
                         } else if (is_unique_or_shared_lock_type(arg->getType())) {
-                            if (const VarDecl* vd = extract_guard_var(arg, &mutated_ptrs)) {
+                            if (const VarDecl* vd =
+                                    extract_guard_var(arg, &mutated_ptrs, 0, &context, &state)) {
                                 invalidate_temp_moved_from(state, vd);
                                 if (auto it = state.adopted_guards.find(vd);
                                     it != state.adopted_guards.end()) {
                                     handle_guard_slot(vd, GuardSubobjectPath{}, it->second);
                                 }
-                            } else if (const MemberGuardRef mref =
-                                           extract_member_guard(context, arg, &mutated_ptrs);
+                            } else if (const MemberGuardRef mref = extract_member_guard(
+                                           context, arg, &mutated_ptrs, /*unwrap_move=*/false,
+                                           &state);
                                        mref.is_exact()) {
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
@@ -20200,8 +20784,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!param) continue;
             if (param->getType()->isLValueReferenceType() &&
                 !param->getType().getNonReferenceType().isConstQualified()) {
-                bool is_rec = false;
-                if (is_std_mutex_ptr_type(param->getType(), is_rec)) {
+                if (is_trackable_mutex_alias_type(param->getType())) {
                     in_states[entry_bid].escaped_ptrs.insert(param->getCanonicalDecl());
                 } else {
                     in_states[entry_bid].escaped_bool_guards.insert(param->getCanonicalDecl());
@@ -20337,6 +20920,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     // Check (a.2) implementation: CFG reaching-constructions for std::thread::detach()
     // -----------------------------------------------------------------------
 
+    static void invalidate_escaped_thread_rws(ThreadCfgState& state) {
+        for (const VarDecl* vd : state.escaped_rws) {
+            state.rw_aliases.erase(vd);
+            state.unknown_rws.insert(vd);
+        }
+    }
+
+    static void escape_and_invalidate_thread_rw(const VarDecl* vd, ThreadCfgState& state) {
+        if (!vd) return;
+        state.rw_aliases.erase(vd);
+        state.unknown_rws.insert(vd);
+        state.escaped_rws.insert(vd);
+    }
+
     void eval_thread_stmt(const Stmt* s,
                           ThreadCfgState& state,
                           const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
@@ -20373,6 +20970,26 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                      unevaluated_stmts, false);
                 }
             }
+            for (const LambdaCapture& cap : le->captures()) {
+                if (!cap.capturesVariable()) continue;
+                if (const auto* bd = dyn_cast_or_null<BindingDecl>(cap.getCapturedVar())) {
+                    if (cap.getCaptureKind() == LCK_ByRef && bd->getBinding()) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var(bd->getBinding())) {
+                            state.escaped_rws.insert(rw_vd);
+                        }
+                    }
+                } else if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                    const bool by_ref =
+                        cap.getCaptureKind() == LCK_ByRef ||
+                        (vd->isInitCapture() && vd->getType()->isReferenceType() &&
+                         !vd->getType().getNonReferenceType().isConstQualified());
+                    if (by_ref) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var_decl(vd)) {
+                            state.escaped_rws.insert(rw_vd);
+                        }
+                    }
+                }
+            }
             return;
         }
         if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
@@ -20395,7 +21012,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     eval_thread_stmt(init, state, handled_ctors, collect, cfg_stmts,
                                      unevaluated_stmts, false);
                 }
-                if (vd->getType()->isReferenceType()) continue;
+                if (vd->getType()->isReferenceType()) {
+                    if (init && vd->getType()->isLValueReferenceType() &&
+                        !vd->getType().getNonReferenceType().isConstQualified() &&
+                        is_tracked_rw_type(vd->getType())) {
+                        if (const auto* co =
+                                dyn_cast_or_null<ConditionalOperator>(strip_wrappers(init))) {
+                            if (const VarDecl* tv = resolve_local_thread_rw_var(co->getTrueExpr())) {
+                                state.escaped_rws.insert(tv);
+                            }
+                            if (const VarDecl* fv = resolve_local_thread_rw_var(co->getFalseExpr())) {
+                                state.escaped_rws.insert(fv);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (is_tracked_rw_type(vd->getType())) {
+                    const VarDecl* canon = vd->getCanonicalDecl();
+                    state.escaped_rws.erase(canon);
+                    state.unknown_rws.erase(canon);
+                    if (!init) {
+                        state.rw_aliases.erase(canon);
+                        state.unknown_rws.insert(canon);
+                        continue;
+                    }
+                    std::set<ThreadSlotKey> targets;
+                    const bool may_unknown =
+                        extract_thread_rw_targets(context, init, state, targets);
+                    if (!targets.empty()) {
+                        state.rw_aliases[canon] = std::move(targets);
+                    } else {
+                        state.rw_aliases.erase(canon);
+                    }
+                    if (may_unknown) {
+                        state.unknown_rws.insert(canon);
+                    }
+                    continue;
+                }
                 if (is_std_thread_type(vd->getType())) {
                     ThreadSlotKey key;
                     key.base_var = vd->getCanonicalDecl();
@@ -20440,6 +21094,66 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            eval_thread_stmt(uo->getSubExpr(), state, handled_ctors, collect, cfg_stmts,
+                             unevaluated_stmts, false);
+            if (uo->getOpcode() == UO_AddrOf) {
+                if (const VarDecl* rw_vd = resolve_local_thread_rw_var(uo->getSubExpr())) {
+                    escape_and_invalidate_thread_rw(rw_vd, state);
+                }
+            }
+            return;
+        }
+
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
+            assign.call && is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+            if (assign.is_invoke) {
+                eval_thread_stmt(assign.call->getCallee(), state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                for (const Expr* a : assign.call->arguments()) {
+                    eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                     false);
+                }
+            } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(assign.call)) {
+                eval_thread_stmt(assign.lhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                eval_thread_stmt(assign.rhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+            } else {
+                eval_thread_stmt(assign.rhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                eval_thread_stmt(assign.lhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+            }
+            if (const VarDecl* lhs_vd = resolve_local_thread_rw_var(assign.lhs)) {
+                std::set<ThreadSlotKey> targets;
+                const bool may_unknown =
+                    extract_thread_rw_targets(context, assign.rhs, state, targets);
+                if (!targets.empty()) {
+                    state.rw_aliases[lhs_vd] = std::move(targets);
+                } else {
+                    state.rw_aliases.erase(lhs_vd);
+                }
+                if (may_unknown) {
+                    state.unknown_rws.insert(lhs_vd);
+                } else {
+                    state.unknown_rws.erase(lhs_vd);
+                }
+            } else {
+                invalidate_escaped_thread_rws(state);
+                if (const auto* co =
+                        dyn_cast_or_null<ConditionalOperator>(strip_wrappers(assign.lhs))) {
+                    if (const VarDecl* tv = resolve_local_thread_rw_var(co->getTrueExpr())) {
+                        state.unknown_rws.insert(tv);
+                    }
+                    if (const VarDecl* fv = resolve_local_thread_rw_var(co->getFalseExpr())) {
+                        state.unknown_rws.insert(fv);
+                    }
+                }
+            }
+            return;
+        }
+
         if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
             assign.call && is_std_thread_record(assign.lhs_record)) {
             if (assign.is_invoke) {
@@ -20468,7 +21182,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_thread_stmt(assign.lhs, state, handled_ctors, collect, cfg_stmts,
                                  unevaluated_stmts, false);
             }
-            ThreadSlotKey lhs_key = extract_thread_lhs_key(context, assign.lhs);
+            ThreadSlotKey lhs_key = extract_thread_lhs_key(
+                context, assign.lhs, 0, &state.rw_aliases, &state.unknown_rws);
             ThreadRhsInfo rhs;
             extract_thread_rhs(context, assign.rhs, state, rhs);
             for (const ThreadSlotKey& moved : rhs.definite_keys) {
@@ -20496,8 +21211,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
                                  false);
             }
-            if (handled_ctors.count(ctor)) return;
             const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && !is_std_thread_record(cd->getParent()) &&
+                !is_std_record_named(cd->getParent(), "reference_wrapper")) {
+                invalidate_escaped_thread_rws(state);
+                for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
+                    const QualType pty = cd->getParamDecl(i)->getType();
+                    if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var(ctor->getArg(i))) {
+                            escape_and_invalidate_thread_rw(rw_vd, state);
+                        }
+                    }
+                }
+            }
+            if (handled_ctors.count(ctor)) return;
             if (cd && cd->isMoveConstructor() &&
                 is_std_thread_record(cd->getParent()) && ctor->getNumArgs() == 1) {
                 ThreadRhsInfo rhs;
@@ -20551,52 +21278,233 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.var_ctors.erase(k);
                     }
                 } else if (name == "swap" && resolved.swap_arg) {
-                    ThreadSlotKey k1 = extract_thread_lhs_key(context, resolved.receiver);
-                    ThreadSlotKey k2 = extract_thread_lhs_key(context, resolved.swap_arg);
+                    ThreadSlotKey k1 = extract_thread_lhs_key(
+                        context, resolved.receiver, 0, &state.rw_aliases, &state.unknown_rws);
+                    ThreadSlotKey k2 = extract_thread_lhs_key(
+                        context, resolved.swap_arg, 0, &state.rw_aliases, &state.unknown_rws);
                     swap_thread_keys(state, k1, k2);
                 }
                 return;
             }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
+                if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                    mce->getNumArgs() == 0 &&
+                    ((md->getIdentifier() && md->getName() == "get") ||
+                     isa<CXXConversionDecl>(md))) {
+                    return;
+                }
+            }
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() &&
-                is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() == 2) {
+                is_in_std_namespace(callee->getDeclContext())) {
                 const llvm::StringRef fname = callee->getName();
-                if (fname == "swap" && is_std_thread_type(call->getArg(0)->getType()) &&
-                    is_std_thread_type(call->getArg(1)->getType())) {
-                    ThreadSlotKey k1 = extract_thread_lhs_key(context, call->getArg(0));
-                    ThreadSlotKey k2 = extract_thread_lhs_key(context, call->getArg(1));
-                    swap_thread_keys(state, k1, k2);
-                } else if (fname == "exchange" && is_std_thread_type(call->getArg(0)->getType())) {
-                    ThreadSlotKey lhs_key = extract_thread_lhs_key(context, call->getArg(0));
-                    ThreadRhsInfo old_info;
-                    extract_thread_rhs(context, call->getArg(0), state, old_info);
-                    for (const ThreadSlotKey& moved : old_info.definite_keys) {
-                        state.var_ctors.erase(moved);
+                if ((fname == "ref" || fname == "cref" || fname == "move" || fname == "forward") &&
+                    call->getNumArgs() == 1) {
+                    return;
+                }
+                if (fname == "addressof" && call->getNumArgs() == 1) {
+                    if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(0))) {
+                        escape_and_invalidate_thread_rw(rw_vd, state);
                     }
-                    ThreadRhsInfo new_info;
-                    extract_thread_rhs(context, call->getArg(1), state, new_info);
-                    for (const ThreadSlotKey& moved : new_info.definite_keys) {
-                        state.var_ctors.erase(moved);
-                    }
-                    if (lhs_key.is_valid()) {
-                        if (lhs_key.is_exact()) {
-                            if (!new_info.ctors.empty()) {
-                                state.var_ctors[lhs_key] = std::move(new_info.ctors);
+                    return;
+                }
+                if (call->getNumArgs() == 2) {
+                    if (fname == "swap" && is_tracked_rw_type(call->getArg(0)->getType()) &&
+                        is_tracked_rw_type(call->getArg(1)->getType())) {
+                        const VarDecl* v0 = resolve_local_thread_rw_var(call->getArg(0));
+                        const VarDecl* v1 = resolve_local_thread_rw_var(call->getArg(1));
+                        if (v0 && v1 && v0 == v1) return;
+                        std::set<ThreadSlotKey> t0;
+                        std::set<ThreadSlotKey> t1;
+                        const bool u0 =
+                            extract_thread_rw_targets(context, call->getArg(0), state, t0);
+                        const bool u1 =
+                            extract_thread_rw_targets(context, call->getArg(1), state, t1);
+                        if (!v0 || !v1) {
+                            invalidate_escaped_thread_rws(state);
+                        }
+                        if (v0) {
+                            if (!t1.empty()) {
+                                state.rw_aliases[v0] = std::move(t1);
                             } else {
-                                state.var_ctors.erase(lhs_key);
+                                state.rw_aliases.erase(v0);
                             }
-                        } else if (!new_info.ctors.empty()) {
-                            auto& dst = state.var_ctors[lhs_key];
-                            for (const CXXConstructExpr* c : new_info.ctors) {
-                                dst.insert(c);
+                            if (u1) {
+                                state.unknown_rws.insert(v0);
+                            } else {
+                                state.unknown_rws.erase(v0);
                             }
                         }
+                        if (v1) {
+                            if (!t0.empty()) {
+                                state.rw_aliases[v1] = std::move(t0);
+                            } else {
+                                state.rw_aliases.erase(v1);
+                            }
+                            if (u0) {
+                                state.unknown_rws.insert(v1);
+                            } else {
+                                state.unknown_rws.erase(v1);
+                            }
+                        }
+                        return;
                     }
-                    if (!old_info.ctors.empty()) {
-                        state.expr_ctors[call] = std::move(old_info.ctors);
-                    } else {
-                        state.expr_ctors.erase(call);
+                    if (fname == "exchange" && is_tracked_rw_type(call->getArg(0)->getType())) {
+                        std::set<ThreadSlotKey> t1;
+                        const bool u1 =
+                            extract_thread_rw_targets(context, call->getArg(1), state, t1);
+                        if (const VarDecl* v0 = resolve_local_thread_rw_var(call->getArg(0))) {
+                            if (!t1.empty()) {
+                                state.rw_aliases[v0] = std::move(t1);
+                            } else {
+                                state.rw_aliases.erase(v0);
+                            }
+                            if (u1) {
+                                state.unknown_rws.insert(v0);
+                            } else {
+                                state.unknown_rws.erase(v0);
+                            }
+                        } else {
+                            invalidate_escaped_thread_rws(state);
+                        }
+                        return;
                     }
+                    if (fname == "swap" && is_std_thread_type(call->getArg(0)->getType()) &&
+                        is_std_thread_type(call->getArg(1)->getType())) {
+                        ThreadSlotKey k1 = extract_thread_lhs_key(
+                            context, call->getArg(0), 0, &state.rw_aliases, &state.unknown_rws);
+                        ThreadSlotKey k2 = extract_thread_lhs_key(
+                            context, call->getArg(1), 0, &state.rw_aliases, &state.unknown_rws);
+                        swap_thread_keys(state, k1, k2);
+                        return;
+                    }
+                    if (fname == "exchange" && is_std_thread_type(call->getArg(0)->getType())) {
+                        ThreadSlotKey lhs_key = extract_thread_lhs_key(
+                            context, call->getArg(0), 0, &state.rw_aliases, &state.unknown_rws);
+                        ThreadRhsInfo old_info;
+                        extract_thread_rhs(context, call->getArg(0), state, old_info);
+                        for (const ThreadSlotKey& moved : old_info.definite_keys) {
+                            state.var_ctors.erase(moved);
+                        }
+                        ThreadRhsInfo new_info;
+                        extract_thread_rhs(context, call->getArg(1), state, new_info);
+                        for (const ThreadSlotKey& moved : new_info.definite_keys) {
+                            state.var_ctors.erase(moved);
+                        }
+                        if (lhs_key.is_valid()) {
+                            if (lhs_key.is_exact()) {
+                                if (!new_info.ctors.empty()) {
+                                    state.var_ctors[lhs_key] = std::move(new_info.ctors);
+                                } else {
+                                    state.var_ctors.erase(lhs_key);
+                                }
+                            } else if (!new_info.ctors.empty()) {
+                                auto& dst = state.var_ctors[lhs_key];
+                                for (const CXXConstructExpr* c : new_info.ctors) {
+                                    dst.insert(c);
+                                }
+                            }
+                        }
+                        if (!old_info.ctors.empty()) {
+                            state.expr_ctors[call] = std::move(old_info.ctors);
+                        } else {
+                            state.expr_ctors.erase(call);
+                        }
+                        return;
+                    }
+                }
+            }
+            // Any other call may mutate escaped reference_wrappers or any
+            // reference_wrapper passed by non-const reference.
+            invalidate_escaped_thread_rws(state);
+            if (callee) {
+                const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+                for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                    const unsigned pidx = i - arg_offset;
+                    if (pidx >= callee->getNumParams()) break;
+                    const QualType pty = callee->getParamDecl(pidx)->getType();
+                    if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(i))) {
+                            escape_and_invalidate_thread_rw(rw_vd, state);
+                        }
+                    }
+                }
+            } else {
+                const FunctionProtoType* fpt = nullptr;
+                if (const Expr* ce = call->getCallee()) {
+                    QualType cty = ce->getType().getNonReferenceType();
+                    if (cty->isPointerType()) cty = cty->getPointeeType();
+                    fpt = cty->getAs<FunctionProtoType>();
+                }
+                for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                    if (!fpt || i >= fpt->getNumParams() ||
+                        (fpt->getParamType(i)->isReferenceType() &&
+                         !fpt->getParamType(i).getNonReferenceType().isConstQualified())) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(i))) {
+                            escape_and_invalidate_thread_rw(rw_vd, state);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem) {
+                for (const Expr* elem : sem->inits()) {
+                    if (elem) {
+                        eval_thread_stmt(elem, state, handled_ctors, collect, cfg_stmts,
+                                         unevaluated_stmts, false);
+                    }
+                }
+                if (const RecordDecl* rd = sem->getType()->getAsRecordDecl()) {
+                    unsigned idx = 0;
+                    if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                        idx += cxx_rd->getNumBases();
+                    }
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (fd->isUnnamedBitField()) continue;
+                        if (idx >= sem->getNumInits()) break;
+                        const QualType fty = fd->getType();
+                        if (fty->isReferenceType() &&
+                            !fty.getNonReferenceType().isConstQualified()) {
+                            if (const VarDecl* rw_vd =
+                                    resolve_local_thread_rw_var(sem->getInit(idx))) {
+                                state.escaped_rws.insert(rw_vd);
+                            }
+                        }
+                        ++idx;
+                    }
+                }
+                return;
+            }
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            for (const Expr* elem : plie->getInitExprs()) {
+                if (elem) {
+                    eval_thread_stmt(elem, state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
+                }
+            }
+            if (const RecordDecl* rd = plie->getType()->getAsRecordDecl()) {
+                const llvm::ArrayRef<Expr*> inits = plie->getInitExprs();
+                unsigned idx = 0;
+                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                    idx += cxx_rd->getNumBases();
+                }
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (fd->isUnnamedBitField()) continue;
+                    if (idx >= inits.size()) break;
+                    const QualType fty = fd->getType();
+                    if (fty->isReferenceType() && !fty.getNonReferenceType().isConstQualified()) {
+                        if (const VarDecl* rw_vd = resolve_local_thread_rw_var(inits[idx])) {
+                            state.escaped_rws.insert(rw_vd);
+                        }
+                    }
+                    ++idx;
                 }
             }
             return;
@@ -20670,6 +21578,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
             if (const VarDecl* vd = dtor->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
+                cur.rw_aliases.erase(canon);
+                cur.escaped_rws.erase(canon);
+                cur.unknown_rws.erase(canon);
                 for (auto it = cur.var_ctors.begin(); it != cur.var_ctors.end();) {
                     if (it->first.base_var == canon) {
                         it = cur.var_ctors.erase(it);
@@ -20822,6 +21733,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         std::vector<ThreadCfgState> in_states(num_blocks);
         const unsigned entry_bid = cfg->getEntry().getBlockID();
         in_states[entry_bid].initialized = true;
+        for (const ParmVarDecl* param : fn->parameters()) {
+            if (!param) continue;
+            if (param->getType()->isLValueReferenceType() &&
+                !param->getType().getNonReferenceType().isConstQualified() &&
+                is_tracked_rw_type(param->getType())) {
+                const VarDecl* canon = param->getCanonicalDecl();
+                in_states[entry_bid].escaped_rws.insert(canon);
+                in_states[entry_bid].unknown_rws.insert(canon);
+            }
+        }
 
         llvm::BitVector in_worklist(num_blocks, false);
         std::deque<const CFGBlock*> worklist;

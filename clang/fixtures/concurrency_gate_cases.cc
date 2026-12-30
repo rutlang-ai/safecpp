@@ -17222,4 +17222,652 @@ void test_r46_structured_bindings_clean_ok(R46Pair& p,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Round 47 regression tests: std::reference_wrapper resolution for mutexes,
+// RAII lock guards, and std::thread / std::jthread (PR #27 review finding
+// IC_kwDOWaTJHM8AAAAB6oypJA).
+// ---------------------------------------------------------------------------
+
+struct R47MutexPair {
+    std::mutex m;
+};
+
+struct R47MutableMutexHolder {
+    mutable std::mutex m;
+};
+
+struct R47GuardBox {
+    std::unique_lock<std::mutex> lk;
+};
+
+struct R47ThreadBox {
+    std::thread t;
+};
+
+void r47_mutate_rw_extern(std::reference_wrapper<std::mutex>& rw);
+
+// Positive tests (MUST warn)
+
+void r47_ref_wrapper_direct_leak_bad(std::mutex& m) {
+    std::ref(m).get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_ctor_leak_bad(std::mutex& m) {
+    std::reference_wrapper<std::mutex>(m).get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_ctad_leak_bad(std::mutex& m) {
+    std::reference_wrapper(m).get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_double_lock_bad(std::mutex& m) {
+    m.lock();
+    std::ref(m).get().lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void r47_ref_wrapper_guard_implicit_conv_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(std::ref(m));
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void r47_ref_wrapper_guard_get_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(std::ref(m).get());
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void r47_ref_wrapper_scoped_lock_implicit_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    std::scoped_lock<std::mutex, std::mutex> sl(std::ref(m1), std::ref(m2));
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)sl;
+}
+
+void r47_ref_wrapper_local_leak_bad(std::mutex& m) {
+    auto rw = std::ref(m);
+    rw.get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_copy_leak_bad(std::mutex& m) {
+    auto rw1 = std::ref(m);
+    auto rw2 = rw1;
+    rw2.get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_rewrapped_leak_bad(std::mutex& m) {
+    auto rw = std::ref(m);
+    std::ref(rw).get().lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_member_leak_bad(R47MutexPair& pair) {
+    std::ref(pair).get().m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_local_member_leak_bad(R47MutexPair& pair) {
+    auto rw = std::ref(pair);
+    rw.get().m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_cref_mutable_leak_bad(const R47MutableMutexHolder& h) {
+    std::cref(h).get().m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_std_array_leak_bad(std::array<std::mutex, 2>& arr) {
+    std::ref(arr).get()[0].lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_c_array_leak_bad(std::mutex (&arr)[2]) {
+    std::ref(arr).get()[0].lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_reassign_wrong_unlock_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    rw = std::ref(m2);
+    rw.get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_reassign_double_lock_m2_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    rw = std::ref(m2);
+    m2.lock();
+    rw.get().lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void r47_ref_wrapper_reassign_after_lock_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    rw.get().lock();
+    rw = std::ref(m2);
+    rw.get().unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_cond_reassign_bad(std::mutex& m1, std::mutex& m2, bool cond) {
+    auto rw = std::ref(m1);
+    if (cond) rw = std::ref(m2);
+    rw.get().lock();
+    rw = std::ref(m2);
+    rw.get().unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_pair_reassign_after_lock_bad(R47MutexPair& p1, R47MutexPair& p2) {
+    auto rw = std::ref(p1);
+    rw.get().m.lock();
+    rw = std::ref(p2);
+    rw.get().m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_assign_expr_receiver_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    (rw = std::ref(m2)).get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_ref_reassign_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    auto& rw_ref = rw;
+    rw_ref = std::ref(m2);
+    rw.get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_extern_mutate_bad(std::mutex& m1) {
+    auto rw = std::ref(m1);
+    r47_mutate_rw_extern(rw);
+    rw.get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_addr_taken_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    auto* rwp = &rw;
+    *rwp = std::ref(m2);
+    rw.get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_lambda_mutate_bad(std::mutex& m1, std::mutex& m2) {
+    auto rw = std::ref(m1);
+    auto f = [&rw, &m2] { rw = std::ref(m2); };
+    f();
+    rw.get().lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_ptr_mutated_via_rw_bad(std::mutex& m1, std::mutex& m2) {
+    std::mutex* p = &m1;
+    auto rw = std::ref(p);
+    rw.get() = &m2;
+    rw.get()->lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_ptr_reassigned_lock_rw_bad(std::mutex& m1, std::mutex& m2) {
+    std::mutex* p = &m1;
+    auto rw = std::ref(p);
+    p = &m2;
+    rw.get()->lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_shared_mutex_leak_bad(std::shared_mutex& sm) {
+    std::ref(sm).get().lock_shared();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_std_lock_leak_bad(std::mutex& m1, std::mutex& m2) {
+    std::lock(std::ref(m1).get(), std::ref(m2).get());
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_guard_ref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    (void)std::ref(g).get().release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_guard_local_rw_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto rw = std::ref(g);
+    (void)rw.get().release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_guard_reassign_rw_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> g1(m1);
+    std::unique_lock<std::mutex> g2(m2);
+    auto rw = std::ref(g1);
+    rw = std::ref(g2);
+    (void)rw.get().release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_member_guard_rw_release_bad(std::mutex& m) {
+    R47GuardBox box{std::unique_lock<std::mutex>(m)};
+    auto rw = std::ref(box);
+    (void)rw.get().lk.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_guard_move_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    std::unique_lock<std::mutex> g2(std::move(std::ref(g).get()));
+    (void)g2.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_invoke_mutex_ref_bad(std::mutex& m) {
+    std::invoke(&std::mutex::lock, std::ref(m));
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_invoke_mutex_rw_bad(std::mutex& m) {
+    auto rw = std::ref(m);
+    std::invoke(&std::mutex::lock, rw);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_invoke_guard_ref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    (void)std::invoke(&std::unique_lock<std::mutex>::release, std::ref(g));
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_invoke_guard_rw_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    auto rw = std::ref(g);
+    (void)std::invoke(&std::unique_lock<std::mutex>::release, rw);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_ref_wrapper_thread_ref_detach_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::ref(t).get().detach();
+}
+
+void r47_ref_wrapper_thread_local_rw_detach_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t);
+    rw.get().detach();
+}
+
+void r47_ref_wrapper_thread_reassign_rw_detach_bad() {
+    int local = 0;
+    std::thread t1([] {});
+    std::thread t2([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t1);
+    rw = std::ref(t2);
+    rw.get().detach();
+    t1.join();
+}
+
+void r47_ref_wrapper_thread_cond_reassign_rw_detach_bad(bool cond) {
+    int local = 0;
+    std::thread t1([] {});
+    std::thread t2([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t1);
+    if (cond) rw = std::ref(t2);
+    rw.get().detach();
+    t1.join();
+    t2.join();
+}
+
+void r47_ref_wrapper_thread_box_rw_detach_bad() {
+    int local = 0;
+    R47ThreadBox box{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(box);
+    rw.get().t.detach();
+}
+
+void r47_ref_wrapper_thread_invoke_rw_detach_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t);
+    std::invoke(&std::thread::detach, rw);
+}
+
+void r47_ref_wrapper_jthread_rw_detach_bad() {
+    int local = 0;
+    std::jthread jt([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(jt);
+    rw.get().detach();
+}
+
+// Negative tests (MUST NOT warn)
+
+void r47_ref_wrapper_clean_all(std::mutex& m1,
+                               std::mutex& m2,
+                               std::shared_mutex& sm,
+                               std::recursive_mutex& rm,
+                               R47MutexPair& p1,
+                               R47MutexPair& p2,
+                               const R47MutableMutexHolder& mh,
+                               std::array<std::mutex, 2>& arr,
+                               std::mutex (&carr)[2],
+                               bool cond) {
+    m1.lock();
+    std::ref(m1).get().unlock();
+
+    std::ref(m1).get().lock();
+    m1.unlock();
+
+    {
+        auto rw = std::ref(m1);
+        m1.lock();
+        rw.get().unlock();
+    }
+    {
+        auto rw1 = std::ref(m1);
+        auto rw2 = rw1;
+        rw1.get().lock();
+        rw2.get().unlock();
+    }
+    {
+        auto rw1 = std::ref(m1);
+        auto rw2 = rw1;
+        rw1 = std::ref(m2);
+        rw2.get().lock();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(std::ref(m1));
+        (void)g;
+    }
+    {
+        std::unique_lock<std::mutex> g(std::ref(m1).get());
+        (void)g;
+    }
+    {
+        m1.lock();
+        std::unique_lock<std::mutex> g(std::ref(m1), std::adopt_lock);
+        (void)g;
+    }
+    {
+        std::lock_guard<std::mutex> g(std::ref(m1));
+        (void)g;
+    }
+    {
+        auto rw = std::ref(p1);
+        rw.get().m.lock();
+        p1.m.unlock();
+    }
+    {
+        std::ref(p1).get().m.lock();
+        p1.m.unlock();
+    }
+    {
+        std::cref(mh).get().m.lock();
+        mh.m.unlock();
+    }
+    {
+        std::ref(arr).get()[0].lock();
+        arr[0].unlock();
+        std::ref(carr).get()[1].lock();
+        carr[1].unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        rw = std::ref(m2);
+        m1.lock();
+        rw.get().lock();
+        rw.get().unlock();
+        m1.unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        rw = std::ref(m2);
+        rw.get().lock();
+        m2.unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        auto& rw_ref = rw;
+        rw_ref = std::ref(m2);
+        rw.get().lock();
+        m2.unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        if (cond) rw = std::ref(m2);
+        rw.get().lock();
+        rw.get().unlock();
+    }
+    {
+        auto rw = std::ref(p1);
+        rw = std::ref(p2);
+        rw.get().m.lock();
+        p2.m.unlock();
+    }
+    {
+        auto rw1 = std::ref(m1);
+        auto rw2 = std::ref(m2);
+        std::swap(rw1, rw2);
+        rw1.get().lock();
+        m2.unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        auto old = std::exchange(rw, std::ref(m2));
+        old.get().lock();
+        rw.get().lock();
+        m1.unlock();
+        m2.unlock();
+    }
+    {
+        std::mutex* p = &m1;
+        auto rw = std::ref(p);
+        rw.get()->lock();
+        m1.unlock();
+    }
+    {
+        std::mutex* p = &m1;
+        auto rw = std::ref(p);
+        p = &m2;
+        rw.get()->lock();
+        m2.unlock();
+    }
+    {
+        std::mutex* p = &m1;
+        std::ref(p).get() = &m2;
+        p->lock();
+        m2.unlock();
+    }
+    {
+        auto rw = std::ref(m1);
+        if (rw.get().try_lock()) {
+            m1.unlock();
+        }
+    }
+    {
+        std::lock(std::ref(m1).get(), std::ref(m2).get());
+        m1.unlock();
+        m2.unlock();
+    }
+    {
+        sm.lock_shared();
+        std::ref(sm).get().unlock_shared();
+    }
+    {
+        rm.lock();
+        std::ref(rm).get().lock();
+        rm.unlock();
+        std::ref(rm).get().unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        std::ref(g).get().unlock();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        auto rw = std::ref(g);
+        rw.get().unlock();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        (void)std::ref(g).get().release();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g1(m1);
+        std::unique_lock<std::mutex> g2(m2);
+        auto rw = std::ref(g1);
+        rw = std::ref(g2);
+        (void)rw.get().release();
+        m2.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g1(m1);
+        std::unique_lock<std::mutex> g2(m2);
+        std::ref(g1).get().swap(std::ref(g2).get());
+        (void)g1.release();
+        m2.unlock();
+    }
+    {
+        R47GuardBox box{std::unique_lock<std::mutex>(m1)};
+        std::ref(box).get().lk.unlock();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::invoke(&std::mutex::lock, std::ref(m1));
+        std::invoke(&std::mutex::unlock, std::ref(m1));
+    }
+    {
+        auto rw = std::ref(m1);
+        rw = std::ref(m2);
+        std::invoke(&std::mutex::lock, rw);
+        m2.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        std::invoke(&std::unique_lock<std::mutex>::unlock, std::ref(g));
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        int local = 0;
+        std::thread t1([&local] { ++local; });
+        std::thread t2([] {});
+        auto rw = std::ref(t1);
+        rw = std::ref(t2);
+        rw.get().detach();
+        t1.join();
+    }
+    {
+        int local = 0;
+        std::thread t([&local] { ++local; });
+        auto rw = std::ref(t);
+        rw.get().join();
+    }
+}
+
+struct R47GuardInner {
+    std::unique_lock<std::mutex> lk;
+};
+struct R47GuardOuter {
+    R47GuardInner inner;
+};
+struct R47GuardTop {
+    R47GuardOuter outer;
+};
+
+void r47_mutate_thread_rw_extern(std::reference_wrapper<std::thread>& rw);
+
+void r47_multistep_member_guard_rw_release_bad(std::mutex& m1, std::mutex& m2) {
+    R47GuardTop t1{{R47GuardInner{std::unique_lock<std::mutex>(m1)}}};
+    R47GuardTop t2{{R47GuardInner{std::unique_lock<std::mutex>(m2)}}};
+    auto rw = std::ref(t1.outer.inner);
+    rw = std::ref(t2.outer.inner);
+    (void)rw.get().lk.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void r47_multistep_member_guard_rw_unlock_clean(std::mutex& m1, std::mutex& m2) {
+    R47GuardTop t1{{R47GuardInner{std::unique_lock<std::mutex>(m1)}}};
+    R47GuardTop t2{{R47GuardInner{std::unique_lock<std::mutex>(m2)}}};
+    auto rw = std::ref(t1.outer.inner);
+    rw = std::ref(t2.outer.inner);
+    rw.get().lk.unlock();
+    m2.lock();
+    m2.unlock();
+}
+
+void r47_multistep_member_guard_rw_unlock_other_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    R47GuardTop t1{{R47GuardInner{std::unique_lock<std::mutex>(m1)}}};
+    R47GuardTop t2{{R47GuardInner{std::unique_lock<std::mutex>(m2)}}};
+    auto rw = std::ref(t1.outer.inner);
+    rw = std::ref(t2.outer.inner);
+    rw.get().lk.unlock();
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+}
+
+void r47_thread_rw_ptr_mutated_join_bad() {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t2([] {});
+    auto rw = std::ref(t1);
+    auto* p = &rw;
+    *p = std::ref(t2);
+    rw.get().join();
+    t1.detach();
+}
+
+void r47_thread_rw_addressof_mutated_join_bad() {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t2([] {});
+    auto rw = std::ref(t1);
+    auto* p = std::addressof(rw);
+    *p = std::ref(t2);
+    rw.get().join();
+    t1.detach();
+}
+
+void r47_thread_rw_lambda_mutated_join_bad() {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t2([] {});
+    auto rw = std::ref(t1);
+    auto f = [&rw, &t2] { rw = std::ref(t2); };
+    f();
+    rw.get().join();
+    t1.detach();
+}
+
+void r47_thread_rw_extern_mutated_join_bad() {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t1);
+    r47_mutate_thread_rw_extern(rw);
+    rw.get().join();
+    t1.detach();
+}
+
+void r47_thread_rw_cond_extern_mutated_join_bad(bool cond) {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t1);
+    if (cond) {
+        r47_mutate_thread_rw_extern(rw);
+    }
+    rw.get().join();
+    t1.detach();
+}
+
+void r47_thread_rw_cond_extern_mutated_detach_bad(bool cond) {
+    int local = 0;
+    std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::ref(t1);
+    if (cond) {
+        r47_mutate_thread_rw_extern(rw);
+    }
+    rw.get().detach();
+}
+
+void r47_thread_rw_direct_rebind_join_clean() {
+    int local = 0;
+    std::thread t1([&local] { ++local; });
+    std::thread t2([] {});
+    auto rw = std::ref(t2);
+    rw = std::ref(t1);
+    rw.get().join();
+    t1.detach();
+    t2.join();
+}
+
 #pragma clang diagnostic pop

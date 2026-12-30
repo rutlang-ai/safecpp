@@ -424,6 +424,66 @@ bool is_non_owning_view_type(QualType qt) {
     return is_non_owning_view_record(rd);
 }
 
+bool is_in_std_or_std_record(const Decl* d) {
+    if (!d) return false;
+    if (d->isInStdNamespace()) return true;
+    const DeclContext* dc = d->getDeclContext();
+    while (dc) {
+        dc = dc->getRedeclContext();
+        if (const auto* rd = dyn_cast<CXXRecordDecl>(dc)) {
+            if (rd->isInStdNamespace()) return true;
+            dc = rd->getParent();
+            continue;
+        }
+        return is_std_namespace_ctx(dc);
+    }
+    return false;
+}
+
+bool is_std_vector_bool_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier() || rd->getName() != "vector") {
+        return false;
+    }
+    const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+    if (!cts) return false;
+    const TemplateArgumentList& targs = cts->getTemplateArgs();
+    return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+           targs[0].getAsType().getCanonicalType()->isBooleanType();
+}
+
+bool is_non_owning_element_proxy_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    if (is_in_std_or_std_record(rd)) {
+        if (name == "_Bit_reference" || name == "_Vb_reference") {
+            return true;
+        }
+        if (name == "__bit_reference" || name == "__bit_const_reference") {
+            if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = cts->getTemplateArgs();
+                if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                    const QualType container_ty =
+                        targs[0].getAsType().getNonReferenceType().getCanonicalType();
+                    return is_std_vector_bool_record(container_ty->getAsCXXRecordDecl());
+                }
+            }
+            return false;
+        }
+    }
+    if (name == "reference") {
+        if (const auto* parent_rd = dyn_cast<CXXRecordDecl>(rd->getDeclContext())) {
+            return is_std_vector_bool_record(parent_rd);
+        }
+    }
+    return false;
+}
+
+bool is_non_owning_element_proxy_type(QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getNonReferenceType().getCanonicalType();
+    return is_non_owning_element_proxy_record(qt->getAsCXXRecordDecl());
+}
+
 bool is_std_function_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier() || !rd->isInStdNamespace()) return false;
     const llvm::StringRef name = rd->getName();
@@ -537,18 +597,80 @@ const Expr* unwrap_consuming_move_expr(const Expr* e) {
     return unwrap_rvalue_ref_cast(e);
 }
 
-bool is_iterator_like_record(const CXXRecordDecl* rd) {
-    if (!rd) return false;
-    if (rd->getIdentifier() && rd->getName().contains_insensitive("iter")) return true;
+bool is_in_gnu_cxx_namespace(const Decl* d) {
+    if (!d) return false;
+    const DeclContext* dc = d->getDeclContext();
+    while (dc) {
+        dc = dc->getRedeclContext();
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (ns->isInline()) {
+                dc = ns->getParent();
+                continue;
+            }
+            if (ns->getIdentifier() && ns->getName() == "__gnu_cxx") {
+                const DeclContext* parent = ns->getParent();
+                return parent && parent->getRedeclContext()->isTranslationUnit();
+            }
+            return false;
+        }
+        dc = dc->getParent();
+    }
+    return false;
+}
+
+bool is_known_stdlib_iterator_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    if (is_in_gnu_cxx_namespace(rd)) {
+        return name == "__normal_iterator";
+    }
+    if (!is_in_std_or_std_record(rd)) return false;
+    return name == "iterator" || name == "const_iterator" || name == "reverse_iterator" ||
+           name == "const_reverse_iterator" || name == "local_iterator" ||
+           name == "const_local_iterator" || name == "move_iterator" ||
+           name == "basic_const_iterator" || name == "counted_iterator" ||
+           name == "common_iterator" || name == "back_insert_iterator" ||
+           name == "front_insert_iterator" || name == "insert_iterator" ||
+           name == "istream_iterator" || name == "ostream_iterator" ||
+           name == "istreambuf_iterator" || name == "ostreambuf_iterator" ||
+           name == "__normal_iterator" || name == "__wrap_iter" || name == "__bounded_iter" ||
+           name == "__segmented_iterator" || name == "_Bit_iterator" ||
+           name == "_Bit_const_iterator" || name == "__bit_iterator" ||
+           name == "_List_iterator" || name == "_List_const_iterator" ||
+           name == "_Fwd_list_iterator" || name == "_Fwd_list_const_iterator" ||
+           name == "_Rb_tree_iterator" || name == "_Rb_tree_const_iterator" ||
+           name == "_Deque_iterator" || name == "__deque_iterator" ||
+           name == "_Node_iterator" || name == "_Node_const_iterator" ||
+           name == "_Local_iterator" || name == "_Local_const_iterator" ||
+           name == "__hash_map_iterator" || name == "__hash_map_const_iterator" ||
+           name == "__hash_iterator" || name == "__hash_const_iterator" ||
+           name == "__map_iterator" || name == "__map_const_iterator" ||
+           name == "__tree_iterator" || name == "__tree_const_iterator" ||
+           name == "__list_iterator" || name == "__list_const_iterator" ||
+           name == "__forward_list_iterator" || name == "__forward_list_const_iterator" ||
+           name == "_Vector_iterator" || name == "_Vector_const_iterator" ||
+           name == "_Vb_iterator" || name == "_Vb_const_iterator" ||
+           name == "_String_iterator" || name == "_String_const_iterator";
+}
+
+bool collect_iterator_structural_evidence(const CXXRecordDecl* rd,
+                                          bool& has_deref,
+                                          bool& has_inc,
+                                          unsigned depth = 0) {
+    if (!rd || depth > 8) return false;
     const CXXRecordDecl* def = rd->getDefinition();
     if (!def) return false;
-    bool has_deref = false;
-    bool has_inc = false;
-    for (const CXXMethodDecl* m : def->methods()) {
-        if (!m) continue;
+    auto check_method = [&](const CXXMethodDecl* m) {
+        if (!m) return;
         const OverloadedOperatorKind ook = m->getOverloadedOperator();
-        if (ook == OO_Star || ook == OO_Arrow) has_deref = true;
+        const unsigned unary_params = m->isExplicitObjectMemberFunction() ? 1u : 0u;
+        if ((ook == OO_Star || ook == OO_Arrow) && m->getNumParams() == unary_params) {
+            has_deref = true;
+        }
         if (ook == OO_PlusPlus) has_inc = true;
+    };
+    for (const CXXMethodDecl* m : def->methods()) {
+        check_method(m);
     }
     if (has_deref && has_inc) return true;
     for (const Decl* d : def->decls()) {
@@ -557,9 +679,31 @@ bool is_iterator_like_record(const CXXRecordDecl* rd) {
                 const llvm::StringRef n = td->getName();
                 if (n == "iterator_category" || n == "iterator_concept") return true;
             }
+        } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+            if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(ftd->getTemplatedDecl())) {
+                check_method(md);
+                if (has_deref && has_inc) return true;
+            }
+        }
+    }
+    for (const CXXBaseSpecifier& base : def->bases()) {
+        const QualType bty = base.getType().getCanonicalType();
+        if (const CXXRecordDecl* base_rd = bty->getAsCXXRecordDecl()) {
+            if (collect_iterator_structural_evidence(base_rd, has_deref, has_inc, depth + 1)) {
+                return true;
+            }
+            if (has_deref && has_inc) return true;
         }
     }
     return false;
+}
+
+bool is_iterator_like_record(const CXXRecordDecl* rd) {
+    if (!rd) return false;
+    if (is_known_stdlib_iterator_record(rd)) return true;
+    bool has_deref = false;
+    bool has_inc = false;
+    return collect_iterator_structural_evidence(rd, has_deref, has_inc);
 }
 
 bool is_iterator_like_type(QualType qt) {
@@ -573,6 +717,7 @@ bool can_hold_container_alias(QualType qt) {
     if (qt->isReferenceType()) return true;
     if (qt->isPointerType() && !qt->isFunctionPointerType()) return true;
     if (is_non_owning_view_type(qt)) return true;
+    if (is_non_owning_element_proxy_type(qt)) return true;
     if (is_iterator_like_type(qt)) return true;
     return false;
 }
@@ -581,7 +726,7 @@ bool is_container_record_type(QualType qt) {
     if (qt.isNull()) return false;
     const QualType canon = qt.getNonReferenceType().getCanonicalType();
     return canon->isRecordType() && !is_non_owning_view_type(canon) &&
-           !is_iterator_like_type(canon);
+           !is_non_owning_element_proxy_type(canon) && !is_iterator_like_type(canon);
 }
 
 enum class ContainerFamily : uint8_t {
@@ -843,7 +988,10 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
     if (name == "front" || name == "back" || name == "top" || name == "at" ||
         name == "emplace_back" || name == "emplace_front" || name == "emplace") {
         if (ret.isNull()) return false;
-        if (ret->isReferenceType() || is_non_owning_view_type(ret)) return true;
+        if (ret->isReferenceType() || is_non_owning_view_type(ret) ||
+            is_non_owning_element_proxy_type(ret)) {
+            return true;
+        }
         const QualType canon = ret.getCanonicalType();
         return canon->isPointerType() && !canon->isFunctionPointerType();
     }
@@ -1969,7 +2117,7 @@ private:
         if (canon->isReferenceType()) return true;
         const QualType elem = context.getBaseElementType(canon);
         if (elem->isPointerType() && !elem->isFunctionPointerType()) return true;
-        if (is_non_owning_view_type(elem)) return true;
+        if (is_non_owning_view_type(elem) || is_non_owning_element_proxy_type(elem)) return true;
         return false;
     }
 
@@ -2568,7 +2716,7 @@ private:
         }
         const QualType sub_ty = sub->getType().getNonReferenceType().getCanonicalType();
         if (!sub_ty->isRecordType() || is_non_owning_view_type(sub_ty) ||
-            is_iterator_like_type(sub_ty)) {
+            is_non_owning_element_proxy_type(sub_ty) || is_iterator_like_type(sub_ty)) {
             out.may_be_unknown = true;
             return;
         }
@@ -2824,6 +2972,7 @@ private:
                 if (const auto* pt = vty->getAs<PointerType>()) {
                     const QualType pointee = pt->getPointeeType().getCanonicalType();
                     if (pointee->isRecordType() && !is_non_owning_view_type(pointee) &&
+                        !is_non_owning_element_proxy_type(pointee) &&
                         !is_iterator_like_type(pointee)) {
                         add_unique_container_key(out.keys, ContainerKey{vd, {}});
                         return;
@@ -2916,7 +3065,8 @@ private:
         const QualType qt = access.elem_type;
         if (!qt.isNull()) {
             const QualType canon = qt.getNonReferenceType().getCanonicalType();
-            if (is_non_owning_view_type(qt) || is_iterator_like_type(qt) ||
+            if (is_non_owning_view_type(qt) || is_non_owning_element_proxy_type(qt) ||
+                is_iterator_like_type(qt) ||
                 (canon->isPointerType() && !canon->isFunctionPointerType())) {
                 return true;
             }
@@ -3491,6 +3641,7 @@ private:
                 const QualType lhs_ty =
                     lhs ? lhs->getType().getNonReferenceType().getCanonicalType() : QualType();
                 if (ook != OO_Equal || lvalue_address || is_container_record_type(lhs_ty) ||
+                    is_non_owning_element_proxy_type(lhs_ty) ||
                     resolve_alias_var_targets(lhs, st).is_must_alias) {
                     extract_alias_origins(lhs, st, out, allow_direct_container_var,
                                           lvalue_address);
@@ -4843,6 +4994,8 @@ private:
             const OverloadedOperatorKind ook = ocall->getOperator();
             if (is_lvalue_returning_assignment_op(ocall)) {
                 if (ook == OO_Equal &&
+                    !is_non_owning_element_proxy_type(
+                        ocall->getArg(0)->getType().getNonReferenceType().getCanonicalType()) &&
                     !resolve_alias_var_targets(ocall->getArg(0), st).is_must_alias) {
                     return expr_has_invalidated_alias(ocall->getArg(1), st);
                 }
@@ -5512,8 +5665,8 @@ private:
         qt = qt.getNonReferenceType().getCanonicalType();
         if (qt.isNull()) return false;
         return (qt->isPointerType() && !qt->isFunctionPointerType()) ||
-               is_non_owning_view_type(qt) || is_iterator_like_type(qt) ||
-               is_std_reference_wrapper_type(qt);
+               is_non_owning_view_type(qt) || is_non_owning_element_proxy_type(qt) ||
+               is_iterator_like_type(qt) || is_std_reference_wrapper_type(qt);
     }
 
     bool expr_borrows_local_storage(const Expr* e, const CfgState& st, unsigned depth = 0) const {
@@ -5933,7 +6086,10 @@ private:
             const QualType qt = bd->getType();
             if (qt.isNull() || qt->isReferenceType()) return false;
             if (st.aliases.count(cvd)) return true;
-            if (is_non_owning_view_type(qt) || is_iterator_like_type(qt)) return true;
+            if (is_non_owning_view_type(qt) || is_non_owning_element_proxy_type(qt) ||
+                is_iterator_like_type(qt)) {
+                return true;
+            }
             const QualType canon = qt.getCanonicalType();
             if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
             return false;
@@ -5943,7 +6099,10 @@ private:
         const QualType qt = vd->getType();
         if (qt.isNull() || qt->isReferenceType()) return false;
         if (st.aliases.count(cvd)) return true;
-        if (is_non_owning_view_type(qt) || is_iterator_like_type(qt)) return true;
+        if (is_non_owning_view_type(qt) || is_non_owning_element_proxy_type(qt) ||
+            is_iterator_like_type(qt)) {
+            return true;
+        }
         const QualType canon = qt.getCanonicalType();
         if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
         return false;
@@ -6793,7 +6952,7 @@ private:
         }
         const QualType inner_ty = inner->getType().getNonReferenceType().getCanonicalType();
         if (!inner_ty->isRecordType() || is_non_owning_view_type(inner_ty) ||
-            is_iterator_like_type(inner_ty)) {
+            is_non_owning_element_proxy_type(inner_ty) || is_iterator_like_type(inner_ty)) {
             return;
         }
         extract_container_keys(inner, st, out);
@@ -7205,7 +7364,8 @@ private:
             // retain dynamic element identity so mutations through `it` or `res.first` stay in sync.
             if (is_ref_to_obj && !init_tuple_vars.vars.empty() && elem_origins.empty() &&
                 !elem_is_ref) {
-                bool has_tracked_elem = is_non_owning_view_type(bty) || is_iter_or_ptr;
+                bool has_tracked_elem = is_non_owning_view_type(bty) ||
+                                        is_non_owning_element_proxy_type(bty) || is_iter_or_ptr;
                 if (!has_tracked_elem) {
                     for (const ValueDecl* tvd : init_tuple_vars.vars) {
                         if (lookup_alias_target(AliasTarget{tvd, cur_idx}, st)) {
@@ -7738,7 +7898,7 @@ private:
             if (!arg) continue;
             const QualType arg_ty = arg->getType().getNonReferenceType().getCanonicalType();
             if ((arg_ty->isRecordType() && !is_non_owning_view_type(arg_ty) &&
-                 !is_iterator_like_type(arg_ty)) ||
+                 !is_non_owning_element_proxy_type(arg_ty) && !is_iterator_like_type(arg_ty)) ||
                 arg_ty->isArrayType()) {
                 ContainerKeyList cks;
                 extract_container_keys(arg, st, cks);
@@ -8521,6 +8681,31 @@ private:
                            bool is_arrow_lhs = false) {
         const VarDecl* lhs_vd = is_arrow_lhs ? nullptr : extract_direct_local_var(lhs);
         const bool lhs_is_ref = lhs_vd && lhs_vd->getType()->isReferenceType();
+        QualType lhs_obj_ty;
+        if (lhs) {
+            lhs_obj_ty = lhs->getType().getNonReferenceType().getCanonicalType();
+            if (is_arrow_lhs && !lhs_obj_ty.isNull() && lhs_obj_ty->isPointerType()) {
+                lhs_obj_ty = lhs_obj_ty->getPointeeType().getNonReferenceType().getCanonicalType();
+            }
+        }
+        const bool lhs_is_non_owning_proxy = is_non_owning_element_proxy_type(lhs_obj_ty);
+
+        // Assigning to a non-owning element proxy (e.g. `std::vector<bool>::reference` via
+        // `bit = false` or `bit = bit2`) writes through the proxy to the referenced container
+        // element without rebinding the proxy itself. Both RHS and LHS must be checked for
+        // invalidated aliases, and LHS retains its existing container origin.
+        if (lhs_is_non_owning_proxy) {
+            check_and_transfer(rhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                               false);
+            if (st.halted()) return;
+            check_and_transfer(lhs, st, emit_diags, current_fn, cfg_stmts, unevaluated_stmts,
+                               false);
+            if (is_arrow_lhs && !st.halted()) {
+                check_invalidated_alias_ptr_deref(lhs, lhs->getExprLoc(), lhs->getSourceRange(), st,
+                                                  emit_diags);
+            }
+            return;
+        }
 
         // In C++17+, RHS is sequenced before LHS in assignment expressions (`m[k] = *it`
         // reads `*it` before `m[k]` inserts). Evaluate RHS first, then LHS.
@@ -8632,7 +8817,7 @@ private:
             lhs ? lhs->getType().getNonReferenceType().getCanonicalType() : QualType();
         const bool lhs_is_record_obj =
             !lhs_ty.isNull() && lhs_ty->isRecordType() && !is_non_owning_view_type(lhs_ty) &&
-            !is_iterator_like_type(lhs_ty);
+            !is_non_owning_element_proxy_type(lhs_ty) && !is_iterator_like_type(lhs_ty);
         if (assign_md || lhs_is_record_obj) {
             ContainerKeyList lhs_cks;
             extract_container_keys(lhs, st, lhs_cks);
@@ -8741,7 +8926,8 @@ private:
             param_is_ptr ? param_canon->getPointeeType().getCanonicalType()
                          : param->getType().getNonReferenceType().getCanonicalType();
         if (!target_ty.isNull() && target_ty->isRecordType() &&
-            !is_non_owning_view_type(target_ty) && !is_iterator_like_type(target_ty)) {
+            !is_non_owning_view_type(target_ty) && !is_non_owning_element_proxy_type(target_ty) &&
+            !is_iterator_like_type(target_ty)) {
             if (param_is_ptr) {
                 TrackedKeySet ptr_keys;
                 extract_container_ptr_keys(arg, st, ptr_keys);
@@ -9437,6 +9623,7 @@ private:
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                 const bool suppress_get =
                     assign_lhs_std_get_calls.count(call) &&
+                    !is_non_owning_element_proxy_type(call->getType()) &&
                     (!std_get_element_is_reference(call->getArg(0), *idx) ||
                      !resolve_alias_var_targets(call, st).targets.empty());
                 if (!suppress_get) {
@@ -9618,13 +9805,16 @@ private:
                 const QualType arg0_ty =
                     call->getArg(0)->getType().getNonReferenceType().getCanonicalType();
                 if (arg0_ty->isRecordType() && !is_non_owning_view_type(arg0_ty) &&
+                    !is_non_owning_element_proxy_type(arg0_ty) &&
                     !is_iterator_like_type(arg0_ty)) {
                     ContainerKeyList cks;
                     extract_container_keys(call->getArg(0), st, cks);
                     st.invalidate_containers(cks);
                 }
                 const AliasVarTargets obj_alias = resolve_alias_var_targets(call->getArg(0), st);
-                if (!obj_alias.targets.empty()) {
+                if (is_non_owning_element_proxy_type(arg0_ty)) {
+                    // Proxy assignment writes through to the underlying element without rebinding.
+                } else if (!obj_alias.targets.empty()) {
                     update_alias_targets(obj_alias,
                                          call->getArg(0)->getType().getNonReferenceType(),
                                          call->getArg(1), st);
@@ -9751,7 +9941,8 @@ private:
         for (const ParmVarDecl* param : fn->parameters()) {
             if (!param) continue;
             const QualType qt = param->getType();
-            if (qt->isReferenceType() || is_non_owning_view_type(qt)) {
+            if (qt->isReferenceType() || is_non_owning_view_type(qt) ||
+                is_non_owning_element_proxy_type(qt)) {
                 emit_diag(param->getLocation(),
                           DiagKind::CoroutineDanglingParam,
                           "coroutine parameter passed by reference or non-owning view may dangle "
@@ -10257,6 +10448,7 @@ private:
             if (const auto* pt = pty->getAs<PointerType>()) {
                 const QualType pointee = pt->getPointeeType().getCanonicalType();
                 if (pointee->isRecordType() && !is_non_owning_view_type(pointee) &&
+                    !is_non_owning_element_proxy_type(pointee) &&
                     !is_iterator_like_type(pointee)) {
                     add_unique_container_key(in_states[entry_bid].ptr_aliases[cparam].keys,
                                              ContainerKey{cparam, {}});

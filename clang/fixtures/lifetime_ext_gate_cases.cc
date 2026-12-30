@@ -556,6 +556,141 @@ public:
     }
 };
 
+template <>
+class [[clang::annotate("safecpp.allow_view_field")]] vector<bool> {
+    bool* buf_ = nullptr;
+    size_t sz_ = 0;
+    size_t cap_ = 0;
+
+public:
+    class [[clang::annotate("safecpp.allow_view_field")]] reference {
+        bool* ptr_ = nullptr;
+
+    public:
+        reference() = default;
+        explicit reference(bool* p) : ptr_(p) {}
+        reference(const reference&) = default;
+        reference& operator=(bool x) noexcept {
+            if (ptr_) *ptr_ = x;
+            return *this;
+        }
+        reference& operator=(const reference& x) noexcept { return *this = bool(x); }
+        operator bool() const noexcept { return ptr_ ? *ptr_ : false; }
+        void flip() noexcept {
+            if (ptr_) *ptr_ = !*ptr_;
+        }
+    };
+
+    class [[clang::annotate("safecpp.allow_view_field")]] iterator {
+        bool* ptr_ = nullptr;
+
+    public:
+        iterator() = default;
+        explicit iterator(bool* p) : ptr_(p) {}
+        reference operator*() const { return reference(ptr_); }
+        iterator& operator++() {
+            ++ptr_;
+            return *this;
+        }
+        iterator operator++(int) {
+            iterator old = *this;
+            ++ptr_;
+            return old;
+        }
+        bool operator==(const iterator& o) const { return ptr_ == o.ptr_; }
+        bool operator!=(const iterator& o) const { return ptr_ == o.ptr_ ? false : true; }
+    };
+
+    vector() = default;
+    ~vector() {}
+    vector(const vector&) {}
+    vector(vector&& o) noexcept : buf_(o.buf_), sz_(o.sz_), cap_(o.cap_) {
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+        o.cap_ = 0;
+    }
+    vector& operator=(const vector&) { return *this; }
+    vector& operator=(vector&& o) noexcept {
+        buf_ = o.buf_;
+        sz_ = o.sz_;
+        cap_ = o.cap_;
+        o.buf_ = nullptr;
+        o.sz_ = 0;
+        o.cap_ = 0;
+        return *this;
+    }
+
+    iterator begin() { return iterator(buf_); }
+    iterator end() { return iterator(buf_ + sz_); }
+    reference operator[](size_t i) { return reference(buf_ + i); }
+    bool operator[](size_t i) const { return buf_[i]; }
+    reference front() { return reference(buf_); }
+    bool front() const { return buf_[0]; }
+    reference back() { return reference(buf_ + sz_ - 1); }
+    bool back() const { return buf_[sz_ - 1]; }
+    reference at(size_t i) { return reference(buf_ + i); }
+    bool at(size_t i) const { return buf_[i]; }
+    size_t size() const { return sz_; }
+    size_t capacity() const { return cap_; }
+    bool empty() const { return sz_ == 0; }
+    void push_back(bool) { ++sz_; }
+    reference emplace_back(bool) {
+        ++sz_;
+        return reference(buf_ + sz_ - 1);
+    }
+    void pop_back() {
+        if (sz_ > 0) --sz_;
+    }
+    void clear() { sz_ = 0; }
+    void resize(size_t n) { sz_ = n; }
+    void reserve(size_t n) { cap_ = n; }
+    void shrink_to_fit() { cap_ = sz_; }
+    void flip() noexcept {}
+    void swap(vector& o) noexcept {
+        auto* b = buf_;
+        buf_ = o.buf_;
+        o.buf_ = b;
+    }
+};
+
+template <typename Container>
+class [[clang::annotate("safecpp.allow_view_field")]] __bit_reference {
+    bool* ptr_ = nullptr;
+
+public:
+    __bit_reference() = default;
+    explicit __bit_reference(bool* p) : ptr_(p) {}
+    __bit_reference(const __bit_reference&) = default;
+    __bit_reference& operator=(bool x) noexcept {
+        if (ptr_) *ptr_ = x;
+        return *this;
+    }
+    __bit_reference& operator=(const __bit_reference& x) noexcept { return *this = bool(x); }
+    operator bool() const noexcept { return ptr_ ? *ptr_ : false; }
+    void flip() noexcept {
+        if (ptr_) *ptr_ = !*ptr_;
+    }
+};
+
+template <size_t Words, size_t Bits>
+class __bitset {};
+
+template <size_t N>
+class bitset {
+    bool bits_[N]{};
+
+public:
+    using reference = __bit_reference<__bitset<1, N>>;
+
+    bitset() = default;
+    explicit bitset(unsigned long long) {}
+    reference operator[](size_t i) { return reference(&bits_[i]); }
+    bool operator[](size_t i) const { return bits_[i]; }
+    bitset& set() noexcept { return *this; }
+    bitset& reset() noexcept { return *this; }
+    bitset& flip() noexcept { return *this; }
+};
+
 class [[clang::annotate("safecpp.allow_view_field")]] string {
     char* buf_ = nullptr;
     size_t sz_ = 0;
@@ -12361,6 +12496,257 @@ auto bad_launder_local_addr_escape() {
     int x = 1;
     int* p = std::launder(&x);
     return [p]() { return *p; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Round 28 regressions: PRRT_kwDOWaTJHM7KUW1W (structural iterator evidence) ---
+
+struct Writer {
+    std::vector<int> values;
+};
+
+struct Splitter {
+    std::vector<int> values;
+};
+
+struct Limiter {
+    std::vector<int> values;
+};
+
+struct Waiter {
+    std::vector<int> values;
+};
+
+struct IterHolder {
+    std::vector<int> values;
+};
+
+struct MatrixWriter {
+    std::vector<int> values;
+    MatrixWriter operator*(const MatrixWriter&) const { return MatrixWriter{}; }
+    MatrixWriter& operator++() { return *this; }
+};
+
+struct BaseIteratorTag {
+    struct tag {};
+    using iterator_category = tag;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] DerivedTaggedCursor : BaseIteratorTag {
+    int* p = nullptr;
+    int& operator*() const { return *p; }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] CustomCursor {
+    int* p = nullptr;
+    int& operator*() const { return *p; }
+    CustomCursor& operator++() {
+        ++p;
+        return *this;
+    }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] CustomCursorContainer {
+    int* buf = nullptr;
+    CustomCursor begin() { return CustomCursor{buf}; }
+    DerivedTaggedCursor cbegin() { return DerivedTaggedCursor{{}, buf}; }
+    void clear() {}
+};
+
+int bad_writer_moved_container_invalidation() {
+    Writer w;
+    w.values.push_back(1);
+    auto it = w.values.begin();
+    Writer dst(std::move(w));
+    dst.values.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_splitter_moved_container_invalidation() {
+    Splitter s;
+    s.values.push_back(1);
+    auto it = s.values.begin();
+    Splitter dst(std::move(s));
+    dst.values.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_limiter_waiter_iterholder_moved_invalidation() {
+    Limiter l;
+    l.values.push_back(1);
+    auto it_l = l.values.begin();
+    Limiter l_dst(std::move(l));
+    l_dst.values.clear();
+
+    Waiter wt;
+    wt.values.push_back(2);
+    auto it_w = wt.values.begin();
+    Waiter w_dst(std::move(wt));
+    w_dst.values.clear();
+
+    IterHolder ih;
+    ih.values.push_back(3);
+    auto it_h = ih.values.begin();
+    IterHolder h_dst(std::move(ih));
+    h_dst.values.clear();
+
+    return *it_l + *it_w + *it_h; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_matrix_writer_binary_star_not_iterator() {
+    MatrixWriter m;
+    m.values.push_back(1);
+    auto it = m.values.begin();
+    MatrixWriter dst(std::move(m));
+    dst.values.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_writer_copy_does_not_invalidate() {
+    Writer w;
+    w.values.push_back(1);
+    auto it = w.values.begin();
+    Writer copy(w);
+    copy.values.clear();
+    return *it;
+}
+
+int ok_structural_iterator_move_preserves_valid_origin() {
+    CustomCursorContainer c;
+    auto it = c.begin();
+    auto it2 = std::move(it);
+    auto dit = c.cbegin();
+    auto dit2 = std::move(dit);
+    return *it2 + *dit2;
+}
+
+int bad_structural_iterator_move_then_clear() {
+    CustomCursorContainer c;
+    auto it = c.begin();
+    auto it2 = std::move(it);
+    auto dit = c.cbegin();
+    auto dit2 = std::move(dit);
+    c.clear();
+    return *it2 + *dit2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Round 28 regressions: PRRT_kwDOWaTJHM7KUW1f (std::vector<bool>::reference proxy) ---
+
+bool bad_vec_bool_subscript_reserve_read() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    v.reserve(v.capacity() + 1);
+    return bit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+bool bad_vec_bool_proxy_copy_clear_read() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    auto bit2 = bit;
+    v.clear();
+    return bit2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_vec_bool_proxy_write_after_clear() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    v.clear();
+    bit = false; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_vec_bool_proxy_write_after_reserve() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    v.reserve(v.capacity() + 1);
+    bit = false; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+bool bad_vec_bool_proxy_write_before_reserve_then_read() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    bit = false;
+    v.reserve(v.capacity() + 1);
+    return bit; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+bool bad_vec_bool_front_back_at_iter_deref_reserve() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto f = v.front();
+    auto b = v.back();
+    auto a = v.at(0);
+    auto it = v.begin();
+    auto d = *it;
+    v.reserve(v.capacity() + 1);
+    return f || b || a || d; // expected-warning 4 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_vec_bool_proxy_ref_and_ptr_write_after_clear() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    auto& rbit = bit;
+    auto* pbit = &bit;
+    v.clear();
+    rbit = false; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    *pbit = true; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+bool bad_vec_bool_proxy_assign_from_other_keeps_lhs_origin() {
+    std::vector<bool> v1;
+    std::vector<bool> v2;
+    v1.push_back(true);
+    v2.push_back(false);
+    auto b1 = v1[0];
+    auto b2 = v2[0];
+    b1 = b2;
+    v1.clear();
+    return b1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+bool ok_vec_bool_proxy_assign_from_other_not_invalidated_by_rhs_clear() {
+    std::vector<bool> v1;
+    std::vector<bool> v2;
+    v1.push_back(true);
+    v2.push_back(false);
+    auto b1 = v1[0];
+    auto b2 = v2[0];
+    b1 = b2;
+    v2.clear();
+    return b1;
+}
+
+bool ok_vec_bool_proxy_read_write_before_invalidation() {
+    std::vector<bool> v;
+    v.push_back(true);
+    auto bit = v[0];
+    bit = false;
+    bit.flip();
+    v.flip();
+    return bit;
+}
+
+bool ok_vec_bool_const_subscript_value_after_clear() {
+    std::vector<bool> v;
+    v.push_back(true);
+    const std::vector<bool>& cv = v;
+    bool val = cv[0];
+    v.clear();
+    return val;
+}
+
+bool ok_libcpp_style_bitset_bit_reference_assign_reset_set() {
+    std::bitset<8> bs;
+    auto r = bs[0];
+    bs = std::bitset<8>(0x55ULL);
+    bs.reset();
+    bs.set();
+    r = true;
+    return r;
 }
 
 }  // namespace lifetime_ext_tests

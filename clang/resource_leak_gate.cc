@@ -141,13 +141,17 @@ struct Slot {
     int64_t const_fd = -1;
     const Expr* temp_expr = nullptr;
     const CallExpr* exchange_call = nullptr;
+    const Expr* init_obj_expr = nullptr;
     llvm::SmallVector<FieldStep, 4> path;
     QualType type;
     uint32_t id = 0;
 
     bool is_const_fd() const { return !var && const_fd >= 0; }
-    bool is_temp_fd() const { return !var && temp_expr != nullptr && !exchange_call; }
+    bool is_temp_fd() const {
+        return !var && temp_expr != nullptr && !exchange_call && !init_obj_expr;
+    }
     bool is_exchange_result() const { return !var && exchange_call != nullptr; }
+    bool is_init_obj() const { return !var && init_obj_expr != nullptr; }
     bool is_synthetic() const { return !var; }
     bool is_root() const { return path.empty(); }
     bool has_param_root() const { return var && isa<ParmVarDecl>(var); }
@@ -156,6 +160,8 @@ struct Slot {
         if (!prefix) return false;
         if (exchange_call || prefix->exchange_call) {
             if (exchange_call != prefix->exchange_call) return false;
+        } else if (init_obj_expr || prefix->init_obj_expr) {
+            if (init_obj_expr != prefix->init_obj_expr) return false;
         } else if (is_synthetic() || prefix->is_synthetic()) {
             return this == prefix;
         } else if (var != prefix->var) {
@@ -176,6 +182,7 @@ class SlotPool {
     llvm::DenseMap<int64_t, const Slot*> by_const_fd;
     llvm::DenseMap<const CallExpr*, const Slot*> by_temp_fd;
     llvm::DenseMap<const CallExpr*, llvm::SmallVector<const Slot*, 4>> by_exchange;
+    llvm::DenseMap<const Expr*, llvm::SmallVector<const Slot*, 4>> by_init_obj;
 
 public:
     const Slot* get_root(const VarDecl* var) {
@@ -187,7 +194,7 @@ public:
         if (fd < 3) return nullptr;
         if (auto it = by_const_fd.find(fd); it != by_const_fd.end()) return it->second;
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, fd, nullptr, nullptr, {}, int_ty, id});
+        storage.push_back(Slot{nullptr, fd, nullptr, nullptr, nullptr, {}, int_ty, id});
         const Slot* ptr = &storage.back();
         by_const_fd[fd] = ptr;
         return ptr;
@@ -205,7 +212,7 @@ public:
         const Expr* loc_expr =
             (temp_expr && temp_expr->getBeginLoc().isValid()) ? temp_expr : call;
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, -1, loc_expr, nullptr, {}, int_ty, id});
+        storage.push_back(Slot{nullptr, -1, loc_expr, nullptr, nullptr, {}, int_ty, id});
         const Slot* ptr = &storage.back();
         by_temp_fd[call] = ptr;
         return ptr;
@@ -238,7 +245,7 @@ public:
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{nullptr, -1, call, call,
+        storage.push_back(Slot{nullptr, -1, call, call, nullptr,
                                llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
@@ -250,6 +257,48 @@ public:
         if (!call) return nullptr;
         auto it = by_exchange.find(call);
         if (it == by_exchange.end()) return nullptr;
+        for (const Slot* s : it->second) {
+            if (s->path.size() == path.size() &&
+                std::equal(s->path.begin(), s->path.end(), path.begin())) {
+                return s;
+            }
+        }
+        return nullptr;
+    }
+
+    const Slot* get_init_obj_slot(const Expr* expr,
+                                  llvm::ArrayRef<FieldStep> path = {},
+                                  QualType explicit_type = QualType()) {
+        if (!expr) return nullptr;
+        auto& list = by_init_obj[expr];
+        for (const Slot* s : list) {
+            if (s->path.size() == path.size() &&
+                std::equal(s->path.begin(), s->path.end(), path.begin())) {
+                return s;
+            }
+        }
+        QualType ty = explicit_type;
+        if (ty.isNull()) {
+            if (path.empty()) {
+                ty = expr->getType();
+            } else if (path.back().field) {
+                ty = path.back().field->getType();
+            }
+        }
+        if (!ty.isNull()) ty = ty.getNonReferenceType();
+        const uint32_t id = static_cast<uint32_t>(storage.size());
+        storage.push_back(Slot{nullptr, -1, expr, nullptr, expr,
+                               llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
+        const Slot* ptr = &storage.back();
+        list.push_back(ptr);
+        return ptr;
+    }
+
+    const Slot* find_init_obj_slot(const Expr* expr,
+                                   llvm::ArrayRef<FieldStep> path = {}) const {
+        if (!expr) return nullptr;
+        auto it = by_init_obj.find(expr);
+        if (it == by_init_obj.end()) return nullptr;
         for (const Slot* s : it->second) {
             if (s->path.size() == path.size() &&
                 std::equal(s->path.begin(), s->path.end(), path.begin())) {
@@ -280,7 +329,7 @@ public:
         }
         if (!ty.isNull()) ty = ty.getNonReferenceType();
         const uint32_t id = static_cast<uint32_t>(storage.size());
-        storage.push_back(Slot{var, -1, nullptr, nullptr,
+        storage.push_back(Slot{var, -1, nullptr, nullptr, nullptr,
                                llvm::SmallVector<FieldStep, 4>(path.begin(), path.end()), ty, id});
         const Slot* ptr = &storage.back();
         list.push_back(ptr);
@@ -294,6 +343,9 @@ public:
         if (parent->is_exchange_result()) {
             return get_exchange_slot(parent->exchange_call, path, field->getType());
         }
+        if (parent->is_init_obj()) {
+            return get_init_obj_slot(parent->init_obj_expr, path, field->getType());
+        }
         return get_slot(parent->var, path, field->getType());
     }
 
@@ -306,6 +358,9 @@ public:
         path.append(suffix.begin(), suffix.end());
         if (parent->is_exchange_result()) {
             return get_exchange_slot(parent->exchange_call, path, explicit_type);
+        }
+        if (parent->is_init_obj()) {
+            return get_init_obj_slot(parent->init_obj_expr, path, explicit_type);
         }
         return get_slot(parent->var, path, explicit_type);
     }
@@ -407,6 +462,18 @@ struct CfgState {
     // Active local RAII scope-guard variables (e.g. `ScopeGuard g([&fd] { if (fd >= 0) close(fd); });`)
     // mapped to the local slots their wrapped lambda may release when `~g()` runs.
     llvm::DenseMap<const VarDecl*, llvm::SmallVector<const Slot*, 2>> raii_guards;
+    // Progress counters for aggregate/constructor temporary init objects (`init_obj_expr` ->
+    // next element index to populate). Cleared when the temporary init object is retired.
+    llvm::DenseMap<const Expr*, unsigned> init_obj_progress;
+
+    bool has_init_obj(const Expr* expr) const {
+        if (!expr) return false;
+        if (init_obj_progress.count(expr)) return true;
+        for (const auto& [s, _] : vars) {
+            if (s->init_obj_expr == expr) return true;
+        }
+        return false;
+    }
 
     static bool slot_less(const Slot* a, const Slot* b) { return a->id < b->id; }
 
@@ -509,6 +576,17 @@ struct CfgState {
             }
         }
 
+        llvm::SmallPtrSet<const Expr*, 4> this_init_objs;
+        llvm::SmallPtrSet<const Expr*, 4> other_init_objs;
+        for (const auto& [s, _] : vars) {
+            if (s->is_init_obj()) this_init_objs.insert(s->init_obj_expr);
+        }
+        for (const auto& [e, _] : init_obj_progress) this_init_objs.insert(e);
+        for (const auto& [s, _] : other.vars) {
+            if (s->is_init_obj()) other_init_objs.insert(s->init_obj_expr);
+        }
+        for (const auto& [e, _] : other.init_obj_progress) other_init_objs.insert(e);
+
         // Pre-compute post-join must-alias equivalence classes (intersection) and conditional
         // open-alias coverage before mutating `vars` / `alias_of`.
         llvm::DenseMap<const Slot*, const Slot*> new_aliases;
@@ -521,6 +599,7 @@ struct CfgState {
             llvm::DenseMap<std::pair<const Slot*, const Slot*>, llvm::SmallVector<const Slot*, 4>>
                 buckets;
             for (const Slot* s : participants) {
+                if (s->is_init_obj() && !other_init_objs.count(s->init_obj_expr)) continue;
                 buckets[{alias_root(s), other.alias_root(s)}].push_back(s);
             }
             for (const auto& [key, members] : buckets) {
@@ -534,6 +613,66 @@ struct CfgState {
                 }
             }
         }
+        // Preserve aliases for synthetic `init_obj` expressions that exist on only one side
+        // (the absent side never evaluated that expression, so it acts as Bottom).
+        auto preserve_one_sided_init_obj_aliases =
+            [&](const CfgState& src, const llvm::SmallPtrSetImpl<const Expr*>& src_objs,
+                const llvm::SmallPtrSetImpl<const Expr*>& absent_in) {
+                if (src.alias_of.empty()) return;
+                auto find_new_root = [&](const Slot* s) -> const Slot* {
+                    if (auto it = new_aliases.find(s); it != new_aliases.end()) return it->second;
+                    return s;
+                };
+                auto merge_new_alias = [&](const Slot* a, const Slot* b) {
+                    const Slot* ra = find_new_root(a);
+                    const Slot* rb = find_new_root(b);
+                    if (ra == rb) return;
+                    const Slot* keep = slot_less(ra, rb) ? ra : rb;
+                    const Slot* drop = (keep == ra) ? rb : ra;
+                    for (auto& [k, v] : new_aliases) {
+                        if (v == drop) v = keep;
+                    }
+                    new_aliases[drop] = keep;
+                };
+                llvm::SmallPtrSet<const Slot*, 8> seen_src_roots;
+                for (const auto& [member, rep] : src.alias_of) {
+                    for (const Slot* candidate : {member, rep}) {
+                        if (!candidate->is_init_obj() ||
+                            !src_objs.count(candidate->init_obj_expr) ||
+                            absent_in.count(candidate->init_obj_expr)) {
+                            continue;
+                        }
+                        const Slot* src_root = src.alias_root(candidate);
+                        if (!seen_src_roots.insert(src_root).second) continue;
+                        const auto grp = src.alias_group(src_root);
+                        llvm::DenseMap<const Expr*, llvm::SmallVector<const Slot*, 4>> by_expr;
+                        const Slot* ext_root = nullptr;
+                        bool ext_ambiguous = false;
+                        for (const Slot* m : grp) {
+                            if (m->is_init_obj() && !absent_in.count(m->init_obj_expr)) {
+                                by_expr[m->init_obj_expr].push_back(m);
+                            } else {
+                                const Slot* nr = find_new_root(m);
+                                if (!ext_root) {
+                                    ext_root = nr;
+                                } else if (ext_root != nr) {
+                                    ext_ambiguous = true;
+                                }
+                            }
+                        }
+                        for (auto& [_, slots_for_e] : by_expr) {
+                            for (size_t i = 1; i < slots_for_e.size(); ++i) {
+                                merge_new_alias(slots_for_e[0], slots_for_e[i]);
+                            }
+                            if (ext_root && !ext_ambiguous && !slots_for_e.empty()) {
+                                merge_new_alias(slots_for_e[0], ext_root);
+                            }
+                        }
+                    }
+                }
+            };
+        preserve_one_sided_init_obj_aliases(*this, this_init_objs, other_init_objs);
+        preserve_one_sided_init_obj_aliases(other, other_init_objs, this_init_objs);
 
         llvm::DenseMap<const Slot*, llvm::SmallVector<const Slot*, 2>> new_open_alias_deps;
         if (!alias_of.empty() || !other.alias_of.empty() || !open_alias_deps.empty() ||
@@ -606,9 +745,13 @@ struct CfgState {
         for (const auto& [slot, val] : other.vars) {
             auto it = vars.find(slot);
             if (it == vars.end()) {
-                ResourceValue merged = ResourceValue::unowned();
-                merged.join_from(val);
-                vars.try_emplace(slot, std::move(merged));
+                if (slot->is_init_obj() && !this_init_objs.count(slot->init_obj_expr)) {
+                    vars.try_emplace(slot, val);
+                } else {
+                    ResourceValue merged = ResourceValue::unowned();
+                    merged.join_from(val);
+                    vars.try_emplace(slot, std::move(merged));
+                }
                 changed = true;
             } else {
                 changed |= it->second.join_from(val);
@@ -616,7 +759,20 @@ struct CfgState {
         }
         for (auto& [slot, val] : vars) {
             if (!other.vars.count(slot)) {
+                if (slot->is_init_obj() && !other_init_objs.count(slot->init_obj_expr)) {
+                    continue;
+                }
                 changed |= val.join_from(ResourceValue::unowned());
+            }
+        }
+        for (const auto& [expr, prog] : other.init_obj_progress) {
+            auto it = init_obj_progress.find(expr);
+            if (it == init_obj_progress.end()) {
+                init_obj_progress[expr] = prog;
+                changed = true;
+            } else if (prog > it->second) {
+                it->second = prog;
+                changed = true;
             }
         }
 
@@ -911,12 +1067,19 @@ struct CfgState {
 
         const Slot* target = nullptr;
         for (const Slot* m : alias_group(slot)) {
-            if (m == slot || m->is_exchange_result() || (skip_var && m->var == skip_var) ||
-                !vars.count(m)) {
+            if (m == slot || m->is_exchange_result() ||
+                (!slot->is_init_obj() && m->is_init_obj()) ||
+                (skip_var && m->var == skip_var) || !vars.count(m)) {
                 continue;
             }
             if (!target) {
                 target = m;
+                continue;
+            }
+            const bool m_is_init = m->is_init_obj();
+            const bool t_is_init = target->is_init_obj();
+            if (m_is_init != t_is_init) {
+                if (!m_is_init) target = m;
                 continue;
             }
             const bool m_is_param = m->has_param_root();
@@ -964,6 +1127,7 @@ struct CfgState {
             bool all_survive = true;
             for (const Slot* d : deps) {
                 if (!d || d == slot || d->is_exchange_result() ||
+                    (!slot->is_init_obj() && d->is_init_obj()) ||
                     (skip_var && d->var == skip_var) || !vars.count(d)) {
                     all_survive = false;
                     break;
@@ -1185,6 +1349,57 @@ const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
     return expr;
 }
 
+struct AggregateInitInfo {
+    const Expr* expr = nullptr;
+    llvm::ArrayRef<Expr*> inits;
+    QualType type;
+    const FieldDecl* union_field = nullptr;
+    const Expr* array_filler = nullptr;
+};
+
+bool get_aggregate_init_info(const Expr* expr, AggregateInitInfo& out) {
+    if (const auto* init_list = dyn_cast_or_null<InitListExpr>(expr)) {
+        const InitListExpr* sem =
+            (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                ? init_list->getSemanticForm()
+                : init_list;
+        out.expr = sem;
+        out.inits = sem->inits();
+        out.type = sem->getType();
+        out.union_field = sem->getInitializedFieldInUnion();
+        out.array_filler = sem->getArrayFiller();
+        return true;
+    }
+    if (const auto* paren_init = dyn_cast_or_null<CXXParenListInitExpr>(expr)) {
+        out.expr = paren_init;
+        out.inits = paren_init->getInitExprs();
+        out.type = paren_init->getType();
+        out.union_field = paren_init->getInitializedFieldInUnion();
+        out.array_filler = paren_init->getArrayFiller();
+        return true;
+    }
+    return false;
+}
+
+const FieldDecl* resolve_union_init_field(const RecordDecl* rd, const AggregateInitInfo& agg) {
+    if (!rd || !rd->isUnion()) return nullptr;
+    if (agg.union_field) return agg.union_field;
+    if (isa_and_nonnull<CXXParenListInitExpr>(agg.expr) && !agg.inits.empty()) {
+        for (const FieldDecl* f : rd->fields()) {
+            if (!f->isUnnamedBitField()) return f;
+        }
+    }
+    return nullptr;
+}
+
+struct DmiParentInfo {
+    const Expr* agg_init = nullptr;
+    unsigned elem_idx = 0;
+    const FieldDecl* field = nullptr;
+};
+
+bool extract_this_field_path(const Expr* expr, llvm::SmallVectorImpl<FieldStep>& out);
+
 bool is_raii_class(const CXXRecordDecl* record) {
     if (!record || !record->hasDefinition()) return false;
     return !record->hasTrivialDestructor();
@@ -1384,10 +1599,21 @@ const Slot* resolve_local_ref_slot(const Expr* expr,
 
 // Resolve a pure (side-effect-free) local variable, structured binding, or tracked non-RAII
 // aggregate member chain (e.g. `fd`, `h.fd`, `p.first`, `o.inner.fd`, or local reference
-// thereto) to its Slot.
-const Slot* extract_direct_slot(const Expr* expr, const FunctionDecl* fn, SlotPool& slots) {
+// thereto) to its Slot. When `dmi_this_slot` is non-null, also resolves `this` / `this->field`
+// chains relative to the aggregate/constructor object being initialized.
+const Slot* extract_direct_slot(const Expr* expr,
+                                const FunctionDecl* fn,
+                                SlotPool& slots,
+                                const Slot* dmi_this_slot = nullptr) {
     expr = strip_wrappers(expr);
     if (!expr) return nullptr;
+    if (dmi_this_slot) {
+        if (isa<CXXThisExpr>(expr)) return dmi_this_slot;
+        llvm::SmallVector<FieldStep, 4> this_path;
+        if (extract_this_field_path(expr, this_path) && !this_path.empty()) {
+            return slots.get_subpath(dmi_this_slot, this_path);
+        }
+    }
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* bd = dyn_cast<BindingDecl>(ref->getDecl())) {
             if (const Expr* binding = bd->getBinding()) {
@@ -1408,7 +1634,8 @@ const Slot* extract_direct_slot(const Expr* expr, const FunctionDecl* fn, SlotPo
     }
     if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
         if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
-            if (const Slot* base = extract_direct_slot(mem->getBase(), fn, slots)) {
+            if (const Slot* base =
+                    extract_direct_slot(mem->getBase(), fn, slots, dmi_this_slot)) {
                 if (is_trackable_aggregate_type(base->type)) {
                     return slots.get_field(base, field);
                 }
@@ -1548,32 +1775,37 @@ const Slot* extract_result_slot(
     const FunctionDecl* fn,
     SlotPool& slots,
     const CfgState* state = nullptr,
-    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* lambda_summaries = nullptr) {
+    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* lambda_summaries = nullptr,
+    const Slot* dmi_this_slot = nullptr) {
     expr = strip_wrappers(expr);
     if (!expr) return nullptr;
-    if (const Slot* s = extract_direct_slot(expr, fn, slots)) return s;
+    if (const Slot* s = extract_direct_slot(expr, fn, slots, dmi_this_slot)) return s;
     if (const auto* call = dyn_cast<CallExpr>(expr); call && is_std_exchange(call)) {
         return slots.find_exchange_slot(call);
     }
     if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
         if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-            return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state, lambda_summaries);
+            return extract_result_slot(cast_expr->getSubExpr(), fn, slots, state, lambda_summaries,
+                                       dmi_this_slot);
         }
         return nullptr;
     }
     if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
         if (bin->getOpcode() == BO_Assign) {
-            return extract_result_slot(bin->getLHS(), fn, slots, state, lambda_summaries);
+            return extract_result_slot(bin->getLHS(), fn, slots, state, lambda_summaries,
+                                       dmi_this_slot);
         }
         if (bin->getOpcode() == BO_Comma) {
-            return extract_result_slot(bin->getRHS(), fn, slots, state, lambda_summaries);
+            return extract_result_slot(bin->getRHS(), fn, slots, state, lambda_summaries,
+                                       dmi_this_slot);
         }
         return nullptr;
     }
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
         op && op->getOperator() == OO_Equal && op->getNumArgs() >= 1) {
         return extract_result_slot(op->getArg(0), fn, slots, state,
-                                   op->getArg(0)->isLValue() ? lambda_summaries : nullptr);
+                                   op->getArg(0)->isLValue() ? lambda_summaries : nullptr,
+                                   dmi_this_slot);
     }
     if (lambda_summaries) {
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
@@ -1604,11 +1836,11 @@ const Slot* extract_result_slot(
         }
     }
     if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
-        const Slot* t =
-            extract_result_slot(cond->getTrueExpr(), fn, slots, state, lambda_summaries);
+        const Slot* t = extract_result_slot(cond->getTrueExpr(), fn, slots, state,
+                                            lambda_summaries, dmi_this_slot);
         if (!t) return nullptr;
-        const Slot* f =
-            extract_result_slot(cond->getFalseExpr(), fn, slots, state, lambda_summaries);
+        const Slot* f = extract_result_slot(cond->getFalseExpr(), fn, slots, state,
+                                            lambda_summaries, dmi_this_slot);
         if (!f) return nullptr;
         if (t == f || (state && state->are_aliased(t, f))) return t;
         return nullptr;
@@ -1617,14 +1849,15 @@ const Slot* extract_result_slot(
         const CXXConstructorDecl* decl = ctor->getConstructor();
         if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
             is_fieldwise_identity_copy_or_move_ctor(decl)) {
-            return extract_result_slot(ctor->getArg(0), fn, slots, state, lambda_summaries);
+            return extract_result_slot(ctor->getArg(0), fn, slots, state, lambda_summaries,
+                                       dmi_this_slot);
         }
         return nullptr;
     }
     if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
         if (const auto* field = dyn_cast<FieldDecl>(mem->getMemberDecl())) {
-            if (const Slot* base =
-                    extract_result_slot(mem->getBase(), fn, slots, state, lambda_summaries)) {
+            if (const Slot* base = extract_result_slot(mem->getBase(), fn, slots, state,
+                                                       lambda_summaries, dmi_this_slot)) {
                 if (is_trackable_aggregate_type(base->type)) {
                     return slots.get_field(base, field);
                 }
@@ -1637,10 +1870,13 @@ const Slot* extract_result_slot(
 // Check if an expression is an assignment LHS that escapes (non-local, non-tracked field,
 // *ptr, array, ref). Tracked local variables and fields of tracked non-RAII local aggregates
 // are NOT escaping LHS expressions.
-bool is_escaping_lhs(const Expr* lhs, const FunctionDecl* fn, SlotPool& slots) {
+bool is_escaping_lhs(const Expr* lhs,
+                     const FunctionDecl* fn,
+                     SlotPool& slots,
+                     const Slot* dmi_this_slot = nullptr) {
     lhs = strip_wrappers(lhs);
     if (!lhs) return false;
-    if (extract_direct_slot(lhs, fn, slots)) return false;
+    if (extract_direct_slot(lhs, fn, slots, dmi_this_slot)) return false;
     if (isa<MemberExpr>(lhs) || isa<ArraySubscriptExpr>(lhs)) return true;
     if (const auto* un = dyn_cast<UnaryOperator>(lhs); un && un->getOpcode() == UO_Deref) {
         return true;
@@ -2109,11 +2345,9 @@ void collect_param_indices_in_init_expr(const Expr* expr,
         }
         return;
     }
-    if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-        if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-            init_list = init_list->getSemanticForm();
-        }
-        for (const Expr* init : init_list->inits()) {
+    AggregateInitInfo agg;
+    if (get_aggregate_init_info(expr, agg)) {
+        for (const Expr* init : agg.inits) {
             collect_param_indices_in_init_expr(init, def, out, depth + 1);
         }
         return;
@@ -2224,16 +2458,14 @@ void collect_param_paths_from_expr(
         }
         return;
     }
-    if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-        if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-            init_list = init_list->getSemanticForm();
-        }
-        if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+    AggregateInitInfo agg;
+    if (get_aggregate_init_info(expr, agg)) {
+        if (const RecordDecl* rd = !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr) {
             const size_t obj_prefix_len = cur_path.size();
             if (rd->isUnion()) {
-                if (const FieldDecl* uf = init_list->getInitializedFieldInUnion();
-                    uf && init_list->getNumInits() >= 1) {
-                    const Expr* elem = init_list->getInit(0);
+                if (const FieldDecl* uf = resolve_union_init_field(rd, agg);
+                    uf && !agg.inits.empty()) {
+                    const Expr* elem = agg.inits[0];
                     const size_t elem_prefix =
                         isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                             ? obj_prefix_len
@@ -2248,8 +2480,8 @@ void collect_param_paths_from_expr(
                 unsigned idx = 0;
                 if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                     const unsigned num_bases = cxx->getNumBases();
-                    for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
-                        const Expr* elem = init_list->getInit(idx);
+                    for (; idx < num_bases && idx < agg.inits.size(); ++idx) {
+                        const Expr* elem = agg.inits[idx];
                         const size_t elem_prefix =
                             isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                                 ? obj_prefix_len
@@ -2260,13 +2492,13 @@ void collect_param_paths_from_expr(
                     }
                 }
                 auto field_it = rd->field_begin();
-                for (; idx < init_list->getNumInits(); ++idx) {
+                for (; idx < agg.inits.size(); ++idx) {
                     while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
                         ++field_it;
                     }
                     const FieldDecl* field = (field_it != rd->field_end()) ? *field_it++ : nullptr;
                     if (!field) continue;
-                    const Expr* elem = init_list->getInit(idx);
+                    const Expr* elem = agg.inits[idx];
                     const size_t elem_prefix =
                         isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                             ? obj_prefix_len
@@ -2870,11 +3102,9 @@ class CtorBodyEffectAnalyzer : public RecursiveASTVisitor<CtorBodyEffectAnalyzer
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            for (const Expr* init : init_list->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* init : agg.inits) {
                 collect_expr_params(init, out, false);
             }
             return;
@@ -3421,18 +3651,24 @@ public:
         return true;
     }
 
-    bool VisitInitListExpr(InitListExpr* init_list) {
-        if (!init_list) return true;
-        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
-        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            for (const Expr* init : sem->inits()) {
+    void visit_aggregate_init(const Expr* raw_expr) {
+        AggregateInitInfo agg;
+        if (!get_aggregate_init_info(raw_expr, agg)) return;
+        const CXXRecordDecl* rec = !agg.type.isNull() ? agg.type->getAsCXXRecordDecl() : nullptr;
+        if (is_raii_class(rec) || (!agg.type.isNull() && agg.type->isArrayType())) {
+            for (const Expr* init : agg.inits) {
                 mark_consumed_expr(init, false);
             }
         }
+    }
+
+    bool VisitInitListExpr(InitListExpr* init_list) {
+        if (init_list) visit_aggregate_init(init_list);
+        return true;
+    }
+
+    bool VisitCXXParenListInitExpr(CXXParenListInitExpr* paren_init) {
+        if (paren_init) visit_aggregate_init(paren_init);
         return true;
     }
 };
@@ -3555,6 +3791,8 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
     llvm::DenseSet<const Stmt*>& consumed_inits;
     llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>&
         consumed_ctor_fields;
+    llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>& consumed_agg_fields;
+    llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>& dmi_parents;
     llvm::DenseSet<const Stmt*>& release_arg_commas;
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
@@ -3593,35 +3831,41 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             }
             return;
         }
-        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
-            release_arg_commas.insert(mem);
-            mark_release_arg_commas(mem->getBase());
-            return;
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            if (!mem->isArrow()) {
+                release_arg_commas.insert(mem);
+                mark_release_arg_commas(mem->getBase());
+                return;
+            }
+            llvm::SmallVector<FieldStep, 4> this_path;
+            if (extract_this_field_path(mem, this_path) && !this_path.empty()) {
+                release_arg_commas.insert(mem);
+                return;
+            }
         }
     }
 
-    void mark_consumed_temp_member(const Expr* base, const FieldDecl* field, unsigned depth = 0) {
-        if (!base || !field || depth > 6) return;
+    bool mark_consumed_temp_member(const Expr* base, const FieldDecl* field, unsigned depth = 0) {
+        if (!base || !field || depth > 6) return false;
         base = strip_wrappers(base);
-        if (!base) return;
+        if (!base) return false;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(base)) {
             if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                mark_consumed_temp_member(cast_expr->getSubExpr(), field, depth + 1);
+                return mark_consumed_temp_member(cast_expr->getSubExpr(), field, depth + 1);
             }
-            return;
+            return false;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(base); bin && bin->getOpcode() == BO_Comma) {
-            mark_consumed_temp_member(bin->getRHS(), field, depth + 1);
-            return;
+            return mark_consumed_temp_member(bin->getRHS(), field, depth + 1);
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(base)) {
-            mark_consumed_temp_member(cond->getTrueExpr(), field, depth + 1);
-            mark_consumed_temp_member(cond->getFalseExpr(), field, depth + 1);
-            return;
+            const bool t = mark_consumed_temp_member(cond->getTrueExpr(), field, depth + 1);
+            const bool f = mark_consumed_temp_member(cond->getFalseExpr(), field, depth + 1);
+            return t || f;
         }
         if (const auto* call = dyn_cast<CallExpr>(base); call && is_std_exchange(call)) {
             consumed.insert(call);
-            return;
+            return true;
         }
         if (const auto* inner_mem = dyn_cast<MemberExpr>(base);
             inner_mem && !inner_mem->isArrow()) {
@@ -3631,7 +3875,7 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
                 cur = strip_wrappers(cur);
                 if (const auto* c = dyn_cast_or_null<CallExpr>(cur); c && is_std_exchange(c)) {
                     consumed.insert(c);
-                    return;
+                    return true;
                 }
                 if (const auto* m = dyn_cast_or_null<MemberExpr>(cur); m && !m->isArrow()) {
                     cur = m->getBase();
@@ -3641,49 +3885,128 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
                 break;
             }
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(base)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(base, agg)) {
+            if (const RecordDecl* rd =
+                    !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr) {
                 if (rd->isUnion()) {
-                    if (init_list->getInitializedFieldInUnion() == field &&
-                        init_list->getNumInits() >= 1) {
-                        mark_consumed_expr(init_list->getInit(0));
+                    if (resolve_union_init_field(rd, agg) == field && !agg.inits.empty()) {
+                        consumed_agg_fields[agg.expr].push_back(field);
+                        mark_consumed_expr(agg.inits[0]);
+                        return true;
                     }
-                    return;
+                    return false;
                 }
                 unsigned idx = 0;
+                bool matched = false;
                 if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                     const unsigned num_bases = cxx->getNumBases();
-                    for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
-                        mark_consumed_temp_member(init_list->getInit(idx), field, depth + 1);
+                    for (; idx < num_bases && idx < agg.inits.size(); ++idx) {
+                        if (mark_consumed_temp_member(agg.inits[idx], field, depth + 1)) {
+                            consumed_agg_fields[agg.expr].push_back(field);
+                            matched = true;
+                        }
                     }
                 }
+                if (matched) return true;
                 auto field_it = rd->field_begin();
-                for (; idx < init_list->getNumInits(); ++idx) {
+                for (; idx < agg.inits.size(); ++idx) {
                     while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
                         ++field_it;
                     }
                     const FieldDecl* f = (field_it != rd->field_end()) ? *field_it++ : nullptr;
                     if (f == field) {
-                        mark_consumed_expr(init_list->getInit(idx));
-                        return;
+                        consumed_agg_fields[agg.expr].push_back(field);
+                        mark_consumed_expr(agg.inits[idx]);
+                        return true;
                     }
                 }
             }
-            return;
+            return false;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(base)) {
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent())) {
                 if (is_fieldwise_identity_copy_or_move_ctor(decl) && ctor->getNumArgs() == 1) {
-                    mark_consumed_temp_member(ctor->getArg(0), field, depth + 1);
-                } else {
-                    consumed_ctor_fields[ctor].push_back(field);
+                    return mark_consumed_temp_member(ctor->getArg(0), field, depth + 1);
+                }
+                consumed_ctor_fields[ctor].push_back(field);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    void record_agg_dmi_parents(const Expr* raw_expr, unsigned depth = 0) {
+        if (!raw_expr || depth > 8 || unevaluated.count(raw_expr)) return;
+        AggregateInitInfo agg;
+        if (!get_aggregate_init_info(raw_expr, agg)) return;
+        const CXXRecordDecl* rec = !agg.type.isNull() ? agg.type->getAsCXXRecordDecl() : nullptr;
+        const bool escapes = is_raii_class(rec) || (!agg.type.isNull() && agg.type->isArrayType());
+        if (escapes) {
+            consumed_inits.insert(agg.expr);
+            for (const Expr* init : agg.inits) mark_consumed_expr(init);
+            if (agg.array_filler) mark_consumed_expr(agg.array_filler);
+        }
+        bool has_direct_dmi = false;
+        if (const RecordDecl* rd = !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr) {
+            if (rd->isUnion()) {
+                if (const FieldDecl* uf = resolve_union_init_field(rd, agg);
+                    uf && !agg.inits.empty()) {
+                    if (const auto* die =
+                            dyn_cast_or_null<CXXDefaultInitExpr>(strip_wrappers(agg.inits[0]))) {
+                        dmi_parents[die] = DmiParentInfo{agg.expr, 0, uf};
+                        has_direct_dmi = true;
+                    }
+                }
+            } else {
+                unsigned idx = 0;
+                if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                    const unsigned num_bases = cxx->getNumBases();
+                    for (; idx < num_bases && idx < agg.inits.size(); ++idx) {
+                        if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(
+                                strip_wrappers(agg.inits[idx]))) {
+                            dmi_parents[die] = DmiParentInfo{agg.expr, idx, nullptr};
+                            has_direct_dmi = true;
+                        }
+                    }
+                }
+                auto field_it = rd->field_begin();
+                for (; idx < agg.inits.size(); ++idx) {
+                    while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
+                        ++field_it;
+                    }
+                    const FieldDecl* field = (field_it != rd->field_end()) ? *field_it++ : nullptr;
+                    if (!field) continue;
+                    if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(
+                            strip_wrappers(agg.inits[idx]))) {
+                        dmi_parents[die] = DmiParentInfo{agg.expr, idx, field};
+                        has_direct_dmi = true;
+                    }
                 }
             }
-            return;
+            if (has_direct_dmi && !escapes) {
+                // Element values are consumed into `agg`'s temporary init object; if `agg` itself
+                // is discarded, any still-open unextracted fields are diagnosed on retirement.
+                for (const Expr* init : agg.inits) mark_consumed_expr(init);
+            }
+        }
+        // Semantic InitListExpr children (implicit nested aggregate inits, array_filler) are not
+        // always visited by RecursiveASTVisitor when a syntactic form exists.
+        for (const Expr* init : agg.inits) {
+            if (const Expr* stripped = strip_wrappers(init)) {
+                if (isa<InitListExpr>(stripped) || isa<CXXParenListInitExpr>(stripped)) {
+                    record_agg_dmi_parents(stripped, depth + 1);
+                }
+            }
+        }
+        if (agg.array_filler) {
+            if (const Expr* stripped = strip_wrappers(agg.array_filler)) {
+                if (isa<InitListExpr>(stripped) || isa<CXXParenListInitExpr>(stripped)) {
+                    record_agg_dmi_parents(stripped, depth + 1);
+                }
+            }
         }
     }
 
@@ -3732,11 +4055,11 @@ public:
             for (const Expr* arg : ctor->arguments()) mark_consumed_expr(arg);
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            for (const Expr* init : init_list->inits()) mark_consumed_expr(init);
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            consumed_inits.insert(agg.expr);
+            for (const Expr* init : agg.inits) mark_consumed_expr(init);
+            if (agg.array_filler) mark_consumed_expr(agg.array_filler);
             return;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
@@ -3756,6 +4079,8 @@ public:
         llvm::DenseSet<const Stmt*>& consumed_inits,
         llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>&
             consumed_ctor_fields,
+        llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>& consumed_agg_fields,
+        llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>& dmi_parents,
         llvm::DenseSet<const Stmt*>& release_arg_commas,
         const llvm::DenseSet<const Stmt*>& unevaluated)
         : context(context),
@@ -3765,6 +4090,8 @@ public:
           consumed(consumed),
           consumed_inits(consumed_inits),
           consumed_ctor_fields(consumed_ctor_fields),
+          consumed_agg_fields(consumed_agg_fields),
+          dmi_parents(dmi_parents),
           release_arg_commas(release_arg_commas),
           unevaluated(unevaluated) {}
 
@@ -3835,15 +4162,12 @@ public:
     }
 
     bool VisitInitListExpr(InitListExpr* init_list) {
-        if (!init_list || unevaluated.count(init_list)) return true;
-        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
-        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            for (const Expr* init : sem->inits()) mark_consumed_expr(init);
-        }
+        if (init_list) record_agg_dmi_parents(init_list);
+        return true;
+    }
+
+    bool VisitCXXParenListInitExpr(CXXParenListInitExpr* paren_init) {
+        if (paren_init) record_agg_dmi_parents(paren_init);
         return true;
     }
 
@@ -3911,11 +4235,9 @@ class EscapedCondBranchCollector : public RecursiveASTVisitor<EscapedCondBranchC
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            for (const Expr* init : init_list->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* init : agg.inits) {
                 collect_expr(init, in_cond);
             }
             return;
@@ -4384,20 +4706,17 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
             return snap;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            if (is_trackable_aggregate_type(sem->getType())) {
-                if (const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            if (is_trackable_aggregate_type(agg.type)) {
+                if (const CXXRecordDecl* rec = agg.type->getAsCXXRecordDecl();
                     rec && rec->getNumBases() == 0) {
                     unsigned fi = 0;
                     for (const FieldDecl* field : rec->fields()) {
                         if (field->isUnnamedBitField()) continue;
-                        if (fi >= sem->getNumInits()) break;
+                        if (fi >= agg.inits.size()) break;
                         append_prefixed_subtree(snap, field,
-                                                snapshot_expr(sem->getInit(fi), depth + 1));
+                                                snapshot_expr(agg.inits[fi], depth + 1));
                         ++fi;
                     }
                     return snap;
@@ -4552,12 +4871,9 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            for (const Expr* init : sem->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* init : agg.inits) {
                 mark_releasing_lambda_expr(init);
             }
             return;
@@ -4731,12 +5047,9 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            for (const Expr* init : sem->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* init : agg.inits) {
                 collect_tracked_in_expr(init, out, false);
             }
             return;
@@ -5672,19 +5985,25 @@ public:
         return true;
     }
 
-    bool VisitInitListExpr(InitListExpr* init_list) {
-        if (!init_list) return true;
-        const InitListExpr* sem =
-            (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                ? init_list->getSemanticForm()
-                : init_list;
-        const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
-        if (is_raii_class(rec) || sem->getType()->isArrayType()) {
-            for (const Expr* init : sem->inits()) {
+    void visit_aggregate_init(const Expr* raw_expr) {
+        AggregateInitInfo agg;
+        if (!get_aggregate_init_info(raw_expr, agg)) return;
+        const CXXRecordDecl* rec = !agg.type.isNull() ? agg.type->getAsCXXRecordDecl() : nullptr;
+        if (is_raii_class(rec) || (!agg.type.isNull() && agg.type->isArrayType())) {
+            for (const Expr* init : agg.inits) {
                 mark_releasing_expr(init, false);
                 mark_releasing_lambda_expr(init);
             }
         }
+    }
+
+    bool VisitInitListExpr(InitListExpr* init_list) {
+        if (init_list) visit_aggregate_init(init_list);
+        return true;
+    }
+
+    bool VisitCXXParenListInitExpr(CXXParenListInitExpr* paren_init) {
+        if (paren_init) visit_aggregate_init(paren_init);
         return true;
     }
 
@@ -5809,10 +6128,16 @@ class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisit
     const llvm::DenseSet<const Stmt*>* current_consumed_inits = nullptr;
     const llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>*
         current_consumed_ctor_fields = nullptr;
+    const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>*
+        current_consumed_agg_fields = nullptr;
+    const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>* current_dmi_parents = nullptr;
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* current_lambda_summaries =
         nullptr;
-    const CXXDefaultArgExpr* current_default_arg = nullptr;
-    llvm::SmallPtrSet<const Expr*, 4> active_default_args;
+    const Slot* current_dmi_this_slot = nullptr;
+    SourceLocation current_inline_eval_loc;
+    const Expr* current_inline_eval_expr = nullptr;
+    bool in_inline_eval = false;
+    llvm::SmallPtrSet<const Expr*, 4> active_inline_exprs;
     mutable std::unordered_map<const CXXConstructorDecl*, CtorParamSummary> ctor_param_cache;
 
 public:
@@ -5882,6 +6207,20 @@ private:
             }
             return h;
         }
+        if (slot->is_init_obj()) {
+            const auto& sm = context.getSourceManager();
+            uint64_t h = (1ULL << 60) ^
+                         (sm.getExpansionLoc(slot->init_obj_expr->getBeginLoc()).getRawEncoding() *
+                          0x9e3779b97f4a7c15ULL);
+            for (const FieldStep& step : slot->path) {
+                const uint64_t step_val =
+                    step.field ? sm.getExpansionLoc(step.field->getLocation()).getRawEncoding()
+                               : static_cast<uint64_t>(step.synthetic_index + 1);
+                h = h * 0x9e3779b97f4a7c15ULL ^
+                    (step_val + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+            }
+            return h;
+        }
         if (!slot->var) return 0;
         const auto& sm = context.getSourceManager();
         uint64_t h = sm.getExpansionLoc(slot->var->getLocation()).getRawEncoding();
@@ -5900,17 +6239,19 @@ private:
         return dae->getUsedLocation().isValid() ? dae->getUsedLocation() : dae->getBeginLoc();
     }
 
+    SourceLocation default_init_loc(const CXXDefaultInitExpr* die) const {
+        if (!die) return SourceLocation();
+        return die->getUsedLocation().isValid() ? die->getUsedLocation() : die->getBeginLoc();
+    }
+
     void emit_key(SourceLocation loc,
                   DiagKind kind,
                   llvm::StringRef message,
                   uint64_t key_id,
                   SourceRange range = SourceRange()) {
-        if (current_default_arg) {
-            const SourceLocation override_loc = default_arg_loc(current_default_arg);
-            if (override_loc.isValid()) {
-                loc = override_loc;
-                range = SourceRange();
-            }
+        if (current_inline_eval_loc.isValid()) {
+            loc = current_inline_eval_loc;
+            range = SourceRange();
         }
         if (!safecpp_plugin::is_in_scope(context, checkout, loc)) return;
         const auto& sm = context.getSourceManager();
@@ -5919,6 +6260,10 @@ private:
             return;
         }
         warnings.report(context, exp, message, range);
+    }
+
+    const Slot* resolve_direct_slot(const Expr* expr, const FunctionDecl* fn) const {
+        return extract_direct_slot(expr, fn, *current_slots, current_dmi_this_slot);
     }
 
     void emit(SourceLocation loc,
@@ -5947,12 +6292,12 @@ private:
         arg = strip_wrappers(arg);
         if (!arg || !param) return nullptr;
         if (param->getType()->isReferenceType()) {
-            return extract_direct_slot(arg, fn, *current_slots);
+            return resolve_direct_slot(arg, fn);
         }
         if (param->getType()->isPointerType()) {
             if (const auto* un = dyn_cast<UnaryOperator>(arg);
                 un && un->getOpcode() == UO_AddrOf) {
-                return extract_direct_slot(un->getSubExpr(), fn, *current_slots);
+                return resolve_direct_slot(un->getSubExpr(), fn);
             }
         }
         return nullptr;
@@ -6089,7 +6434,7 @@ private:
                                      bool* from_direct_call = nullptr) const {
         expr = strip_wrappers(expr, /*unwrap_bool_casts=*/true);
         if (!expr) return nullptr;
-        if (const Slot* s = extract_direct_slot(expr, fn, *current_slots)) return s;
+        if (const Slot* s = resolve_direct_slot(expr, fn)) return s;
         if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
             if (bin->getOpcode() == BO_Assign) {
                 return resolve_result_slot(bin->getLHS(), fn, state);
@@ -6538,12 +6883,129 @@ private:
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            for (const Expr* init : init_list->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* init : agg.inits) {
                 retire_consumed_exchange_slots(init, fn, state, depth + 1);
+            }
+            return;
+        }
+    }
+
+    void clear_init_obj_slot(const Expr* expr, CfgState& state) const {
+        if (!expr) return;
+        state.init_obj_progress.erase(expr);
+        llvm::SmallVector<const Slot*, 4> obj_slots;
+        llvm::SmallPtrSet<const Slot*, 8> seen;
+        auto collect = [&](const Slot* s) {
+            if (s && s->init_obj_expr == expr && seen.insert(s).second) {
+                obj_slots.push_back(s);
+            }
+        };
+        for (const auto& [s, _] : state.vars) collect(s);
+        for (const auto& [s, _] : state.alias_of) collect(s);
+        for (const auto& [s, _] : state.open_alias_deps) collect(s);
+        for (const auto& [s, _] : state.bool_guards) collect(s);
+        for (const auto& [s, _] : state.adopted_from) collect(s);
+        for (const auto& [s, _] : state.pending_rebinds) collect(s);
+        std::sort(obj_slots.begin(), obj_slots.end(), CfgState::slot_less);
+        for (const Slot* s : obj_slots) {
+            state.transfer_open_to_surviving_alias(s);
+            state.invalidate_adoptions_for(s);
+            state.invalidate_pending_rebinds_for(s);
+            state.break_aliases_for(s);
+            state.invalidate_guards_for(s);
+            state.bool_guards.erase(s);
+            state.vars.erase(s);
+        }
+    }
+
+    void retire_init_obj_slot_single(const Slot* s, CfgState& state) const {
+        if (!s || !s->is_init_obj()) return;
+        state.transfer_open_to_surviving_alias(s);
+        state.invalidate_adoptions_for(s);
+        state.invalidate_pending_rebinds_for(s);
+        state.break_aliases_for(s);
+        state.invalidate_guards_for(s);
+        state.bool_guards.erase(s);
+        state.vars.erase(s);
+    }
+
+    void retire_init_obj_subtree(const Slot* root, CfgState& state) const {
+        if (!root || !root->is_init_obj()) return;
+        if (root->is_root()) {
+            clear_init_obj_slot(root->init_obj_expr, state);
+            return;
+        }
+        llvm::SmallVector<const Slot*, 4> to_retire = state.slots_with_prefix(root);
+        if (std::find(to_retire.begin(), to_retire.end(), root) == to_retire.end()) {
+            to_retire.push_back(root);
+        }
+        for (const Slot* s : to_retire) {
+            retire_init_obj_slot_single(s, state);
+        }
+    }
+
+    void escape_init_obj_subtree(const Slot* root, CfgState& state) const {
+        if (!root || !root->is_init_obj()) return;
+        escape_slot_if_open(root, state);
+        retire_init_obj_subtree(root, state);
+    }
+
+    void retire_consumed_init_obj_slots(const Expr* expr,
+                                        const FunctionDecl* fn,
+                                        CfgState& state,
+                                        unsigned depth = 0) const {
+        if (!expr || depth > 8) return;
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+            retire_consumed_init_obj_slots(die->getExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            retire_consumed_init_obj_slots(dae->getExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                retire_consumed_init_obj_slots(cast_expr->getSubExpr(), fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            retire_consumed_init_obj_slots(cond->getTrueExpr(), fn, state, depth + 1);
+            retire_consumed_init_obj_slots(cond->getFalseExpr(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                retire_consumed_init_obj_slots(bin->getRHS(), fn, state, depth + 1);
+            }
+            return;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            retire_consumed_init_obj_slots(mem->getBase(), fn, state, depth + 1);
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            if (const Slot* obj = current_slots->find_init_obj_slot(ctor)) {
+                if (state.has_init_obj(ctor)) {
+                    clear_init_obj_slot(ctor, state);
+                }
+            }
+            for (const Expr* arg : ctor->arguments()) {
+                retire_consumed_init_obj_slots(arg, fn, state, depth + 1);
+            }
+            return;
+        }
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            if (state.has_init_obj(agg.expr)) {
+                clear_init_obj_slot(agg.expr, state);
+            }
+            for (const Expr* init : agg.inits) {
+                retire_consumed_init_obj_slots(init, fn, state, depth + 1);
             }
             return;
         }
@@ -6638,7 +7100,8 @@ private:
                                     const CfgState* state = nullptr,
                                     bool allow_lambda_call = true) const {
         return extract_result_slot(expr, fn, *current_slots, state,
-                                   allow_lambda_call ? current_lambda_summaries : nullptr);
+                                   allow_lambda_call ? current_lambda_summaries : nullptr,
+                                   current_dmi_this_slot);
     }
 
     const LambdaCaptureSummary* find_lambda_summary_for_type(QualType qt) const {
@@ -6760,7 +7223,7 @@ private:
                 return;
             }
         }
-        if (const Slot* slot = extract_direct_slot(expr, fn, *current_slots)) {
+        if (const Slot* slot = resolve_direct_slot(expr, fn)) {
             escape_slot(slot, expr->getBeginLoc(), state, diagnose);
             return;
         }
@@ -6784,6 +7247,11 @@ private:
             return;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            if (const Slot* obj = current_slots->find_init_obj_slot(ctor);
+                obj && state.has_init_obj(ctor)) {
+                escape_init_obj_subtree(obj, state);
+                return;
+            }
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !ctor->isElidable() && !is_raii_class(decl->getParent()) &&
                 decl->isCopyOrMoveConstructor() && !is_fieldwise_identity_copy_or_move_ctor(decl) &&
@@ -6817,11 +7285,14 @@ private:
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            if (const Slot* obj = current_slots->find_init_obj_slot(agg.expr);
+                obj && state.has_init_obj(agg.expr)) {
+                escape_init_obj_subtree(obj, state);
+                return;
             }
-            for (const Expr* init : init_list->inits()) {
+            for (const Expr* init : agg.inits) {
                 escape_return_expr(init, fn, state, diagnose);
             }
             return;
@@ -7507,7 +7978,7 @@ private:
             return {};
         }
 
-        if (const Slot* src = extract_direct_slot(rhs, fn, *current_slots)) {
+        if (const Slot* src = resolve_direct_slot(rhs, fn)) {
             if (state.vars.count(src) || src->has_param_root()) {
                 return RhsInfo{state.get_slot(src), src, nullptr, true, false};
             }
@@ -7600,7 +8071,7 @@ private:
                 }
                 RhsInfo rhs_info = compute_rhs(bin->getRHS(), fn, state, depth + 1,
                                                visited_default_inits, init_ctx);
-                if (is_escaping_lhs(bin->getLHS(), fn, *current_slots) &&
+                if (is_escaping_lhs(bin->getLHS(), fn, *current_slots, current_dmi_this_slot) &&
                     rhs_info.value.may_be_open()) {
                     rhs_info.value.bits = static_cast<uint8_t>(
                         (rhs_info.value.bits & ~ResourceValue::BitOpen) |
@@ -7621,7 +8092,7 @@ private:
             }
             RhsInfo rhs_info = compute_rhs(op->getArg(1), fn, state, depth + 1,
                                            visited_default_inits, init_ctx);
-            if (is_escaping_lhs(op->getArg(0), fn, *current_slots) &&
+            if (is_escaping_lhs(op->getArg(0), fn, *current_slots, current_dmi_this_slot) &&
                 rhs_info.value.may_be_open()) {
                 rhs_info.value.bits = static_cast<uint8_t>(
                     (rhs_info.value.bits & ~ResourceValue::BitOpen) |
@@ -7806,6 +8277,91 @@ private:
         vctors->erase(decl);
     }
 
+    bool collect_init_obj_rhs(const Slot* obj_slot,
+                              const CfgState& state,
+                              llvm::SmallVectorImpl<FieldStep>& prefix,
+                              llvm::SmallVectorImpl<SubSlotRhs>& out,
+                              SourceLocation expr_loc) const {
+        if (!obj_slot || !obj_slot->is_init_obj()) return false;
+        const auto strict_subs = state.slots_with_prefix(obj_slot, /*strict=*/true);
+        llvm::SmallVector<std::pair<const Slot*, llvm::SmallVector<FieldStep, 4>>, 4> emitted;
+        for (const Slot* sub : strict_subs) {
+            llvm::SmallVector<FieldStep, 4> full(prefix.begin(), prefix.end());
+            full.append(sub->path.begin() + obj_slot->path.size(), sub->path.end());
+
+            const auto group = state.alias_group(sub);
+            const Slot* ext_alias = nullptr;
+            bool group_has_open = false;
+            std::string group_kind = state.get_slot(sub).kind;
+            for (const Slot* m : group) {
+                const ResourceValue mrv = state.get_slot(m);
+                if (mrv.may_be_open()) group_has_open = true;
+                if (group_kind.empty() && !mrv.kind.empty()) group_kind = mrv.kind;
+                if (!m->is_init_obj() && !m->is_exchange_result() &&
+                    (state.vars.count(m) || m->has_param_root())) {
+                    if (!ext_alias) {
+                        ext_alias = m;
+                    } else if (m->has_param_root() != ext_alias->has_param_root()) {
+                        if (!m->has_param_root()) ext_alias = m;
+                    } else if (CfgState::slot_less(m, ext_alias)) {
+                        ext_alias = m;
+                    }
+                }
+            }
+
+            const llvm::SmallVector<FieldStep, 4>* sib_suffix = nullptr;
+            for (const auto& [prev_slot, prev_full] : emitted) {
+                if (state.are_aliased(sub, prev_slot)) {
+                    sib_suffix = &prev_full;
+                    break;
+                }
+            }
+
+            ResourceValue rv = state.get_slot(sub);
+            if (!sib_suffix && group_has_open && !rv.may_be_open()) {
+                rv.bits = static_cast<uint8_t>((rv.bits & ~ResourceValue::BitEscaped) |
+                                               ResourceValue::BitOpen);
+                if (rv.kind.empty()) rv.kind = group_kind;
+            }
+
+            const Slot* adopted = nullptr;
+            if (auto ait = state.adopted_from.find(sub); ait != state.adopted_from.end()) {
+                adopted = ait->second.src_fd;
+            }
+
+            RhsInfo info;
+            info.value = rv;
+            info.has_resource = true;
+            info.adopted_slot = adopted;
+            info.from_sibling_init = true;
+            if (ext_alias) {
+                info.source_slot = ext_alias;
+            }
+            if (sib_suffix) {
+                info.sibling_source_suffix = *sib_suffix;
+            }
+            if (!info.source_slot && info.sibling_source_suffix.empty() && rv.may_be_open()) {
+                if (auto dit = state.open_alias_deps.find(sub);
+                    dit != state.open_alias_deps.end()) {
+                    for (const Slot* d : dit->second) {
+                        if (!d) continue;
+                        if (d->is_init_obj() && d->has_prefix(obj_slot)) {
+                            llvm::SmallVector<FieldStep, 4> dep_full(prefix.begin(), prefix.end());
+                            dep_full.append(d->path.begin() + obj_slot->path.size(), d->path.end());
+                            info.sibling_open_deps.push_back(std::move(dep_full));
+                        } else if (!d->is_init_obj() && !d->is_exchange_result()) {
+                            info.open_alias_deps.push_back(d);
+                        }
+                    }
+                }
+            }
+
+            emitted.push_back({sub, full});
+            out.push_back(SubSlotRhs{std::move(full), sub->type, std::move(info), expr_loc});
+        }
+        return true;
+    }
+
     // Decompose a non-RAII aggregate/struct RHS into per-sub-slot RhsInfo entries.
     // Returns true if `rhs` was decomposed as an aggregate initializer / constructor /
     // tracked aggregate with sub-slots; returns false for whole-struct resource values
@@ -7977,17 +8533,20 @@ private:
             }
             return true;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(rhs)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(rhs, agg)) {
+            if (const Slot* obj = current_slots->find_init_obj_slot(agg.expr);
+                obj && state.has_init_obj(agg.expr)) {
+                return collect_init_obj_rhs(obj, state, prefix, out, agg.expr->getBeginLoc());
             }
-            if (const RecordDecl* rd = init_list->getType()->getAsRecordDecl()) {
+            if (const RecordDecl* rd =
+                    !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr) {
                 const llvm::SmallVector<FieldStep, 4> obj_prefix(prefix.begin(), prefix.end());
                 const AggregateInitContext this_obj_ctx{obj_prefix, &out};
                 if (rd->isUnion()) {
-                    if (const FieldDecl* ufield = init_list->getInitializedFieldInUnion();
-                        ufield && init_list->getNumInits() >= 1) {
-                        const Expr* elem = init_list->getInit(0);
+                    if (const FieldDecl* ufield = resolve_union_init_field(rd, agg);
+                        ufield && !agg.inits.empty()) {
+                        const Expr* elem = agg.inits[0];
                         const AggregateInitContext* elem_ctx =
                             isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                                 ? &this_obj_ctx
@@ -8002,8 +8561,8 @@ private:
                     unsigned idx = 0;
                     if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
                         const unsigned num_bases = cxx->getNumBases();
-                        for (; idx < num_bases && idx < init_list->getNumInits(); ++idx) {
-                            const Expr* elem = init_list->getInit(idx);
+                        for (; idx < num_bases && idx < agg.inits.size(); ++idx) {
+                            const Expr* elem = agg.inits[idx];
                             const AggregateInitContext* elem_ctx =
                                 isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                                     ? &this_obj_ctx
@@ -8013,14 +8572,14 @@ private:
                         }
                     }
                     auto field_it = rd->field_begin();
-                    for (; idx < init_list->getNumInits(); ++idx) {
+                    for (; idx < agg.inits.size(); ++idx) {
                         while (field_it != rd->field_end() && field_it->isUnnamedBitField()) {
                             ++field_it;
                         }
                         const FieldDecl* field =
                             (field_it != rd->field_end()) ? *field_it++ : nullptr;
                         if (!field) continue;
-                        const Expr* elem = init_list->getInit(idx);
+                        const Expr* elem = agg.inits[idx];
                         const AggregateInitContext* elem_ctx =
                             isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem))
                                 ? &this_obj_ctx
@@ -8037,6 +8596,10 @@ private:
             return false;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(rhs)) {
+            if (const Slot* obj = current_slots->find_init_obj_slot(ctor);
+                obj && state.has_init_obj(ctor)) {
+                return collect_init_obj_rhs(obj, state, prefix, out, ctor->getBeginLoc());
+            }
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (!decl || is_raii_class(decl->getParent())) return false;
             if (is_fieldwise_identity_copy_or_move_ctor(decl) && ctor->getNumArgs() == 1) {
@@ -8888,6 +9451,7 @@ private:
                 }
                 apply_ctor_param_resets(rhs, dst, fn, state);
                 retire_consumed_exchange_slots(rhs, fn, state);
+                retire_consumed_init_obj_slots(rhs, fn, state);
                 return;
             }
         }
@@ -8901,6 +9465,7 @@ private:
         }
         assign_single_slot_info(dst, info, assign_loc, assign_loc, state, diagnose, is_init);
         retire_consumed_exchange_slots(rhs, fn, state);
+        retire_consumed_init_obj_slots(rhs, fn, state);
     }
 
     // Apply unconditional source-field resets performed by non-RAII move constructors
@@ -8930,11 +9495,9 @@ private:
             }
             return;
         }
-        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
-            if (init_list->isSyntacticForm() && init_list->getSemanticForm()) {
-                init_list = init_list->getSemanticForm();
-            }
-            for (const Expr* elem : init_list->inits()) {
+        AggregateInitInfo agg;
+        if (get_aggregate_init_info(expr, agg)) {
+            for (const Expr* elem : agg.inits) {
                 apply_ctor_param_resets(elem, dst, fn, state, depth + 1);
             }
             return;
@@ -8989,7 +9552,7 @@ private:
                           const llvm::DenseSet<const CallExpr*>& consumed_calls) {
         arg = strip_wrappers(arg);
         if (!arg || unevaluated.count(arg) || cfg_stmts.count(arg)) return;
-        if (extract_direct_slot(arg, fn, *current_slots)) return;
+        if (resolve_direct_slot(arg, fn)) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(arg)) {
             if (cast_expr->getType()->isVoidType()) return;
             if (!is_boolean_converting_cast(cast_expr)) {
@@ -9022,22 +9585,22 @@ private:
         eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
     }
 
-    void eval_default_arg(const CXXDefaultArgExpr* dae,
+    void eval_inline_expr(const Expr* inner,
+                          const Expr* loc_expr,
+                          SourceLocation override_loc,
+                          const Slot* dmi_this_slot,
+                          bool result_consumed,
                           const FunctionDecl* fn,
                           CfgState& state,
                           bool diagnose,
                           bool in_comparison) {
-        if (!dae) return;
-        const Expr* inner = dae->getExpr();
-        if (!inner || active_default_args.size() >= 8) return;
-        if (!active_default_args.insert(inner).second) return;
+        if (!inner || active_inline_exprs.size() >= 8) return;
+        if (!active_inline_exprs.insert(inner).second) return;
         struct ActiveGuard {
             llvm::SmallPtrSetImpl<const Expr*>& set;
             const Expr* expr;
             ~ActiveGuard() { set.erase(expr); }
-        } active_guard{active_default_args, inner};
-
-        const bool dae_consumed = current_consumed_inits && current_consumed_inits->count(dae);
+        } active_guard{active_inline_exprs, inner};
 
         llvm::DenseSet<const Stmt*> local_unevaluated;
         UnevaluatedStmtCollector(local_unevaluated).TraverseStmt(const_cast<Expr*>(inner));
@@ -9046,51 +9609,535 @@ private:
         llvm::DenseSet<const Stmt*> local_consumed_inits;
         llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>
             local_consumed_ctor_fields;
+        llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>
+            local_consumed_agg_fields;
+        llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo> local_dmi_parents;
         llvm::DenseSet<const Stmt*> local_release_arg_commas;
         ConsumedAcquirerCollector local_collector(
             context, fn, *current_slots, ctor_param_cache, local_consumed_calls,
-            local_consumed_inits, local_consumed_ctor_fields, local_release_arg_commas,
-            local_unevaluated);
+            local_consumed_inits, local_consumed_ctor_fields, local_consumed_agg_fields,
+            local_dmi_parents, local_release_arg_commas, local_unevaluated);
         local_collector.TraverseStmt(const_cast<Expr*>(inner));
-        if (dae_consumed) {
+        if (result_consumed) {
             local_collector.mark_consumed_expr(inner);
         }
 
-        const CXXDefaultArgExpr* prev_default_arg = current_default_arg;
+        const SourceLocation prev_inline_loc = current_inline_eval_loc;
+        const Expr* prev_inline_expr = current_inline_eval_expr;
+        const bool prev_in_inline = in_inline_eval;
+        const Slot* prev_dmi_this = current_dmi_this_slot;
         const llvm::DenseSet<const Stmt*>* prev_escaped = current_escaped_cond_exprs;
         const llvm::DenseSet<const Stmt*>* prev_rel_commas = current_release_arg_commas;
         const llvm::DenseSet<const Stmt*>* prev_consumed_inits = current_consumed_inits;
         const llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>*
             prev_consumed_ctor_fields = current_consumed_ctor_fields;
+        const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>*
+            prev_consumed_agg_fields = current_consumed_agg_fields;
+        const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>* prev_dmi_parents =
+            current_dmi_parents;
         struct ScopeRestore {
             ResourceLeakGateVisitor& self;
-            const CXXDefaultArgExpr* prev_default_arg;
+            SourceLocation prev_inline_loc;
+            const Expr* prev_inline_expr;
+            bool prev_in_inline;
+            const Slot* prev_dmi_this;
             const llvm::DenseSet<const Stmt*>* prev_escaped;
             const llvm::DenseSet<const Stmt*>* prev_rel_commas;
             const llvm::DenseSet<const Stmt*>* prev_consumed_inits;
             const llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>*
                 prev_consumed_ctor_fields;
+            const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>*
+                prev_consumed_agg_fields;
+            const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>* prev_dmi_parents;
             ~ScopeRestore() {
-                self.current_default_arg = prev_default_arg;
+                self.current_inline_eval_loc = prev_inline_loc;
+                self.current_inline_eval_expr = prev_inline_expr;
+                self.in_inline_eval = prev_in_inline;
+                self.current_dmi_this_slot = prev_dmi_this;
                 self.current_escaped_cond_exprs = prev_escaped;
                 self.current_release_arg_commas = prev_rel_commas;
                 self.current_consumed_inits = prev_consumed_inits;
                 self.current_consumed_ctor_fields = prev_consumed_ctor_fields;
+                self.current_consumed_agg_fields = prev_consumed_agg_fields;
+                self.current_dmi_parents = prev_dmi_parents;
             }
-        } restore{*this, prev_default_arg, prev_escaped, prev_rel_commas, prev_consumed_inits,
-                  prev_consumed_ctor_fields};
+        } restore{*this,
+                  prev_inline_loc,
+                  prev_inline_expr,
+                  prev_in_inline,
+                  prev_dmi_this,
+                  prev_escaped,
+                  prev_rel_commas,
+                  prev_consumed_inits,
+                  prev_consumed_ctor_fields,
+                  prev_consumed_agg_fields,
+                  prev_dmi_parents};
 
-        if (!current_default_arg) {
-            current_default_arg = dae;
+        if (!current_inline_eval_loc.isValid() && override_loc.isValid()) {
+            current_inline_eval_loc = override_loc;
         }
+        if (!current_inline_eval_expr && loc_expr) {
+            current_inline_eval_expr = loc_expr;
+        }
+        in_inline_eval = true;
+        current_dmi_this_slot = dmi_this_slot;
         current_escaped_cond_exprs = nullptr;
         current_release_arg_commas = &local_release_arg_commas;
         current_consumed_inits = &local_consumed_inits;
         current_consumed_ctor_fields = &local_consumed_ctor_fields;
+        current_consumed_agg_fields = &local_consumed_agg_fields;
+        current_dmi_parents = &local_dmi_parents;
 
         const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
         eval_stmt(inner, fn, state, diagnose, empty_cfg_stmts, local_unevaluated,
                   local_consumed_calls, /*is_root=*/true, in_comparison);
+    }
+
+    void eval_default_arg(const CXXDefaultArgExpr* dae,
+                          const FunctionDecl* fn,
+                          CfgState& state,
+                          bool diagnose,
+                          bool in_comparison) {
+        if (!dae) return;
+        const bool dae_consumed = current_consumed_inits && current_consumed_inits->count(dae);
+        eval_inline_expr(dae->getExpr(), dae, default_arg_loc(dae), current_dmi_this_slot,
+                         dae_consumed, fn, state, diagnose, in_comparison);
+    }
+
+    void eval_default_init(const CXXDefaultInitExpr* die,
+                           const Slot* this_slot,
+                           bool result_consumed,
+                           const FunctionDecl* fn,
+                           CfgState& state,
+                           bool diagnose,
+                           bool in_comparison,
+                           SourceLocation override_loc = SourceLocation()) {
+        if (!die) return;
+        const SourceLocation loc = override_loc.isValid() ? override_loc : default_init_loc(die);
+        eval_inline_expr(die->getExpr(), die, loc, this_slot, result_consumed, fn, state, diagnose,
+                         in_comparison);
+    }
+
+    bool agg_has_direct_dmi(const AggregateInitInfo& agg) const {
+        for (const Expr* init : agg.inits) {
+            if (isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(init))) return true;
+        }
+        return false;
+    }
+
+    bool record_has_default_member_inits(
+        const CXXRecordDecl* rec,
+        unsigned depth = 0,
+        llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited = nullptr) const {
+        if (!rec || !rec->hasDefinition() || rec->isLambda() || depth > 8) return false;
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> local_visited;
+        auto* vrec = visited ? visited : &local_visited;
+        if (!vrec->insert(rec).second) return false;
+        for (const CXXConstructorDecl* c : rec->ctors()) {
+            if (!c || c->isDeleted() || !c->isDefaultConstructor()) continue;
+            if (!is_ctor_defaulted(c)) {
+                const bool res = ctor_has_default_member_inits(c, depth + 1);
+                vrec->erase(rec);
+                return res;
+            }
+        }
+        for (const CXXBaseSpecifier& base : rec->bases()) {
+            if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+                if (record_has_default_member_inits(brec, depth + 1, vrec)) {
+                    vrec->erase(rec);
+                    return true;
+                }
+            }
+        }
+        for (const FieldDecl* field : rec->fields()) {
+            if (!field || field->isUnnamedBitField()) continue;
+            if (field->hasInClassInitializer()) {
+                vrec->erase(rec);
+                return true;
+            }
+            if (const CXXRecordDecl* frec =
+                    field->getType().getNonReferenceType()->getAsCXXRecordDecl()) {
+                if (record_has_default_member_inits(frec, depth + 1, vrec)) {
+                    vrec->erase(rec);
+                    return true;
+                }
+            }
+        }
+        vrec->erase(rec);
+        return false;
+    }
+
+    bool ctor_has_default_member_inits(
+        const CXXConstructorDecl* decl,
+        unsigned depth = 0,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>* visited = nullptr) const {
+        if (!decl || decl->isCopyOrMoveConstructor() || !ctor_has_trivial_empty_body(decl) ||
+            depth > 8) {
+            return false;
+        }
+        llvm::SmallPtrSet<const CXXConstructorDecl*, 8> local_visited;
+        auto* vctors = visited ? visited : &local_visited;
+        if (!vctors->insert(decl).second) return false;
+        bool found = false;
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+        if (def && !def->inits().empty()) {
+            for (const CXXCtorInitializer* init : def->inits()) {
+                const Expr* e = init ? strip_wrappers(init->getInit()) : nullptr;
+                if (!e) continue;
+                if (isa<CXXDefaultInitExpr>(e)) {
+                    found = true;
+                    break;
+                }
+                if (const auto* inner_ctor = dyn_cast<CXXConstructExpr>(e)) {
+                    if (ctor_has_default_member_inits(inner_ctor->getConstructor(), depth + 1,
+                                                      vctors)) {
+                        found = true;
+                        break;
+                    }
+                } else if (const auto* ivi = dyn_cast<ImplicitValueInitExpr>(e)) {
+                    if (record_has_default_member_inits(ivi->getType()->getAsCXXRecordDecl(),
+                                                        depth + 1)) {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    AggregateInitInfo agg;
+                    if (get_aggregate_init_info(e, agg) && agg_has_direct_dmi(agg)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        } else if (decl->isDefaultConstructor() && is_ctor_defaulted(decl)) {
+            found = record_has_default_member_inits(decl->getParent(), depth + 1);
+        }
+        vctors->erase(decl);
+        return found;
+    }
+
+    // Assign a base initializer expression directly into `obj_slot` (flattening base fields
+    // without dropping sibling base sub-slots).
+    void assign_base_into_init_obj(const Slot* obj_slot,
+                                   const Expr* elem,
+                                   SourceLocation loc,
+                                   const FunctionDecl* fn,
+                                   CfgState& state,
+                                   bool diagnose) {
+        if (!obj_slot || !elem) return;
+        llvm::SmallVector<FieldStep, 4> prefix;
+        llvm::SmallVector<SubSlotRhs, 4> subs;
+        if (collect_aggregate_rhs(elem, fn, state, prefix, subs)) {
+            for (const SubSlotRhs& sub : subs) {
+                const Slot* ts = current_slots->get_subpath(obj_slot, sub.suffix, sub.type);
+                RhsInfo info = sub.info;
+                if (!info.sibling_source_suffix.empty()) {
+                    const Slot* sib_slot =
+                        current_slots->get_subpath(obj_slot, info.sibling_source_suffix);
+                    if (sib_slot && state.vars.count(sib_slot)) {
+                        info.source_slot = sib_slot;
+                        info.value = state.get_slot(sib_slot);
+                        info.has_resource = true;
+                    }
+                }
+                assign_single_slot_info(ts, info, loc,
+                                        sub.expr_loc.isValid() ? sub.expr_loc : loc, state,
+                                        diagnose, /*is_init=*/true);
+            }
+            apply_ctor_param_resets(elem, obj_slot, fn, state);
+            retire_consumed_exchange_slots(elem, fn, state);
+            retire_consumed_init_obj_slots(elem, fn, state);
+        }
+    }
+
+    // Populate element `idx` of `agg` into `obj_slot` (after `agg.inits[idx]` has been evaluated).
+    void populate_agg_init_elem(const Slot* obj_slot,
+                                const AggregateInitInfo& agg,
+                                unsigned idx,
+                                const FunctionDecl* fn,
+                                CfgState& state,
+                                bool diagnose) {
+        if (!obj_slot || idx >= agg.inits.size()) return;
+        const RecordDecl* rd = !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr;
+        if (!rd) return;
+        const Expr* elem = agg.inits[idx];
+        if (!elem) return;
+
+        const Slot* prev_dmi_this = current_dmi_this_slot;
+        const bool is_dmi = isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(elem));
+        if (is_dmi) current_dmi_this_slot = obj_slot;
+        struct RestoreThis {
+            const Slot*& slot;
+            const Slot* prev;
+            ~RestoreThis() { slot = prev; }
+        } restore_this{current_dmi_this_slot, prev_dmi_this};
+
+        const SourceLocation loc =
+            elem->getBeginLoc().isValid() ? elem->getBeginLoc() : agg.expr->getBeginLoc();
+        if (rd->isUnion()) {
+            if (const FieldDecl* ufield = resolve_union_init_field(rd, agg); ufield && idx == 0) {
+                const Slot* fslot = current_slots->get_field(obj_slot, ufield);
+                assign_to_slot(fslot, elem, loc, fn, state, diagnose, /*is_init=*/true);
+            }
+            return;
+        }
+        unsigned num_bases = 0;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            num_bases = cxx->getNumBases();
+        }
+        if (idx < num_bases) {
+            assign_base_into_init_obj(obj_slot, elem, loc, fn, state, diagnose);
+            return;
+        }
+        unsigned target_field_ord = idx - num_bases;
+        unsigned cur_ord = 0;
+        for (const FieldDecl* field : rd->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (cur_ord == target_field_ord) {
+                const Slot* fslot = current_slots->get_field(obj_slot, field);
+                assign_to_slot(fslot, elem, loc, fn, state, diagnose, /*is_init=*/true);
+                return;
+            }
+            ++cur_ord;
+        }
+    }
+
+    // Finalize a temporary aggregate/constructor `init_obj` after all its elements have been
+    // populated: escape if RAII/array, keep alive if consumed by an enclosing context, or
+    // diagnose and retire any unextracted open sub-slots if discarded / partially extracted.
+    void finalize_init_obj(const Expr* key_expr,
+                           QualType obj_type,
+                           const Slot* obj_slot,
+                           SourceLocation diag_loc,
+                           const llvm::SmallVector<const FieldDecl*, 2>* consumed_fields,
+                           CfgState& state,
+                           bool diagnose) {
+        if (!key_expr || !obj_slot) return;
+        const CXXRecordDecl* rec = !obj_type.isNull() ? obj_type->getAsCXXRecordDecl() : nullptr;
+        const bool escapes =
+            is_raii_class(rec) || (!obj_type.isNull() && obj_type->isArrayType());
+        if (escapes) {
+            escape_init_obj_subtree(obj_slot, state);
+            return;
+        }
+        if (current_consumed_inits && current_consumed_inits->count(key_expr)) {
+            return;
+        }
+        const auto strict_subs = state.slots_with_prefix(obj_slot, /*strict=*/true);
+        bool kept_any = false;
+        bool emitted_leak = false;
+        for (const Slot* sub : strict_subs) {
+            const bool extracted =
+                consumed_fields && !sub->path.empty() && sub->path[0].field &&
+                std::find(consumed_fields->begin(), consumed_fields->end(), sub->path[0].field) !=
+                    consumed_fields->end();
+            if (extracted) {
+                kept_any = true;
+                continue;
+            }
+            if (!state.transfer_open_to_surviving_alias(sub)) {
+                if (state.get_slot(sub).may_be_open() && diagnose && !emitted_leak) {
+                    emit(diag_loc, DiagKind::Leak, kDiagLeak, diag_loc);
+                    emitted_leak = true;
+                }
+            }
+            retire_init_obj_slot_single(sub, state);
+        }
+        if (!kept_any) {
+            clear_init_obj_slot(key_expr, state);
+        }
+    }
+
+    void eval_record_default_inits_into(
+        const CXXRecordDecl* rec,
+        const Slot* obj_slot,
+        const FunctionDecl* fn,
+        CfgState& state,
+        bool diagnose,
+        SourceLocation use_loc,
+        unsigned depth = 0,
+        llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited = nullptr) {
+        if (!rec || !rec->hasDefinition() || rec->isLambda() || !obj_slot || depth > 8) return;
+        for (const CXXConstructorDecl* c : rec->ctors()) {
+            if (!c || c->isDeleted() || !c->isDefaultConstructor()) continue;
+            if (!is_ctor_defaulted(c)) {
+                eval_ctor_member_inits_into(c, nullptr, obj_slot, fn, state, diagnose, use_loc,
+                                            depth + 1);
+                return;
+            }
+        }
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> local_visited;
+        auto* vrec = visited ? visited : &local_visited;
+        if (!vrec->insert(rec).second) return;
+
+        for (const CXXBaseSpecifier& base : rec->bases()) {
+            if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+                eval_record_default_inits_into(brec, obj_slot, fn, state, diagnose, use_loc,
+                                               depth + 1, vrec);
+            }
+        }
+        for (const FieldDecl* field : rec->fields()) {
+            if (!field || field->isUnnamedBitField()) continue;
+            const Slot* fslot = current_slots->get_field(obj_slot, field);
+            if (field->hasInClassInitializer()) {
+                if (const Expr* init = field->getInClassInitializer()) {
+                    eval_inline_expr(init, obj_slot->init_obj_expr, use_loc, obj_slot,
+                                     /*result_consumed=*/true, fn, state, diagnose, false);
+                    const Slot* prev_this = current_dmi_this_slot;
+                    current_dmi_this_slot = obj_slot;
+                    assign_to_slot(fslot, init, use_loc, fn, state, diagnose, /*is_init=*/true);
+                    current_dmi_this_slot = prev_this;
+                }
+            } else if (const CXXRecordDecl* frec =
+                           field->getType().getNonReferenceType()->getAsCXXRecordDecl()) {
+                if (record_has_default_member_inits(frec, depth + 1)) {
+                    eval_record_default_inits_into(frec, fslot, fn, state, diagnose, use_loc,
+                                                   depth + 1, vrec);
+                }
+            }
+        }
+        vrec->erase(rec);
+    }
+
+    void eval_ctor_member_inits_into(
+        const CXXConstructorDecl* decl,
+        const CXXConstructExpr* outer_ctor,
+        const Slot* obj_slot,
+        const FunctionDecl* fn,
+        CfgState& state,
+        bool diagnose,
+        SourceLocation use_loc,
+        unsigned depth = 0,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>* visited = nullptr) {
+        if (!decl || !obj_slot || !ctor_has_trivial_empty_body(decl) || depth > 8) return;
+        llvm::SmallPtrSet<const CXXConstructorDecl*, 8> local_visited;
+        auto* vctors = visited ? visited : &local_visited;
+        if (!vctors->insert(decl).second) return;
+
+        const auto* def = dyn_cast_or_null<CXXConstructorDecl>(decl->getDefinition());
+        if (def && !def->inits().empty()) {
+            const CtorParamSummary* summary =
+                (outer_ctor && outer_ctor->getNumArgs() > 0)
+                    ? &summarize_ctor_params(decl, ctor_param_cache)
+                    : nullptr;
+            for (const CXXCtorInitializer* init : def->inits()) {
+                const Expr* init_expr = init ? init->getInit() : nullptr;
+                if (!init_expr) continue;
+                const Expr* stripped = strip_wrappers(init_expr);
+                if (init->isBaseInitializer() || init->isDelegatingInitializer()) {
+                    if (const auto* inner_ctor = dyn_cast_or_null<CXXConstructExpr>(stripped);
+                        inner_ctor && inner_ctor->getNumArgs() == 0) {
+                        eval_ctor_member_inits_into(inner_ctor->getConstructor(), nullptr, obj_slot,
+                                                    fn, state, diagnose, use_loc, depth + 1,
+                                                    vctors);
+                    } else if (const auto* ivi = dyn_cast_or_null<ImplicitValueInitExpr>(stripped)) {
+                        if (const CXXRecordDecl* brec = ivi->getType()->getAsCXXRecordDecl()) {
+                            eval_record_default_inits_into(brec, obj_slot, fn, state, diagnose,
+                                                           use_loc, depth + 1);
+                        }
+                    } else if (!outer_ctor || outer_ctor->getNumArgs() == 0) {
+                        eval_inline_expr(init_expr, obj_slot->init_obj_expr, use_loc, obj_slot,
+                                         /*result_consumed=*/true, fn, state, diagnose, false);
+                        const Slot* prev_this = current_dmi_this_slot;
+                        current_dmi_this_slot = obj_slot;
+                        assign_base_into_init_obj(obj_slot, init_expr, use_loc, fn, state,
+                                                  diagnose);
+                        current_dmi_this_slot = prev_this;
+                    }
+                    continue;
+                }
+                if (!init->isAnyMemberInitializer()) continue;
+                const FieldDecl* field = init->getAnyMember();
+                if (!field) continue;
+                const Slot* fslot = current_slots->get_field(obj_slot, field);
+                if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(stripped)) {
+                    eval_default_init(die, obj_slot, /*result_consumed=*/true, fn, state, diagnose,
+                                      false, use_loc);
+                    const Slot* prev_this = current_dmi_this_slot;
+                    current_dmi_this_slot = obj_slot;
+                    assign_to_slot(fslot, die->getExpr(), use_loc, fn, state, diagnose,
+                                   /*is_init=*/true);
+                    current_dmi_this_slot = prev_this;
+                    continue;
+                }
+                if (const auto* inner_ctor = dyn_cast_or_null<CXXConstructExpr>(stripped);
+                    inner_ctor && inner_ctor->getNumArgs() == 0 &&
+                    ctor_has_default_member_inits(inner_ctor->getConstructor(), depth + 1)) {
+                    eval_ctor_member_inits_into(inner_ctor->getConstructor(), nullptr, fslot, fn,
+                                                state, diagnose, use_loc, depth + 1, vctors);
+                    continue;
+                }
+                if (const auto* ivi = dyn_cast_or_null<ImplicitValueInitExpr>(stripped)) {
+                    if (const CXXRecordDecl* frec = ivi->getType()->getAsCXXRecordDecl()) {
+                        eval_record_default_inits_into(frec, fslot, fn, state, diagnose, use_loc,
+                                                       depth + 1);
+                    }
+                    continue;
+                }
+                if (outer_ctor && outer_ctor->getNumArgs() > 0) {
+                    unsigned param_idx = 0;
+                    llvm::SmallVector<FieldStep, 4> src_path;
+                    if (extract_param_field_path(init_expr, def, param_idx, src_path) &&
+                        param_idx < outer_ctor->getNumArgs()) {
+                        const Expr* arg = outer_ctor->getArg(param_idx);
+                        if (src_path.empty()) {
+                            assign_to_slot(fslot, arg, use_loc, fn, state, diagnose,
+                                           /*is_init=*/true);
+                        } else if (const Slot* arg_slot = resolve_result_slot(arg, fn, &state)) {
+                            if (const Slot* src = current_slots->get_subpath(arg_slot, src_path)) {
+                                RhsInfo info{state.get_slot(src), src, nullptr, true, false};
+                                assign_single_slot_info(fslot, info, use_loc, arg->getBeginLoc(),
+                                                        state, diagnose, /*is_init=*/true);
+                            }
+                        }
+                        continue;
+                    }
+                    llvm::SmallVector<FieldStep, 4> this_path;
+                    if (extract_this_field_path(init_expr, this_path) && !this_path.empty()) {
+                        const Slot* prev_this = current_dmi_this_slot;
+                        current_dmi_this_slot = obj_slot;
+                        assign_to_slot(fslot, init_expr, use_loc, fn, state, diagnose,
+                                       /*is_init=*/true);
+                        current_dmi_this_slot = prev_this;
+                        continue;
+                    }
+                    if (summary) {
+                        for (const CtorParamPath& entry : summary->surviving_param_paths) {
+                            if (entry.path.empty() || entry.path[0].field != field ||
+                                entry.param_idx >= outer_ctor->getNumArgs()) {
+                                continue;
+                            }
+                            const Expr* arg = outer_ctor->getArg(entry.param_idx);
+                            const Slot* target =
+                                current_slots->get_subpath(obj_slot, entry.path);
+                            if (entry.src_path.empty()) {
+                                assign_to_slot(target, arg, use_loc, fn, state, diagnose,
+                                               /*is_init=*/true);
+                            } else if (const Slot* arg_slot =
+                                           resolve_result_slot(arg, fn, &state)) {
+                                if (const Slot* src =
+                                        current_slots->get_subpath(arg_slot, entry.src_path)) {
+                                    RhsInfo info{state.get_slot(src), src, nullptr, true, false};
+                                    assign_single_slot_info(target, info, use_loc,
+                                                            arg->getBeginLoc(), state, diagnose,
+                                                            /*is_init=*/true);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                eval_inline_expr(init_expr, obj_slot->init_obj_expr, use_loc, obj_slot,
+                                 /*result_consumed=*/true, fn, state, diagnose, false);
+                const Slot* prev_this = current_dmi_this_slot;
+                current_dmi_this_slot = obj_slot;
+                assign_to_slot(fslot, init_expr, use_loc, fn, state, diagnose, /*is_init=*/true);
+                current_dmi_this_slot = prev_this;
+            }
+        } else if (decl->isDefaultConstructor() && is_ctor_defaulted(decl)) {
+            eval_record_default_inits_into(decl->getParent(), obj_slot, fn, state, diagnose,
+                                           use_loc, depth + 1);
+        }
+        vctors->erase(decl);
     }
 
     void eval_std_exchange(const CallExpr* call,
@@ -9105,7 +10152,7 @@ private:
 
         // Evaluate new_value (arg1) if not already evaluated by CFG (skipping direct slot to
         // avoid duplicate UAC, matching BO_Assign).
-        const Slot* rhs_slot = extract_direct_slot(arg1, fn, *current_slots);
+        const Slot* rhs_slot = resolve_direct_slot(arg1, fn);
         if (!rhs_slot) {
             eval_stmt(arg1, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
         }
@@ -9115,7 +10162,7 @@ private:
 
         const Slot* dst = resolve_result_slot(arg0, fn, &state, arg0->isLValue());
         if (dst && !dst->is_exchange_result()) {
-            if (!extract_direct_slot(arg0, fn, *current_slots)) {
+            if (!resolve_direct_slot(arg0, fn)) {
                 eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
             }
 
@@ -9184,7 +10231,7 @@ private:
 
         // Non-tracked target (e.g., `this->fd_`, global, `*ptr`, `arr[i]`, reference parameter).
         eval_lhs_subexprs(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
-        if (is_escaping_lhs(arg0, fn, *current_slots)) {
+        if (is_escaping_lhs(arg0, fn, *current_slots, current_dmi_this_slot)) {
             escape_lambda_releases_in_expr(arg1, state);
             if (rhs_slot) {
                 escape_slot(rhs_slot, arg1->getBeginLoc(), state, diagnose);
@@ -9223,7 +10270,7 @@ private:
                 if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
                     // Capturing a local resource by reference does not transfer ownership and
                     // does not read the handle value yet (matching `int& r = fd;`).
-                    if (!extract_direct_slot(init, fn, *current_slots)) {
+                    if (!resolve_direct_slot(init, fn)) {
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                                   false);
                     }
@@ -9239,6 +10286,22 @@ private:
             return;
         }
 
+        if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
+            if (const Expr* init = ne->getInitializer()) {
+                eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+                escape_return_expr(init, fn, state, diagnose);
+                retire_consumed_init_obj_slots(init, fn, state);
+            }
+            for (const Expr* arg : ne->placement_arguments()) {
+                eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+            }
+            if (const Expr* arr_sz = ne->getArraySize().value_or(nullptr)) {
+                eval_stmt(arr_sz, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                          false);
+            }
+            return;
+        }
+
         if (const auto* ds = dyn_cast<DeclStmt>(s)) {
             for (const Decl* d : ds->decls()) {
                 const auto* vd = dyn_cast<VarDecl>(d);
@@ -9246,7 +10309,7 @@ private:
                 if (!is_local_tracked_var(vd, fn)) {
                     if (is_local_ref_var(vd, fn)) {
                         if (const Expr* init = vd->getInit();
-                            init && !extract_direct_slot(init, fn, *current_slots)) {
+                            init && !resolve_direct_slot(init, fn)) {
                             eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls, false);
                         }
@@ -9256,7 +10319,7 @@ private:
                 const Slot* dst = current_slots->get_root(vd);
                 const Expr* init = vd->getInit();
                 if (init) {
-                    if (!extract_direct_slot(init, fn, *current_slots)) {
+                    if (!resolve_direct_slot(init, fn)) {
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls, false);
                     }
@@ -9302,7 +10365,7 @@ private:
                 const Expr* rhs = bin->getRHS();
 
                 // Evaluate RHS first (skipping direct bare/member slot to avoid duplicate UAC).
-                const Slot* rhs_slot = extract_direct_slot(rhs, fn, *current_slots);
+                const Slot* rhs_slot = resolve_direct_slot(rhs, fn);
                 if (!rhs_slot) {
                     eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false);
@@ -9310,7 +10373,7 @@ private:
 
                 if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue());
                     dst && !dst->is_exchange_result()) {
-                    if (!extract_direct_slot(lhs, fn, *current_slots)) {
+                    if (!resolve_direct_slot(lhs, fn)) {
                         eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                          consumed_calls);
                     }
@@ -9322,7 +10385,7 @@ private:
                     // Evaluate LHS subexpressions (e.g., `arr[i]` or `*ptr`).
                     eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls);
-                    if (is_escaping_lhs(lhs, fn, *current_slots)) {
+                    if (is_escaping_lhs(lhs, fn, *current_slots, current_dmi_this_slot)) {
                         escape_lambda_releases_in_expr(rhs, state);
                         if (rhs_slot) {
                             escape_slot(rhs_slot, rhs->getBeginLoc(), state, diagnose);
@@ -9358,6 +10421,18 @@ private:
                     }
                 }
             }
+            if (in_inline_eval && bin->isLogicalOp()) {
+                const bool rhs_on_true = (bin->getOpcode() == BO_LAnd);
+                CfgState rhs_state = state;
+                refine_cond_branch(bin->getLHS(), rhs_on_true, fn, rhs_state, false);
+                eval_stmt(bin->getRHS(), fn, rhs_state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, is_cmp);
+                CfgState sc_state = state;
+                refine_cond_branch(bin->getLHS(), !rhs_on_true, fn, sc_state, false);
+                state = std::move(rhs_state);
+                state.join_from(sc_state);
+                return;
+            }
             eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, is_cmp);
             return;
@@ -9374,13 +10449,13 @@ private:
                 (assign_md->isCopyAssignmentOperator() || assign_md->isMoveAssignmentOperator()) &&
                 !is_raii_class(assign_md->getParent()) &&
                 !is_fieldwise_identity_copy_or_move_assign(assign_md);
-            const Slot* rhs_slot = extract_direct_slot(rhs, fn, *current_slots);
+            const Slot* rhs_slot = resolve_direct_slot(rhs, fn);
             if (!rhs_slot) {
                 eval_stmt(rhs, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
             if (const Slot* dst = resolve_result_slot(lhs, fn, &state, lhs->isLValue());
                 dst && !dst->is_exchange_result()) {
-                if (!extract_direct_slot(lhs, fn, *current_slots)) {
+                if (!resolve_direct_slot(lhs, fn)) {
                     eval_release_arg(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                      consumed_calls);
                 }
@@ -9426,7 +10501,7 @@ private:
             } else {
                 eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
-                if (is_escaping_lhs(lhs, fn, *current_slots)) {
+                if (is_escaping_lhs(lhs, fn, *current_slots, current_dmi_this_slot)) {
                     escape_lambda_releases_in_expr(rhs, state);
                     if (rhs_slot) escape_slot(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                     else escape_return_expr(rhs, fn, state, diagnose);
@@ -9517,7 +10592,7 @@ private:
                     check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
                 } else if (needs_temp_slot && consumed_calls.count(call)) {
                     const Expr* temp_loc_expr =
-                        current_default_arg ? static_cast<const Expr*>(current_default_arg) : arg0;
+                        current_inline_eval_expr ? current_inline_eval_expr : arg0;
                     const Slot* temp_slot =
                         current_slots->get_temp_fd(call, temp_loc_expr, context.IntTy);
                     if (state.get_slot(temp_slot).may_be_open() && diagnose) {
@@ -9778,7 +10853,7 @@ private:
                 // out-param; do not report use-after-close on `&v`.
                 if (const auto* un = dyn_cast<UnaryOperator>(strip_wrappers(arg));
                     un && un->getOpcode() == UO_AddrOf) {
-                    if (extract_direct_slot(un->getSubExpr(), fn, *current_slots)) continue;
+                    if (resolve_direct_slot(un->getSubExpr(), fn)) continue;
                 }
                 eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
                 if (const Slot* ex = resolve_result_slot(arg, fn, &state);
@@ -9827,7 +10902,7 @@ private:
                     : nullptr;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
-                const Slot* direct_slot = extract_direct_slot(arg, fn, *current_slots);
+                const Slot* direct_slot = resolve_direct_slot(arg, fn);
                 if (!is_lambda_copy_or_move) {
                     escape_lambda_releases_in_expr(arg, state);
                 }
@@ -9875,8 +10950,29 @@ private:
                               false);
                 }
             }
+            // Evaluate default member initializers (and their side effects / sibling-field
+            // effects) for trivial-empty-body constructors (including defaulted constructors
+            // and RAII classes with defaulted constructors).
+            if (decl && !is_identity_copy_or_move && ctor_has_default_member_inits(decl)) {
+                clear_init_obj_slot(ctor, state);
+                const Slot* obj_slot =
+                    current_slots->get_init_obj_slot(ctor, {}, ctor->getType());
+                state.vars.try_emplace(obj_slot, ResourceValue::unowned());
+                const SourceLocation use_loc = ctor->getBeginLoc();
+                eval_ctor_member_inits_into(decl, ctor, obj_slot, fn, state, diagnose, use_loc);
+                const llvm::SmallVector<const FieldDecl*, 2>* consumed_fields = nullptr;
+                if (current_consumed_ctor_fields) {
+                    if (auto it = current_consumed_ctor_fields->find(ctor);
+                        it != current_consumed_ctor_fields->end()) {
+                        consumed_fields = &it->second;
+                    }
+                }
+                finalize_init_obj(ctor, ctor->getType(), obj_slot, use_loc, consumed_fields, state,
+                                  diagnose);
+                return;
+            }
             // Check discarded non-RAII constructor temporaries whose member initializers
-            // (including default member initializers) acquire an open resource.
+            // acquire an open resource (for constructors without default member initializers).
             if (diagnose && decl && !raii && !is_identity_copy_or_move &&
                 (!current_consumed_inits || !current_consumed_inits->count(ctor))) {
                 llvm::SmallVector<FieldStep, 4> prefix;
@@ -9911,7 +11007,8 @@ private:
         }
 
         // Conditional operator (`cond ? t : f`): prune constant-boolean dead branches and
-        // fork/join state when evaluating inline outside the CFG (e.g. inside default arguments).
+        // fork/join state when evaluating inline outside the CFG (e.g. inside default arguments
+        // or default member initializers).
         if (const auto* cond_op = dyn_cast<ConditionalOperator>(s)) {
             bool cond_val = false;
             if (cond_op->getCond() && !cond_op->getCond()->isValueDependent() &&
@@ -9923,7 +11020,7 @@ private:
             }
             eval_stmt(cond_op->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
                       consumed_calls, false, true);
-            if (!current_default_arg) {
+            if (!in_inline_eval) {
                 eval_stmt(cond_op->getTrueExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false, in_comparison);
                 eval_stmt(cond_op->getFalseExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
@@ -9931,6 +11028,8 @@ private:
             } else {
                 CfgState t_state = state;
                 CfgState f_state = state;
+                refine_cond_branch(cond_op->getCond(), true, fn, t_state, false);
+                refine_cond_branch(cond_op->getCond(), false, fn, f_state, false);
                 eval_stmt(cond_op->getTrueExpr(), fn, t_state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false, in_comparison);
                 eval_stmt(cond_op->getFalseExpr(), fn, f_state, diagnose, cfg_stmts, unevaluated,
@@ -9941,34 +11040,98 @@ private:
             return;
         }
 
-        // Default member initializer expression inside a discarded aggregate temporary.
+        // Default member initializer expression: `CXXDefaultInitExpr::children()` is empty and
+        // the caller's CFG does not expand `getExpr()`, so evaluate its underlying expression
+        // with consumption tracking and object-relative `this` context.
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
-            if (diagnose && (!current_consumed_inits || !current_consumed_inits->count(die))) {
-                llvm::SmallVector<FieldStep, 4> prefix;
-                llvm::SmallVector<SubSlotRhs, 4> subs;
-                collect_field_init(die, die->getType(), fn, state, prefix, subs, 0);
-                for (const SubSlotRhs& sub : subs) {
-                    if (sub.info.value.may_be_open()) {
-                        const SourceLocation loc = die->getUsedLocation().isValid()
-                                                       ? die->getUsedLocation()
-                                                       : die->getBeginLoc();
-                        emit(loc, DiagKind::Leak, kDiagLeak, loc);
-                        break;
+            if (current_dmi_parents) {
+                if (auto pit = current_dmi_parents->find(die); pit != current_dmi_parents->end()) {
+                    AggregateInitInfo agg;
+                    if (get_aggregate_init_info(pit->second.agg_init, agg)) {
+                        const unsigned elem_idx = pit->second.elem_idx;
+                        const Slot* obj_slot =
+                            current_slots->get_init_obj_slot(agg.expr, {}, agg.type);
+                        unsigned progress = 0;
+                        if (auto it = state.init_obj_progress.find(agg.expr);
+                            it != state.init_obj_progress.end()) {
+                            progress = it->second;
+                        } else {
+                            clear_init_obj_slot(agg.expr, state);
+                            state.vars.try_emplace(obj_slot, ResourceValue::unowned());
+                        }
+                        for (unsigned i = progress; i < elem_idx && i < agg.inits.size(); ++i) {
+                            populate_agg_init_elem(obj_slot, agg, i, fn, state, diagnose);
+                        }
+                        eval_default_init(die, obj_slot, /*result_consumed=*/true, fn, state,
+                                          diagnose, false);
+                        populate_agg_init_elem(obj_slot, agg, elem_idx, fn, state, diagnose);
+                        state.init_obj_progress[agg.expr] = elem_idx + 1;
+                        return;
                     }
                 }
             }
+            const bool die_consumed = current_consumed_inits && current_consumed_inits->count(die);
+            eval_default_init(die, current_dmi_this_slot, die_consumed, fn, state, diagnose,
+                              in_comparison);
             return;
         }
 
-        // Aggregate / initializer list (e.g., RAII aggregate `FdGuard{fd}` or struct/array init).
-        if (const auto* init_list = dyn_cast<InitListExpr>(s)) {
-            const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
-            const bool escapes = is_raii_class(rec) || init_list->getType()->isArrayType();
-            const InitListExpr* sem =
-                (init_list->isSyntacticForm() && init_list->getSemanticForm())
-                    ? init_list->getSemanticForm()
-                    : init_list;
-            for (const Expr* init : sem->inits()) {
+        // Aggregate / initializer list (`InitListExpr` or C++20 `CXXParenListInitExpr`).
+        if (isa<InitListExpr>(s) || isa<CXXParenListInitExpr>(s)) {
+            AggregateInitInfo agg;
+            get_aggregate_init_info(cast<Expr>(s), agg);
+            const CXXRecordDecl* rec = !agg.type.isNull() ? agg.type->getAsCXXRecordDecl() : nullptr;
+            const bool escapes =
+                is_raii_class(rec) || (!agg.type.isNull() && agg.type->isArrayType());
+            const bool has_dmi_obj =
+                state.has_init_obj(agg.expr) ||
+                (!agg.type.isNull() && agg.type->isRecordType() && agg_has_direct_dmi(agg));
+            if (has_dmi_obj) {
+                const Slot* obj_slot = current_slots->get_init_obj_slot(agg.expr, {}, agg.type);
+                unsigned progress = 0;
+                if (auto it = state.init_obj_progress.find(agg.expr);
+                    it != state.init_obj_progress.end()) {
+                    progress = it->second;
+                } else {
+                    clear_init_obj_slot(agg.expr, state);
+                    state.vars.try_emplace(obj_slot, ResourceValue::unowned());
+                }
+                for (unsigned i = progress; i < agg.inits.size(); ++i) {
+                    const Expr* init = agg.inits[i];
+                    if (isa_and_nonnull<CXXDefaultInitExpr>(strip_wrappers(init))) {
+                        eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                                  false);
+                        // Refresh progress if eval_stmt already populated element `i`.
+                        if (auto it = state.init_obj_progress.find(agg.expr);
+                            it != state.init_obj_progress.end() && it->second > i) {
+                            continue;
+                        }
+                    } else {
+                        eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
+                                  false);
+                    }
+                    populate_agg_init_elem(obj_slot, agg, i, fn, state, diagnose);
+                    state.init_obj_progress[agg.expr] = i + 1;
+                }
+                if (escapes) {
+                    for (const Expr* init : agg.inits) {
+                        escape_lambda_releases_in_expr(init, state);
+                    }
+                }
+                const llvm::SmallVector<const FieldDecl*, 2>* consumed_fields = nullptr;
+                if (current_consumed_agg_fields) {
+                    if (auto it = current_consumed_agg_fields->find(agg.expr);
+                        it != current_consumed_agg_fields->end()) {
+                        consumed_fields = &it->second;
+                    }
+                }
+                const SourceLocation diag_loc =
+                    agg.expr->getBeginLoc().isValid() ? agg.expr->getBeginLoc() : s->getBeginLoc();
+                finalize_init_obj(agg.expr, agg.type, obj_slot, diag_loc, consumed_fields, state,
+                                  diagnose);
+                return;
+            }
+            for (const Expr* init : agg.inits) {
                 if (escapes) {
                     escape_lambda_releases_in_expr(init, state);
                     eval_release_arg(init, fn, state, diagnose, cfg_stmts, unevaluated,
@@ -9982,11 +11145,17 @@ private:
                 }
                 eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
+            if (agg.array_filler && !agg.type.isNull() && agg.type->isArrayType()) {
+                eval_stmt(agg.array_filler, fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false);
+                escape_return_expr(agg.array_filler, fn, state, diagnose);
+                retire_consumed_init_obj_slots(agg.array_filler, fn, state);
+            }
             return;
         }
 
         // Explicit cast to void: `(void)fd;` is not a resource use, but a discarded aggregate
-        // temporary like `(void)DmiHolder{};` still runs its default member initializers.
+        // temporary like `(void)DmiHolder{};` or `(void)H(open(...));` still runs its initializers.
         // Explicit cast to bool: `static_cast<bool>(f)` is a check, not a resource use.
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(s)) {
             if (cast_expr->getType()->isVoidType()) {
@@ -9994,9 +11163,9 @@ private:
                 if (const auto* fcast = dyn_cast_or_null<CXXFunctionalCastExpr>(sub)) {
                     sub = strip_wrappers(fcast->getSubExpr());
                 }
-                if (sub && (isa<InitListExpr>(sub) || isa<CXXConstructExpr>(sub) ||
-                            isa<CXXDefaultInitExpr>(sub) || isa<CallExpr>(sub) ||
-                            isa<CXXDefaultArgExpr>(sub))) {
+                if (sub && (isa<InitListExpr>(sub) || isa<CXXParenListInitExpr>(sub) ||
+                            isa<CXXConstructExpr>(sub) || isa<CXXDefaultInitExpr>(sub) ||
+                            isa<CallExpr>(sub) || isa<CXXDefaultArgExpr>(sub))) {
                     eval_stmt(sub, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false, true);
                 }
@@ -10016,7 +11185,7 @@ private:
                 return;
             }
             if (un->getOpcode() == UO_Deref) {
-                if (const Slot* slot = extract_direct_slot(un->getSubExpr(), fn, *current_slots)) {
+                if (const Slot* slot = resolve_direct_slot(un->getSubExpr(), fn)) {
                     check_use_after_close(slot, un->getBeginLoc(), state, diagnose);
                     return;
                 }
@@ -10026,14 +11195,9 @@ private:
             return;
         }
 
-        // Member access (`f->field` or tracked local aggregate `h.fd` / `o.inner.fd`)
+        // Member access (`f->field` or tracked local aggregate `h.fd` / `o.inner.fd` / `this->a`)
         if (const auto* mem = dyn_cast<MemberExpr>(s)) {
-            if (mem->isArrow()) {
-                if (const Slot* slot = extract_direct_slot(mem->getBase(), fn, *current_slots)) {
-                    check_use_after_close(slot, mem->getBeginLoc(), state, diagnose);
-                    return;
-                }
-            } else if (const Slot* slot = extract_direct_slot(mem, fn, *current_slots)) {
+            if (const Slot* slot = resolve_direct_slot(mem, fn)) {
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(mem)) {
                     escape_slot(slot, mem->getBeginLoc(), state, diagnose);
                 } else if (current_release_arg_commas && current_release_arg_commas->count(mem)) {
@@ -10041,13 +11205,20 @@ private:
                     // by the consumer without emitting a redundant use-after-close warning.
                 } else if (!in_comparison) {
                     check_use_after_close(slot, mem->getBeginLoc(), state, diagnose);
-                    if (const Slot* root = current_slots->get_root(slot->var); root != slot) {
-                        check_use_after_close(root, mem->getBeginLoc(), state, diagnose);
+                    if (slot->var) {
+                        if (const Slot* root = current_slots->get_root(slot->var); root != slot) {
+                            check_use_after_close(root, mem->getBeginLoc(), state, diagnose);
+                        }
                     }
                 }
                 return;
-            } else if (!mem->isArrow() && current_escaped_cond_exprs &&
-                       current_escaped_cond_exprs->count(mem)) {
+            }
+            if (mem->isArrow()) {
+                if (const Slot* slot = resolve_direct_slot(mem->getBase(), fn)) {
+                    check_use_after_close(slot, mem->getBeginLoc(), state, diagnose);
+                    return;
+                }
+            } else if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(mem)) {
                 if (const Slot* slot = resolve_result_slot(mem, fn, &state);
                     slot && slot->is_exchange_result()) {
                     escape_slot(slot, mem->getBeginLoc(), state, diagnose);
@@ -10061,7 +11232,7 @@ private:
 
         // Subscript (`f[0]`)
         if (const auto* sub = dyn_cast<ArraySubscriptExpr>(s)) {
-            if (const Slot* slot = extract_direct_slot(sub->getBase(), fn, *current_slots)) {
+            if (const Slot* slot = resolve_direct_slot(sub->getBase(), fn)) {
                 check_use_after_close(slot, sub->getBeginLoc(), state, diagnose);
             } else {
                 eval_stmt(sub->getBase(), fn, state, diagnose, cfg_stmts, unevaluated,
@@ -10075,7 +11246,7 @@ private:
         // Bare DeclRefExpr (rvalue read of a closed variable outside comparisons/null checks,
         // or selected branch handle inside an escaping ConditionalOperator).
         if (const auto* ref = dyn_cast<DeclRefExpr>(s)) {
-            if (const Slot* slot = extract_direct_slot(ref, fn, *current_slots)) {
+            if (const Slot* slot = resolve_direct_slot(ref, fn)) {
                 if (current_escaped_cond_exprs && current_escaped_cond_exprs->count(ref)) {
                     escape_slot(slot, ref->getBeginLoc(), state, diagnose);
                 } else if (current_release_arg_commas && current_release_arg_commas->count(ref)) {
@@ -10172,28 +11343,17 @@ private:
         }
     }
 
-    void refine_edge(const CFGBlock* block,
-                     unsigned succ_idx,
-                     const FunctionDecl* fn,
-                     CfgState& edge_state,
-                     bool diagnose = false) {
-        const Stmt* term_stmt = block->getTerminatorStmt();
-        if (!term_stmt) return;
-        // Two-branch conditional terminators have succ[0] = true branch, succ[1] = false branch.
-        const bool is_two_way = isa<IfStmt>(term_stmt) || isa<WhileStmt>(term_stmt) ||
-                                isa<ForStmt>(term_stmt) || isa<DoStmt>(term_stmt) ||
-                                isa<ConditionalOperator>(term_stmt) ||
-                                (isa<BinaryOperator>(term_stmt) &&
-                                 cast<BinaryOperator>(term_stmt)->isLogicalOp());
-        if (!is_two_way || succ_idx > 1) return;
-
-        const Expr* cond = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
+    void refine_cond_branch(const Expr* cond,
+                            bool branch_is_true,
+                            const FunctionDecl* fn,
+                            CfgState& edge_state,
+                            bool diagnose = false,
+                            SourceLocation fallback_loc = SourceLocation()) {
         if (!cond) return;
 
         GuardInfo guard;
         if (!extract_guard(cond, fn, edge_state, guard) || !guard.target) return;
 
-        const bool branch_is_true = (succ_idx == 0);
         const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
 
         const auto group = edge_state.alias_group(guard.target);
@@ -10274,8 +11434,9 @@ private:
                             }
                         } else if (!covered_by_saved_deps && diagnose) {
                             const SourceLocation diag_loc =
-                                info.assign_loc.isValid() ? info.assign_loc
-                                                          : term_stmt->getBeginLoc();
+                                info.assign_loc.isValid()
+                                    ? info.assign_loc
+                                    : (fallback_loc.isValid() ? fallback_loc : cond->getBeginLoc());
                             const Slot* key_slot =
                                 info.overwritten_slot ? info.overwritten_slot : guard.target;
                             emit_slot(diag_loc, DiagKind::Overwrite, kDiagOverwrite, key_slot);
@@ -10361,6 +11522,27 @@ private:
         }
     }
 
+    void refine_edge(const CFGBlock* block,
+                     unsigned succ_idx,
+                     const FunctionDecl* fn,
+                     CfgState& edge_state,
+                     bool diagnose = false) {
+        const Stmt* term_stmt = block->getTerminatorStmt();
+        if (!term_stmt) return;
+        // Two-branch conditional terminators have succ[0] = true branch, succ[1] = false branch.
+        const bool is_two_way = isa<IfStmt>(term_stmt) || isa<WhileStmt>(term_stmt) ||
+                                isa<ForStmt>(term_stmt) || isa<DoStmt>(term_stmt) ||
+                                isa<ConditionalOperator>(term_stmt) ||
+                                (isa<BinaryOperator>(term_stmt) &&
+                                 cast<BinaryOperator>(term_stmt)->isLogicalOp());
+        if (!is_two_way || succ_idx > 1) return;
+
+        const Expr* cond = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
+        if (!cond) return;
+        refine_cond_branch(cond, succ_idx == 0, fn, edge_state, diagnose,
+                           term_stmt->getBeginLoc());
+    }
+
     void analyze_function(const FunctionDecl* fn) {
         Stmt* body = fn->getBody();
         if (!body) return;
@@ -10380,11 +11562,13 @@ private:
         llvm::DenseSet<const Stmt*> consumed_inits;
         llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>
             consumed_ctor_fields;
+        llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>> consumed_agg_fields;
+        llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo> dmi_parents;
         llvm::DenseSet<const Stmt*> release_arg_commas;
-        ConsumedAcquirerCollector consumed_collector(context, fn, slots, ctor_param_cache,
-                                                     consumed_calls, consumed_inits,
-                                                     consumed_ctor_fields, release_arg_commas,
-                                                     unevaluated);
+        ConsumedAcquirerCollector consumed_collector(
+            context, fn, slots, ctor_param_cache, consumed_calls, consumed_inits,
+            consumed_ctor_fields, consumed_agg_fields, dmi_parents, release_arg_commas,
+            unevaluated);
         consumed_collector.TraverseStmt(body);
         llvm::DenseSet<const Stmt*> escaped_cond_exprs;
         EscapedCondBranchCollector(fn, slots, escaped_cond_exprs, unevaluated).TraverseStmt(body);
@@ -10418,6 +11602,28 @@ private:
             }
             ~ConsumedCtorFieldsGuard() { slot = prev; }
         } consumed_ctor_fields_guard(current_consumed_ctor_fields, &consumed_ctor_fields);
+        struct ConsumedAggFieldsGuard {
+            const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>*& slot;
+            const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>* prev;
+            ConsumedAggFieldsGuard(
+                const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>*& slot,
+                const llvm::DenseMap<const Expr*, llvm::SmallVector<const FieldDecl*, 2>>* next)
+                : slot(slot), prev(slot) {
+                slot = next;
+            }
+            ~ConsumedAggFieldsGuard() { slot = prev; }
+        } consumed_agg_fields_guard(current_consumed_agg_fields, &consumed_agg_fields);
+        struct DmiParentsGuard {
+            const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>*& slot;
+            const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>* prev;
+            DmiParentsGuard(
+                const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>*& slot,
+                const llvm::DenseMap<const CXXDefaultInitExpr*, DmiParentInfo>* next)
+                : slot(slot), prev(slot) {
+                slot = next;
+            }
+            ~DmiParentsGuard() { slot = prev; }
+        } dmi_parents_guard(current_dmi_parents, &dmi_parents);
         struct LambdaSummaryGuard {
             const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>*& slot;
             const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* prev;
@@ -10443,6 +11649,7 @@ private:
         opts.AddTemporaryDtors = false;
         opts.AddLifetime = true;
         opts.AddInitializers = false;
+        opts.setAlwaysAdd(Stmt::CXXDefaultInitExprClass);
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg) return;
 
@@ -10585,6 +11792,7 @@ private:
             if (b == &cfg->getExit()) {
                 llvm::SmallVector<const Slot*, 8> open_slots;
                 for (const auto& [slot, rv] : cur.vars) {
+                    if (slot->is_init_obj()) continue;
                     if (slot->has_param_root() && slot->var->getType()->isReferenceType()) continue;
                     if (rv.may_be_open()) open_slots.push_back(slot);
                 }

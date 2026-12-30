@@ -10049,3 +10049,553 @@ void bad_r24_by_value_param_exchange(int param_fd) {
         (void)std::exchange(param_fd, -1);  // expected-warning {{resource handle leaked without release}}
     }
 }
+
+// ============================================================================
+// Round 25: C++20 parenthesized aggregate initialization (CXXParenListInitExpr)
+//           & default member initializer (CXXDefaultInitExpr) side effects
+// ============================================================================
+
+void use_fd_r25(int fd);
+void escape_fd_r25(int fd [[clang::annotate("safecpp.escape_resource:fd")]]);
+
+struct ParenH {
+    int fd;
+};
+
+struct ParenPair {
+    int a;
+    int b;
+};
+
+struct ParenBase {
+    int bfd;
+};
+
+struct ParenDerived : ParenBase {
+    int fd;
+};
+
+struct ParenNested {
+    ParenH inner;
+    int extra;
+};
+
+struct ParenTrailDmi {
+    int fd;
+    int extra = open("trail", 0);
+};
+
+union ParenUnion {
+    int fd;
+    int other;
+};
+
+struct ParenRaiiAgg {
+    int fd;
+    ~ParenRaiiAgg() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct CtorParenAgg {
+    ParenH h;
+    explicit CtorParenAgg(int f) : h(f) {}
+};
+
+struct DmiSideLeak {
+    int value = (open("a", 0), 0);
+};
+
+struct DmiSideSafe {
+    int value = (close(open("a", 0)), 0);
+};
+
+struct DmiSideCallLeak {
+    int value = (use_fd_r25(open("a", 0)), 0);
+};
+
+struct DmiSideDual {
+    int value = (open("a", 0), open("b", 0));
+};
+
+struct DmiSideNested {
+    DmiSideLeak inner;
+};
+
+struct DmiSideTrail {
+    int x;
+    int value = (open("a", 0), 0);
+};
+
+struct DmiSideUserCtor {
+    int x;
+    int value = (open("a", 0), 0);
+    explicit DmiSideUserCtor(int v) : x(v) {}
+};
+
+struct DmiSideDiscardedTemp {
+    int value = ((void)DmiHolder{}, 0);
+};
+
+struct DmiSideRaii {
+    int fd = open("a", 0);
+    int value = (open("b", 0), 0);
+    ~DmiSideRaii() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct DmiSelfClose {
+    int a = open("a", 0);
+    int b = (close(a), 0);
+};
+
+struct DmiSelfCondClose {
+    int a = open("a", 0);
+    int b = (a >= 0 ? (close(a), 0) : 0);
+};
+
+struct DmiSelfExplicitClose {
+    int a;
+    int b = (close(a), 0);
+};
+
+struct DmiSelfOverwrite {
+    int a = open("a", 0);
+    int b = (a = -1, 0);
+};
+
+struct DmiSelfReopen {
+    int a = open("a", 0);
+    int b = (close(a), a = open("b", 0), 0);
+};
+
+struct DmiSelfDoubleClose {
+    int a = open("a", 0);
+    int b = (close(a), close(a), 0);
+};
+
+struct DmiSelfUac {
+    int a = open("a", 0);
+    int b = (close(a), use_fd_r25(a), 0);
+};
+
+struct DmiSelfEscape {
+    int a = open("a", 0);
+    int b = (escape_fd_r25(a), 0);
+};
+
+struct DmiSelfDesignatedOrder {
+    int a;
+    int b = (close(a), 0);
+    int c;
+};
+
+struct DmiSelfBase {
+    int a = open("a", 0);
+};
+
+struct DmiSelfDerivedClose : DmiSelfBase {
+    int b = (close(a), 0);
+};
+
+struct DmiOuterIsolation {
+    int a = open("outer", 0);
+    DmiSelfClose inner{};
+};
+
+struct DmiParamThenClose {
+    int a;
+    int b = (close(a), 0);
+    explicit DmiParamThenClose(int x) : a(x) {}
+};
+
+struct DmiAliasChainClose {
+    int a = open("a", 0);
+    int b = a;
+    int c = (close(b), 0);
+};
+
+struct CtorConsumesViaParenRaii {
+    explicit CtorConsumesViaParenRaii(int fd) {
+        ParenRaiiAgg r(fd);
+        (void)r;
+    }
+};
+
+struct ParenWithConstDmi {
+    int fd;
+    int tag = 0;
+};
+
+extern bool g_flag_r25;
+struct DmiCondSideLeak {
+    int value = g_flag_r25 ? (open("a", 0), 0) : 0;
+};
+
+ParenH ok_r25_paren_return_cond_expr(bool cond) {
+    int a = open("a", 0);
+    int b = open("b", 0);
+    return ParenH(cond ? (close(b), a) : (close(a), b));
+}
+
+ParenH ok_r25_paren_return_direct() {
+    return ParenH(open("a", 0));
+}
+
+ParenH ok_r25_paren_return_local() {
+    int fd = open("a", 0);
+    return ParenH(fd);
+}
+
+ParenH ok_r25_paren_return_via_lambda() {
+    int fd = open("a", 0);
+    auto make = [&]() { return ParenH(fd); };
+    return make();
+}
+
+ParenH ok_r25_paren_return_cond(bool cond) {
+    int a = open("a", 0);
+    int b = open("b", 0);
+    if (cond) {
+        if (b >= 0) close(b);
+        return ParenH(a);
+    }
+    if (a >= 0) close(a);
+    return ParenH(b);
+}
+
+void ok_r25_paren_aggregate_init() {
+    {
+        // Exact Codex repro: C++20 parenthesized aggregate initialization.
+        ParenH h(open("a", 0));
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        // Multi-field parenthesized aggregate.
+        ParenPair p(open("a", 0), open("b", 0));
+        if (p.a >= 0) close(p.a);
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        // Base subobjects with paren and brace base initializers.
+        ParenDerived d1(ParenBase(open("b", 0)), open("a", 0));
+        if (d1.bfd >= 0) close(d1.bfd);
+        if (d1.fd >= 0) close(d1.fd);
+
+        ParenDerived d2({open("b", 0)}, open("a", 0));
+        if (d2.bfd >= 0) close(d2.bfd);
+        if (d2.fd >= 0) close(d2.fd);
+    }
+    {
+        // Nested aggregates.
+        ParenNested o(ParenH(open("a", 0)), open("b", 0));
+        if (o.inner.fd >= 0) close(o.inner.fd);
+        if (o.extra >= 0) close(o.extra);
+    }
+    {
+        // Default member initializer for omitted trailing field.
+        ParenTrailDmi t(open("a", 0));
+        if (t.fd >= 0) close(t.fd);
+        if (t.extra >= 0) close(t.extra);
+    }
+    {
+        // Temporary functional-cast / reference-extended / field extraction.
+        ParenH h = ParenH(open("a", 0));
+        if (h.fd >= 0) close(h.fd);
+
+        const ParenH& r = ParenH(open("a", 0));
+        if (r.fd >= 0) close(r.fd);
+
+        int fd = ParenH(open("a", 0)).fd;
+        if (fd >= 0) close(fd);
+    }
+    {
+        // Union parenthesized initialization.
+        ParenUnion u(open("u", 0));
+        if (u.fd >= 0) close(u.fd);
+    }
+    {
+        // RAII aggregate and array parenthesized initialization.
+        ParenRaiiAgg r1(open("a", 0));
+        (void)r1;
+        int fd = open("a", 0);
+        ParenRaiiAgg r2(fd);
+        (void)r2;
+        int arr[2](open("a", 0), open("b", 0));
+        (void)arr;
+    }
+    {
+        // Constructor member initializer using C++20 parenthesized aggregate init.
+        CtorParenAgg c(open("a", 0));
+        if (c.h.fd >= 0) close(c.h.fd);
+
+        // Constructor body consuming param via C++20 parenthesized RAII aggregate.
+        CtorConsumesViaParenRaii r(open("a", 0));
+        (void)r;
+    }
+    {
+        // std::exchange with paren-initialized aggregate.
+        ParenH h(open("a", 0));
+        ParenH old = std::exchange(h, ParenH(-1));
+        if (old.fd >= 0) close(old.fd);
+    }
+}
+
+void bad_r25_paren_aggregate_init() {
+    {
+        // Unclosed parenthesized aggregate leaks.
+        ParenH h(open("a", 0));
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Multi-field partial release leaks unclosed field.
+        ParenPair p(open("a", 0), open("b", 0));
+        if (p.a >= 0) close(p.a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Base subobject leak.
+        ParenDerived d(ParenBase(open("b", 0)), open("a", 0));
+        if (d.fd >= 0) close(d.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Nested aggregate leak.
+        ParenNested o(ParenH(open("a", 0)), open("b", 0));
+        if (o.extra >= 0) close(o.extra);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Omitted trailing DMI field unclosed leaks.
+        ParenTrailDmi t(open("a", 0));
+        if (t.fd >= 0) close(t.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Discarded paren temporaries leak.
+        (void)ParenH(open("a", 0));  // expected-warning {{resource handle leaked without release}}
+        (void)ParenTrailDmi(-1);  // expected-warning {{resource handle leaked without release}}
+        (void)ParenWithConstDmi(open("a", 0));  // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // Partial field extraction from paren temporary leaks sibling field.
+        int a = ParenPair(open("a", 0), open("b", 0)).a;  // expected-warning {{resource handle leaked without release}}
+        if (a >= 0) close(a);
+    }
+    {
+        // Unclosed union paren init leaks.
+        ParenUnion u(open("u", 0));
+        (void)u;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Constructor paren member init unclosed leaks.
+        CtorParenAgg c(open("a", 0));
+        (void)c;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Overwrite and double close on paren-initialized aggregate.
+        ParenH h(open("a", 0));
+        h = ParenH(open("b", 0));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (h.fd >= 0) {
+            close(h.fd);
+            close(h.fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Discarded std::exchange on paren-initialized aggregate leaks.
+        ParenH h(open("a", 0));
+        (void)std::exchange(h, ParenH(-1));  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void ok_r25_dmi_side_effects_and_self_ref() {
+    {
+        // Safe side effect inside DMI (acquires and immediately closes).
+        DmiSideSafe s1{};
+        DmiSideSafe s2;
+        (void)DmiSideSafe{};
+        (void)DmiSideSafe();
+        (void)s1;
+        (void)s2;
+    }
+    {
+        // Self-referential DMI closes earlier field (brace, default ctor, discarded temps).
+        DmiSelfClose s1{};
+        DmiSelfClose s2;
+        (void)DmiSelfClose{};
+        (void)DmiSelfClose();
+        (void)s1;
+        (void)s2;
+    }
+    {
+        // Conditional self-referential close inside DMI.
+        DmiSelfCondClose s1{};
+        DmiSelfCondClose s2;
+        (void)s1;
+        (void)s2;
+    }
+    {
+        // Explicit first field closed by trailing DMI (local alias, brace, C++20 paren, discarded).
+        int fd1 = open("a", 0);
+        DmiSelfExplicitClose s1{fd1};
+        (void)s1;
+
+        int fd2 = open("a", 0);
+        DmiSelfExplicitClose s2(fd2);
+        (void)s2;
+
+        DmiSelfExplicitClose s3(open("a", 0));
+        (void)s3;
+
+        (void)DmiSelfExplicitClose{open("a", 0)};
+        (void)DmiSelfExplicitClose(open("a", 0));
+    }
+    {
+        // Self-referential DMI closes and reopens `a`; caller closes the reopened handle.
+        DmiSelfReopen s{};
+        if (s.a >= 0) close(s.a);
+    }
+    {
+        // Self-referential DMI escapes `a`.
+        DmiSelfEscape s{};
+        (void)s;
+    }
+    {
+        // Derived DMI closes inherited base field.
+        DmiSelfDerivedClose d1{};
+        DmiSelfDerivedClose d2;
+        (void)d1;
+        (void)d2;
+    }
+    {
+        // Nested object-relative `this` isolation: inner DMI closes `inner.a`, not outer `a`.
+        DmiOuterIsolation o{};
+        if (o.a >= 0) close(o.a);
+    }
+    {
+        // Parameterized constructor initializes `a` from arg, then DMI closes `a`.
+        DmiParamThenClose p1(open("a", 0));
+        (void)p1;
+        int fd = open("a", 0);
+        DmiParamThenClose p2(fd);
+        (void)p2;
+    }
+    {
+        // Self-referential alias chain closed through sibling alias inside DMI.
+        DmiAliasChainClose c1{};
+        DmiAliasChainClose c2;
+        (void)c1;
+        (void)c2;
+    }
+}
+
+void bad_r25_dmi_side_effects_and_self_ref() {
+    {
+        // Exact Codex repro: discarded open() on LHS of comma inside DMI.
+        DmiSideLeak h{};  // expected-warning {{resource handle leaked without release}}
+        (void)h;
+    }
+    {
+        // Same via default constructor, discarded temporaries, nested struct, paren init, user ctor.
+        DmiSideLeak h;  // expected-warning {{resource handle leaked without release}}
+        (void)h;
+        (void)DmiSideLeak{};  // expected-warning {{resource handle leaked without release}}
+        (void)DmiSideLeak();  // expected-warning {{resource handle leaked without release}}
+
+        DmiSideNested n1{};  // expected-warning {{resource handle leaked without release}}
+        DmiSideNested n2;  // expected-warning {{resource handle leaked without release}}
+        (void)n1;
+        (void)n2;
+
+        DmiSideTrail t(1);  // expected-warning {{resource handle leaked without release}}
+        (void)t;
+
+        DmiSideUserCtor u(1);  // expected-warning {{resource handle leaked without release}}
+        (void)u;
+    }
+    {
+        // Discarded acquisition passed to non-releasing helper inside DMI.
+        DmiSideCallLeak c{};  // expected-warning {{resource handle leaked without release}}
+        (void)c;
+    }
+    {
+        // Nested discarded aggregate temporary inside DMI.
+        DmiSideDiscardedTemp d{};  // expected-warning {{resource handle leaked without release}}
+        (void)d;
+    }
+    {
+        // Comma DMI leaks LHS while RHS is tracked and closed cleanly.
+        DmiSideDual d{};  // expected-warning {{resource handle leaked without release}}
+        if (d.value >= 0) close(d.value);
+    }
+    {
+        // RAII class still diagnoses discarded side-effect acquisition in DMI.
+        DmiSideRaii r1{};  // expected-warning {{resource handle leaked without release}}
+        DmiSideRaii r2;  // expected-warning {{resource handle leaked without release}}
+        (void)r1;
+        (void)r2;
+    }
+    {
+        // Array element DMI side effects.
+        DmiSideLeak arr1[2] = {};  // expected-warning {{resource handle leaked without release}}
+        DmiSideLeak arr2[2];  // expected-warning {{resource handle leaked without release}}
+        (void)arr1;
+        (void)arr2;
+    }
+    {
+        // Caller double-closing or using field already closed by sibling DMI.
+        DmiSelfClose s1{};
+        close(s1.a);  // expected-warning {{double release/close of resource handle}}
+
+        DmiSelfClose s2{};
+        use_fd_r25(s2.a);  // expected-warning {{use of resource handle after close/release}}
+
+        int fd = open("a", 0);
+        DmiSelfExplicitClose s3{fd};
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+        (void)s3;
+    }
+    {
+        // Self-referential overwrite, double-close, and use-after-close inside DMI.
+        DmiSelfOverwrite ov1{};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        DmiSelfOverwrite ov2;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        (void)ov1;
+        (void)ov2;
+
+        DmiSelfDoubleClose dc{};  // expected-warning {{double release/close of resource handle}}
+        (void)dc;
+
+        DmiSelfUac uac{};  // expected-warning {{use of resource handle after close/release}}
+        (void)uac;
+    }
+    {
+        // Reopened field inside DMI still leaks if caller does not close it.
+        DmiSelfReopen s{};
+        (void)s;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Designated init order: middle DMI closes `a` (aliasing `fd`) before `.c` reads `fd`.
+        int fd = open("a", 0);
+        DmiSelfDesignatedOrder s{.a = fd, .c = (use_fd_r25(fd), 0)};  // expected-warning {{use of resource handle after close/release}}
+        (void)s;
+    }
+    {
+        // Nested object-relative isolation: inner DMI does NOT close outer `a`, so `o.a` leaks.
+        DmiOuterIsolation o{};
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Parameterized ctor with DMI closing param alias: subsequent close(fd) is double close.
+        int fd = open("a", 0);
+        DmiParamThenClose p(fd);
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+        (void)p;
+    }
+    {
+        // Alias chain closed inside DMI: closing original field is double close.
+        DmiAliasChainClose c{};
+        close(c.a);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Conditional branch side-effect leak inside DMI.
+        DmiCondSideLeak c{};  // expected-warning {{resource handle leaked without release}}
+        (void)c;
+    }
+}

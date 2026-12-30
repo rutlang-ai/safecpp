@@ -12627,4 +12627,517 @@ void bad_r30_lambda_dead_close_and_live_open() {
     };
     lam3();
 }  // expected-warning 2 {{resource handle leaked without release}}
+
+// ============================================================================
+// Round 31: SwitchStmt successor-edge refinement (fd, custom handles, bool guards)
+// ============================================================================
+
+struct FdHolderR31 {
+    int fd;
+};
+
+extern "C" {
+[[clang::annotate("safecpp.acquire_resource:custom_r31")]] int acquire_custom_r31();
+void release_custom_r31(int h [[clang::annotate("safecpp.release_resource:custom_r31")]]);
+bool try_acquire_custom_r31(int* out [[clang::annotate("safecpp.acquire_resource:custom_r31")]]);
+}  // extern "C"
+
+void ok_r31_switch_fd_basic() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+        return;
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void ok_r31_switch_fd_no_default() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+        return;
+    }
+    close(fd);
+}
+
+void ok_r31_switch_fd_break_join() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+        break;
+    default:
+        close(fd);
+        break;
+    }
+}
+
+void ok_r31_switch_fd_init_and_cond_var() {
+    switch (int fd = open("a", 0); fd) {
+    case -1:
+        return;
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void ok_r31_switch_fd_cond_var() {
+    switch (int fd = open("a", 0)) {
+    case -1:
+        return;
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void ok_r31_switch_struct_field_fd() {
+    FdHolderR31 h{open("a", 0)};
+    switch (h.fd) {
+    case -1:
+        return;
+    default:
+        close(h.fd);
+        return;
+    }
+}
+
+void ok_r31_switch_fd_grouped_neg_and_gnu_range() {
+    int fd1 = open("a", 0);
+    switch (fd1) {
+    case -2:
+    case -1:
+        return;
+    default:
+        close(fd1);
+        break;
+    }
+
+    int fd2 = open("b", 0);
+    switch (fd2) {
+    case -10 ... -1:
+        return;
+    default:
+        close(fd2);
+        return;
+    }
+}
+
+void ok_r31_switch_dup2_direct_and_ret() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    switch (dup2(src, 10)) {
+    case -1:
+        close(src);
+        return;
+    default:
+        close(src);
+        close(10);
+        break;
+    }
+
+    int src2 = open("b", 0);
+    if (src2 < 0) return;
+    int dst2 = open("c", 0);
+    if (dst2 < 0) {
+        close(src2);
+        return;
+    }
+    int r = dup2(src2, dst2);
+    switch (r) {
+    case -1:
+        close(src2);
+        close(dst2);
+        return;
+    default:
+        close(src2);
+        close(r);
+        return;
+    }
+}
+
+void ok_r31_switch_custom_int_handle() {
+    int h1 = acquire_custom_r31();
+    switch (h1) {
+    case 0:
+        return;
+    default:
+        release_custom_r31(h1);
+        break;
+    }
+
+    int h2 = acquire_custom_r31();
+    switch (h2) {
+    case -1 ... 0:
+        return;
+    default:
+        release_custom_r31(h2);
+        return;
+    }
+}
+
+void bad_r31_switch_fd_default_leak() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+        return;
+    default:
+        return;  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void bad_r31_switch_fd_case_zero_leak() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+        return;
+    case 0:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_fd_grouped_mixed_leak() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1:
+    case 0:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_fd_gnu_range_includes_zero_leak() {
+    int fd = open("a", 0);
+    switch (fd) {
+    case -1 ... 0:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_fd_narrowing_cast_leak() {
+    int fd = open("a", 0);
+    switch (static_cast<signed char>(fd)) {
+    case -1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_nested_outer_neg_case_fallthrough_leak(int outer) {
+    int fd = open("a", 0);
+    switch (outer) {
+    case 0:
+        switch (fd) {
+        case -1:
+            return;
+        }
+    case -2:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_custom_int_handle_pos_leak() {
+    int h = acquire_custom_r31();
+    switch (h) {
+    case 0:
+        return;
+    case 1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        release_custom_r31(h);
+        return;
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-bool"
+
+void ok_r31_switch_bool_guards() {
+    int fd1 = open("a", 0);
+    switch (fd1 >= 0) {
+    case false:
+        return;
+    default:
+        close(fd1);
+        break;
+    }
+
+    int fd2 = open("b", 0);
+    switch (fd2 >= 0) {
+    case false:
+        return;
+    case true:
+        close(fd2);
+        break;
+    }
+
+    int fd3 = open("c", 0);
+    switch (fd3 < 0) {
+    case true:
+        return;
+    default:
+        close(fd3);
+        break;
+    }
+
+    int fd4 = open("d", 0);
+    bool ok = (fd4 >= 0);
+    switch (ok) {
+    case false:
+        return;
+    case true:
+        close(fd4);
+        break;
+    }
+
+    int fd5 = open("e", 0);
+    bool bad = (fd5 < 0);
+    switch (bad) {
+    case true:
+        return;
+    default:
+        close(fd5);
+        break;
+    }
+
+    int fd6 = open("f", 0);
+    switch (static_cast<int>(fd6 >= 0)) {
+    case 0:
+        return;
+    case 1:
+        close(fd6);
+        break;
+    }
+
+    FILE* f1 = fopen("a", "r");
+    switch (bool(f1)) {
+    case false:
+        return;
+    default:
+        fclose(f1);
+        break;
+    }
+
+    FILE* f2 = fopen("b", "r");
+    switch (f2 != nullptr) {
+    case true:
+        fclose(f2);
+        break;
+    }
+
+    FILE* f3 = fopen("c", "r");
+    switch (!f3) {
+    case true:
+        return;
+    case false:
+        fclose(f3);
+        break;
+    }
+
+    FILE* f4 = fopen("d", "r");
+    bool f_ok = (f4 != nullptr);
+    switch (f_ok) {
+    case false:
+        return;
+    default:
+        fclose(f4);
+        break;
+    }
+
+    int fd7 = open("g", 0);
+    if (fd7 < 0) return;
+    FILE* wf = fdopen(fd7, "r");
+    switch (wf != nullptr) {
+    case false:
+        close(fd7);
+        return;
+    default:
+        fclose(wf);
+        return;
+    }
+}
+
+void ok_r31_switch_out_param_acquirer() {
+    int h = 0;
+    switch (try_acquire_custom_r31(&h)) {
+    case false:
+        return;
+    default:
+        release_custom_r31(h);
+        return;
+    }
+}
+
+void bad_r31_switch_out_param_acquirer_leak() {
+    int h = 0;
+    switch (try_acquire_custom_r31(&h)) {
+    case false:
+        return;
+    case true:
+        return;  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void bad_r31_switch_bool_guard_leaks() {
+    int fd1 = open("a", 0);
+    bool ok = (fd1 >= 0);
+    switch (ok) {
+    case false:
+        return;
+    case true:
+        return;  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void bad_r31_switch_bool_guard_default_leak() {
+    FILE* f = fopen("a", "r");
+    switch (f != nullptr) {
+    case false:
+        return;
+    default:
+        return;  // expected-warning {{resource handle leaked without release}}
+    }
+}
+
+void bad_r31_switch_bool_fd_truthiness_leak() {
+    int fd = open("a", 0);
+    switch (static_cast<bool>(fd)) {
+    case false:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_bool_range_both_leak() {
+    int fd = open("a", 0);
+    switch (static_cast<int>(fd >= 0)) {
+    case 0 ... 1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+#pragma clang diagnostic pop
+
+void ok_r31_switch_const_cond() {
+    int fd = open("a", 0);
+    constexpr int x = -1;
+    switch (x) {
+    case -1:
+        close(fd);
+        break;
+    default:
+        return;
+    }
+}
+
+void bad_r31_switch_const_cond_leak() {
+    int fd = open("a", 0);
+    constexpr int x = -1;
+    switch (x) {
+    case -1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_const_ternary_not_fd_leak() {
+    int fd = open("a", 0);
+    switch (false ? fd : -1) {
+    case -1:
+        return;  // expected-warning {{resource handle leaked without release}}
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void ok_r31_switch_fd_assign_expr() {
+    int fd = -1;
+    switch (fd = open("a", 0)) {
+    case -1:
+        return;
+    default:
+        close(fd);
+        return;
+    }
+}
+
+void bad_r31_switch_dup2_self_overwrite() {
+    int src = open("a", 0);
+    if (src < 0) return;
+    int dst = open("b", 0);
+    if (dst < 0) {
+        close(src);
+        return;
+    }
+    dst = dup2(src, dst);  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    switch (dst) {
+    case -1:
+        close(src);
+        return;
+    default:
+        close(src);
+        close(dst);
+        return;
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-bool"
+
+void ok_r31_switch_bool_cond_var_and_fallthrough() {
+    int fd1 = open("a", 0);
+    switch (bool ok = (fd1 >= 0)) {
+    case false:
+        return;
+    default:
+        close(fd1);
+        break;
+    }
+
+    int fd2 = open("b", 0);
+    switch (fd2 >= 0) {
+    case false:
+    default:
+        return;
+    case true:
+        close(fd2);
+        return;
+    }
+}
+
+void bad_r31_switch_bool_true_fallthrough_into_default_leak() {
+    int fd = open("a", 0);
+    switch (fd >= 0) {
+    case true:
+    default:
+        return;  // expected-warning {{resource handle leaked without release}}
+    case false:
+        return;
+    }
+}
+
+#pragma clang diagnostic pop
 }  // namespace

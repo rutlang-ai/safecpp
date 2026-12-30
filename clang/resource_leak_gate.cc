@@ -3085,6 +3085,132 @@ bool stmt_contains_direct_continue(const Stmt* s,
     return false;
 }
 
+bool eval_switch_case_range(const CaseStmt* cs,
+                            const ASTContext& context,
+                            llvm::APSInt& lo,
+                            llvm::APSInt& hi) {
+    if (!cs || !cs->getLHS()) return false;
+    if (!eval_const_int(cs->getLHS(), context, lo)) return false;
+    if (const Expr* rhs = cs->getRHS()) {
+        if (!eval_const_int(rhs, context, hi)) return false;
+    } else {
+        hi = lo;
+    }
+    return true;
+}
+
+const SwitchCase* find_switch_case_for_succ(const SwitchStmt* sw, const CFGBlock* succ_block) {
+    if (!sw || !succ_block) return nullptr;
+    const Stmt* label = succ_block->getLabel();
+    if (!label || !isa<SwitchCase>(label)) return nullptr;
+    for (const SwitchCase* sc = sw->getSwitchCaseList(); sc; sc = sc->getNextSwitchCase()) {
+        if (sc == label) return sc;
+    }
+    return nullptr;
+}
+
+// If `cond` is a boolean expression (possibly promoted/cast to an integer type for `switch`),
+// return the underlying `bool`-typed expression; otherwise return nullptr.
+const Expr* unwrap_bool_switch_cond(const Expr* cond, const ASTContext& context) {
+    unsigned depth = 0;
+    while (cond && depth++ < 32) {
+        cond = cond->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(cond)) {
+            cond = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* ove = dyn_cast<OpaqueValueExpr>(cond)) {
+            if (const Expr* src = ove->getSourceExpr()) {
+                cond = src;
+                continue;
+            }
+            break;
+        }
+        if (!cond->getType().isNull() && cond->getType()->isBooleanType()) {
+            return cond;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(cond);
+            bin && bin->getOpcode() == BO_Comma) {
+            cond = bin->getRHS();
+            continue;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(cond, context)) {
+            cond = sel;
+            continue;
+        }
+        if (const auto* cast_expr = dyn_cast<CastExpr>(cond)) {
+            const CastKind ck = cast_expr->getCastKind();
+            if (ck == CK_IntegralCast || ck == CK_NoOp || ck == CK_LValueToRValue) {
+                cond = cast_expr->getSubExpr();
+                continue;
+            }
+        }
+        break;
+    }
+    return nullptr;
+}
+
+// Check that any integral casts wrapping a switched integer handle preserve its exact value
+// (no narrowing truncation, sign reinterpretation, or pointer-to-integer cast).
+bool is_value_preserving_int_switch_expr(const Expr* expr, const ASTContext& context) {
+    unsigned depth = 0;
+    while (expr && depth++ < 32) {
+        expr = expr->IgnoreParens();
+        if (const auto* clean = dyn_cast<ExprWithCleanups>(expr)) {
+            expr = clean->getSubExpr();
+            continue;
+        }
+        if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
+            if (const Expr* src = ove->getSourceExpr()) {
+                expr = src;
+                continue;
+            }
+            return true;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr);
+            bin && bin->getOpcode() == BO_Comma) {
+            expr = bin->getRHS();
+            continue;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            expr = sel;
+            continue;
+        }
+        if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
+            const CastKind ck = cast_expr->getCastKind();
+            if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+                expr = cast_expr->getSubExpr();
+                continue;
+            }
+            if (ck == CK_IntegralCast) {
+                const Expr* sub = cast_expr->getSubExpr();
+                const QualType dst_ty = cast_expr->getType();
+                const QualType src_ty = sub ? sub->getType() : QualType();
+                if (dst_ty.isNull() || src_ty.isNull() || !dst_ty->isIntegerType() ||
+                    dst_ty->isBooleanType() || !src_ty->isIntegerType() ||
+                    src_ty->isBooleanType()) {
+                    return false;
+                }
+                const uint64_t dst_bits = context.getTypeSize(dst_ty);
+                const uint64_t src_bits = context.getTypeSize(src_ty);
+                const bool same_sign =
+                    dst_ty->isSignedIntegerType() == src_ty->isSignedIntegerType();
+                const bool widening_unsigned_to_signed =
+                    src_ty->isUnsignedIntegerType() && dst_ty->isSignedIntegerType() &&
+                    dst_bits > src_bits;
+                if (!(same_sign && dst_bits >= src_bits) && !widening_unsigned_to_signed) {
+                    return false;
+                }
+                expr = sub;
+                continue;
+            }
+            return false;
+        }
+        break;
+    }
+    return true;
+}
+
 const SwitchCase* find_matching_switch_case(const SwitchStmt* s,
                                             const llvm::APSInt& cond_val,
                                             const ASTContext& context,
@@ -7075,6 +7201,11 @@ private:
         bool negate = false;
         while (cond) {
             cond = strip_wrappers(cond, /*unwrap_bool_casts=*/true);
+            if (const auto* bin = dyn_cast<BinaryOperator>(cond);
+                bin && bin->getOpcode() == BO_Comma) {
+                cond = bin->getRHS();
+                continue;
+            }
             if (const auto* un = dyn_cast<UnaryOperator>(cond); un && un->getOpcode() == UO_LNot) {
                 negate = !negate;
                 cond = un->getSubExpr();
@@ -12701,18 +12832,13 @@ private:
         }
     }
 
-    void refine_cond_branch(const Expr* cond,
-                            bool branch_is_true,
-                            const FunctionDecl* fn,
-                            CfgState& edge_state,
-                            bool diagnose = false,
-                            SourceLocation fallback_loc = SourceLocation()) {
-        if (!cond) return;
-
-        GuardInfo guard;
-        if (!extract_guard(cond, fn, edge_state, guard) || !guard.target) return;
-
-        const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
+    void apply_guard_refinement(const GuardInfo& guard,
+                                bool is_valid_branch,
+                                const FunctionDecl* fn,
+                                CfgState& edge_state,
+                                bool diagnose = false,
+                                SourceLocation fallback_loc = SourceLocation()) {
+        if (!guard.target) return;
 
         const auto group = edge_state.alias_group(guard.target);
 
@@ -12792,9 +12918,7 @@ private:
                             }
                         } else if (!covered_by_saved_deps && diagnose) {
                             const SourceLocation diag_loc =
-                                info.assign_loc.isValid()
-                                    ? info.assign_loc
-                                    : (fallback_loc.isValid() ? fallback_loc : cond->getBeginLoc());
+                                info.assign_loc.isValid() ? info.assign_loc : fallback_loc;
                             const Slot* key_slot =
                                 info.overwritten_slot ? info.overwritten_slot : guard.target;
                             emit_slot(diag_loc, DiagKind::Overwrite, kDiagOverwrite, key_slot);
@@ -12880,13 +13004,176 @@ private:
         }
     }
 
+    void refine_cond_branch(const Expr* cond,
+                            bool branch_is_true,
+                            const FunctionDecl* fn,
+                            CfgState& edge_state,
+                            bool diagnose = false,
+                            SourceLocation fallback_loc = SourceLocation()) {
+        if (!cond) return;
+
+        GuardInfo guard;
+        if (!extract_guard(cond, fn, edge_state, guard) || !guard.target) return;
+
+        const bool is_valid_branch = (branch_is_true == guard.true_means_valid);
+        const SourceLocation loc = fallback_loc.isValid() ? fallback_loc : cond->getBeginLoc();
+        apply_guard_refinement(guard, is_valid_branch, fn, edge_state, diagnose, loc);
+    }
+
+    void refine_switch_edge(const SwitchStmt* sw,
+                            const CFGBlock* succ_block,
+                            const FunctionDecl* fn,
+                            CfgState& edge_state,
+                            bool diagnose = false) {
+        if (!sw || !succ_block) return;
+        const Expr* cond = sw->getCond();
+        if (!cond) return;
+
+        const SwitchCase* edge_case = find_switch_case_for_succ(sw, succ_block);
+        const llvm::APSInt zero = llvm::APSInt::get(0);
+        const llvm::APSInt one = llvm::APSInt::get(1);
+        const llvm::APSInt neg_one = llvm::APSInt::get(-1);
+
+        // 1. Boolean / comparison / saved boolean validity guard switch:
+        //    `switch (bool(p))`, `switch (p != nullptr)`, `switch (fd >= 0)`, `switch (ok)`, etc.
+        if (const Expr* bool_cond = unwrap_bool_switch_cond(cond, context)) {
+            if (const auto* cs = dyn_cast_or_null<CaseStmt>(edge_case)) {
+                llvm::APSInt lo, hi;
+                if (!eval_switch_case_range(cs, context, lo, hi) ||
+                    llvm::APSInt::compareValues(lo, hi) > 0) {
+                    return;
+                }
+                const bool has_zero = llvm::APSInt::compareValues(lo, zero) <= 0 &&
+                                      llvm::APSInt::compareValues(hi, zero) >= 0;
+                const bool has_one = llvm::APSInt::compareValues(lo, one) <= 0 &&
+                                     llvm::APSInt::compareValues(hi, one) >= 0;
+                if (has_zero && !has_one) {
+                    refine_cond_branch(bool_cond, /*branch_is_true=*/false, fn, edge_state,
+                                       diagnose, sw->getBeginLoc());
+                } else if (has_one && !has_zero) {
+                    refine_cond_branch(bool_cond, /*branch_is_true=*/true, fn, edge_state, diagnose,
+                                       sw->getBeginLoc());
+                }
+                return;
+            }
+            // DefaultStmt or implicit fallthrough: if exactly one of {0, 1} is covered by explicit
+            // cases, the remaining boolean value is implied on this edge.
+            bool all_eval = true;
+            bool covers_zero = false;
+            bool covers_one = false;
+            for (const SwitchCase* sc = sw->getSwitchCaseList(); sc; sc = sc->getNextSwitchCase()) {
+                const auto* cs = dyn_cast<CaseStmt>(sc);
+                if (!cs) continue;
+                llvm::APSInt lo, hi;
+                if (!eval_switch_case_range(cs, context, lo, hi)) {
+                    all_eval = false;
+                    break;
+                }
+                if (llvm::APSInt::compareValues(lo, hi) > 0) continue;
+                if (llvm::APSInt::compareValues(lo, zero) <= 0 &&
+                    llvm::APSInt::compareValues(hi, zero) >= 0) {
+                    covers_zero = true;
+                }
+                if (llvm::APSInt::compareValues(lo, one) <= 0 &&
+                    llvm::APSInt::compareValues(hi, one) >= 0) {
+                    covers_one = true;
+                }
+            }
+            if (all_eval) {
+                if (covers_zero && !covers_one) {
+                    refine_cond_branch(bool_cond, /*branch_is_true=*/true, fn, edge_state, diagnose,
+                                       sw->getBeginLoc());
+                } else if (covers_one && !covers_zero) {
+                    refine_cond_branch(bool_cond, /*branch_is_true=*/false, fn, edge_state,
+                                       diagnose, sw->getBeginLoc());
+                }
+            }
+            return;
+        }
+
+        // 2. Integer handle switch: `switch (fd)`, `switch (int fd = open(...); fd)`,
+        //    `switch (s.fd)`, `switch (dup2(src, dst))`, or custom integer handles.
+        if (!is_value_preserving_int_switch_expr(cond, context)) return;
+        bool direct_call = false;
+        const Slot* slot = extract_checked_slot(cond, fn, &edge_state, &direct_call);
+        if (!slot || slot->type.isNull()) return;
+        const QualType slot_ty = slot->type.getNonReferenceType();
+        if (!slot_ty->isIntegerType() || slot_ty->isBooleanType()) return;
+        if (!edge_state.vars.count(slot) && !edge_state.pending_rebinds.count(slot)) return;
+
+        const ResourceValue rv = edge_state.get_slot(slot);
+        // For POSIX fds (or mixed/unknown kinds), 0 (stdin) is valid and only negative values are
+        // failure sentinels. For non-fd custom integer handles, 0 is also an invalid sentinel.
+        const bool zero_is_valid = (rv.kind == "fd" || rv.kind == kMixedKind || rv.kind.empty());
+        const GuardInfo guard{slot, /*true_means_valid=*/true, direct_call};
+
+        if (const auto* cs = dyn_cast_or_null<CaseStmt>(edge_case)) {
+            llvm::APSInt lo, hi;
+            if (!eval_switch_case_range(cs, context, lo, hi) ||
+                llvm::APSInt::compareValues(lo, hi) > 0) {
+                return;
+            }
+            const bool all_invalid = zero_is_valid ? (llvm::APSInt::compareValues(hi, zero) < 0)
+                                                   : (llvm::APSInt::compareValues(hi, zero) <= 0);
+            const bool all_valid = zero_is_valid ? (llvm::APSInt::compareValues(lo, zero) >= 0)
+                                                 : (llvm::APSInt::compareValues(lo, zero) > 0);
+            if (all_invalid) {
+                apply_guard_refinement(guard, /*is_valid_branch=*/false, fn, edge_state, diagnose,
+                                       sw->getBeginLoc());
+            } else if (all_valid) {
+                apply_guard_refinement(guard, /*is_valid_branch=*/true, fn, edge_state, diagnose,
+                                       sw->getBeginLoc());
+            }
+            return;
+        }
+
+        // DefaultStmt or implicit fallthrough: keep Open ownership intact, and confirm valid
+        // rebinds/aliases when the invalid sentinel is explicitly excluded by a case label.
+        bool all_eval = true;
+        bool covers_neg_one = false;
+        bool covers_zero = false;
+        for (const SwitchCase* sc = sw->getSwitchCaseList(); sc; sc = sc->getNextSwitchCase()) {
+            const auto* cs = dyn_cast<CaseStmt>(sc);
+            if (!cs) continue;
+            llvm::APSInt lo, hi;
+            if (!eval_switch_case_range(cs, context, lo, hi)) {
+                all_eval = false;
+                break;
+            }
+            if (llvm::APSInt::compareValues(lo, hi) > 0) continue;
+            if (llvm::APSInt::compareValues(lo, neg_one) <= 0 &&
+                llvm::APSInt::compareValues(hi, neg_one) >= 0) {
+                covers_neg_one = true;
+            }
+            if (llvm::APSInt::compareValues(lo, zero) <= 0 &&
+                llvm::APSInt::compareValues(hi, zero) >= 0) {
+                covers_zero = true;
+            }
+        }
+        if (all_eval) {
+            const bool sentinel_excluded =
+                zero_is_valid ? covers_neg_one
+                              : (covers_zero &&
+                                 (slot_ty->isUnsignedIntegerType() || covers_neg_one));
+            if (sentinel_excluded) {
+                apply_guard_refinement(guard, /*is_valid_branch=*/true, fn, edge_state, diagnose,
+                                       sw->getBeginLoc());
+            }
+        }
+    }
+
     void refine_edge(const CFGBlock* block,
                      unsigned succ_idx,
+                     const CFGBlock* succ_block,
                      const FunctionDecl* fn,
                      CfgState& edge_state,
                      bool diagnose = false) {
         const Stmt* term_stmt = block->getTerminatorStmt();
         if (!term_stmt) return;
+        if (const auto* sw = dyn_cast<SwitchStmt>(term_stmt)) {
+            refine_switch_edge(sw, succ_block, fn, edge_state, diagnose);
+            return;
+        }
         // Two-branch conditional terminators have succ[0] = true branch, succ[1] = false branch.
         const bool is_two_way = isa<IfStmt>(term_stmt) || isa<WhileStmt>(term_stmt) ||
                                 isa<ForStmt>(term_stmt) || isa<DoStmt>(term_stmt) ||
@@ -13026,10 +13313,65 @@ private:
         const unsigned num_blocks = cfg->getNumBlockIDs();
         if (num_blocks == 0 || num_blocks > 4096) return;
 
-        auto is_const_pruned_cond_edge = [&](const CFGBlock* b, unsigned succ_idx) -> bool {
-            if (!b || succ_idx > 1) return false;
+        auto is_const_pruned_cond_edge = [&](const CFGBlock* b, unsigned succ_idx,
+                                             const CFGBlock* succ_block) -> bool {
+            if (!b) return false;
             const Stmt* term_stmt = b->getTerminatorStmt();
             if (!term_stmt) return false;
+            if (const auto* sw = dyn_cast<SwitchStmt>(term_stmt)) {
+                if (!succ_block) return true;
+                const SwitchCase* edge_case = find_switch_case_for_succ(sw, succ_block);
+                llvm::APSInt cond_val;
+                if (eval_const_int(sw->getCond(), context, cond_val)) {
+                    bool all_eval = false;
+                    const SwitchCase* target =
+                        find_matching_switch_case(sw, cond_val, context, all_eval);
+                    if (all_eval) return edge_case != target;
+                }
+                const llvm::APSInt zero = llvm::APSInt::get(0);
+                const llvm::APSInt one = llvm::APSInt::get(1);
+                if (const auto* cs = dyn_cast_or_null<CaseStmt>(edge_case)) {
+                    llvm::APSInt lo, hi;
+                    if (eval_switch_case_range(cs, context, lo, hi)) {
+                        if (llvm::APSInt::compareValues(lo, hi) > 0) return true;
+                        if (unwrap_bool_switch_cond(sw->getCond(), context)) {
+                            const bool has_zero = llvm::APSInt::compareValues(lo, zero) <= 0 &&
+                                                  llvm::APSInt::compareValues(hi, zero) >= 0;
+                            const bool has_one = llvm::APSInt::compareValues(lo, one) <= 0 &&
+                                                 llvm::APSInt::compareValues(hi, one) >= 0;
+                            if (!has_zero && !has_one) return true;
+                        }
+                    }
+                    return false;
+                }
+                if (unwrap_bool_switch_cond(sw->getCond(), context)) {
+                    bool all_eval = true;
+                    bool covers_zero = false;
+                    bool covers_one = false;
+                    for (const SwitchCase* sc = sw->getSwitchCaseList(); sc;
+                         sc = sc->getNextSwitchCase()) {
+                        const auto* cs = dyn_cast<CaseStmt>(sc);
+                        if (!cs) continue;
+                        llvm::APSInt lo, hi;
+                        if (!eval_switch_case_range(cs, context, lo, hi)) {
+                            all_eval = false;
+                            break;
+                        }
+                        if (llvm::APSInt::compareValues(lo, hi) > 0) continue;
+                        if (llvm::APSInt::compareValues(lo, zero) <= 0 &&
+                            llvm::APSInt::compareValues(hi, zero) >= 0) {
+                            covers_zero = true;
+                        }
+                        if (llvm::APSInt::compareValues(lo, one) <= 0 &&
+                            llvm::APSInt::compareValues(hi, one) >= 0) {
+                            covers_one = true;
+                        }
+                    }
+                    if (all_eval && covers_zero && covers_one) return true;
+                }
+                return false;
+            }
+            if (succ_idx > 1) return false;
             bool cond_val = false;
             if (const auto* cond = dyn_cast<ConditionalOperator>(term_stmt)) {
                 if (eval_const_bool_cond(cond->getCond(), context, cond_val)) {
@@ -13073,9 +13415,9 @@ private:
             const CFGBlock* b = stack.pop_back_val();
             unsigned succ_idx = 0;
             for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                if (!is_const_pruned_cond_edge(b, succ_idx)) {
-                    const CFGBlock* s = succ.getReachableBlock();
-                    if (s && !reachable.test(s->getBlockID())) {
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !is_const_pruned_cond_edge(b, succ_idx, s)) {
+                    if (!reachable.test(s->getBlockID())) {
                         reachable.set(s->getBlockID());
                         stack.push_back(s);
                     }
@@ -13137,17 +13479,16 @@ private:
             if (!b->hasNoReturnElement()) {
                 unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                    if (!is_const_pruned_cond_edge(b, succ_idx)) {
-                        const CFGBlock* s = succ.getReachableBlock();
-                        if (s && reachable.test(s->getBlockID())) {
-                            CfgState edge = cur;
-                            refine_edge(b, succ_idx, fn, edge);
-                            const unsigned sid = s->getBlockID();
-                            if (in_states[sid].join_from(edge)) {
-                                if (!in_worklist.test(sid)) {
-                                    in_worklist.set(sid);
-                                    worklist.push_back(s);
-                                }
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && !is_const_pruned_cond_edge(b, succ_idx, s) &&
+                        reachable.test(s->getBlockID())) {
+                        CfgState edge = cur;
+                        refine_edge(b, succ_idx, s, fn, edge);
+                        const unsigned sid = s->getBlockID();
+                        if (in_states[sid].join_from(edge)) {
+                            if (!in_worklist.test(sid)) {
+                                in_worklist.set(sid);
+                                worklist.push_back(s);
                             }
                         }
                     }
@@ -13190,12 +13531,11 @@ private:
             if (!is_noreturn) {
                 unsigned succ_idx = 0;
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-                    if (!is_const_pruned_cond_edge(b, succ_idx)) {
-                        const CFGBlock* s = succ.getReachableBlock();
-                        if (s && reachable.test(s->getBlockID())) {
-                            CfgState edge = cur;
-                            refine_edge(b, succ_idx, fn, edge, !s->hasNoReturnElement());
-                        }
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && !is_const_pruned_cond_edge(b, succ_idx, s) &&
+                        reachable.test(s->getBlockID())) {
+                        CfgState edge = cur;
+                        refine_edge(b, succ_idx, s, fn, edge, !s->hasNoReturnElement());
                     }
                     ++succ_idx;
                 }

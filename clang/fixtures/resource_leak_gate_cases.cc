@@ -1228,6 +1228,94 @@ int ok_dup2_const_return_num(int src) {
     return 112;
 }
 
+int ok_dup2_local_return_call(int src) {
+    int dst = 100;
+    return dup2(src, dst);
+}
+
+int ok_dup3_local_return_call(int src) {
+    int dst = 100;
+    return dup3(src, dst, 0);
+}
+
+int ok_dup2_field_return_call(int src) {
+    FdHolder h{100};
+    return dup2(src, h.fd);
+}
+
+int ok_dup2_local_return_ternary(int src, bool cond) {
+    int dst = 100;
+    return cond ? dup2(src, dst) : -1;
+}
+
+FdFilePair ok_dup2_local_return_init_list(int src) {
+    int dst = 100;
+    return FdFilePair{dup2(src, dst), nullptr};
+}
+
+void ok_dup2_local_escape_contexts(int src, int* out) {
+    int dst1 = 100;
+    g_fd = dup2(src, dst1);
+
+    int dst2 = 101;
+    *out = dup2(src, dst2);
+
+    int dst3 = 102;
+    FdGuard g(dup2(src, dst3));
+    (void)g;
+
+    int dst4 = 103;
+    escape_fd(dup2(src, dst4));
+}
+
+int ok_dup2_closed_local_return_call(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return -1;
+    close(dst);
+    return dup2(src, dst);
+}
+
+void ok_dup2_borrowed_param_self_alias(int fd) {
+    int copy = fd;
+    dup2(fd, copy);
+}
+
+void ok_dup3_borrowed_param_self_alias(int fd) {
+    int copy = fd;
+    dup3(fd, copy, 0);
+}
+
+void ok_dup2_borrowed_param_other_alias(int fd, int other) {
+    int copy = other;
+    dup2(fd, copy);
+}
+
+void ok_dup2_borrowed_param_field_alias(int src, FdHolder h) {
+    int copy = h.fd;
+    dup2(src, copy);
+}
+
+void ok_dup2_local_self_dup() {
+    int dst = 100;
+    dup2(dst, dst);
+    dup3(dst, dst, 0);
+}
+
+void ok_dup2_owned_self_alias_closed() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    dup2(fd, copy);
+    close(fd);
+}
+
+int ok_dup2_owned_self_alias_returned() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    int copy = fd;
+    return dup2(fd, copy);
+}
+
 void ok_unevaluated() {
     (void)sizeof(open("a", 0));
     using T = decltype(fopen("a", "r"));
@@ -2369,6 +2457,57 @@ void bad_dup2_const_constexpr_discarded_leak() {
     close(src);
 }  // expected-warning {{resource handle leaked without release}}
 
+void bad_dup2_local_discarded_leak(int src) {
+    int dst = 100;
+    dup2(src, dst);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_dup2_field_discarded_leak(int src) {
+    FdHolder h{100};
+    dup2(src, h.fd);
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_dup2_open_local_return_leak_on_fail(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return -1;
+    return dup2(src, dst);  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_dup2_overwritten_open_local_return(int src) {
+    int dst = open("a", 0);
+    if (dst < 0) return -1;
+    dst = 100;  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    return dup2(src, dst);
+}
+
+void bad_dup2_owned_self_alias_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    dup2(fd, copy);
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_dup3_owned_self_alias_return_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    int copy = fd;
+    return dup3(fd, copy, 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_dup3_owned_self_alias_cond_leak() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    if (dup3(fd, copy, 0) < 0) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_dup2_reassigned_borrowed_copy_leak(int src, int other) {
+    int copy = other;
+    copy = 100;
+    dup2(src, copy);
+}  // expected-warning {{resource handle leaked without release}}
+
 void bad_freopen_leak() {
     FILE* f = fopen("a", "r");
     if (!f) return;
@@ -3261,6 +3400,14 @@ void bad_uac_dup2_src() {
     if (src < 0) return;
     close(src);
     dup2(src, 1);  // expected-warning {{use of resource handle after close/release}}
+}
+
+void bad_uac_dup2_self_alias_after_close() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    int copy = fd;
+    close(fd);
+    dup2(fd, copy);  // expected-warning {{use of resource handle after close/release}}
 }
 
 void bad_uac_dup2_ret_after_close_dst() {

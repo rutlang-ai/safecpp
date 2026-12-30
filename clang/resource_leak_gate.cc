@@ -2551,6 +2551,26 @@ private:
         return false;
     }
 
+    bool is_same_dup_target(const CallExpr* call,
+                            const FunctionDecl* fn,
+                            const CfgState& state,
+                            const Slot* dst_slot) const {
+        if (!call || call->getNumArgs() < 2) return false;
+        const Expr* arg0 = call->getArg(0);
+        const Expr* arg1 = call->getArg(1);
+        int64_t src_cval = 0, dst_cval = 0;
+        if (eval_int_const(arg0, src_cval) && eval_int_const(arg1, dst_cval)) {
+            return src_cval == dst_cval;
+        }
+        if (!dst_slot) return false;
+        const Slot* src_slot = find_const_fd_slot_for_expr(arg0);
+        if (!src_slot) {
+            src_slot = extract_result_slot(arg0, fn, *current_slots, &state);
+        }
+        if (!src_slot) return false;
+        return src_slot == dst_slot || state.are_aliased(src_slot, dst_slot);
+    }
+
     bool signalfd_arg_may_acquire(const Expr* expr,
                                   const FunctionDecl* fn,
                                   const CfgState& state,
@@ -2662,17 +2682,27 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
+                const bool is_dup3 = callee && callee->getName() == "dup3";
                 int64_t cval = 0;
                 if (eval_int_const(call->getArg(1), cval)) {
                     if (cval >= 3) {
                         if (const Slot* cslot = current_slots->find_const_fd(cval)) {
+                            if (is_dup3 && state &&
+                                is_same_dup_target(call, fn, *state, cslot)) {
+                                return nullptr;
+                            }
                             if (from_direct_call) *from_direct_call = true;
                             return cslot;
                         }
                     }
-                } else {
+                } else if (const Slot* dst_slot = extract_result_slot(
+                               call->getArg(1), fn, *current_slots, state)) {
+                    if (is_dup3 && state &&
+                        is_same_dup_target(call, fn, *state, dst_slot)) {
+                        return nullptr;
+                    }
                     if (from_direct_call) *from_direct_call = true;
-                    return extract_result_slot(call->getArg(1), fn, *current_slots, state);
+                    return dst_slot;
                 }
             }
             if (is_signalfd_fn(callee) && call->getNumArgs() >= 1) {
@@ -3003,10 +3033,34 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
-                if (const Slot* cslot = find_const_fd_slot_for_expr(call->getArg(1))) {
-                    escape_slot_if_open(cslot, state);
-                    return;
+                const Expr* arg1 = call->getArg(1);
+                const Slot* dst_slot = find_const_fd_slot_for_expr(arg1);
+                if (!dst_slot) {
+                    dst_slot = extract_result_slot(arg1, fn, *current_slots, &state);
                 }
+                if (dst_slot) {
+                    const bool is_dup3 = callee && callee->getName() == "dup3";
+                    if (is_dup3 && is_same_dup_target(call, fn, state, dst_slot)) {
+                        return;
+                    }
+                    bool had_pre_call_open = false;
+                    if (auto rb_it = state.pending_rebinds.find(dst_slot);
+                        rb_it != state.pending_rebinds.end() && rb_it->second.direct_call &&
+                        rb_it->second.on_failure == RebindFailureAction::RestoreTarget) {
+                        for (const auto& [_, saved_rv] : rb_it->second.saved_states) {
+                            if (saved_rv.may_be_open()) {
+                                had_pre_call_open = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!had_pre_call_open) {
+                        escape_slot_if_open(dst_slot, state);
+                    }
+                } else {
+                    escape_return_expr(arg1, fn, state, diagnose);
+                }
+                return;
             }
             if (is_freopen_fn(callee) && call->getNumArgs() >= 3) {
                 if (const Slot* stream_slot =
@@ -3307,6 +3361,7 @@ private:
             const FunctionDecl* callee = call->getDirectCallee();
             if (is_dup_replace_fn(callee) && call->getNumArgs() >= 2) {
                 const Expr* arg1 = call->getArg(1);
+                const bool is_dup3 = callee && callee->getName() == "dup3";
                 int64_t cval = 0;
                 if (eval_int_const(arg1, cval)) {
                     // Duplicating onto stdin/stdout/stderr (0/1/2) does not create an owned handle.
@@ -3315,20 +3370,27 @@ private:
                         int64_t src_cval = 0;
                         const bool same_const_fd =
                             eval_int_const(call->getArg(0), src_cval) && src_cval == cval;
-                        if (const Slot* cslot = current_slots->find_const_fd(cval);
-                            cslot && state.vars.count(cslot)) {
+                        const Slot* cslot = current_slots->find_const_fd(cval);
+                        const bool same_target =
+                            same_const_fd ||
+                            (cslot && is_same_dup_target(call, fn, state, cslot));
+                        if (same_target && is_dup3) return {};
+                        if (cslot && state.vars.count(cslot)) {
                             return RhsInfo{state.get_slot(cslot), cslot, nullptr, true,
-                                           !same_const_fd};
+                                           !same_target};
                         }
-                        if (same_const_fd) return {};
+                        if (same_target) return {};
                         return RhsInfo{ResourceValue::open("fd"), nullptr, nullptr, true, false};
                     }
                     return {};
                 }
                 if (const Slot* dst_slot =
                         extract_result_slot(arg1, fn, *current_slots, &state)) {
-                    if (state.vars.count(dst_slot)) {
-                        return RhsInfo{state.get_slot(dst_slot), dst_slot, nullptr, true, true};
+                    const bool same_target = is_same_dup_target(call, fn, state, dst_slot);
+                    if (same_target && is_dup3) return {};
+                    if (state.vars.count(dst_slot) || dst_slot->has_param_root()) {
+                        return RhsInfo{state.get_slot(dst_slot), dst_slot, nullptr, true,
+                                       !same_target};
                     }
                 }
                 return {};
@@ -4938,12 +5000,28 @@ private:
                     handled_arg[1] = true;
                     dst_slot = extract_result_slot(arg1, fn, *current_slots, &state);
                 }
-                if (dst_slot) {
+                if (dst_slot && !is_same_dup_target(call, fn, state, dst_slot)) {
                     const auto saved = capture_group_states(dst_slot, state);
                     state.invalidate_guards_for(dst_slot);
                     state.invalidate_pending_rebinds_for(dst_slot);
                     const auto group = state.alias_group(dst_slot);
-                    if (dst_slot->has_param_root()) {
+                    bool any_open = false;
+                    for (const Slot* m : group) {
+                        if (state.get_slot(m).may_be_open()) any_open = true;
+                    }
+                    if (any_open) {
+                        for (const Slot* m : group) {
+                            auto it = state.vars.find(m);
+                            if (it != state.vars.end()) {
+                                it->second.bits = static_cast<uint8_t>(
+                                    it->second.bits & ~ResourceValue::BitClosed);
+                                if (it->second.bits == 0) {
+                                    it->second.bits = ResourceValue::BitEscaped;
+                                }
+                                if (it->second.kind.empty()) it->second.kind = "fd";
+                            }
+                        }
+                    } else if (is_borrowed_param_slot(dst_slot, state)) {
                         for (const Slot* m : group) {
                             auto it = state.vars.find(m);
                             if (it != state.vars.end()) {
@@ -4956,29 +5034,11 @@ private:
                             }
                         }
                     } else {
-                        bool any_open = false;
                         for (const Slot* m : group) {
-                            if (state.get_slot(m).may_be_open()) any_open = true;
-                        }
-                        if (any_open) {
-                            for (const Slot* m : group) {
-                                auto it = state.vars.find(m);
-                                if (it != state.vars.end()) {
-                                    it->second.bits = static_cast<uint8_t>(
-                                        it->second.bits & ~ResourceValue::BitClosed);
-                                    if (it->second.bits == 0) {
-                                        it->second.bits = ResourceValue::BitEscaped;
-                                    }
-                                    if (it->second.kind.empty()) it->second.kind = "fd";
-                                }
-                            }
-                        } else {
-                            for (const Slot* m : group) {
-                                if (m == dst_slot) {
-                                    state.vars[m] = ResourceValue::open("fd");
-                                } else {
-                                    state.vars[m] = ResourceValue::escaped("fd");
-                                }
+                            if (m == dst_slot) {
+                                state.vars[m] = ResourceValue::open("fd");
+                            } else {
+                                state.vars[m] = ResourceValue::escaped("fd");
                             }
                         }
                     }

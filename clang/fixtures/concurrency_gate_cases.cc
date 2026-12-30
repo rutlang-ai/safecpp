@@ -18224,4 +18224,242 @@ void test_r48_non_signal_handler_large_atomic_clean() {
     __atomic_load(&g_r48_raw_large, &out, __ATOMIC_SEQ_CST);
 }
 
+// ===========================================================================
+// Round 49: Memory-order validation for atomic wait, atomic_flag test/clear/wait,
+// and free *_explicit entry points (direct, PMF, std::invoke, constexpr/aliases)
+// ===========================================================================
+
+namespace std {
+template <typename T>
+void atomic_wait_explicit(const atomic<T>* a, T old, memory_order mo) noexcept {
+    a->wait(old, mo);
+}
+inline void atomic_flag_wait_explicit(const atomic_flag* f, bool old, memory_order mo) noexcept {
+    f->wait(old, mo);
+}
+inline bool atomic_flag_test_explicit(const atomic_flag* f, memory_order mo) noexcept {
+    return f->test(mo);
+}
+inline bool atomic_flag_test_and_set_explicit(atomic_flag* f, memory_order mo) noexcept {
+    return f->test_and_set(mo);
+}
+inline void atomic_flag_clear_explicit(atomic_flag* f, memory_order mo) noexcept {
+    f->clear(mo);
+}
+template <typename T>
+bool atomic_compare_exchange_weak_explicit(atomic<T>* a, T* expected, T desired,
+                                           memory_order succ, memory_order fail) noexcept {
+    return a->compare_exchange_weak(*expected, desired, succ, fail);
+}
+template <typename T>
+bool atomic_compare_exchange_strong_explicit(atomic<T>* a, T* expected, T desired,
+                                             memory_order succ, memory_order fail) noexcept {
+    return a->compare_exchange_strong(*expected, desired, succ, fail);
+}
+template <typename T>
+shared_ptr<T> atomic_load_explicit(const shared_ptr<T>*, memory_order) noexcept;
+template <typename T>
+void atomic_store_explicit(shared_ptr<T>*, shared_ptr<T>, memory_order) noexcept;
+template <typename T>
+bool atomic_compare_exchange_weak_explicit(shared_ptr<T>*, shared_ptr<T>*, shared_ptr<T>,
+                                           memory_order, memory_order) noexcept;
+template <typename T>
+bool atomic_compare_exchange_strong_explicit(shared_ptr<T>*, shared_ptr<T>*, shared_ptr<T>,
+                                             memory_order, memory_order) noexcept;
+}  // namespace std
+
+template <std::memory_order Order>
+void r49_template_wait(std::atomic<int>& a) {
+    a.wait(0, Order); // expected-warning {{invalid memory_order for atomic load}}
+}
+
+template <std::memory_order Order>
+void r49_template_wait_ok(std::atomic<int>& a) {
+    a.wait(0, Order);
+}
+
+constexpr std::memory_order r49_pick_release() {
+    return std::memory_order::release;
+}
+
+constexpr std::memory_order r49_pick_acquire() {
+    return std::memory_order::acquire;
+}
+
+struct R49OrderPair {
+    std::memory_order bad_load;
+    std::memory_order bad_store;
+};
+
+void test_r49_atomic_wait_and_flag_orders_bad(std::atomic<int>& a,
+                                              std::atomic_flag& flag,
+                                              int& ref_target,
+                                              std::shared_ptr<int>& sp) {
+    // std::atomic<T>::wait (scoped enum, C++11 constants, constexpr, const ref alias, template)
+    a.wait(0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, std::memory_order_acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, std::memory_order::release); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    constexpr std::memory_order kRel = std::memory_order::release;
+    const std::memory_order& kRelRef = kRel;
+    const std::memory_order& kAcqRelTempRef = std::memory_order::acq_rel;
+    a.wait(0, kRel); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, kRelRef); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, kAcqRelTempRef); // expected-warning {{invalid memory_order for atomic load}}
+    a.wait(0, r49_pick_release()); // expected-warning {{invalid memory_order for atomic load}}
+    constexpr R49OrderPair kPair{std::memory_order::release, std::memory_order::acquire};
+    const auto [kBadLoad, kBadStore] = kPair;
+    a.wait(0, kBadLoad); // expected-warning {{invalid memory_order for atomic load}}
+    r49_template_wait<std::memory_order::release>(a);
+
+    // std::atomic_ref<T>::wait
+    std::atomic_ref<int> aref(ref_target);
+    aref.wait(0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    aref.wait(0, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+
+    // std::atomic_flag::wait, test, clear
+    flag.wait(false, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    flag.wait(false, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (void)flag.test(std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)flag.test(std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    flag.clear(std::memory_order_consume); // expected-warning {{invalid memory_order for atomic store}}
+    flag.clear(std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+    flag.clear(std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic store}}
+    flag.clear(kBadStore); // expected-warning {{invalid memory_order for atomic store}}
+
+    // Free *_explicit functions (atomic_wait_explicit, atomic_flag_*_explicit)
+    std::atomic_wait_explicit(&a, 0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_wait_explicit(&a, 0, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_flag_wait_explicit(&flag, false, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_flag_wait_explicit(&flag, false, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (void)std::atomic_flag_test_explicit(&flag, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)std::atomic_flag_test_explicit(&flag, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_flag_clear_explicit(&flag, std::memory_order_consume); // expected-warning {{invalid memory_order for atomic store}}
+    std::atomic_flag_clear_explicit(&flag, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+    std::atomic_flag_clear_explicit(&flag, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic store}}
+
+    // Free atomic_*_explicit for atomic<T> and shared_ptr<T>
+    int exp = 0;
+    (void)std::atomic_load_explicit(&a, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_store_explicit(&a, 1, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+    (void)std::atomic_compare_exchange_weak_explicit(&a, &exp, 1, std::memory_order_seq_cst, std::memory_order_release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)std::atomic_compare_exchange_strong_explicit(&a, &exp, 1, std::memory_order_seq_cst, std::memory_order_acq_rel); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)std::atomic_load_explicit(&sp, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::atomic_store_explicit(&sp, sp, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+    std::shared_ptr<int> sp_exp;
+    (void)std::atomic_compare_exchange_weak_explicit(&sp, &sp_exp, sp, std::memory_order_seq_cst, std::memory_order_release); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+    (void)std::atomic_compare_exchange_strong_explicit(&sp, &sp_exp, sp, std::memory_order_seq_cst, std::memory_order_acq_rel); // expected-warning {{invalid failure memory_order for atomic compare_exchange}}
+
+    // PMF and std::invoke dispatch for wait / test / clear / free explicit fns
+    constexpr auto kAtomicWait = &std::atomic<int>::wait;
+    constexpr auto kRefWait = &std::atomic_ref<int>::wait;
+    constexpr auto kFlagWait = &std::atomic_flag::wait;
+    constexpr auto kFlagTest = &std::atomic_flag::test;
+    constexpr auto kFlagClear = &std::atomic_flag::clear;
+    (a.*kAtomicWait)(0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (aref.*kRefWait)(0, std::memory_order_acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (flag.*kFlagWait)(false, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)(flag.*kFlagTest)(std::memory_order_acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (flag.*kFlagClear)(std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+
+    std::invoke(kAtomicWait, a, 0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(kAtomicWait, std::cref(a), 0, kRelRef); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(kRefWait, aref, 0, std::memory_order::acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(kFlagWait, flag, false, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    (void)std::invoke(kFlagTest, flag, std::memory_order::release); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(kFlagClear, flag, std::memory_order::acquire); // expected-warning {{invalid memory_order for atomic store}}
+    std::invoke(&std::atomic_wait_explicit<int>, &a, 0, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(&std::atomic_flag_wait_explicit, &flag, false, std::memory_order_acq_rel); // expected-warning {{invalid memory_order for atomic load}}
+    (void)std::invoke(&std::atomic_flag_test_explicit, &flag, std::memory_order_release); // expected-warning {{invalid memory_order for atomic load}}
+    std::invoke(&std::atomic_flag_clear_explicit, &flag, std::memory_order_acquire); // expected-warning {{invalid memory_order for atomic store}}
+}
+
+void test_r49_atomic_wait_and_flag_orders_clean(
+    std::atomic<int>& a,
+    std::atomic_flag& flag,
+    int& ref_target,
+    std::shared_ptr<int>& sp,
+    std::memory_order runtime_ord,
+    const std::memory_order defaulted_param = std::memory_order_release) {
+    std::atomic_ref<int> aref(ref_target);
+
+    // Default-argument calls and non-explicit free functions
+    a.wait(0);
+    aref.wait(0);
+    flag.wait(false);
+    (void)flag.test();
+    flag.clear();
+    std::atomic_wait(&a, 0);
+    std::atomic_flag_wait(&flag, false);
+    (void)std::atomic_flag_test(&flag);
+    std::atomic_flag_clear(&flag);
+
+    // All valid load orders on wait / test
+    a.wait(0, std::memory_order::relaxed);
+    a.wait(0, std::memory_order::consume);
+    a.wait(0, std::memory_order::acquire);
+    a.wait(0, std::memory_order::seq_cst);
+    a.wait(0, r49_pick_acquire());
+    r49_template_wait_ok<std::memory_order::acquire>(a);
+    aref.wait(0, std::memory_order_relaxed);
+    aref.wait(0, std::memory_order_consume);
+    aref.wait(0, std::memory_order_acquire);
+    aref.wait(0, std::memory_order_seq_cst);
+    flag.wait(false, std::memory_order::relaxed);
+    flag.wait(false, std::memory_order::consume);
+    flag.wait(false, std::memory_order::acquire);
+    flag.wait(false, std::memory_order::seq_cst);
+    (void)flag.test(std::memory_order::relaxed);
+    (void)flag.test(std::memory_order::consume);
+    (void)flag.test(std::memory_order::acquire);
+    (void)flag.test(std::memory_order::seq_cst);
+    std::atomic_wait_explicit(&a, 0, std::memory_order::relaxed);
+    std::atomic_wait_explicit(&a, 0, std::memory_order::consume);
+    std::atomic_wait_explicit(&a, 0, std::memory_order::acquire);
+    std::atomic_wait_explicit(&a, 0, std::memory_order::seq_cst);
+    std::atomic_flag_wait_explicit(&flag, false, std::memory_order::acquire);
+    (void)std::atomic_flag_test_explicit(&flag, std::memory_order::acquire);
+
+    // All valid store orders on clear
+    flag.clear(std::memory_order::relaxed);
+    flag.clear(std::memory_order::release);
+    flag.clear(std::memory_order::seq_cst);
+    std::atomic_flag_clear_explicit(&flag, std::memory_order::relaxed);
+    std::atomic_flag_clear_explicit(&flag, std::memory_order::release);
+    std::atomic_flag_clear_explicit(&flag, std::memory_order::seq_cst);
+
+    // RMW test_and_set allows all six orders
+    (void)flag.test_and_set(std::memory_order::relaxed);
+    (void)flag.test_and_set(std::memory_order::consume);
+    (void)flag.test_and_set(std::memory_order::acquire);
+    (void)flag.test_and_set(std::memory_order::release);
+    (void)flag.test_and_set(std::memory_order::acq_rel);
+    (void)flag.test_and_set(std::memory_order::seq_cst);
+    (void)std::atomic_flag_test_and_set_explicit(&flag, std::memory_order::release);
+    (void)std::atomic_flag_test_and_set_explicit(&flag, std::memory_order::acq_rel);
+
+    // Valid shared_ptr free atomic_*_explicit calls
+    std::shared_ptr<int> sp_exp;
+    (void)std::atomic_load_explicit(&sp, std::memory_order::acquire);
+    std::atomic_store_explicit(&sp, sp, std::memory_order::release);
+    (void)std::atomic_compare_exchange_weak_explicit(&sp, &sp_exp, sp, std::memory_order::acq_rel, std::memory_order::acquire);
+    (void)std::atomic_compare_exchange_strong_explicit(&sp, &sp_exp, sp, std::memory_order::seq_cst, std::memory_order::relaxed);
+
+    // Runtime / non-const / defaulted-param orders must not warn
+    a.wait(0, runtime_ord);
+    a.wait(0, defaulted_param);
+    flag.clear(runtime_ord);
+    std::memory_order mut_ord = std::memory_order::release;
+    const std::memory_order& mut_ref = mut_ord;
+    a.wait(0, mut_ord);
+    a.wait(0, mut_ref);
+
+    // Discarded if constexpr and unevaluated operands must not warn
+    if constexpr (false) {
+        a.wait(0, std::memory_order_release);
+        flag.clear(std::memory_order_acquire);
+    }
+    (void)noexcept(a.wait(0, std::memory_order_release));
+}
+
 #pragma clang diagnostic pop

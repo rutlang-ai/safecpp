@@ -4894,6 +4894,10 @@ std::optional<MemOrder> extract_memory_order(const ASTContext& ctx,
             e = ce->getSubExpr();
         } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
             e = ewc->getSubExpr();
+        } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+            e = mte->getSubExpr();
+        } else if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = snttp->getReplacement();
         } else {
             break;
         }
@@ -4910,8 +4914,14 @@ std::optional<MemOrder> extract_memory_order(const ASTContext& ctx,
         if (const auto* ecd = dyn_cast<EnumConstantDecl>(vd)) {
             if (auto mo = mem_order_from_name(ecd->getName())) return mo;
         }
-        if (const auto* var = dyn_cast<VarDecl>(vd)) {
-            if (var->isConstexpr() || var->getType().isConstQualified()) {
+        if (const auto* var = dyn_cast<VarDecl>(vd);
+            var && !isa<ParmVarDecl>(var) && !var->getType().isVolatileQualified()) {
+            const QualType vty = var->getType();
+            const bool is_const_alias =
+                var->isConstexpr() || vty.isConstQualified() ||
+                (vty->isReferenceType() && !vty.getNonReferenceType().isVolatileQualified() &&
+                 vty.getNonReferenceType().isConstQualified());
+            if (is_const_alias) {
                 if (const Expr* init = var->getAnyInitializer()) {
                     if (auto mo = extract_memory_order(ctx, init, depth + 1)) return mo;
                 }
@@ -23769,22 +23779,45 @@ public:
                 }
             }
 
-            // Check (b): std::atomic / std::atomic_ref member calls (direct or via PMF).
+            // Check (b): std::atomic / std::atomic_ref / std::atomic_flag member calls
+            // (direct, PMF, or via std::invoke).
             if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
-                if (md->getIdentifier() &&
-                    (is_std_atomic_record(md->getParent()) ||
-                     (mce && is_std_atomic_record(get_member_call_receiver_record(mce))) ||
-                     (target.receiver &&
-                      is_std_atomic_record(get_receiver_record(target.receiver))))) {
+                if (md->getIdentifier()) {
+                    const CXXRecordDecl* parent_rd = md->getParent();
+                    const CXXRecordDecl* mce_recv_rd =
+                        mce ? get_member_call_receiver_record(mce) : nullptr;
+                    const CXXRecordDecl* target_recv_rd =
+                        target.receiver ? get_receiver_record(target.receiver) : nullptr;
+                    const bool is_atomic =
+                        is_std_atomic_record(parent_rd) ||
+                        is_std_atomic_record(mce_recv_rd) ||
+                        is_std_atomic_record(target_recv_rd);
+                    const bool is_atomic_flag =
+                        !is_atomic &&
+                        (is_std_atomic_flag_record(parent_rd) ||
+                         is_std_atomic_flag_record(mce_recv_rd) ||
+                         is_std_atomic_flag_record(target_recv_rd));
                     const llvm::StringRef mname = md->getName();
-                    if (mname == "load") {
-                        check_atomic_load_order(call, arg_offset + 0);
-                    } else if (mname == "store") {
-                        check_atomic_store_order(call, arg_offset + 1);
-                    } else if (mname == "compare_exchange_weak" ||
-                               mname == "compare_exchange_strong") {
-                        if (call->getNumArgs() >= arg_offset + 4) {
-                            check_atomic_cmpxchg_order(call, arg_offset + 2, arg_offset + 3);
+                    if (is_atomic) {
+                        if (mname == "load") {
+                            check_atomic_load_order(call, arg_offset + 0);
+                        } else if (mname == "store") {
+                            check_atomic_store_order(call, arg_offset + 1);
+                        } else if (mname == "wait") {
+                            check_atomic_load_order(call, arg_offset + 1);
+                        } else if (mname == "compare_exchange_weak" ||
+                                   mname == "compare_exchange_strong") {
+                            if (call->getNumArgs() >= arg_offset + 4) {
+                                check_atomic_cmpxchg_order(call, arg_offset + 2, arg_offset + 3);
+                            }
+                        }
+                    } else if (is_atomic_flag) {
+                        if (mname == "test") {
+                            check_atomic_load_order(call, arg_offset + 0);
+                        } else if (mname == "clear") {
+                            check_atomic_store_order(call, arg_offset + 0);
+                        } else if (mname == "wait") {
+                            check_atomic_load_order(call, arg_offset + 1);
                         }
                     }
                 }
@@ -23827,10 +23860,16 @@ public:
             if (is_global_or_std_context(fn->getDeclContext())) {
                 if (name == "atomic_thread_fence") {
                     check_atomic_fence_order(call, arg_offset + 0);
-                } else if (name == "atomic_load_explicit") {
+                } else if (name == "atomic_load_explicit" ||
+                           name == "atomic_flag_test_explicit") {
                     check_atomic_load_order(call, arg_offset + 1);
+                } else if (name == "atomic_wait_explicit" ||
+                           name == "atomic_flag_wait_explicit") {
+                    check_atomic_load_order(call, arg_offset + 2);
                 } else if (name == "atomic_store_explicit") {
                     check_atomic_store_order(call, arg_offset + 2);
+                } else if (name == "atomic_flag_clear_explicit") {
+                    check_atomic_store_order(call, arg_offset + 1);
                 } else if (name == "atomic_compare_exchange_weak_explicit" ||
                            name == "atomic_compare_exchange_strong_explicit") {
                     check_atomic_cmpxchg_order(call, arg_offset + 3, arg_offset + 4);

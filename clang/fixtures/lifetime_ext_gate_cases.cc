@@ -1464,6 +1464,9 @@ template <typename T, typename... Args>
 unique_ptr<T> make_unique(Args&&...);
 
 template <typename T>
+class weak_ptr;
+
+template <typename T>
 class [[clang::annotate("safecpp.allow_view_field")]] __shared_ptr {
 protected:
     T* ptr_ = nullptr;
@@ -1471,6 +1474,7 @@ protected:
 public:
     __shared_ptr() = default;
     explicit __shared_ptr(T* p) : ptr_(p) {}
+    ~__shared_ptr() {}
     void reset() noexcept { ptr_ = nullptr; }
     template <typename Y>
     void reset(Y* p) {
@@ -1492,6 +1496,8 @@ public:
     shared_ptr(decltype(nullptr)) noexcept {}
     explicit shared_ptr(T* p) : __shared_ptr<T>(p) {}
     shared_ptr(unique_ptr<T>&& o) noexcept : __shared_ptr<T>(o.release()) {}
+    template <typename Y>
+    explicit shared_ptr(const weak_ptr<Y>&) {}
     template <typename Y>
     shared_ptr(const shared_ptr<Y>&, T* ptr) noexcept : __shared_ptr<T>(ptr) {}
     template <typename Y>
@@ -1519,8 +1525,31 @@ template <typename T>
 class weak_ptr {
 public:
     weak_ptr() noexcept = default;
-    weak_ptr(const shared_ptr<T>&) noexcept {}
-    weak_ptr& operator=(const shared_ptr<T>&) noexcept { return *this; }
+    ~weak_ptr() {}
+    weak_ptr(const weak_ptr&) noexcept = default;
+    weak_ptr(weak_ptr&&) noexcept = default;
+    template <typename Y>
+    weak_ptr(const shared_ptr<Y>&) noexcept {}
+    template <typename Y>
+    weak_ptr(const weak_ptr<Y>&) noexcept {}
+    template <typename Y>
+    weak_ptr(weak_ptr<Y>&&) noexcept {}
+    weak_ptr& operator=(const weak_ptr&) noexcept = default;
+    weak_ptr& operator=(weak_ptr&&) noexcept = default;
+    template <typename Y>
+    weak_ptr& operator=(const shared_ptr<Y>&) noexcept {
+        return *this;
+    }
+    template <typename Y>
+    weak_ptr& operator=(const weak_ptr<Y>&) noexcept {
+        return *this;
+    }
+    template <typename Y>
+    weak_ptr& operator=(weak_ptr<Y>&&) noexcept {
+        return *this;
+    }
+    void reset() noexcept {}
+    void swap(weak_ptr&) noexcept {}
     shared_ptr<T> lock() const noexcept;
 };
 
@@ -17846,6 +17875,373 @@ void bad_r40_lambda_capture_smart_ptr() {
         (void)keep15;
     }
     use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ===========================================================================
+// Round 41 (PRRT_kwDOWaTJHM7Kgqf-, PRRT_kwDOWaTJHM7KgqgG):
+//   1. Process temporary smart-pointer destruction at full-expression boundaries
+//   2. Preserve shared pointee identity through std::weak_ptr::lock()
+// ===========================================================================
+
+struct R41Holder {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct R41CustomUniqueBox {
+    std::unique_ptr<std::vector<int>> u;
+    explicit R41CustomUniqueBox(std::unique_ptr<std::vector<int>> p) : u(std::move(p)) {}
+};
+
+struct R41WeakBox {
+    std::weak_ptr<std::vector<int>> w;
+};
+
+std::shared_ptr<std::vector<int>> r41_get_cached_shared();
+std::unique_ptr<std::vector<int>> r41_make_custom_unique();
+void r41_consume_int(int);
+
+void bad_r41_temp_smart_ptr_full_expr_dtor(bool cond) {
+    // Direct Codex repro: owning shared_ptr temporary used as receiver dies at semicolon.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = std::shared_ptr<std::vector<int>>(std::move(p1))->begin();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Owning unique_ptr move temporary used as receiver dies at semicolon.
+    auto u2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = std::unique_ptr<std::vector<int>>(std::move(u2))->begin();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary make_shared / make_unique / custom unique_ptr factory used as receiver.
+    auto it3 = std::make_shared<std::vector<int>>(1, 42)->begin();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it4 = std::make_unique<std::vector<int>>(1, 42)->begin();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto it5 = r41_make_custom_unique()->begin();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary static_pointer_cast / std::exchange moving sole owner.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = std::static_pointer_cast<std::vector<int>>(std::move(p6))->begin();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = std::exchange(p7, nullptr)->begin();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary data() pointer in initializer and assignment.
+    auto* raw8 = std::make_unique<std::vector<int>>(1, 42)->data();
+    use_int(*raw8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto u9 = std::make_unique<std::vector<int>>(1, 42);
+    int* q9 = nullptr;
+    q9 = std::unique_ptr<std::vector<int>>(std::move(u9))->data();
+    use_int(*q9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary destroyed in if-condition, short-circuiting && / ||, and ternary.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    if (std::shared_ptr<std::vector<int>>(std::move(p10))->empty()) {}
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    if (cond && std::shared_ptr<std::vector<int>>(std::move(p11))->empty()) {}
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = (cond ? std::make_shared<std::vector<int>>(1, 42) : p12)->begin();
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Composite temporaries holding moved smart pointers (aggregate, pair, vector, custom box).
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = R41Holder{std::move(p13)}.sp->begin();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = std::pair<std::shared_ptr<std::vector<int>>, int>(std::move(p14), 1).first->begin();
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = std::array<std::shared_ptr<std::vector<int>>, 1>{std::move(p15)}[0]->begin();
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto u16 = std::make_unique<std::vector<int>>(1, 42);
+    auto it16 = u16->begin();
+    (void)R41CustomUniqueBox(std::move(u16)).u->size();
+    use_int(*it16); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Aliasing shared_ptr temporary moving its own vector's control block.
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto* raw17 = std::shared_ptr<int>(std::move(p17), p17->data()).get();
+    use_int(*raw17); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary unique_ptr swap destroys the swapped-out old allocation at the semicolon.
+    auto u18 = std::make_unique<std::vector<int>>(1, 42);
+    auto it18 = u18->begin();
+    std::make_unique<std::vector<int>>(1, 99).swap(u18);
+    use_int(*it18); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r41_temp_smart_ptr_safe(bool cond) {
+    int acc = 0;
+
+    // Copied shared_ptr temporary dies, but `p` still owns the vector.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = std::shared_ptr<std::vector<int>>(p1)->begin();
+    acc += *it1;
+
+    // Copy-elided / moved into `q`: `q` owns the vector.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto q2 = std::shared_ptr<std::vector<int>>(std::move(p2));
+    auto it2 = q2->begin();
+    acc += *it2;
+
+    // Lifetime-extended const reference keeps temporary alive for scope.
+    const auto& q3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = q3->begin();
+    acc += *it3;
+
+    // Dereferenced BEFORE the full-expression ends.
+    int x4 = *std::make_shared<std::vector<int>>(1, 42)->begin();
+    acc += x4;
+
+    // Passed into a call within the same full-expression.
+    r41_consume_int(*std::make_shared<std::vector<int>>(1, 42)->begin());
+
+    // By-value constructor parameter consumes temporary without invalidating constructed owner.
+    auto u5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = u5->begin();
+    R41CustomUniqueBox box5(std::move(u5));
+    acc += *it5;
+    (void)box5;
+
+    // Short-circuiting with copied shared_ptr temporary keeps `p` alive.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    if (cond && std::shared_ptr<std::vector<int>>(p6)->empty()) {}
+    acc += *it6;
+
+    // Ternary of copied shared_ptr temporaries keeps both owners alive.
+    auto p7a = std::make_shared<std::vector<int>>(1, 42);
+    auto p7b = std::make_shared<std::vector<int>>(1, 99);
+    auto it7 = (cond ? std::shared_ptr<std::vector<int>>(p7a)
+                     : std::shared_ptr<std::vector<int>>(p7b))
+                   ->begin();
+    acc += *it7;
+
+    // Move-assignment from temporary consumes temporary before its dtor runs.
+    std::unique_ptr<std::vector<int>> u8;
+    u8 = std::make_unique<std::vector<int>>(1, 42);
+    auto it8 = u8->begin();
+    acc += *it8;
+
+    // Moving subobject out of temporary pair transfers ownership into `q9`.
+    auto u9 = std::make_unique<std::vector<int>>(1, 42);
+    auto it9 = u9->begin();
+    auto q9 = std::pair<std::unique_ptr<std::vector<int>>, int>(std::move(u9), 1).first;
+    acc += *it9;
+    (void)q9;
+
+    // Opaque function returning shared_ptr may share external ownership: zero false positive.
+    auto it10 = r41_get_cached_shared()->begin();
+    acc += *it10;
+
+    // Temporary unique_ptr::release() detaches before temporary dtor runs.
+    auto* raw11 = std::make_unique<std::vector<int>>(1, 42).release();
+    acc += raw11->front();
+
+    // Aliasing shared_ptr temporary pointing to live local vector does not invalidate local vector.
+    std::vector<int> local12(1, 42);
+    auto owner12 = std::make_shared<int>(0);
+    auto it12 = std::shared_ptr<std::vector<int>>(std::move(owner12), &local12)->begin();
+    acc += *it12;
+
+    // Immediate lambda dereference happens before full-expression temporary dtor.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    acc += *[q13 = std::move(p13)] { return q13->begin(); }();
+
+    return acc;
+}
+
+void bad_r41_weak_ptr_lock(bool cond,
+                           std::shared_ptr<CastDerived> param_d,
+                           std::weak_ptr<std::vector<int>> param_w) {
+    // Direct Codex repro: weak_ptr::lock() preserves shared pointee identity.
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w1 = a1;
+    auto b1 = w1.lock();
+    auto it1 = b1->begin();
+    a1->clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Reverse direction: mutating through locked shared_ptr invalidates original's iterator.
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w2(a2);
+    auto b2 = w2.lock();
+    auto it2 = a2->begin();
+    b2->clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // lock() may return empty, so `b3` must NOT suppress `a3.reset()` invalidation.
+    auto a3 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w3 = a3;
+    auto b3 = w3.lock();
+    auto it3 = b3->begin();
+    a3.reset();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // weak_ptr itself MUST NOT keep shared_ptr allocation alive.
+    auto a4 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w4 = a4;
+    auto it4 = a4->begin();
+    a4.reset();
+    (void)w4;
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Assignment, copy, move, swap, and std::exchange propagate observed identity.
+    auto a5 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w5a;
+    w5a = a5;
+    auto w5b = w5a;
+    auto w5c = std::move(w5b);
+    std::weak_ptr<std::vector<int>> w5d;
+    w5d.swap(w5c);
+    auto w5e = std::exchange(w5d, std::weak_ptr<std::vector<int>>{});
+    auto b5 = w5e.lock();
+    auto it5 = b5->begin();
+    a5->clear();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Conditional weak_ptr assignment joined across CFG paths.
+    auto a6 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w6;
+    if (cond) w6 = a6;
+    auto b6 = w6.lock();
+    auto it6 = b6->begin();
+    a6->clear();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Struct field and container holding weak_ptr.
+    auto a7 = std::make_shared<std::vector<int>>(1, 42);
+    R41WeakBox box7{a7};
+    auto b7 = box7.w.lock();
+    auto it7 = b7->begin();
+    a7->clear();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a8 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::weak_ptr<std::vector<int>>> ws8;
+    ws8.push_back(a8);
+    auto b8 = ws8[0].lock();
+    auto it8 = b8->begin();
+    a8->clear();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Aliasing shared_ptr -> weak_ptr -> lock() preserves stored-pointer target.
+    std::vector<int> v9(1, 42);
+    auto owner9 = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias9(owner9, &v9);
+    std::weak_ptr<std::vector<int>> w9 = alias9;
+    auto b9 = w9.lock();
+    auto it9 = b9->begin();
+    v9.clear();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Direct shared_ptr construction from weak_ptr + derived-to-base weak_ptr conversion.
+    auto a10 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w10 = a10;
+    std::shared_ptr<std::vector<int>> b10(w10);
+    auto it10 = b10->begin();
+    a10->clear();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::weak_ptr<CastBase> w11;
+    w11 = param_d;
+    auto b11 = w11.lock();
+    auto it11 = b11->v.begin();
+    param_d->v.clear();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Repeated lock() on the same weak_ptr parameter shares identity.
+    auto b12a = param_w.lock();
+    auto b12b = param_w.lock();
+    auto it12 = b12a->begin();
+    b12b->clear();
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary lock() receiver followed by clear() or after a.reset().
+    auto a13 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w13 = a13;
+    auto it13 = w13.lock()->begin();
+    a13->clear();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r41_weak_ptr_safe() {
+    int acc = 0;
+
+    // Default-constructed weak_ptr does not alias `a`.
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w1;
+    auto b1 = w1.lock();
+    if (b1) {
+        auto it1 = b1->begin();
+        a1->clear();
+        acc += *it1;
+    }
+
+    // Reset weak_ptr does not alias `a`.
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w2 = a2;
+    w2.reset();
+    auto b2 = w2.lock();
+    if (b2) {
+        auto it2 = b2->begin();
+        a2->clear();
+        acc += *it2;
+    }
+
+    // Empty-assigned weak_ptr does not alias `a`.
+    auto a3 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w3 = a3;
+    w3 = std::weak_ptr<std::vector<int>>{};
+    auto b3 = w3.lock();
+    if (b3) {
+        auto it3 = b3->begin();
+        a3->clear();
+        acc += *it3;
+    }
+
+    // Swapping with empty weak_ptr detaches `w4` from `a4`.
+    auto a4 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w4 = a4;
+    std::weak_ptr<std::vector<int>> w4_empty;
+    std::swap(w4, w4_empty);
+    auto b4 = w4.lock();
+    if (b4) {
+        auto it4 = b4->begin();
+        a4->clear();
+        acc += *it4;
+    }
+
+    // Temporary lock() while `a5` remains alive does not invalidate iterator at semicolon.
+    auto a5 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w5 = a5;
+    auto it5 = w5.lock()->begin();
+    acc += *it5;
+
+    // Resetting or destroying weak_ptr never invalidates `a6`'s iterator.
+    auto a6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = a6->begin();
+    {
+        std::weak_ptr<std::vector<int>> w6 = a6;
+        w6.reset();
+    }
+    acc += *it6;
+
+    return acc;
 }
 
 }  // namespace lifetime_ext_tests

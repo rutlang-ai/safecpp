@@ -3898,6 +3898,335 @@ int ok_safe_cases(std::shared_ptr<std::vector<int>> param_p, Holder& param_h) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round41_temp_smart_ptr_dtor_and_weak_ptr_lock(self):
+        src = self.root / 'r41_temp_smart_ptr_weak_lock.cc'
+        src.write_text('''#include <memory>
+#include <utility>
+#include <vector>
+
+struct Holder {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct CustomUniqueBox {
+    std::unique_ptr<std::vector<int>> u;
+    explicit CustomUniqueBox(std::unique_ptr<std::vector<int>> p) : u(std::move(p)) {}
+};
+
+struct WeakBox {
+    std::weak_ptr<std::vector<int>> w;
+};
+
+struct Base {
+    std::vector<int> v{1, 2, 3};
+    virtual ~Base() = default;
+};
+
+struct Derived : Base {};
+
+void consume_int(int);
+std::shared_ptr<std::vector<int>> get_cached_shared();
+std::unique_ptr<std::vector<int>> make_custom_unique();
+
+#ifdef TEST_TEMP_SHARED_MOVE_REPRO_BAD
+int bad_temp_shared_move_repro() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = std::shared_ptr<std::vector<int>>(std::move(p))->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_UNIQUE_MOVE_BAD
+int bad_temp_unique_move() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    auto it = std::unique_ptr<std::vector<int>>(std::move(u))->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_MAKE_SHARED_BAD
+int bad_temp_make_shared() {
+    auto it = std::make_shared<std::vector<int>>(1, 42)->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_MAKE_UNIQUE_BAD
+int bad_temp_make_unique() {
+    auto it = std::make_unique<std::vector<int>>(1, 42)->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_STATIC_CAST_BAD
+int bad_temp_static_cast() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = std::static_pointer_cast<std::vector<int>>(std::move(p))->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_EXCHANGE_BAD
+int bad_temp_exchange() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = std::exchange(p, nullptr)->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_MAKE_UNIQUE_DATA_BAD
+int bad_temp_make_unique_data() {
+    auto p_raw = std::make_unique<std::vector<int>>(1, 42)->data();
+    return *p_raw;
+}
+#endif
+
+#ifdef TEST_TEMP_ASSIGN_DATA_BAD
+int bad_temp_assign_data() {
+    auto u = std::make_unique<std::vector<int>>(1, 42);
+    int* q = nullptr;
+    q = std::unique_ptr<std::vector<int>>(std::move(u))->data();
+    return *q;
+}
+#endif
+
+#ifdef TEST_TEMP_SHORT_CIRCUIT_BAD
+int bad_temp_short_circuit(bool cond) {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    if (cond && std::shared_ptr<std::vector<int>>(std::move(p))->empty()) {}
+    return *it;
+}
+#endif
+
+#ifdef TEST_TEMP_COMPOSITE_HOLDER_BAD
+int bad_temp_composite_holder() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = Holder{std::move(p)}.sp->begin();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_LOCK_REPRO_BAD
+int bad_weak_lock_repro() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w = a;
+    auto b = w.lock();
+    auto it = b->begin();
+    a->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_LOCK_B_CLEAR_A_ITER_BAD
+int bad_weak_lock_b_clear_a_iter() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w(a);
+    auto b = w.lock();
+    auto it = a->begin();
+    b->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_LOCK_A_RESET_BAD
+int bad_weak_lock_a_reset() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w = a;
+    auto b = w.lock();
+    auto it = b->begin();
+    a.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_DOES_NOT_KEEP_ALIVE_BAD
+int bad_weak_does_not_keep_alive() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w = a;
+    auto it = a->begin();
+    a.reset();
+    (void)w;
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_COPY_MOVE_SWAP_EXCHANGE_BAD
+int bad_weak_copy_move_swap_exchange() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w;
+    w = a;
+    auto w2 = w;
+    auto w3 = std::move(w2);
+    std::weak_ptr<std::vector<int>> w4;
+    w4.swap(w3);
+    auto old = std::exchange(w4, {});
+    auto b = old.lock();
+    auto it = b->begin();
+    a->clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_ALIASING_LOCK_BAD
+int bad_weak_aliasing_lock() {
+    std::vector<int> v{1, 2, 3};
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<std::vector<int>> alias(owner, &v);
+    std::weak_ptr<std::vector<int>> w = alias;
+    auto b = w.lock();
+    auto it = b->begin();
+    v.clear();
+    return *it;
+}
+#endif
+
+#ifdef TEST_WEAK_STRUCT_AND_VECTOR_BAD
+int bad_weak_struct_and_vector() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    WeakBox box{a};
+    auto b = box.w.lock();
+    auto it = b->begin();
+    a->clear();
+    return *it;
+}
+#endif
+
+int ok_round41_safe_cases(bool cond) {
+    int acc = 0;
+
+    // Copied shared_ptr temporary leaves `p` owning the vector.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = std::shared_ptr<std::vector<int>>(p1)->begin();
+    acc += *it1;
+
+    // Copy-elided into `q`.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto q2 = std::shared_ptr<std::vector<int>>(std::move(p2));
+    auto it2 = q2->begin();
+    acc += *it2;
+
+    // Lifetime-extended const reference.
+    const auto& q3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = q3->begin();
+    acc += *it3;
+
+    // Dereference before full-expression ends.
+    int x4 = *std::make_shared<std::vector<int>>(1, 42)->begin();
+    acc += x4;
+    consume_int(*std::make_shared<std::vector<int>>(1, 42)->begin());
+
+    // By-value constructor parameter consumes temporary cleanly.
+    auto u5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = u5->begin();
+    CustomUniqueBox box5(std::move(u5));
+    acc += *it5;
+    (void)box5;
+
+    // Move-assignment from temporary consumes temporary.
+    std::unique_ptr<std::vector<int>> u6;
+    u6 = std::make_unique<std::vector<int>>(1, 42);
+    auto it6 = u6->begin();
+    acc += *it6;
+
+    // Short-circuiting with copied shared_ptr temporary.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    if (cond && std::shared_ptr<std::vector<int>>(p7)->empty()) {}
+    acc += *it7;
+
+    // Opaque shared_ptr getter and released unique_ptr temporary.
+    auto it8 = get_cached_shared()->begin();
+    acc += *it8;
+    auto* raw9 = std::make_unique<std::vector<int>>(1, 42).release();
+    acc += raw9->front();
+
+    // Default-constructed / reset / empty-assigned weak_ptr does not alias `a`.
+    auto a10 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w10;
+    if (auto b10 = w10.lock()) {
+        auto it10 = b10->begin();
+        a10->clear();
+        acc += *it10;
+    }
+    auto a11 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w11 = a11;
+    w11.reset();
+    if (auto b11 = w11.lock()) {
+        auto it11 = b11->begin();
+        a11->clear();
+        acc += *it11;
+    }
+    auto a12 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w12 = a12;
+    w12 = {};
+    if (auto b12 = w12.lock()) {
+        auto it12 = b12->begin();
+        a12->clear();
+        acc += *it12;
+    }
+
+    // Temporary w.lock()->begin() while `a13` remains alive.
+    auto a13 = std::make_shared<std::vector<int>>(1, 42);
+    std::weak_ptr<std::vector<int>> w13 = a13;
+    auto it13 = w13.lock()->begin();
+    acc += *it13;
+
+    // Resetting/destroying weak_ptr never invalidates `a14`'s iterator.
+    auto a14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = a14->begin();
+    {
+        std::weak_ptr<std::vector<int>> w14 = a14;
+        w14.reset();
+    }
+    acc += *it14;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_TEMP_SHARED_MOVE_REPRO_BAD',
+            '-DTEST_TEMP_UNIQUE_MOVE_BAD',
+            '-DTEST_TEMP_MAKE_SHARED_BAD',
+            '-DTEST_TEMP_MAKE_UNIQUE_BAD',
+            '-DTEST_TEMP_STATIC_CAST_BAD',
+            '-DTEST_TEMP_EXCHANGE_BAD',
+            '-DTEST_TEMP_MAKE_UNIQUE_DATA_BAD',
+            '-DTEST_TEMP_ASSIGN_DATA_BAD',
+            '-DTEST_TEMP_SHORT_CIRCUIT_BAD',
+            '-DTEST_TEMP_COMPOSITE_HOLDER_BAD',
+            '-DTEST_WEAK_LOCK_REPRO_BAD',
+            '-DTEST_WEAK_LOCK_B_CLEAR_A_ITER_BAD',
+            '-DTEST_WEAK_LOCK_A_RESET_BAD',
+            '-DTEST_WEAK_DOES_NOT_KEEP_ALIVE_BAD',
+            '-DTEST_WEAK_COPY_MOVE_SWAP_EXCHANGE_BAD',
+            '-DTEST_WEAK_ALIASING_LOCK_BAD',
+            '-DTEST_WEAK_STRUCT_AND_VECTOR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -10105,4 +10105,257 @@ int ok_swap_nested_container_ptr_other_cleared_safe() {
     return *it;
 }
 
+// ===========================================================================
+// Built-in comma operator (`BO_Comma`) propagation vs overloaded `operator,`
+// ===========================================================================
+
+void comma_log_event();
+void comma_consume_int(int);
+
+struct CommaFieldElem {
+    int x = 0;
+};
+
+struct CommaOverloadTag {
+    int safe_val = 42;
+    std::vector<int> other_vec;
+
+    int* operator,(int*) { return &safe_val; }
+    std::vector<int>* operator,(std::vector<int>*) { return &other_vec; }
+};
+
+struct FreeCommaTag {
+    int safe_val = 7;
+};
+
+inline int* operator,(FreeCommaTag& tag, int*) { return &tag.safe_val; }
+
+// --- Positive (must warn) ---
+
+int bad_comma_vector_data_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = (comma_log_event(), v.data());
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_nested_vector_data_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = (comma_log_event(), comma_log_event(), v.data());
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_right_nested_vector_data_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = (comma_log_event(), (comma_log_event(), v.data()));
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_element_ref_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int& r = (comma_log_event(), v[0]);
+    v.clear();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_addr_of_element_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = &(comma_log_event(), v[0]);
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_addr_of_subobject_dangling() {
+    std::vector<CommaFieldElem> v;
+    int* p = &(comma_log_event(), v[0].x);
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_base_member_addr_of_dangling() {
+    std::vector<CommaFieldElem> v;
+    int* p = &((comma_log_event(), v[0]).x);
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_iterator_dangling() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto it = (comma_log_event(), v.begin());
+    v.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_comma_string_view_dangling() {
+    std::string s;
+    std::string_view sv = (comma_log_event(), s);
+    s.push_back('!');
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_container_ptr_rhs_dangling() {
+    std::vector<int> v;
+    auto* vp = (comma_log_event(), &v);
+    int* p = vp->data();
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_container_ptr_mutate_dangling() {
+    std::vector<int> v;
+    auto* vp = (comma_log_event(), &v);
+    int* p = v.data();
+    vp->clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_addr_of_container_dangling() {
+    std::vector<int> v;
+    auto* vp = &(comma_log_event(), v);
+    int* p = vp->data();
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_container_ref_dangling() {
+    std::vector<int> v;
+    auto& vr = (comma_log_event(), v);
+    int* p = vr.data();
+    v.clear();
+    return *p; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_comma_tuple_binding_dangling() {
+    std::map<int, int> m;
+    auto [it, ok] = (comma_log_event(), m.try_emplace(1, 2));
+    (void)ok;
+    m.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+auto bad_comma_local_borrow_in_lambda() {
+    int x = 1;
+    int* p = (comma_log_event(), &x);
+    return [p]() { return *p; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_comma_escaping_lambda_return() {
+    int x = 1;
+    return (comma_log_event(), [&x]() { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_comma_lhs_invalidated_alias_still_diagnosed() {
+    std::vector<int> v;
+    int* p = v.data();
+    v.clear();
+    auto& vr = (comma_consume_int(*p), v); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return static_cast<int>(vr.size());
+}
+
+int bad_comma_invalidated_elem_ref_rebound() {
+    std::vector<int> v;
+    int& r = v[0];
+    v.clear();
+    int& r2 = (comma_log_event(), r); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    return r2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+std::size_t bad_comma_move_consumed() {
+    std::vector<int> v;
+    std::vector<int> v2 = (comma_log_event(), std::move(v));
+    (void)v2;
+    return v.size(); // expected-warning {{use of object after std::move}}
+}
+
+// --- Negative (must NOT warn) ---
+
+int ok_comma_vector_data_not_invalidated() {
+    std::vector<int> v;
+    v.push_back(1);
+    int* p = (comma_log_event(), v.data());
+    return *p;
+}
+
+int ok_comma_lhs_mutates_before_rhs_acquires() {
+    std::vector<int> v;
+    int* p = (v.push_back(1), v.data());
+    return *p;
+}
+
+int ok_comma_pointer_element_value_read_not_invalidated() {
+    std::vector<int*> vp;
+    int* p = (comma_log_event(), vp[0]);
+    vp.clear();
+    return *p;
+}
+
+int ok_comma_overloaded_member_operator_not_unwrapped() {
+    std::vector<int> v;
+    v.push_back(1);
+    CommaOverloadTag tag;
+    int* p = (tag, v.data());
+    v.clear();
+    return *p;
+}
+
+int ok_comma_overloaded_free_operator_not_unwrapped() {
+    std::vector<int> v;
+    v.push_back(1);
+    FreeCommaTag tag;
+    int* p = (tag, v.data());
+    v.clear();
+    return *p;
+}
+
+int ok_comma_overloaded_container_ptr_not_unwrapped() {
+    std::vector<int> v;
+    CommaOverloadTag tag;
+    auto* vp = (tag, &v);
+    int* p = vp->data();
+    v.clear();
+    return *p;
+}
+
+int ok_comma_rebind_alias_ptr_before_deref() {
+    std::vector<int> v;
+    auto it = v.begin();
+    v.clear();
+    auto* pit = (comma_log_event(), &it);
+    *pit = v.begin();
+    return **pit;
+}
+
+int ok_comma_addr_of_comma_alias_ptr_before_deref() {
+    std::vector<int> v;
+    auto it = v.begin();
+    v.clear();
+    auto* pit = &(comma_log_event(), it);
+    *pit = v.begin();
+    return **pit;
+}
+
+int ok_comma_rebind_alias_via_comma_lhs() {
+    std::vector<int> v;
+    auto it = v.begin();
+    v.clear();
+    (comma_log_event(), it) = v.begin();
+    return *it;
+}
+
+int ok_comma_reset_moved_vector_via_comma_receiver() {
+    std::vector<int> v;
+    std::vector<int> v2 = std::move(v);
+    (void)v2;
+    (comma_log_event(), v).clear();
+    return static_cast<int>(v.size());
+}
+
 }  // namespace lifetime_ext_tests

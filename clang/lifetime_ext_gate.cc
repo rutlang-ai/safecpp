@@ -1707,6 +1707,7 @@ class LifetimeExtGateVisitor : public RecursiveASTVisitor<LifetimeExtGateVisitor
     llvm::DenseSet<const FunctionDecl*> analyzed_functions;
     llvm::DenseSet<const FunctionDecl*> traversed_lambda_specs;
     llvm::DenseSet<const CallExpr*> assign_lhs_std_get_calls;
+    llvm::DenseSet<const Stmt*> deferred_comma_exprs;
     llvm::DenseSet<const CXXRecordDecl*> checked_records;
     llvm::DenseSet<std::pair<unsigned, uint8_t>> reported;
 
@@ -1878,6 +1879,13 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             extract_container_keys(cond->getTrueExpr(), st, out);
             extract_container_keys(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_container_keys(bo->getRHS(), st, out);
+            }
             return;
         }
 
@@ -2105,6 +2113,12 @@ private:
             return expr_container_may_be_unknown(cond->getTrueExpr(), st) ||
                    expr_container_may_be_unknown(cond->getFalseExpr(), st);
         }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_container_may_be_unknown(bo->getRHS(), st);
+            }
+            return false;
+        }
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
                 const auto rit = st.container_refs.find(vd);
@@ -2123,6 +2137,12 @@ private:
         if (!sub) {
             out.may_be_unknown = true;
             return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(sub)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_addr_of_record_keys(bo->getRHS(), st, out);
+                return;
+            }
         }
         const QualType sub_ty = sub->getType().getNonReferenceType().getCanonicalType();
         if (!sub_ty->isRecordType() || is_non_owning_view_type(sub_ty) ||
@@ -2198,6 +2218,15 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             extract_container_ptr_keys(cond->getTrueExpr(), st, out);
             extract_container_ptr_keys(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_container_ptr_keys(bo->getRHS(), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
             return;
         }
 
@@ -2529,6 +2558,13 @@ private:
             return res;
         }
 
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return resolve_tuple_var_targets(bo->getRHS(), st, false);
+            }
+            return res;
+        }
+
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
                 return resolve_tuple_var_ptr_targets(uo->getSubExpr(), st);
@@ -2708,7 +2744,10 @@ private:
         }
 
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-            if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_alias_origins(bo->getRHS(), st, out, allow_direct_container_var,
+                                      lvalue_address);
+            } else if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 extract_alias_origins(bo->getLHS(), st, out, false, false);
                 extract_alias_origins(bo->getRHS(), st, out, false, false);
             }
@@ -3076,6 +3115,13 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             extract_tuple_elem_aliases(cond->getTrueExpr(), st, out);
             extract_tuple_elem_aliases(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_tuple_elem_aliases(bo->getRHS(), st, out);
+            }
             return;
         }
 
@@ -3471,6 +3517,9 @@ private:
             return false;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_produces_iterator(bo->getRHS(), st);
+            }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_produces_iterator(bo->getLHS(), st) ||
                        expr_produces_iterator(bo->getRHS(), st);
@@ -3601,6 +3650,9 @@ private:
             return false;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_has_invalidated_alias(bo->getRHS(), st);
+            }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_has_invalidated_alias(bo->getLHS(), st) ||
                        expr_has_invalidated_alias(bo->getRHS(), st);
@@ -3718,6 +3770,12 @@ private:
             return expr_has_invalidated_exchange_tuple_elem(cond->getTrueExpr(), index, st) ||
                    expr_has_invalidated_exchange_tuple_elem(cond->getFalseExpr(), index, st);
         }
+        if (const auto* bo = dyn_cast<BinaryOperator>(base)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_has_invalidated_exchange_tuple_elem(bo->getRHS(), index, st);
+            }
+            return false;
+        }
         if (const auto* call = dyn_cast<CallExpr>(base)) {
             if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
                 return expr_has_invalidated_exchange_tuple_elem(call->getArg(0), index, st);
@@ -3780,6 +3838,9 @@ private:
             return false;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_has_invalidated_exchange_alias(bo->getRHS(), st, unwarned_only);
+            }
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 return expr_has_invalidated_exchange_alias(bo->getLHS(), st, unwarned_only) ||
                        expr_has_invalidated_exchange_alias(bo->getRHS(), st, unwarned_only);
@@ -3869,6 +3930,12 @@ private:
         const bool ret_is_iter = is_possible_iterator_type(e->getType());
         const bool ret_is_subrange = is_std_ranges_subrange_type(e->getType());
         if (!ret_is_iter && !ret_is_subrange) return false;
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_returns_iterator(bo->getRHS());
+            }
+            return false;
+        }
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
             const CXXMethodDecl* md = mcall->getMethodDecl();
             return ret_is_iter &&
@@ -3948,6 +4015,12 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             return expr_refers_to_local_storage(cond->getTrueExpr(), st, depth + 1, allow_state) ||
                    expr_refers_to_local_storage(cond->getFalseExpr(), st, depth + 1, allow_state);
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_refers_to_local_storage(bo->getRHS(), st, depth + 1, allow_state);
+            }
+            return false;
         }
         return false;
     }
@@ -4168,6 +4241,12 @@ private:
             return res;
         }
 
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return resolve_callback_targets(bo->getRHS(), st);
+            }
+        }
+
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
                 return resolve_callback_ptr_targets(uo->getSubExpr(), st);
@@ -4261,6 +4340,12 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             return expr_borrows_local_storage(cond->getTrueExpr(), st, depth + 1) ||
                    expr_borrows_local_storage(cond->getFalseExpr(), st, depth + 1);
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return expr_borrows_local_storage(bo->getRHS(), st, depth + 1);
+            }
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -4474,6 +4559,13 @@ private:
             return find_escaping_lambda(cond->getFalseExpr(), st);
         }
 
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return find_escaping_lambda(bo->getRHS(), st);
+            }
+            return std::nullopt;
+        }
+
         return std::nullopt;
     }
 
@@ -4521,6 +4613,12 @@ private:
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(lhs)) {
             return is_escaping_assignment_target(ase->getBase());
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(lhs)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return is_escaping_assignment_target(bo->getRHS());
+            }
         }
 
         return false;
@@ -4660,6 +4758,15 @@ private:
             return;
         }
 
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_alias_var_targets(bo->getRHS(), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
+            return;
+        }
+
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
                 extract_alias_var_ptr_targets(uo->getSubExpr(), st, out);
@@ -4711,6 +4818,15 @@ private:
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
             extract_alias_var_ptr_targets(cond->getTrueExpr(), st, out);
             extract_alias_var_ptr_targets(cond->getFalseExpr(), st, out);
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_alias_var_ptr_targets(bo->getRHS(), st, out);
+                return;
+            }
+            out.may_be_unknown = true;
             return;
         }
 
@@ -4867,6 +4983,15 @@ private:
             res.may_be_unknown =
                 t.may_be_unknown || f.may_be_unknown || t.vars.empty() || f.vars.empty();
             res.is_must_alias = (t.is_must_alias && f.is_must_alias && res.vars.size() == 1);
+            return res;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                MovableTargets rhs = resolve_movable_targets(bo->getRHS(), st);
+                rhs.is_direct_or_ref = false;
+                return rhs;
+            }
             return res;
         }
 
@@ -5113,6 +5238,10 @@ private:
                                           const CfgState& st,
                                           ContainerKeyList& out) const {
         arg = strip_place_casts(arg);
+        while (const auto* bo = dyn_cast_or_null<BinaryOperator>(arg)) {
+            if (bo->getOpcode() != BO_Comma) break;
+            arg = strip_place_casts(bo->getRHS());
+        }
         if (!arg) return;
         const auto* call = dyn_cast<CallExpr>(arg);
         if (!is_std_move_call(call)) return;
@@ -5128,6 +5257,10 @@ private:
 
     void consume_moved_expr(const Expr* arg, CfgState& st) const {
         const Expr* stripped = strip_place_casts(arg);
+        while (const auto* bo = dyn_cast_or_null<BinaryOperator>(stripped)) {
+            if (bo->getOpcode() != BO_Comma) break;
+            stripped = strip_place_casts(bo->getRHS());
+        }
         if (const auto* call = dyn_cast_or_null<CallExpr>(stripped)) {
             if (is_std_move_call(call)) {
                 const MovableTargets targets = resolve_movable_targets(call->getArg(0), st);
@@ -5208,10 +5341,17 @@ private:
             if (is_container_record_type(vty) ||
                 vty.getNonReferenceType().getCanonicalType()->isArrayType()) {
                 const Expr* unwrapped = strip_place_casts(rhs);
-                while (const auto* call = dyn_cast_or_null<CallExpr>(unwrapped)) {
-                    if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
-                        unwrapped = strip_place_casts(call->getArg(0));
-                        continue;
+                while (unwrapped) {
+                    if (const auto* call = dyn_cast<CallExpr>(unwrapped)) {
+                        if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                            unwrapped = strip_place_casts(call->getArg(0));
+                            continue;
+                        }
+                    } else if (const auto* bo = dyn_cast<BinaryOperator>(unwrapped)) {
+                        if (bo->getOpcode() == BO_Comma) {
+                            unwrapped = strip_place_casts(bo->getRHS());
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -5635,6 +5775,14 @@ private:
             if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
                 self(self, cond->getTrueExpr());
                 self(self, cond->getFalseExpr());
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    self(self, bo->getRHS());
+                    return;
+                }
+                may_be_unknown_slot = true;
                 return;
             }
             if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
@@ -6128,6 +6276,17 @@ private:
             return;
         }
 
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                check_and_transfer(bo->getLHS(), st, emit_diags, current_fn, cfg_stmts,
+                                   unevaluated_stmts, false);
+                check_lvalue_without_target_checks(bo->getRHS(), st, emit_diags, current_fn,
+                                                   cfg_stmts, unevaluated_stmts, skip_uam,
+                                                   skip_invalidated_alias);
+                return;
+            }
+        }
+
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
                 check_ptr_expr_without_target_checks(uo->getSubExpr(), st, emit_diags, current_fn,
@@ -6190,6 +6349,17 @@ private:
                                                  cfg_stmts, unevaluated_stmts, skip_uam,
                                                  skip_invalidated_alias);
             return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                check_and_transfer(bo->getLHS(), st, emit_diags, current_fn, cfg_stmts,
+                                   unevaluated_stmts, false);
+                check_ptr_expr_without_target_checks(bo->getRHS(), st, emit_diags, current_fn,
+                                                     cfg_stmts, unevaluated_stmts, skip_uam,
+                                                     skip_invalidated_alias);
+                return;
+            }
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
@@ -7131,10 +7301,18 @@ private:
                 }
 
                 const Expr* new_val = strip_place_casts(call->getArg(1));
-                while (const auto* inner_call = dyn_cast_or_null<CallExpr>(new_val)) {
-                    if (is_std_move_or_forward_call(inner_call) && inner_call->getNumArgs() == 1) {
-                        new_val = strip_place_casts(inner_call->getArg(0));
-                        continue;
+                while (new_val) {
+                    if (const auto* inner_call = dyn_cast<CallExpr>(new_val)) {
+                        if (is_std_move_or_forward_call(inner_call) &&
+                            inner_call->getNumArgs() == 1) {
+                            new_val = strip_place_casts(inner_call->getArg(0));
+                            continue;
+                        }
+                    } else if (const auto* bo = dyn_cast<BinaryOperator>(new_val)) {
+                        if (bo->getOpcode() == BO_Comma) {
+                            new_val = strip_place_casts(bo->getRHS());
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -7324,7 +7502,7 @@ private:
                 }
             } else if (const auto cfg_stmt = elem.getAs<CFGStmt>()) {
                 const Stmt* cfg_s = cfg_stmt->getStmt();
-                if (!unevaluated_stmts.count(cfg_s)) {
+                if (!unevaluated_stmts.count(cfg_s) && !deferred_comma_exprs.count(cfg_s)) {
                     if (pre_last_state) *pre_last_state = cur;
                     maybe_record_throwing_stmt_pre_state(cfg_s);
                     check_and_transfer(cfg_s, cur, emit_diags, fn, cfg_stmts, unevaluated_stmts,
@@ -7426,6 +7604,173 @@ private:
         // CFG emits the call as its own CFGStmt before the enclosing expression.
         llvm::DenseSet<const Stmt*> cfg_stmts;
         assign_lhs_std_get_calls.clear();
+        deferred_comma_exprs.clear();
+        auto record_deferred_comma_lvalue = [&](auto& self_lv, auto& self_ptr, const Expr* e,
+                                                bool in_comma) -> bool {
+            llvm::SmallVector<const Expr*, 4> wrappers;
+            while (e) {
+                e = strip_transparent(e);
+                if (!e) return false;
+                if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                    switch (ice->getCastKind()) {
+                        case CK_LValueToRValue:
+                        case CK_NoOp:
+                        case CK_DerivedToBase:
+                        case CK_UncheckedDerivedToBase:
+                        case CK_BaseToDerived:
+                        case CK_BitCast:
+                        case CK_AddressSpaceConversion:
+                            if (in_comma) wrappers.push_back(ice);
+                            e = ice->getSubExpr();
+                            continue;
+                        default:
+                            break;
+                    }
+                }
+                break;
+            }
+            if (!e) return false;
+            auto mark_if_in_comma = [&](bool matched) -> bool {
+                if (matched && in_comma) {
+                    for (const Expr* w : wrappers) deferred_comma_exprs.insert(w);
+                    deferred_comma_exprs.insert(e);
+                }
+                return matched;
+            };
+            if (isa<DeclRefExpr>(e)) return mark_if_in_comma(true);
+            if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                return mark_if_in_comma(extract_member_tuple_index(me).has_value());
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (is_std_move_or_forward_call(call) && call->getNumArgs() == 1) {
+                    return mark_if_in_comma(self_lv(self_lv, self_ptr, call->getArg(0), in_comma));
+                }
+                // `std::get` calls are suppressed via `assign_lhs_std_get_calls`; deferring the
+                // enclosing `BO_Comma` (without hiding the call itself) is sufficient.
+                return extract_std_get_index(call).has_value();
+            }
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                const bool t = self_lv(self_lv, self_ptr, cond->getTrueExpr(), in_comma);
+                const bool f = self_lv(self_lv, self_ptr, cond->getFalseExpr(), in_comma);
+                return mark_if_in_comma(t || f);
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    if (self_lv(self_lv, self_ptr, bo->getRHS(), /*in_comma=*/true)) {
+                        if (in_comma) {
+                            for (const Expr* w : wrappers) deferred_comma_exprs.insert(w);
+                        }
+                        deferred_comma_exprs.insert(bo);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_Deref) {
+                    return mark_if_in_comma(
+                        self_ptr(self_lv, self_ptr, uo->getSubExpr(), in_comma));
+                }
+                return false;
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                return mark_if_in_comma(self_ptr(self_lv, self_ptr, ase->getBase(), in_comma));
+            }
+            return false;
+        };
+        auto record_deferred_comma_ptr = [&](auto& self_lv, auto& self_ptr, const Expr* e,
+                                             bool in_comma) -> bool {
+            llvm::SmallVector<const Expr*, 4> wrappers;
+            while (e) {
+                e = strip_transparent(e);
+                if (!e) return false;
+                if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                    switch (cast->getCastKind()) {
+                        case CK_LValueToRValue:
+                        case CK_NoOp:
+                        case CK_DerivedToBase:
+                        case CK_UncheckedDerivedToBase:
+                        case CK_BaseToDerived:
+                        case CK_AddressSpaceConversion:
+                            if (in_comma) wrappers.push_back(cast);
+                            e = cast->getSubExpr();
+                            continue;
+                        default:
+                            return false;
+                    }
+                }
+                break;
+            }
+            if (!e) return false;
+            auto mark_if_in_comma = [&](bool matched) -> bool {
+                if (matched && in_comma) {
+                    for (const Expr* w : wrappers) deferred_comma_exprs.insert(w);
+                    deferred_comma_exprs.insert(e);
+                }
+                return matched;
+            };
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                const bool t = self_ptr(self_lv, self_ptr, cond->getTrueExpr(), in_comma);
+                const bool f = self_ptr(self_lv, self_ptr, cond->getFalseExpr(), in_comma);
+                return mark_if_in_comma(t || f);
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    if (self_ptr(self_lv, self_ptr, bo->getRHS(), /*in_comma=*/true)) {
+                        if (in_comma) {
+                            for (const Expr* w : wrappers) deferred_comma_exprs.insert(w);
+                        }
+                        deferred_comma_exprs.insert(bo);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_AddrOf) {
+                    return mark_if_in_comma(self_lv(self_lv, self_ptr, uo->getSubExpr(), in_comma));
+                }
+                return false;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (call->getNumArgs() == 1) {
+                    if (is_std_move_or_forward_call(call)) {
+                        return mark_if_in_comma(
+                            self_ptr(self_lv, self_ptr, call->getArg(0), in_comma));
+                    }
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        const bool is_addressof =
+                            (callee->isInStdNamespace() && callee->getIdentifier() &&
+                             callee->getName() == "addressof") ||
+                            callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                        if (is_addressof) {
+                            return mark_if_in_comma(
+                                self_lv(self_lv, self_ptr, call->getArg(0), in_comma));
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        auto defer_comma_lvalue = [&](const Expr* expr) {
+            record_deferred_comma_lvalue(record_deferred_comma_lvalue, record_deferred_comma_ptr,
+                                         expr, /*in_comma=*/false);
+        };
+        auto defer_comma_ptr = [&](const Expr* expr) {
+            record_deferred_comma_ptr(record_deferred_comma_lvalue, record_deferred_comma_ptr,
+                                      expr, /*in_comma=*/false);
+        };
+        auto defer_comma_out_param = [&](const FunctionDecl* callee, unsigned pidx,
+                                         const Expr* arg) {
+            if (!callee || !arg || !param_is_out_param(callee, pidx)) return;
+            const ParmVarDecl* param =
+                (pidx < callee->getNumParams()) ? callee->getParamDecl(pidx) : nullptr;
+            if (param && param->getType().getCanonicalType()->isPointerType()) {
+                defer_comma_ptr(arg);
+            } else {
+                defer_comma_lvalue(arg);
+            }
+        };
         auto record_suppressed_std_get = [&](const Expr* expr, bool require_trackable) {
             auto visit = [&](auto& self, const Expr* e) -> void {
                 e = strip_place_casts(e);
@@ -7433,6 +7778,12 @@ private:
                 if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
                     self(self, cond->getTrueExpr());
                     self(self, cond->getFalseExpr());
+                    return;
+                }
+                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                    if (bo->getOpcode() == BO_Comma) {
+                        self(self, bo->getRHS());
+                    }
                     return;
                 }
                 if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -7478,6 +7829,12 @@ private:
                     self(self, cond->getFalseExpr());
                     return;
                 }
+                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                    if (bo->getOpcode() == BO_Comma) {
+                        self(self, bo->getRHS());
+                    }
+                    return;
+                }
                 if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
                     if (uo->getOpcode() == UO_AddrOf) {
                         record_suppressed_std_get(uo->getSubExpr(), /*require_trackable=*/true);
@@ -7514,22 +7871,74 @@ private:
                     if (const auto* bo = dyn_cast<BinaryOperator>(cs)) {
                         if (bo->getOpcode() == BO_Assign) {
                             record_suppressed_std_get(bo->getLHS(), /*require_trackable=*/false);
+                            defer_comma_lvalue(bo->getLHS());
                             const QualType lty =
                                 bo->getLHS()->getType().getNonReferenceType().getCanonicalType();
                             if (lty->isPointerType() && !lty->isFunctionPointerType()) {
                                 record_suppressed_std_get_ptr(bo->getRHS());
+                                defer_comma_ptr(bo->getRHS());
                             }
                         }
                     } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cs)) {
+                        const FunctionDecl* callee = ocall->getDirectCallee();
+                        const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
                         if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() == 2) {
                             record_suppressed_std_get(ocall->getArg(0),
                                                       /*require_trackable=*/false);
+                            defer_comma_lvalue(ocall->getArg(0));
+                        } else {
+                            const std::optional<StdAlgorithmCall> ranges_alg =
+                                decode_std_algorithm_call(ocall);
+                            const bool is_ranges_swap =
+                                ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "swap" &&
+                                ranges_alg->num_args == 2;
+                            const unsigned arg_offset =
+                                (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
+                            const unsigned first_out_arg = md ? 1u : 0u;
+                            for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
+                                if (is_ranges_swap && i >= ranges_alg->first_arg) {
+                                    defer_comma_lvalue(ocall->getArg(i));
+                                } else if (callee && i >= first_out_arg) {
+                                    defer_comma_out_param(callee, i - arg_offset,
+                                                          ocall->getArg(i));
+                                }
+                            }
                         }
                     } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cs)) {
                         const CXXMethodDecl* md = mcall->getMethodDecl();
+                        const Expr* obj = mcall->getImplicitObjectArgument();
+                        const auto* me =
+                            dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                        const bool is_arrow = me && me->isArrow();
                         if (md && md->getOverloadedOperator() == OO_Equal) {
-                            record_suppressed_std_get(mcall->getImplicitObjectArgument(),
-                                                      /*require_trackable=*/false);
+                            record_suppressed_std_get(obj, /*require_trackable=*/false);
+                            if (is_arrow) defer_comma_ptr(obj);
+                            else defer_comma_lvalue(obj);
+                        } else if (md) {
+                            const unsigned param_offset =
+                                md->isExplicitObjectMemberFunction() ? 1u : 0u;
+                            const bool is_member_swap =
+                                md->getIdentifier() && md->getName() == "swap" && obj &&
+                                mcall->getNumArgs() == 1 && param_offset < md->getNumParams() &&
+                                md->getParamDecl(param_offset)->getType()->isLValueReferenceType() &&
+                                !md->getParamDecl(param_offset)
+                                     ->getType()
+                                     .getNonReferenceType()
+                                     .isConstQualified();
+                            const bool is_resetting =
+                                md->getIdentifier() && is_resetting_method_name(md->getName()) &&
+                                obj;
+                            if (is_member_swap || is_resetting) {
+                                if (is_arrow) defer_comma_ptr(obj);
+                                else defer_comma_lvalue(obj);
+                            }
+                            for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
+                                if (is_member_swap && i == 0) {
+                                    defer_comma_lvalue(mcall->getArg(i));
+                                } else {
+                                    defer_comma_out_param(md, i + param_offset, mcall->getArg(i));
+                                }
+                            }
                         }
                     } else if (const auto* ds = dyn_cast<DeclStmt>(cs)) {
                         for (const Decl* d : ds->decls()) {
@@ -7539,8 +7948,10 @@ private:
                             if (vty->isReferenceType()) {
                                 record_suppressed_std_get(vd->getInit(),
                                                           /*require_trackable=*/true);
+                                defer_comma_lvalue(vd->getInit());
                             } else if (vty->isPointerType() && !vty->isFunctionPointerType()) {
                                 record_suppressed_std_get_ptr(vd->getInit());
+                                defer_comma_ptr(vd->getInit());
                             }
                         }
                     } else if (const auto* uo = dyn_cast<UnaryOperator>(cs)) {
@@ -7548,9 +7959,14 @@ private:
                             record_suppressed_std_get(uo->getSubExpr(),
                                                       /*require_trackable=*/true);
                         }
+                    } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(cs)) {
+                        const CXXConstructorDecl* cd = ctor->getConstructor();
+                        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                            defer_comma_out_param(cd, i, ctor->getArg(i));
+                        }
                     } else if (const auto* call = dyn_cast<CallExpr>(cs)) {
-                        if (call->getNumArgs() == 1) {
-                            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        if (const FunctionDecl* callee = call->getDirectCallee()) {
+                            if (call->getNumArgs() == 1) {
                                 const bool is_addressof =
                                     (callee->isInStdNamespace() && callee->getIdentifier() &&
                                      callee->getName() == "addressof") ||
@@ -7560,10 +7976,35 @@ private:
                                                               /*require_trackable=*/true);
                                 }
                             }
+                            const bool is_free_swap =
+                                callee->getIdentifier() && callee->getName() == "swap" &&
+                                call->getNumArgs() == 2 &&
+                                (callee->isInStdNamespace() || is_in_std_ranges_namespace(callee) ||
+                                 (callee->getNumParams() >= 2 &&
+                                  callee->getParamDecl(0)->getType()->isLValueReferenceType() &&
+                                  !callee->getParamDecl(0)
+                                       ->getType()
+                                       .getNonReferenceType()
+                                       .isConstQualified() &&
+                                  callee->getParamDecl(1)->getType()->isLValueReferenceType() &&
+                                  !callee->getParamDecl(1)
+                                       ->getType()
+                                       .getNonReferenceType()
+                                       .isConstQualified()));
+                            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                                if (is_free_swap) {
+                                    defer_comma_lvalue(call->getArg(i));
+                                } else {
+                                    defer_comma_out_param(callee, i, call->getArg(i));
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+        for (const Stmt* s : deferred_comma_exprs) {
+            cfg_stmts.erase(s);
         }
 
         std::vector<CfgState> in_states(num_blocks);

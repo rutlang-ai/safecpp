@@ -5100,6 +5100,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::SmallVector<StdCustomSwapDecl, 8> tu_std_custom_swaps;
     bool scanned_tu_std_custom_swaps = false;
     const FunctionDecl* current_opt_fn = nullptr;
+    const llvm::DenseMap<const Type*, llvm::SmallVector<uint64_t, 8>>*
+        current_opt_accessed_indices = nullptr;
     unsigned opt_default_expr_depth = 0;
     SourceLocation opt_diag_loc_override;
     SourceRange opt_diag_range_override;
@@ -5196,6 +5198,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     }
 
     bool is_optional_like_type(QualType qt) {
+        if (qt.isNull()) return false;
         qt = qt.getNonReferenceType();
         if (const CXXRecordDecl* rd = qt->getAsCXXRecordDecl()) {
             return is_optional_like_record(rd);
@@ -14332,6 +14335,665 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
     }
 
+    const Type* canonical_array_elem_key(QualType qt) const {
+        if (qt.isNull()) return nullptr;
+        qt = qt.getNonReferenceType();
+        if (qt.isNull()) return nullptr;
+        Qualifiers quals;
+        QualType unq = context.getUnqualifiedArrayType(qt.getCanonicalType(), quals);
+        return unq.getUnqualifiedType().getTypePtr();
+    }
+
+    const llvm::SmallVector<uint64_t, 8>* get_accessed_const_indices(QualType elem_ty) const {
+        if (!current_opt_accessed_indices) return nullptr;
+        const Type* key = canonical_array_elem_key(elem_ty);
+        if (!key) return nullptr;
+        const auto it = current_opt_accessed_indices->find(key);
+        if (it == current_opt_accessed_indices->end()) return nullptr;
+        return &it->second;
+    }
+
+    void collect_accessed_const_indices(
+        const FunctionDecl* fn,
+        Stmt* body,
+        const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+        llvm::DenseMap<const Type*, llvm::SmallVector<uint64_t, 8>>& out) const {
+        llvm::DenseMap<const Type*, llvm::SmallDenseSet<uint64_t, 8>> seen;
+        auto record_index = [&](QualType elem_ty, uint64_t idx) {
+            if (const Type* key = canonical_array_elem_key(elem_ty)) {
+                if (seen[key].insert(idx).second) {
+                    out[key].push_back(idx);
+                }
+            }
+        };
+
+        llvm::SmallVector<const Stmt*, 64> worklist;
+        llvm::DenseSet<const Stmt*> visited_stmts;
+        llvm::DenseSet<const BindingDecl*> visited_bindings;
+        if (body) worklist.push_back(body);
+        if (const auto* ctor = dyn_cast_or_null<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (init && init->getInit()) {
+                    worklist.push_back(init->getInit());
+                }
+            }
+        }
+
+        while (!worklist.empty()) {
+            const Stmt* cur = worklist.pop_back_val();
+            if (!cur || unevaluated_stmts.count(cur)) continue;
+            if (!visited_stmts.insert(cur).second) continue;
+
+            if (const auto* lam = dyn_cast<LambdaExpr>(cur)) {
+                for (const Expr* ci : lam->capture_inits()) {
+                    if (ci) worklist.push_back(ci);
+                }
+                continue;
+            }
+            if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(cur)) {
+                continue;
+            }
+
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+                if (auto idx = extract_const_array_index(ase->getIdx()); idx && *idx >= 0) {
+                    record_index(ase->getType(), static_cast<uint64_t>(*idx));
+                }
+            } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cur);
+                       ocall && is_std_array_subscript_call(ocall)) {
+                if (auto idx = extract_const_array_index(ocall->getArg(1)); idx && *idx >= 0) {
+                    const QualType elem_ty = get_std_array_elem_type(ocall->getArg(0)->getType());
+                    record_index(!elem_ty.isNull() ? elem_ty : ocall->getType(),
+                                 static_cast<uint64_t>(*idx));
+                }
+            } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cur);
+                       mcall && is_std_array_elem_member_call(mcall)) {
+                const CXXMethodDecl* md = mcall->getMethodDecl();
+                const llvm::StringRef name = md->getName();
+                const QualType recv_ty =
+                    unwrap_call_receiver_type(mcall->getImplicitObjectArgument());
+                const QualType eff_ty = !recv_ty.isNull() ? recv_ty : mcall->getObjectType();
+                const QualType elem_ty = get_std_array_elem_type(eff_ty);
+                const QualType key_ty = !elem_ty.isNull() ? elem_ty : mcall->getType();
+                if (name == "at") {
+                    if (auto idx = extract_const_array_index(mcall->getArg(0)); idx && *idx >= 0) {
+                        record_index(key_ty, static_cast<uint64_t>(*idx));
+                    }
+                } else if (name == "front") {
+                    record_index(key_ty, 0);
+                } else if (name == "back") {
+                    if (auto sz = get_std_array_size(eff_ty); sz && *sz > 0) {
+                        record_index(key_ty, *sz - 1);
+                    }
+                }
+            } else if (const auto* call = dyn_cast<CallExpr>(cur)) {
+                int64_t get_idx = 0;
+                if (is_std_array_get_call(call, &get_idx) && get_idx >= 0) {
+                    const QualType elem_ty = get_std_array_elem_type(call->getArg(0)->getType());
+                    record_index(!elem_ty.isNull() ? elem_ty : call->getType(),
+                                 static_cast<uint64_t>(get_idx));
+                }
+            } else if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+                    if (visited_bindings.insert(bd).second) {
+                        if (const Expr* binding = bd->getBinding()) {
+                            worklist.push_back(binding);
+                        }
+                        if (const VarDecl* hv = bd->getHoldingVar()) {
+                            if (const Expr* hinit = hv->getInit()) {
+                                worklist.push_back(hinit);
+                            }
+                        }
+                    }
+                }
+            } else if (const auto* ile = dyn_cast<InitListExpr>(cur)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && sem != ile) worklist.push_back(sem);
+            } else if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(cur)) {
+                if (dae->getExpr()) worklist.push_back(dae->getExpr());
+            } else if (const auto* die = dyn_cast<CXXDefaultInitExpr>(cur)) {
+                if (die->getExpr()) worklist.push_back(die->getExpr());
+            } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(cur)) {
+                if (ove->getSourceExpr()) worklist.push_back(ove->getSourceExpr());
+            }
+
+            for (const Stmt* child : cur->children()) {
+                if (child) worklist.push_back(child);
+            }
+        }
+
+        for (auto& entry : out) {
+            std::sort(entry.second.begin(), entry.second.end());
+        }
+    }
+
+    bool expr_references_var(const Expr* root, const ValueDecl* target_vd) const {
+        if (!root || !target_vd) return false;
+        llvm::SmallVector<const Stmt*, 32> worklist;
+        llvm::DenseSet<const Stmt*> visited;
+        worklist.push_back(root);
+        while (!worklist.empty()) {
+            const Stmt* cur = worklist.pop_back_val();
+            if (!cur || !visited.insert(cur).second) continue;
+            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+                if (canonical_value_decl(dre->getDecl()) == target_vd) return true;
+            } else if (const auto* ile = dyn_cast<InitListExpr>(cur)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && sem != ile) worklist.push_back(sem);
+            } else if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(cur)) {
+                if (dae->getExpr()) worklist.push_back(dae->getExpr());
+            } else if (const auto* die = dyn_cast<CXXDefaultInitExpr>(cur)) {
+                if (die->getExpr()) worklist.push_back(die->getExpr());
+            } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(cur)) {
+                if (ove->getSourceExpr()) worklist.push_back(ove->getSourceExpr());
+            }
+            for (const Stmt* child : cur->children()) {
+                if (child) worklist.push_back(child);
+            }
+        }
+        return false;
+    }
+
+    bool is_default_element_construct_expr(const CXXConstructExpr* ctor, QualType elem_ty) const {
+        if (!ctor) return false;
+        const CXXConstructorDecl* cdecl = ctor->getConstructor();
+        if (!cdecl || !cdecl->isDefaultConstructor()) return false;
+        for (const Expr* arg : ctor->arguments()) {
+            if (arg && !isa<CXXDefaultArgExpr>(arg)) return false;
+        }
+        const QualType base_elem = context.getBaseElementType(elem_ty.getNonReferenceType());
+        if (is_std_optional_or_expected_type(base_elem)) return true;
+        return !cdecl->isUserProvided();
+    }
+
+    struct AggregateInitContext {
+        const ValueDecl* root_var = nullptr;
+        const Expr* root_init = nullptr;
+        bool is_member_init = false;
+        mutable std::optional<bool> root_self_referenced;
+
+        bool may_mutate_self(const ExtraSafetyGateVisitor& v) const {
+            if (!root_self_referenced.has_value()) {
+                if (is_member_init) {
+                    root_self_referenced = root_init && v.expr_uses_cxx_this(root_init);
+                } else {
+                    root_self_referenced =
+                        root_var && root_init && v.expr_references_var(root_init, root_var);
+                }
+            }
+            return *root_self_referenced;
+        }
+    };
+
+    void seed_array_elements(const OptPlaceKey& base_pk,
+                             QualType elem_ty,
+                             uint64_t arr_n,
+                             llvm::ArrayRef<Expr*> inits,
+                             const Expr* filler,
+                             bool is_default_init,
+                             OptCfgState& st,
+                             const AggregateInitContext& init_ctx,
+                             bool later_side_effect,
+                             bool self_mutated_later,
+                             bool only_seed_engaged,
+                             unsigned depth) {
+        if (arr_n == 0 || elem_ty.isNull() || base_pk.depth() >= OptPlaceKey::kMaxSteps) return;
+        const auto* indices = get_accessed_const_indices(elem_ty);
+        if (!indices || indices->empty()) return;
+
+        bool any_in_bounds = false;
+        for (uint64_t idx : *indices) {
+            if (idx < arr_n) {
+                any_in_bounds = true;
+                break;
+            }
+        }
+        if (!any_in_bounds) return;
+
+        uint64_t highest_se_idx = 0;
+        if (!later_side_effect) {
+            if (is_default_init) {
+                if (default_init_subobject_may_have_side_effects(elem_ty, 0)) {
+                    highest_se_idx = arr_n - 1;
+                }
+            } else {
+                if (inits.size() < arr_n) {
+                    if ((filler && init_expr_may_have_side_effects(filler)) ||
+                        (!filler && default_init_subobject_may_have_side_effects(elem_ty, 0))) {
+                        highest_se_idx = arr_n - 1;
+                    }
+                }
+                if (highest_se_idx == 0) {
+                    for (size_t j = inits.size(); j > 0; --j) {
+                        if (init_expr_may_have_side_effects(inits[j - 1])) {
+                            highest_se_idx = j - 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint64_t idx : *indices) {
+            if (idx >= arr_n) continue;
+            auto elem_pk = base_pk.append(OptPlaceStep::make_index(static_cast<int64_t>(idx)));
+            if (!elem_pk) continue;
+            const bool elem_later_se = later_side_effect || (idx < highest_se_idx);
+            const Expr* elem_init =
+                is_default_init ? nullptr : ((idx < inits.size()) ? inits[idx] : filler);
+            seed_aggregate_init_places(*elem_pk, elem_ty, elem_init, st, init_ctx, elem_later_se,
+                                       self_mutated_later, only_seed_engaged, depth + 1);
+        }
+    }
+
+    void seed_record_slots(const OptPlaceKey& base_pk,
+                           const RecordDecl* rd,
+                           llvm::ArrayRef<Expr*> inits,
+                           const FieldDecl* union_field,
+                           bool is_default_init,
+                           OptCfgState& st,
+                           const AggregateInitContext& init_ctx,
+                           bool later_side_effect,
+                           bool self_mutated_later,
+                           bool only_seed_engaged,
+                           unsigned depth) {
+        if (!rd) return;
+        rd = rd->getDefinition();
+        if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl()) return;
+        if (rd->isUnion()) {
+            if (!is_default_init && union_field && !inits.empty() &&
+                !union_field->getType()->isReferenceType() &&
+                base_pk.depth() < OptPlaceKey::kMaxSteps) {
+                if (auto fpk = base_pk.append(
+                        OptPlaceStep::make_field(canonical_field_decl(union_field)))) {
+                    seed_aggregate_init_places(*fpk, union_field->getType(), inits[0], st, init_ctx,
+                                               later_side_effect, self_mutated_later,
+                                               only_seed_engaged, depth + 1);
+                }
+            }
+            return;
+        }
+
+        struct Slot {
+            bool is_base = false;
+            QualType ty;
+            const FieldDecl* fd = nullptr;
+        };
+        llvm::SmallVector<Slot, 8> slots;
+        if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+            for (const CXXBaseSpecifier& base : cxx_rd->bases()) {
+                if (base.isVirtual()) return;
+                slots.push_back(Slot{true, base.getType(), nullptr});
+            }
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (fd->isUnnamedBitField()) continue;
+            slots.push_back(Slot{false, fd->getType(), fd});
+        }
+        if (slots.empty()) return;
+
+        size_t highest_se_slot = 0;
+        size_t highest_self_mut_slot = 0;
+        for (size_t j = slots.size(); j > 0; --j) {
+            const size_t idx = j - 1;
+            const Slot& slot = slots[idx];
+            const Expr* sinit = (!is_default_init && idx < inits.size()) ? inits[idx] : nullptr;
+            bool slot_se = false;
+            bool slot_uses_this = false;
+            if (sinit) {
+                slot_se = init_expr_may_have_side_effects(sinit);
+                if (slot_se) {
+                    if (const auto* die =
+                            dyn_cast_or_null<CXXDefaultInitExpr>(strip_transparent(sinit))) {
+                        slot_uses_this = die->getExpr() && expr_uses_cxx_this(die->getExpr());
+                    }
+                }
+            } else if (!slot.is_base && slot.fd && slot.fd->hasInClassInitializer()) {
+                const Expr* ici = slot.fd->getInClassInitializer();
+                slot_se = init_expr_may_have_side_effects(ici);
+                slot_uses_this = slot_se && expr_uses_cxx_this(ici);
+            } else {
+                slot_se = default_init_subobject_may_have_side_effects(slot.ty, 0);
+            }
+            if (slot_se && highest_se_slot == 0) {
+                highest_se_slot = idx;
+            }
+            if (slot_uses_this && highest_self_mut_slot == 0) {
+                highest_self_mut_slot = idx;
+            }
+        }
+
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const Slot& slot = slots[i];
+            const bool slot_later_se = later_side_effect || (i < highest_se_slot);
+            const bool slot_self_mut = self_mutated_later || (i < highest_self_mut_slot);
+            const Expr* sinit = (!is_default_init && i < inits.size()) ? inits[i] : nullptr;
+            if (slot.is_base) {
+                seed_aggregate_init_places(base_pk, slot.ty, sinit, st, init_ctx, slot_later_se,
+                                           slot_self_mut, only_seed_engaged, depth + 1);
+                continue;
+            }
+            if (!slot.fd || slot.ty->isReferenceType()) continue;
+            auto fpk = base_pk.append(OptPlaceStep::make_field(canonical_field_decl(slot.fd)));
+            if (!fpk) continue;
+            if (sinit) {
+                seed_aggregate_init_places(*fpk, slot.ty, sinit, st, init_ctx, slot_later_se,
+                                           slot_self_mut, only_seed_engaged, depth + 1);
+            } else if (slot.fd->hasInClassInitializer()) {
+                const Expr* ici = slot.fd->getInClassInitializer();
+                if (ici && !expr_uses_cxx_this(ici)) {
+                    seed_aggregate_init_places(*fpk, slot.ty, ici, st, init_ctx, slot_later_se,
+                                               slot_self_mut, only_seed_engaged, depth + 1);
+                }
+            } else {
+                seed_aggregate_init_places(*fpk, slot.ty, nullptr, st, init_ctx, slot_later_se,
+                                           slot_self_mut, only_seed_engaged, depth + 1);
+            }
+        }
+    }
+
+    void seed_aggregate_init_places(const OptPlaceKey& base_pk,
+                                    QualType ty,
+                                    const Expr* init,
+                                    OptCfgState& st,
+                                    const AggregateInitContext& init_ctx,
+                                    bool later_side_effect = false,
+                                    bool self_mutated_later = false,
+                                    bool only_seed_engaged = false,
+                                    unsigned depth = 0) {
+        if (ty.isNull() || depth > 8) return;
+        ty = ty.getNonReferenceType();
+        if (ty.isNull()) return;
+        const Expr* clean_init = init ? strip_transparent(init) : nullptr;
+        if (const auto* die = dyn_cast_or_null<CXXDefaultInitExpr>(clean_init)) {
+            const Expr* sub = die->getExpr();
+            if (!sub) return;
+            const auto* cur_ctor = dyn_cast_or_null<CXXConstructorDecl>(current_opt_fn);
+            const FieldDecl* fd = die->getField();
+            const bool in_owning_ctor =
+                cur_ctor && fd && cur_ctor->getParent() &&
+                cur_ctor->getParent()->getCanonicalDecl() == fd->getParent()->getCanonicalDecl();
+            if (!in_owning_ctor && expr_uses_cxx_this(sub)) {
+                return;
+            }
+            clean_init = strip_transparent(sub);
+        }
+
+        if (is_optional_like_type(ty)) {
+            EngageState elem_es = EngageState::MaybeEmpty;
+            if (self_mutated_later || (later_side_effect && init_ctx.may_mutate_self(*this))) {
+                elem_es = EngageState::MaybeEmpty;
+            } else if (!clean_init || isa<ImplicitValueInitExpr>(clean_init)) {
+                elem_es = default_construct_engagement(ty);
+            } else if (later_side_effect) {
+                const OptCfgState empty_state;
+                elem_es = eval_engagement(clean_init, empty_state);
+            } else {
+                elem_es = eval_engagement(clean_init, st);
+            }
+            if (only_seed_engaged && elem_es != EngageState::Engaged) {
+                return;
+            }
+            st.set_place(base_pk, elem_es, /*is_mutation=*/false);
+            return;
+        }
+
+        if (const auto* cat = context.getAsConstantArrayType(ty)) {
+            const QualType elem_ty = cat->getElementType();
+            const uint64_t arr_n = cat->getSize().getZExtValue();
+            if (!clean_init || isa<ImplicitValueInitExpr>(clean_init)) {
+                seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr, /*is_default_init=*/true,
+                                    st, init_ctx, later_side_effect, self_mutated_later,
+                                    only_seed_engaged, depth);
+            } else if (const auto* ile = dyn_cast<InitListExpr>(clean_init)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!sem) sem = ile;
+                seed_array_elements(base_pk, elem_ty, arr_n, sem->inits(), sem->getArrayFiller(),
+                                    /*is_default_init=*/false, st, init_ctx, later_side_effect,
+                                    self_mutated_later, only_seed_engaged, depth);
+            } else if (const auto* plie = dyn_cast<CXXParenListInitExpr>(clean_init)) {
+                seed_array_elements(base_pk, elem_ty, arr_n, plie->getInitExprs(), nullptr,
+                                    /*is_default_init=*/false, st, init_ctx, later_side_effect,
+                                    self_mutated_later, only_seed_engaged, depth);
+            } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(clean_init)) {
+                if (is_default_element_construct_expr(ctor, elem_ty)) {
+                    seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr,
+                                        /*is_default_init=*/true, st, init_ctx, later_side_effect,
+                                        self_mutated_later, /*only_seed_engaged=*/true, depth);
+                }
+            }
+            return;
+        }
+
+        if (is_std_array_type(ty)) {
+            const QualType elem_ty = get_std_array_elem_type(ty);
+            const uint64_t arr_n = get_std_array_size(ty).value_or(0);
+            if (!clean_init || isa<ImplicitValueInitExpr>(clean_init)) {
+                seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr, /*is_default_init=*/true,
+                                    st, init_ctx, later_side_effect, self_mutated_later,
+                                    only_seed_engaged, depth);
+                return;
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(clean_init)) {
+                const CXXConstructorDecl* cdecl = ctor->getConstructor();
+                if (cdecl && cdecl->isDefaultConstructor() && !cdecl->isUserProvided()) {
+                    seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr,
+                                        /*is_default_init=*/true, st, init_ctx, later_side_effect,
+                                        self_mutated_later, /*only_seed_engaged=*/true, depth);
+                }
+                return;
+            }
+            const Expr* inner_e = nullptr;
+            if (const auto* ile = dyn_cast<InitListExpr>(clean_init)) {
+                const InitListExpr* outer = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!outer) outer = ile;
+                if (outer->getNumInits() == 0) {
+                    seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr,
+                                        /*is_default_init=*/true, st, init_ctx, later_side_effect,
+                                        self_mutated_later, only_seed_engaged, depth);
+                    return;
+                }
+                if (outer->getNumInits() == 1) {
+                    inner_e = strip_transparent(outer->getInit(0));
+                }
+            } else if (const auto* plie = dyn_cast<CXXParenListInitExpr>(clean_init)) {
+                if (plie->getInitExprs().empty()) {
+                    seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr,
+                                        /*is_default_init=*/true, st, init_ctx, later_side_effect,
+                                        self_mutated_later, only_seed_engaged, depth);
+                    return;
+                }
+                if (plie->getInitExprs().size() == 1) {
+                    inner_e = strip_transparent(plie->getInitExprs()[0]);
+                }
+            }
+            if (!inner_e) return;
+            if (const auto* inner_ile = dyn_cast<InitListExpr>(inner_e)) {
+                const InitListExpr* elem_sem =
+                    inner_ile->isSemanticForm() ? inner_ile : inner_ile->getSemanticForm();
+                if (!elem_sem) elem_sem = inner_ile;
+                seed_array_elements(base_pk, elem_ty, arr_n, elem_sem->inits(),
+                                    elem_sem->getArrayFiller(), /*is_default_init=*/false, st,
+                                    init_ctx, later_side_effect, self_mutated_later,
+                                    only_seed_engaged, depth);
+            } else if (const auto* inner_plie = dyn_cast<CXXParenListInitExpr>(inner_e)) {
+                seed_array_elements(base_pk, elem_ty, arr_n, inner_plie->getInitExprs(), nullptr,
+                                    /*is_default_init=*/false, st, init_ctx, later_side_effect,
+                                    self_mutated_later, only_seed_engaged, depth);
+            } else if (isa<ImplicitValueInitExpr>(inner_e)) {
+                seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr, /*is_default_init=*/true,
+                                    st, init_ctx, later_side_effect, self_mutated_later,
+                                    only_seed_engaged, depth);
+            } else if (const auto* inner_ctor = dyn_cast<CXXConstructExpr>(inner_e)) {
+                if (is_default_element_construct_expr(inner_ctor, elem_ty)) {
+                    seed_array_elements(base_pk, elem_ty, arr_n, {}, nullptr,
+                                        /*is_default_init=*/true, st, init_ctx, later_side_effect,
+                                        self_mutated_later, /*only_seed_engaged=*/true, depth);
+                }
+            }
+            return;
+        }
+
+        if (const RecordDecl* rd = ty->getAsRecordDecl()) {
+            if (!clean_init || isa<ImplicitValueInitExpr>(clean_init)) {
+                seed_record_slots(base_pk, rd, {}, nullptr, /*is_default_init=*/true, st, init_ctx,
+                                  later_side_effect, self_mutated_later, only_seed_engaged, depth);
+            } else if (const auto* ile = dyn_cast<InitListExpr>(clean_init)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (!sem) sem = ile;
+                seed_record_slots(base_pk, rd, sem->inits(), sem->getInitializedFieldInUnion(),
+                                  /*is_default_init=*/false, st, init_ctx, later_side_effect,
+                                  self_mutated_later, only_seed_engaged, depth);
+            } else if (const auto* plie = dyn_cast<CXXParenListInitExpr>(clean_init)) {
+                seed_record_slots(base_pk, rd, plie->getInitExprs(),
+                                  plie->getInitializedFieldInUnion(), /*is_default_init=*/false, st,
+                                  init_ctx, later_side_effect, self_mutated_later,
+                                  only_seed_engaged, depth);
+            } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(clean_init)) {
+                const CXXConstructorDecl* cdecl = ctor->getConstructor();
+                if (cdecl && cdecl->isDefaultConstructor() && !cdecl->isUserProvided()) {
+                    bool all_default_args = true;
+                    for (const Expr* arg : ctor->arguments()) {
+                        if (arg && !isa<CXXDefaultArgExpr>(arg)) {
+                            all_default_args = false;
+                            break;
+                        }
+                    }
+                    if (all_default_args) {
+                        seed_record_slots(base_pk, rd, {}, nullptr, /*is_default_init=*/true, st,
+                                          init_ctx, later_side_effect, self_mutated_later,
+                                          /*only_seed_engaged=*/true, depth);
+                    }
+                }
+            }
+        }
+    }
+
+    void process_opt_var_decl(const VarDecl* vd,
+                              OptCfgState& st,
+                              bool emit_diags,
+                              const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                              const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
+        if (!vd) return;
+        const Expr* init = vd->getInit();
+        if (init) {
+            check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+            if (st.terminated) return;
+        }
+        const ValueDecl* cvd = canonical_value_decl(vd);
+        const QualType raw_ty = vd->getType();
+        const QualType vty = raw_ty.getNonReferenceType();
+
+        if (raw_ty->isReferenceType()) {
+            if (init && !is_materialized_temp_expr(init)) {
+                invalidate_or_escape_enclosing_custom_opts(
+                    init, st, /*invalidate_now=*/false, /*mark_escaped=*/true,
+                    /*mutable_only=*/vty.isConstQualified());
+            }
+            if (is_optional_like_type(vty)) {
+                if (!init) {
+                    st.ref_aliases.erase(cvd);
+                } else if (is_materialized_temp_expr(init)) {
+                    st.ref_aliases.erase(cvd);
+                    st.set_place(OptPlaceKey(cvd), eval_engagement(init, st),
+                                 /*is_mutation=*/false);
+                } else if (auto pk = extract_opt_place(init, true, st)) {
+                    st.ref_aliases[cvd] = *pk;
+                    st.places.erase(OptPlaceKey(cvd));
+                } else {
+                    st.ref_aliases.erase(cvd);
+                    record_escaped_opt_places(init, st);
+                    st.set_place(OptPlaceKey(cvd), eval_engagement(init, st),
+                                 /*is_mutation=*/false);
+                }
+            } else if (vty->isBooleanType()) {
+                st.ref_aliases.erase(cvd);
+                if (init && !vty.isConstQualified() && !is_materialized_temp_expr(init)) {
+                    if (auto pk = extract_opt_place(init, true, st);
+                        pk && !pk->has_steps() && pk->base) {
+                        st.ref_aliases[cvd] = *pk;
+                    } else {
+                        invalidate_escaped_bools_in_expr(init, st, /*mark_escaped=*/true);
+                    }
+                }
+            } else if ((vty->isRecordType() || vty->isPointerType() || vty->isArrayType()) &&
+                       init && !is_materialized_temp_expr(init)) {
+                if (vty->isRecordType() && is_this_object_expr(init)) {
+                    st.ref_aliases[cvd] = OptPlaceKey(nullptr);
+                } else if (auto pk = extract_opt_place(init, true, st)) {
+                    st.ref_aliases[cvd] = *pk;
+                } else {
+                    st.ref_aliases.erase(cvd);
+                    if (vty.isConstQualified()) {
+                        record_escaped_const_ref_mutable_fields(init, vty, st);
+                    } else if (vty->isRecordType() || vty->isArrayType()) {
+                        record_escaped_opt_places(init, st);
+                    } else if (vty->isPointerType()) {
+                        handle_ptr_escape(init, vty->getPointeeType().isConstQualified(), st);
+                    }
+                }
+            } else {
+                st.ref_aliases.erase(cvd);
+            }
+        } else {
+            st.ref_aliases.erase(cvd);
+            if (is_optional_like_type(vty)) {
+                const EngageState init_es =
+                    vd->isExceptionVariable()
+                        ? EngageState::MaybeEmpty
+                        : (init ? eval_engagement(init, st) : default_construct_engagement(vty));
+                st.set_place(OptPlaceKey(cvd), init_es, /*is_mutation=*/false);
+            } else if (vty->isBooleanType()) {
+                if (init) {
+                    if (auto pred = extract_opt_bool_predicate(init, st)) {
+                        st.bool_facts[cvd] = *pred;
+                    } else {
+                        st.bool_facts.erase(cvd);
+                    }
+                } else {
+                    st.bool_facts.erase(cvd);
+                }
+            } else if (vty->isPointerType()) {
+                st.rebind_pointer_place(OptPlaceKey(cvd));
+                if (init) {
+                    handle_ptr_escape(init, vty->getPointeeType().isConstQualified(), st);
+                }
+            } else if (context.getAsConstantArrayType(vty) || is_std_array_type(vty) ||
+                       vty->isRecordType()) {
+                llvm::SmallVector<OptPlaceKey, 8> stale_places;
+                for (const auto& entry : st.places) {
+                    if (entry.first.base == cvd) {
+                        stale_places.push_back(entry.first);
+                    }
+                }
+                for (const OptPlaceKey& pk : stale_places) {
+                    st.places.erase(pk);
+                }
+                llvm::SmallVector<const ValueDecl*, 4> stale_bools;
+                for (const auto& entry : st.bool_facts) {
+                    if (entry.second.target.base == cvd) {
+                        stale_bools.push_back(entry.first);
+                    }
+                }
+                for (const ValueDecl* bv : stale_bools) {
+                    st.bool_facts.erase(bv);
+                }
+                st.erase_expr_fact_places([&](const OptPlaceKey& t) { return t.base == cvd; });
+                AggregateInitContext init_ctx{cvd, init, /*is_member_init=*/false, std::nullopt};
+                seed_aggregate_init_places(OptPlaceKey(cvd), vty, init, st, init_ctx);
+            }
+        }
+
+        if (const auto* dd = dyn_cast<DecompositionDecl>(vd)) {
+            for (const BindingDecl* bd : dd->bindings()) {
+                if (!bd) continue;
+                if (const VarDecl* hv = bd->getHoldingVar()) {
+                    process_opt_var_decl(hv, st, emit_diags, cfg_stmts, unevaluated_stmts);
+                    if (st.terminated) return;
+                }
+            }
+        }
+    }
+
     void record_init_list_escapes(const InitListExpr* ile,
                                   OptCfgState& st,
                                   unsigned depth = 0) {
@@ -14936,6 +15598,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
                 if (st.terminated) return;
             }
+            if (sem->hasArrayFiller()) {
+                if (const Expr* filler = sem->getArrayFiller()) {
+                    check_and_transfer_opt(filler, st, emit_diags, cfg_stmts, unevaluated_stmts,
+                                           false);
+                    if (st.terminated) return;
+                }
+            }
             record_init_list_escapes(sem, st);
             return;
         }
@@ -14954,165 +15623,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             for (const Decl* d : ds->decls()) {
                 const auto* vd = dyn_cast<VarDecl>(d);
                 if (!vd) continue;
-                const Expr* init = vd->getInit();
-                if (init) {
-                    check_and_transfer_opt(init, st, emit_diags, cfg_stmts, unevaluated_stmts,
-                                           false);
-                    if (st.terminated) return;
-                }
-                const ValueDecl* cvd = canonical_value_decl(vd);
-                const QualType raw_ty = vd->getType();
-                const QualType vty = raw_ty.getNonReferenceType();
-
-                if (raw_ty->isReferenceType()) {
-                    if (init && !is_materialized_temp_expr(init)) {
-                        invalidate_or_escape_enclosing_custom_opts(
-                            init, st, /*invalidate_now=*/false, /*mark_escaped=*/true,
-                            /*mutable_only=*/vty.isConstQualified());
-                    }
-                    if (is_optional_like_type(vty)) {
-                        if (!init) {
-                            st.ref_aliases.erase(cvd);
-                        } else if (is_materialized_temp_expr(init)) {
-                            st.ref_aliases.erase(cvd);
-                            st.set_place(OptPlaceKey(cvd), eval_engagement(init, st),
-                                         /*is_mutation=*/false);
-                        } else if (auto pk = extract_opt_place(init, true, st)) {
-                            st.ref_aliases[cvd] = *pk;
-                            st.places.erase(OptPlaceKey(cvd));
-                        } else {
-                            st.ref_aliases.erase(cvd);
-                            record_escaped_opt_places(init, st);
-                            st.set_place(OptPlaceKey(cvd), eval_engagement(init, st),
-                                         /*is_mutation=*/false);
-                        }
-                    } else if (vty->isBooleanType()) {
-                        st.ref_aliases.erase(cvd);
-                        if (init && !vty.isConstQualified() && !is_materialized_temp_expr(init)) {
-                            if (auto pk = extract_opt_place(init, true, st);
-                                pk && !pk->has_steps() && pk->base) {
-                                st.ref_aliases[cvd] = *pk;
-                            } else {
-                                invalidate_escaped_bools_in_expr(init, st, /*mark_escaped=*/true);
-                            }
-                        }
-                    } else if ((vty->isRecordType() || vty->isPointerType() ||
-                                vty->isArrayType()) &&
-                               init && !is_materialized_temp_expr(init)) {
-                        if (vty->isRecordType() && is_this_object_expr(init)) {
-                            st.ref_aliases[cvd] = OptPlaceKey(nullptr);
-                        } else if (auto pk = extract_opt_place(init, true, st)) {
-                            st.ref_aliases[cvd] = *pk;
-                        } else {
-                            st.ref_aliases.erase(cvd);
-                            if (vty.isConstQualified()) {
-                                record_escaped_const_ref_mutable_fields(init, vty, st);
-                            } else if (vty->isRecordType() || vty->isArrayType()) {
-                                record_escaped_opt_places(init, st);
-                            } else if (vty->isPointerType()) {
-                                handle_ptr_escape(init, vty->getPointeeType().isConstQualified(),
-                                                  st);
-                            }
-                        }
-                    } else {
-                        st.ref_aliases.erase(cvd);
-                    }
-                    continue;
-                }
-
-                st.ref_aliases.erase(cvd);
-                if (is_optional_like_type(vty)) {
-                    const EngageState init_es =
-                        vd->isExceptionVariable()
-                            ? EngageState::MaybeEmpty
-                            : (init ? eval_engagement(init, st)
-                                    : default_construct_engagement(vty));
-                    st.set_place(OptPlaceKey(cvd), init_es, /*is_mutation=*/false);
-                } else if (vty->isBooleanType()) {
-                    if (init) {
-                        if (auto pred = extract_opt_bool_predicate(init, st)) {
-                            st.bool_facts[cvd] = *pred;
-                        } else {
-                            st.bool_facts.erase(cvd);
-                        }
-                    } else {
-                        st.bool_facts.erase(cvd);
-                    }
-                } else if (vty->isPointerType()) {
-                    st.rebind_pointer_place(OptPlaceKey(cvd));
-                    if (init) {
-                        handle_ptr_escape(init, vty->getPointeeType().isConstQualified(), st);
-                    }
-                } else if (const auto* cat = context.getAsConstantArrayType(vty);
-                           cat && is_optional_like_type(cat->getElementType())) {
-                    const QualType elem_ty = cat->getElementType();
-                    const uint64_t arr_n = cat->getSize().getZExtValue();
-                    const uint64_t limit = std::min<uint64_t>(arr_n, 16);
-                    const Expr* clean_init = init ? strip_transparent(init) : nullptr;
-                    const InitListExpr* sem = nullptr;
-                    if (const auto* ile = dyn_cast_or_null<InitListExpr>(clean_init)) {
-                        sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                        if (!sem) sem = ile;
-                    }
-                    for (uint64_t i = 0; i < limit; ++i) {
-                        EngageState elem_es = EngageState::MaybeEmpty;
-                        if (sem) {
-                            if (i < sem->getNumInits()) {
-                                elem_es = eval_engagement(sem->getInit(i), st);
-                            } else if (const Expr* filler = sem->getArrayFiller()) {
-                                elem_es = eval_engagement(filler, st);
-                            } else {
-                                elem_es = default_construct_engagement(elem_ty);
-                            }
-                        } else if (!init) {
-                            elem_es = default_construct_engagement(elem_ty);
-                        }
-                        st.set_place(
-                            OptPlaceKey(cvd, OptPlaceStep::make_index(static_cast<int64_t>(i))),
-                            elem_es, /*is_mutation=*/false);
-                    }
-                } else if (is_std_array_type(vty) &&
-                           is_optional_like_type(get_std_array_elem_type(vty))) {
-                    const QualType elem_ty = get_std_array_elem_type(vty);
-                    const uint64_t arr_n = get_std_array_size(vty).value_or(0);
-                    const uint64_t limit = std::min<uint64_t>(arr_n, 16);
-                    const Expr* clean_init = init ? strip_transparent(init) : nullptr;
-                    const InitListExpr* elem_sem = nullptr;
-                    if (const auto* ile = dyn_cast_or_null<InitListExpr>(clean_init)) {
-                        const InitListExpr* outer =
-                            ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                        if (!outer) outer = ile;
-                        if (outer->getNumInits() == 1) {
-                            if (const auto* inner = dyn_cast_or_null<InitListExpr>(
-                                    strip_transparent(outer->getInit(0)))) {
-                                elem_sem =
-                                    inner->isSemanticForm() ? inner : inner->getSemanticForm();
-                                if (!elem_sem) elem_sem = inner;
-                            }
-                        } else if (outer->getNumInits() == 0) {
-                            elem_sem = outer;
-                        }
-                    }
-                    if (elem_sem || !init) {
-                        for (uint64_t i = 0; i < limit; ++i) {
-                            EngageState elem_es = EngageState::MaybeEmpty;
-                            if (elem_sem) {
-                                if (i < elem_sem->getNumInits()) {
-                                    elem_es = eval_engagement(elem_sem->getInit(i), st);
-                                } else if (const Expr* filler = elem_sem->getArrayFiller()) {
-                                    elem_es = eval_engagement(filler, st);
-                                } else {
-                                    elem_es = default_construct_engagement(elem_ty);
-                                }
-                            } else {
-                                elem_es = default_construct_engagement(elem_ty);
-                            }
-                            st.set_place(
-                                OptPlaceKey(cvd, OptPlaceStep::make_index(static_cast<int64_t>(i))),
-                                elem_es, /*is_mutation=*/false);
-                        }
-                    }
-                }
+                process_opt_var_decl(vd, st, emit_diags, cfg_stmts, unevaluated_stmts);
+                if (st.terminated) return;
             }
             return;
         }
@@ -15240,6 +15752,16 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                             canonical_field_decl(fd))),
                                             eval_engagement(init_expr, cur),
                                             /*is_mutation=*/false);
+                                    } else if (context.getAsConstantArrayType(fty) ||
+                                               is_std_array_type(fty) || fty->isRecordType()) {
+                                        AggregateInitContext init_ctx{
+                                            nullptr, init_expr, /*is_member_init=*/true,
+                                            std::nullopt};
+                                        seed_aggregate_init_places(
+                                            OptPlaceKey(nullptr,
+                                                        OptPlaceStep::make_field(
+                                                            canonical_field_decl(fd))),
+                                            fty, init_expr, cur, init_ctx);
                                     }
                                 }
                             }
@@ -15397,6 +15919,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         const FunctionDecl* prev_opt_fn = current_opt_fn;
         current_opt_fn = fn;
+        llvm::DenseMap<const Type*, llvm::SmallVector<uint64_t, 8>> accessed_const_indices;
+        collect_accessed_const_indices(fn, body, unevaluated_stmts, accessed_const_indices);
+        const auto* prev_opt_accessed_indices = current_opt_accessed_indices;
+        current_opt_accessed_indices = &accessed_const_indices;
 
         for (unsigned i = 0; i < fn->getNumParams(); ++i) {
             const ParmVarDecl* param = fn->getParamDecl(i);
@@ -15654,6 +16180,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             process_opt_block_elements(b, cur, true, cfg_stmts, unevaluated_stmts);
         }
 
+        current_opt_accessed_indices = prev_opt_accessed_indices;
         current_opt_fn = prev_opt_fn;
     }
 

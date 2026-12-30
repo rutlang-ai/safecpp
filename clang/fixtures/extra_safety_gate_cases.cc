@@ -20930,6 +20930,357 @@ int good_r55_unrelated_plain_types_unaffected_by_std_swap_specs() {
     return sum;
 }
 
+// ============================================================================
+// Round 56: Preserve array/aggregate optional engagement beyond 16 elements
+// ============================================================================
+
+namespace r56_array_init {
+
+std::optional<int> g_opt;
+
+int reset_g_opt() {
+    g_opt.reset();
+    return 1;
+}
+
+struct SideEffectDtorPayload {
+    int v = 0;
+    SideEffectDtorPayload() { g_opt.reset(); }
+};
+
+struct CustomOpt {
+    int v = 0;
+    bool ok = false;
+    CustomOpt() = default;
+    CustomOpt(int x) : v(x), ok(true) {}
+    bool has_value() const { return ok; }
+    void reset() { ok = false; }
+    int operator*() const { return v; }
+};
+
+struct ArrHolder17 {
+    std::optional<int> arr[17];
+    std::array<std::optional<int>, 17> sarr;
+};
+
+struct OptItem {
+    std::optional<int> opt;
+};
+
+struct CtorArr17 {
+    std::optional<int> a[17];
+    int v;
+    CtorArr17()
+        : a{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+          v(*a[16]) {}
+};
+
+struct SelfMutInit {
+    std::optional<int> a = 1;
+    int b = (a.reset(), 0);
+};
+
+// --- Negative cases (MUST NOT warn) ---
+
+int good_r56_builtin_array_beyond_16() {
+    int sum = 0;
+    {
+        // Exact Codex reproducer: 17-element built-in array accessed at index 16.
+        std::optional<int> a[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sum += *a[16];
+        a[15].reset();
+        sum += *a[16];
+    }
+    {
+        // 32-element built-in array with constexpr index and last index.
+        std::optional<int> a[32] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        constexpr int kIdx = 20;
+        sum += *a[kIdx] + *a[31];
+    }
+    {
+        // Structured binding beyond 16 on built-in array.
+        std::optional<int> a[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        auto& [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16] = a;
+        (void)x0; (void)x1; (void)x2; (void)x3; (void)x4; (void)x5; (void)x6; (void)x7;
+        (void)x8; (void)x9; (void)x10; (void)x11; (void)x12; (void)x13; (void)x14;
+        x15.reset();
+        sum += *x16 + *a[16];
+    }
+    return sum;
+}
+
+int good_r56_std_array_beyond_16() {
+    int sum = 0;
+    {
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sum += *sa[16];
+        sum += *sa.back();
+        sum += *std::get<16>(sa);
+        sum += *sa.at(16);
+        sum += *sa.data()[16];
+        sa[15].reset();
+        sum += *sa[16];
+        sa.data()[15].reset();
+        sum += *sa[16];
+    }
+    {
+        std::array<std::optional<int>, 17> sa = {
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}};
+        auto& [y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15, y16] = sa;
+        (void)y0; (void)y1; (void)y2; (void)y3; (void)y4; (void)y5; (void)y6; (void)y7;
+        (void)y8; (void)y9; (void)y10; (void)y11; (void)y12; (void)y13; (void)y14;
+        y15.reset();
+        sum += *y16 + *sa[16];
+    }
+    return sum;
+}
+
+int good_r56_nested_2d_struct_and_expected_beyond_16() {
+    int sum = 0;
+    {
+        // 2D built-in arrays [2][17] and [17][2].
+        std::optional<int> m1[2][17] = {
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}};
+        sum += *m1[0][16] + *m1[1][16];
+
+        std::optional<int> m2[17][2] = {
+            {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1},
+            {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}};
+        sum += *m2[16][0] + *m2[16][1];
+    }
+    {
+        // 2D std::array.
+        std::array<std::array<std::optional<int>, 17>, 2> sm = {
+            {{{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+             {{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}}};
+        sum += *sm[0][16] + *sm[1].back();
+    }
+    {
+        // Struct containing [17] built-in array and std::array<..., 17>.
+        ArrHolder17 h = {
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            {{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}};
+        sum += *h.arr[16] + *h.sarr[16] + *h.sarr.back();
+    }
+    {
+        // Arrays of structs containing optionals.
+        OptItem items[17] = {{1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}, {1},
+                             {1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}};
+        sum += *items[16].opt;
+
+        std::array<OptItem, 17> sitems = {{
+            {1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}, {1},
+            {1}, {1}, {1}, {1}, {1}, {1}, {1}, {1}}};
+        sum += *sitems[16].opt + *sitems.back().opt;
+    }
+    {
+        // std::expected arrays (explicit, value-init, default-init, huge 100000-elem).
+        std::expected<int, int> e[17] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sum += *e[16];
+
+        std::expected<int, int> huge_e[100000] = {};
+        sum += *huge_e[99999];
+
+        std::expected<int, int> def_e[100000];
+        sum += *def_e[99999];
+
+        std::array<std::expected<int, int>, 100000> huge_se = {};
+        sum += *huge_se[99999] + *huge_se.back();
+    }
+    {
+        // Huge std::optional array checked at high index (must stay O(1) tracked places).
+        std::optional<int> huge[100000] = {};
+        if (huge[99999].has_value()) {
+            sum += *huge[99999];
+        }
+    }
+    {
+        // Side effect at unreferenced index 18 does not invalidate literal element 16.
+        std::optional<int> a[19] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, reset_g_opt()};
+        sum += *a[16];
+    }
+    {
+        // Custom optional array beyond 16 checked before unwrap; distinct index 15 reset stays safe.
+        CustomOpt ca[17];
+        if (ca[16].has_value()) {
+            ca[15].reset();
+            sum += *ca[16];
+        }
+    }
+    {
+        CtorArr17 c;
+        sum += c.v;
+    }
+    return sum;
+}
+
+// --- Positive cases (MUST warn) ---
+
+int bad_r56_builtin_and_std_array_empty_omitted_and_invalidated(int i) {
+    int sum = 0;
+    {
+        // Explicit std::nullopt at index 16.
+        std::optional<int> a[17] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, std::nullopt};
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Explicit std::nullopt at index 16 in std::array across accessors.
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, std::nullopt};
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+        sum += *sa.back();  // expected-warning {{unchecked dereference of optional/expected value}}
+        sum += *std::get<16>(sa);  // expected-warning {{unchecked dereference of optional/expected value}}
+        sum += *sa.at(16);  // expected-warning {{unchecked dereference of optional/expected value}}
+        sum += *sa.data()[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Omitted / array-filler elements beyond index 0 are empty.
+        std::optional<int> a[17] = {1};
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        std::array<std::optional<int>, 17> sa = {1};
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        std::optional<int> huge[100000] = {1};
+        sum += *huge[99999];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Direct reset at index 16.
+        std::optional<int> a[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        a[16].reset();
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sa[16].reset();
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Dynamic index invalidation at index 16.
+        std::optional<int> a[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        a[i].reset();
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sa[i].reset();
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Range-for invalidation at index 16.
+        std::optional<int> a[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        for (auto& x : a) x.reset();
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        for (auto& x : sa) x.reset();
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::array::fill(std::nullopt) invalidates index 16.
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sa.fill(std::nullopt);
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Structured binding mutation invalidates index 16.
+        std::array<std::optional<int>, 17> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        auto& [y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15, y16] = sa;
+        (void)y0; (void)y1; (void)y2; (void)y3; (void)y4; (void)y5; (void)y6; (void)y7;
+        (void)y8; (void)y9; (void)y10; (void)y11; (void)y12; (void)y13; (void)y14; (void)y15;
+        y16.reset();
+        sum += *sa[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r56_nested_side_effects_and_custom_opt(int i) {
+    int sum = 0;
+    {
+        // 2D array empty element and dynamic invalidation.
+        std::optional<int> m[2][17] = {
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+            {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, std::nullopt}};
+        sum += *m[1][16];  // expected-warning {{unchecked dereference of optional/expected value}}
+        m[0][i].reset();
+        sum += *m[0][16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Struct containing [17] array and array of structs [17] with empty index 16.
+        ArrHolder17 h = {{1}, {{1}}};
+        sum += *h.arr[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+        sum += *h.sarr[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+
+        OptItem items[17] = {{1}};
+        sum += *items[16].opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // std::expected unexpected element at index 16.
+        std::expected<int, int> e[17] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, std::unexpected(42)};
+        sum += *e[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Unreferenced initializer element 18 has side effect resetting global g_opt.
+        g_opt.emplace(1);
+        std::optional<int> a[19] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, reset_g_opt()};
+        (void)a;
+        sum += *g_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Unreferenced std::array initializer element 18 resets global g_opt.
+        g_opt.emplace(1);
+        std::array<std::optional<int>, 19> sa = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, reset_g_opt()};
+        (void)sa;
+        sum += *g_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Array-filler default constructor resets global g_opt.
+        g_opt.emplace(1);
+        std::expected<SideEffectDtorPayload, int> ea[17] = {};
+        (void)ea;
+        sum += *g_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Later element mutates earlier element of the same array during init.
+        std::optional<int> a[19] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, (a[16].reset(), 1)};
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Later element emplaces x after a[16] was initialized from empty x.
+        std::optional<int> x;
+        std::optional<int> a[18] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, x, (x.emplace(1), 1)};
+        sum += *a[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Struct later field's in-class initializer resets earlier field.
+        SelfMutInit sm{};
+        sum += *sm.a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Custom optional array unchecked at index 16.
+        CustomOpt ca[17] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        sum += *ca[16];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+}  // namespace r56_array_init
+
+
 
 
 

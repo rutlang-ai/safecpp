@@ -1347,6 +1347,171 @@ std::function<int()> ok_sb_ref_clear_tie_and_swap() {
                 self.assertIn('lifetime-ext=1', out)
                 self.assertIn('escaping lambda captures local variable or this by reference', out)
 
+    def test_lifetime_ext_ctor_callback_field_extraction(self):
+        src = self.root / 'lifetime_ext_ctor_cb.cc'
+        src.write_text('''#include <functional>
+#include <utility>
+
+template <class F>
+struct Box {
+    F cb;
+    explicit Box(F f) : cb(f) {}
+};
+
+template <class F1, class F2>
+struct Box2 {
+    F1 bad;
+    F2 safe;
+    Box2(F1 a, F2 b) : bad(std::move(a)), safe(std::move(b)) {}
+};
+
+struct FnBox {
+    std::function<int()> cb;
+    template <class F>
+    explicit FnBox(F f) : cb(std::move(f)) {}
+};
+
+template <class F>
+struct DelegBox {
+    F cb;
+    int tag;
+    DelegBox(F f, int t) : cb(std::move(f)), tag(t) {}
+    explicit DelegBox(F f) : DelegBox(std::move(f), 0) {}
+};
+
+template <class F1, class F2>
+struct DerivedBox : Box<F1> {
+    F2 safe;
+    DerivedBox(F1 a, F2 b) : Box<F1>(std::move(a)), safe(std::move(b)) {}
+};
+
+struct BodyBox {
+    std::function<int()> cb;
+    std::function<int()> safe;
+    template <class F1, class F2>
+    BodyBox(F1 a, F2 b) {
+        cb = std::move(a);
+        safe = std::move(b);
+    }
+};
+
+struct OpaqueBox {
+    std::function<int()> cb;
+    int tag;
+    explicit OpaqueBox(const std::function<int()>& f);
+};
+
+#ifdef TEST_CTOR_BOX_RETURN_BAD
+auto bad_ctor_box_return() {
+    int x = 1;
+    Box b([&x] { return x; });
+    return b.cb;
+}
+#endif
+
+#ifdef TEST_CTOR_TEMP_RETURN_BAD
+auto bad_ctor_temp_return() {
+    int x = 1;
+    return Box([&x] { return x; }).cb;
+}
+#endif
+
+#ifdef TEST_CTOR_SB_RETURN_BAD
+auto bad_ctor_sb_return() {
+    int x = 1;
+    Box b([&x] { return x; });
+    auto [cb] = b;
+    return cb;
+}
+#endif
+
+#ifdef TEST_CTOR_DELEG_BAD
+auto bad_ctor_deleg() {
+    int x = 1;
+    DelegBox b([&x] { return x; });
+    return b.cb;
+}
+#endif
+
+#ifdef TEST_CTOR_BASE_INIT_BAD
+auto bad_ctor_base_init() {
+    int x = 1;
+    DerivedBox b([&x] { return x; }, [] { return 1; });
+    return b.cb;
+}
+#endif
+
+#ifdef TEST_CTOR_BODY_ASSIGN_BAD
+std::function<int()> bad_ctor_body_assign() {
+    int x = 1;
+    BodyBox b([&x] { return x; }, [] { return 1; });
+    return b.cb;
+}
+#endif
+
+#ifdef TEST_CTOR_OPAQUE_BAD
+std::function<int()> bad_ctor_opaque() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    OpaqueBox b(f);
+    return b.cb;
+}
+#endif
+
+auto ok_ctor_safe_sibling() {
+    int x = 1;
+    Box2 b2([&x] { return x; }, [] { return 7; });
+    (void)b2.bad();
+    return b2.safe;
+}
+
+auto ok_ctor_derived_safe_sibling() {
+    int x = 1;
+    DerivedBox db([&x] { return x; }, [] { return 8; });
+    (void)db.cb();
+    return db.safe;
+}
+
+std::function<int()> ok_ctor_body_safe_sibling() {
+    int x = 1;
+    BodyBox bb([&x] { return x; }, [] { return 9; });
+    (void)bb.cb();
+    return bb.safe;
+}
+
+std::function<int()> ok_ctor_overwrite_clears() {
+    int x = 1;
+    FnBox fb([&x] { return x; });
+    fb.cb = [] { return 0; };
+    return fb.cb;
+}
+
+int ok_ctor_opaque_scalar_field() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    OpaqueBox ob(f);
+    return ob.tag;
+}
+''')
+        # Negative cases pass cleanly with no false positives.
+        self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20')
+
+        for define in [
+            '-DTEST_CTOR_BOX_RETURN_BAD',
+            '-DTEST_CTOR_TEMP_RETURN_BAD',
+            '-DTEST_CTOR_SB_RETURN_BAD',
+            '-DTEST_CTOR_DELEG_BAD',
+            '-DTEST_CTOR_BASE_INIT_BAD',
+            '-DTEST_CTOR_BODY_ASSIGN_BAD',
+            '-DTEST_CTOR_OPAQUE_BAD',
+        ]:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', define)
+                self.assertIn('lifetime-ext=1', out)
+                self.assertIn('escaping lambda captures local variable or this by reference', out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -3903,6 +3903,88 @@ private:
         return false;
     }
 
+    // Returns total non-static data member count in `rd` and its base classes if
+    // `rd` has a collision-free flat field index layout (no union, no virtual bases,
+    // no opaque std:: base layout, and at most one base class chain contains fields).
+    // Empty bases contribute 0 fields and do not cause collisions.
+    static std::optional<unsigned> record_flat_field_count(const CXXRecordDecl* rd,
+                                                           unsigned depth = 0) {
+        if (!rd || !rd->hasDefinition() || depth > 8 || rd->isUnion()) return std::nullopt;
+        if (rd->isInStdNamespace() && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "pair" || name == "tuple_pair") return 2u;
+            return std::nullopt;
+        }
+        unsigned base_fields = 0;
+        bool saw_nonempty_base = false;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            if (base.isVirtual()) return std::nullopt;
+            const CXXRecordDecl* base_rd =
+                base.getType().getCanonicalType()->getAsCXXRecordDecl();
+            const std::optional<unsigned> cnt = record_flat_field_count(base_rd, depth + 1);
+            if (!cnt) return std::nullopt;
+            if (*cnt > 0) {
+                if (saw_nonempty_base) return std::nullopt;
+                saw_nonempty_base = true;
+                base_fields = *cnt;
+            }
+        }
+        unsigned own_fields = 0;
+        for (const FieldDecl* fd : rd->fields()) {
+            (void)fd;
+            ++own_fields;
+        }
+        return base_fields + own_fields;
+    }
+
+    static std::optional<unsigned> record_base_field_offset(const CXXRecordDecl* rd) {
+        if (!rd || !rd->hasDefinition() || rd->isUnion() || rd->isInStdNamespace()) {
+            return std::nullopt;
+        }
+        unsigned base_fields = 0;
+        bool saw_nonempty_base = false;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            if (base.isVirtual()) return std::nullopt;
+            const CXXRecordDecl* base_rd =
+                base.getType().getCanonicalType()->getAsCXXRecordDecl();
+            const std::optional<unsigned> cnt = record_flat_field_count(base_rd, 1);
+            if (!cnt) return std::nullopt;
+            if (*cnt > 0) {
+                if (saw_nonempty_base) return std::nullopt;
+                saw_nonempty_base = true;
+                base_fields = *cnt;
+            }
+        }
+        return base_fields;
+    }
+
+    static std::optional<unsigned> member_expr_capture_index(const MemberExpr* me) {
+        if (!me) return std::nullopt;
+        const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+        if (!fd) return std::nullopt;
+        const std::optional<unsigned> fidx = field_capture_index(fd);
+        if (!fidx) return std::nullopt;
+        // If accessing a base-class field through a derived object that has multiple
+        // non-empty or virtual bases, base field indices can collide across sibling bases.
+        const Expr* raw_base = strip_transparent(me->getBase());
+        if (const auto* ice = dyn_cast_or_null<ImplicitCastExpr>(raw_base);
+            ice && (ice->getCastKind() == CK_DerivedToBase ||
+                    ice->getCastKind() == CK_UncheckedDerivedToBase)) {
+            const QualType derived_ty =
+                me->isArrow() ? extract_deref_element_type(ice->getSubExpr()->getType())
+                              : ice->getSubExpr()->getType().getNonReferenceType()
+                                    .getCanonicalType();
+            if (const CXXRecordDecl* derived_rd =
+                    derived_ty.isNull() ? nullptr : derived_ty->getAsCXXRecordDecl()) {
+                if (!derived_rd->isInStdNamespace() &&
+                    !record_base_field_offset(derived_rd).has_value()) {
+                    return std::nullopt;
+                }
+            }
+        }
+        return fidx;
+    }
+
     static std::optional<unsigned> field_capture_index(const FieldDecl* fd) {
         if (!fd) return std::nullopt;
         if (const auto* parent = dyn_cast_or_null<CXXRecordDecl>(fd->getParent())) {
@@ -3917,11 +3999,140 @@ private:
                 }
                 if (pname == "array") return std::nullopt;
             }
-            if (parent->hasDefinition() && parent->getNumBases() == 0) {
-                return fd->getFieldIndex();
+            if (const std::optional<unsigned> base_offset = record_base_field_offset(parent)) {
+                return *base_offset + fd->getFieldIndex();
             }
         }
         return std::nullopt;
+    }
+
+    static bool is_empty_non_lambda_record(const CXXRecordDecl* rd, unsigned depth = 0) {
+        if (!rd || !rd->hasDefinition() || rd->isLambda() || rd->isPolymorphic() || depth > 8) {
+            return false;
+        }
+        if (!rd->field_empty()) return false;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            const CXXRecordDecl* base_rd =
+                base.getType().getCanonicalType()->getAsCXXRecordDecl();
+            if (!is_empty_non_lambda_record(base_rd, depth + 1)) return false;
+        }
+        return true;
+    }
+
+    static bool record_has_call_operator_direct(const CXXRecordDecl* rd) {
+        if (!rd || !rd->hasDefinition()) return false;
+        for (const CXXMethodDecl* md : rd->methods()) {
+            if (md && md->getOverloadedOperator() == OO_Call) return true;
+        }
+        for (const Decl* d : rd->decls()) {
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                if (const FunctionDecl* templ = ftd->getTemplatedDecl()) {
+                    if (templ->getOverloadedOperator() == OO_Call) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool record_has_call_operator(const CXXRecordDecl* rd) {
+        if (!rd || !rd->hasDefinition()) return false;
+        if (record_has_call_operator_direct(rd)) return true;
+        bool found = false;
+        rd->forallBases([&](const CXXRecordDecl* base) {
+            if (record_has_call_operator_direct(base)) {
+                found = true;
+                return false;
+            }
+            return true;
+        });
+        return found;
+    }
+
+    static bool can_hold_callback_capture_impl(
+        QualType qt,
+        llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited,
+        unsigned depth) {
+        if (qt.isNull() || depth > 8) return false;
+        const QualType canon = qt.getNonReferenceType().getCanonicalType();
+        if (canon->isBuiltinType() || canon->isEnumeralType() ||
+            canon->isFunctionPointerType() || canon->isMemberPointerType() ||
+            canon->isPointerType() || canon->isNullPtrType()) {
+            return false;
+        }
+        if (const auto* at = dyn_cast<ArrayType>(canon.getTypePtr())) {
+            return can_hold_callback_capture_impl(at->getElementType(), visited, depth + 1);
+        }
+        const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
+        if (!rd) return false;
+        if (rd->isLambda()) return true;
+        if (is_std_function_record(rd)) return true;
+        if (rd->isInStdNamespace() && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "any") return true;
+            if (name == "basic_string" || name == "basic_string_view" ||
+                name == "allocator" || name == "char_traits" ||
+                name == "default_delete" || name == "less" || name == "greater" ||
+                name == "equal_to" || name == "hash") {
+                return false;
+            }
+            if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                if (!visited.insert(rd).second) return false;
+                const TemplateArgumentList& targs = cts->getTemplateArgs();
+                for (unsigned i = 0; i < targs.size(); ++i) {
+                    const TemplateArgument& ta = targs[i];
+                    if (ta.getKind() == TemplateArgument::Type) {
+                        const QualType arg_ty = ta.getAsType();
+                        if (name == "shared_ptr" && i == 0 &&
+                            arg_ty.getCanonicalType()->isVoidType()) {
+                            return true;
+                        }
+                        if (can_hold_callback_capture_impl(arg_ty, visited, depth + 1)) {
+                            return true;
+                        }
+                    } else if (ta.getKind() == TemplateArgument::Pack) {
+                        for (const TemplateArgument& pta : ta.pack_elements()) {
+                            if (pta.getKind() == TemplateArgument::Type &&
+                                can_hold_callback_capture_impl(pta.getAsType(), visited,
+                                                               depth + 1)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        if (!rd->hasDefinition()) return true;
+        if (rd->isPolymorphic()) return true;
+        if (is_empty_non_lambda_record(rd)) return false;
+        if (record_has_call_operator(rd)) return true;
+        if (!visited.insert(rd).second) return false;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            if (can_hold_callback_capture_impl(base.getType(), visited, depth + 1)) {
+                return true;
+            }
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (fd && can_hold_callback_capture_impl(fd->getType(), visited, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool can_hold_callback_capture(QualType qt) {
+        llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited;
+        return can_hold_callback_capture_impl(qt, visited, 0);
+    }
+
+    static bool is_potential_erased_storage_type(QualType qt) {
+        if (qt.isNull()) return false;
+        const QualType canon = qt.getNonReferenceType().getCanonicalType();
+        if (const auto* pt = canon->getAs<PointerType>()) {
+            const QualType pointee = pt->getPointeeType().getCanonicalType();
+            return pointee->isVoidType();
+        }
+        return false;
     }
 
     std::optional<unsigned> extract_const_unsigned_index(const Expr* idx_expr) const {
@@ -3957,6 +4168,27 @@ private:
                     return QualType();
                 }
             }
+        }
+        if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
+            if (idx < *base_offset) {
+                for (const CXXBaseSpecifier& base : rd->bases()) {
+                    const CXXRecordDecl* base_rd =
+                        base.getType().getCanonicalType()->getAsCXXRecordDecl();
+                    const std::optional<unsigned> cnt = record_flat_field_count(base_rd, 1);
+                    if (cnt && *cnt > 0) {
+                        return extract_tuple_type_element_type(base.getType(), idx);
+                    }
+                }
+                return QualType();
+            }
+            unsigned fidx = *base_offset;
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fidx == idx) {
+                    return fd ? fd->getType() : QualType();
+                }
+                ++fidx;
+            }
+            return QualType();
         }
         unsigned fidx = 0;
         for (const FieldDecl* fd : rd->fields()) {
@@ -6244,10 +6476,35 @@ private:
         return tree;
     }
 
+    CaptureStateTree slice_capture_tree(const CaptureStateTree& tree,
+                                        const CaptureElemPath& prefix,
+                                        QualType elem_ty) const {
+        CaptureStateTree out = tree.slice(prefix);
+        if (!prefix.empty() && !out.has_root_ref_lambda &&
+            can_hold_callback_capture(elem_ty)) {
+            if (tree.has_root_ref_lambda) {
+                out.has_root_ref_lambda = true;
+            } else {
+                for (const CaptureElemPath& p : tree.elem_ref_lambdas) {
+                    if (p.size() < prefix.size() && capture_path_has_prefix(prefix, p)) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
     CaptureStateTree lookup_slot_capture_tree(const CallbackSlotTarget& slot,
-                                              const CfgState& st) const {
+                                              const CfgState& st,
+                                              QualType slot_ty = QualType()) const {
         if (!slot.base) return {};
-        return lookup_decl_capture_tree(slot.base, st).slice(slot.path);
+        const CaptureStateTree base_tree = lookup_decl_capture_tree(slot.base, st);
+        if (!slot_ty.isNull()) {
+            return slice_capture_tree(base_tree, slot.path, slot_ty);
+        }
+        return base_tree.slice(slot.path);
     }
 
     void store_decl_capture_tree(const ValueDecl* d,
@@ -6285,6 +6542,84 @@ private:
         CaptureStateTree cur = lookup_decl_capture_tree(slot.base, st);
         cur.add_shifted(slot.path, incoming);
         store_decl_capture_tree(slot.base, cur, st);
+    }
+
+    void extract_user_ctor_callback_refs_impl(
+        const CXXConstructorDecl* cd,
+        llvm::ArrayRef<const Expr*> caller_args,
+        const CfgState& st,
+        TupleElementCallbackRefList& out,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited,
+        unsigned depth) const {
+        if (!cd || depth > 4) return;
+        const CXXRecordDecl* parent = cd->getParent();
+        if (!parent || parent->isInStdNamespace()) return;
+        const auto* cd_def = dyn_cast_or_null<CXXConstructorDecl>(cd->getDefinition());
+        if (!cd_def || cd_def->isDeleted() || !visited.insert(cd_def).second) return;
+
+        llvm::DenseMap<const ValueDecl*, const Expr*> param_ref_args;
+        const unsigned n_bind = std::min<unsigned>(caller_args.size(), cd_def->getNumParams());
+        for (unsigned i = 0; i < n_bind; ++i) {
+            const ParmVarDecl* param = cd_def->getParamDecl(i);
+            const Expr* arg = caller_args[i];
+            if (!param || !param->getType()->isReferenceType() || !arg) continue;
+            if (!arg->isGLValue() || is_materialized_temporary_expr(arg)) continue;
+            param_ref_args[canonical_value_decl(param)] = arg;
+        }
+        if (param_ref_args.empty()) {
+            visited.erase(cd_def);
+            return;
+        }
+
+        auto resolve_param_ref_arg = [&](const Expr* init_expr) -> const Expr* {
+            init_expr = strip_place_casts(init_expr);
+            while (const auto* call = dyn_cast_or_null<CallExpr>(init_expr)) {
+                if (is_std_identity_ref_call(call)) {
+                    init_expr = strip_place_casts(call->getArg(0));
+                    continue;
+                }
+                break;
+            }
+            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(init_expr)) {
+                const auto it = param_ref_args.find(canonical_value_decl(dre->getDecl()));
+                if (it != param_ref_args.end()) return it->second;
+            }
+            return nullptr;
+        };
+
+        const bool has_flat_layout = record_base_field_offset(parent).has_value();
+        for (const CXXCtorInitializer* init : cd_def->inits()) {
+            if (!init) continue;
+            const Expr* init_expr = init->getInit();
+            if (!init_expr) continue;
+            if (init->isDelegatingInitializer() ||
+                (init->isBaseInitializer() && has_flat_layout)) {
+                if (const auto* sub_ctor =
+                        dyn_cast_or_null<CXXConstructExpr>(strip_transparent(init_expr))) {
+                    llvm::SmallVector<const Expr*, 4> sub_args;
+                    sub_args.reserve(sub_ctor->getNumArgs());
+                    for (unsigned i = 0; i < sub_ctor->getNumArgs(); ++i) {
+                        sub_args.push_back(resolve_param_ref_arg(sub_ctor->getArg(i)));
+                    }
+                    extract_user_ctor_callback_refs_impl(sub_ctor->getConstructor(), sub_args, st,
+                                                         out, visited, depth + 1);
+                }
+                continue;
+            }
+            if (init->isMemberInitializer()) {
+                const FieldDecl* fd = init->getMember();
+                if (!fd || !fd->getType()->isReferenceType()) continue;
+                const std::optional<unsigned> fidx = field_capture_index(fd);
+                if (!fidx) continue;
+                if (const Expr* caller_arg = resolve_param_ref_arg(init_expr)) {
+                    const CallbackSlotTargetSet targets = resolve_callback_targets(caller_arg, st);
+                    if (!targets.targets.empty() || targets.may_escape) {
+                        add_tuple_elem_callback_ref(out, *fidx, targets);
+                    }
+                }
+            }
+        }
+        visited.erase(cd_def);
     }
 
     void extract_tuple_elem_callback_refs(const Expr* e,
@@ -6414,6 +6749,16 @@ private:
                         add_tuple_elem_callback_ref(out, i, targets);
                     }
                 }
+                return;
+            }
+            if (cd && parent && !parent->isInStdNamespace()) {
+                llvm::SmallVector<const Expr*, 4> args;
+                args.reserve(ctor->getNumArgs());
+                for (const Expr* arg : ctor->arguments()) {
+                    args.push_back(arg);
+                }
+                llvm::SmallPtrSet<const CXXConstructorDecl*, 4> visited;
+                extract_user_ctor_callback_refs_impl(cd, args, st, out, visited, 0);
             }
             return;
         }
@@ -6691,7 +7036,7 @@ private:
 
         if (const auto* me = dyn_cast<MemberExpr>(e)) {
             if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
-                if (const std::optional<unsigned> fidx = field_capture_index(fd)) {
+                if (const std::optional<unsigned> fidx = member_expr_capture_index(me)) {
                     if (fd->getType()->isReferenceType()) {
                         TupleElementCallbackRefList elem_refs;
                         extract_tuple_elem_callback_refs_from_base(me->getBase(), me->isArrow(), st,
@@ -7038,6 +7383,1042 @@ private:
         return false;
     }
 
+    struct CtorEvalEnv {
+        const llvm::DenseMap<const ValueDecl*, CaptureStateTree>* var_trees = nullptr;
+        const CaptureStateTree* this_tree = nullptr;
+    };
+
+    static void collect_record_flat_fields(const CXXRecordDecl* rd,
+                                           llvm::SmallVectorImpl<const FieldDecl*>& out,
+                                           unsigned depth = 0) {
+        if (!rd || !rd->hasDefinition() || depth > 8) return;
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            const CXXRecordDecl* base_rd =
+                base.getType().getCanonicalType()->getAsCXXRecordDecl();
+            collect_record_flat_fields(base_rd, out, depth + 1);
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (fd) out.push_back(fd);
+        }
+    }
+
+    static void taint_opaque_record_fields(const CXXRecordDecl* rd, CaptureStateTree& out) {
+        if (!rd || !rd->hasDefinition() || rd->isInStdNamespace() ||
+            !record_base_field_offset(rd).has_value()) {
+            out.has_root_ref_lambda = true;
+            return;
+        }
+        llvm::SmallVector<const FieldDecl*, 8> fields;
+        collect_record_flat_fields(rd, fields);
+        bool marked_any_field = false;
+        bool has_erased_storage = false;
+        for (const FieldDecl* fd : fields) {
+            if (!fd) continue;
+            const QualType fty = fd->getType();
+            if (can_hold_callback_capture(fty)) {
+                if (const std::optional<unsigned> fidx = field_capture_index(fd)) {
+                    add_unique_capture_path(out.elem_ref_lambdas, CaptureElemPath{*fidx});
+                    marked_any_field = true;
+                } else {
+                    has_erased_storage = true;
+                }
+            } else if (is_potential_erased_storage_type(fty)) {
+                has_erased_storage = true;
+            }
+        }
+        if (!marked_any_field || has_erased_storage) {
+            out.has_root_ref_lambda = true;
+        }
+    }
+
+    bool resolve_ctor_this_path(const Expr* e,
+                                CaptureElemPath& path_out,
+                                QualType& target_ty_out,
+                                unsigned depth = 0) const {
+        if (!e || depth > 8) return false;
+        e = strip_place_casts(e);
+        if (!e) return false;
+
+        if (const auto* te = dyn_cast<CXXThisExpr>(e)) {
+            path_out.clear();
+            target_ty_out = extract_deref_element_type(te->getType());
+            return true;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref &&
+                isa_and_nonnull<CXXThisExpr>(strip_place_casts(uo->getSubExpr()))) {
+                path_out.clear();
+                target_ty_out = uo->getType();
+                return true;
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+            if (!fd) return false;
+            const std::optional<unsigned> fidx = member_expr_capture_index(me);
+            if (!fidx) return false;
+            if (me->isArrow()) {
+                const auto* te =
+                    dyn_cast_or_null<CXXThisExpr>(strip_place_casts(me->getBase()));
+                if (!te) return false;
+                const QualType this_obj_ty = extract_deref_element_type(te->getType());
+                const CXXRecordDecl* this_rd =
+                    this_obj_ty.isNull() ? nullptr : this_obj_ty->getAsCXXRecordDecl();
+                if (this_rd && !this_rd->isInStdNamespace() &&
+                    !record_base_field_offset(this_rd).has_value()) {
+                    return false;
+                }
+                path_out.clear();
+                path_out.push_back(*fidx);
+                target_ty_out = fd->getType();
+                return true;
+            }
+            if (!resolve_ctor_this_path(me->getBase(), path_out, target_ty_out, depth + 1)) {
+                return false;
+            }
+            path_out.push_back(*fidx);
+            target_ty_out = fd->getType();
+            return true;
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const Expr* arr_base = unwrap_array_decay(ase->getBase());
+            if (!arr_base) return false;
+            const std::optional<unsigned> cidx = extract_const_unsigned_index(ase->getIdx());
+            if (!cidx) return false;
+            if (!resolve_ctor_this_path(arr_base, path_out, target_ty_out, depth + 1)) {
+                return false;
+            }
+            path_out.push_back(*cidx);
+            target_ty_out = ase->getType();
+            return true;
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                const std::optional<unsigned> cidx =
+                    extract_const_unsigned_index(ocall->getArg(1));
+                if (!cidx) return false;
+                if (!resolve_ctor_this_path(ocall->getArg(0), path_out, target_ty_out,
+                                            depth + 1)) {
+                    return false;
+                }
+                path_out.push_back(*cidx);
+                target_ty_out = ocall->getType();
+                return true;
+            }
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && is_std_array_type(obj->getType())) {
+                std::optional<unsigned> elem_idx;
+                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                    elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                } else if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "at" && mcall->getNumArgs() >= 1) {
+                        elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                    } else if (name == "front" && mcall->getNumArgs() == 0) {
+                        elem_idx = 0u;
+                    } else if (name == "back" && mcall->getNumArgs() == 0) {
+                        if (const std::optional<unsigned> sz =
+                                extract_std_array_size(obj->getType());
+                            sz && *sz > 0) {
+                            elem_idx = *sz - 1u;
+                        }
+                    }
+                }
+                if (elem_idx &&
+                    resolve_ctor_this_path(obj, path_out, target_ty_out, depth + 1)) {
+                    path_out.push_back(*elem_idx);
+                    target_ty_out = mcall->getType();
+                    return true;
+                }
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                return resolve_ctor_this_path(call->getArg(0), path_out, target_ty_out, depth + 1);
+            }
+            if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                if (resolve_ctor_this_path(call->getArg(0), path_out, target_ty_out, depth + 1)) {
+                    path_out.push_back(*idx);
+                    target_ty_out = call->getType();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool expr_is_rooted_at_this(const Expr* e, unsigned depth = 0) {
+        if (!e || depth > 8) return false;
+        e = strip_place_casts(e);
+        if (!e) return false;
+        if (isa<CXXThisExpr>(e)) return true;
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            return expr_is_rooted_at_this(me->getBase(), depth + 1);
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const Expr* base = unwrap_array_decay(ase->getBase());
+            return expr_is_rooted_at_this(base ? base : ase->getBase(), depth + 1);
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+                return expr_is_rooted_at_this(uo->getSubExpr(), depth + 1);
+            }
+            return false;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            return expr_is_rooted_at_this(mcall->getImplicitObjectArgument(), depth + 1);
+        }
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (ocall->getNumArgs() >= 1) {
+                return expr_is_rooted_at_this(ocall->getArg(0), depth + 1);
+            }
+            return false;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() >= 1 &&
+                (is_std_identity_ref_call(call) || extract_std_get_index(call).has_value())) {
+                return expr_is_rooted_at_this(call->getArg(0), depth + 1);
+            }
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (call->getNumArgs() == 1 &&
+                    ((callee->isInStdNamespace() && callee->getIdentifier() &&
+                      callee->getName() == "addressof") ||
+                     callee->getBuiltinID() == Builtin::BI__builtin_addressof)) {
+                    return expr_is_rooted_at_this(call->getArg(0), depth + 1);
+                }
+            }
+        }
+        return false;
+    }
+
+    CaptureStateTree eval_ctor_expr_capture_tree(
+        const Expr* e,
+        const CtorEvalEnv& env,
+        const CfgState& st,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited_ctors,
+        unsigned depth) const {
+        CaptureStateTree out;
+        if (!e || depth > 12) return out;
+        e = strip_transparent(e);
+        if (!e) return out;
+
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+            return eval_ctor_expr_capture_tree(die->getExpr(), env, st, visited_ctors, depth + 1);
+        }
+
+        if (const auto* aile = dyn_cast<ArrayInitLoopExpr>(e)) {
+            if (const OpaqueValueExpr* common = aile->getCommonExpr()) {
+                if (const Expr* src = common->getSourceExpr()) {
+                    return eval_ctor_expr_capture_tree(src, env, st, visited_ctors, depth + 1);
+                }
+            }
+            return out;
+        }
+
+        if (isa<CXXThisExpr>(e)) {
+            return env.this_tree ? *env.this_tree : out;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (env.var_trees) {
+                if (const ValueDecl* cvd = canonical_value_decl(dre->getDecl())) {
+                    if (const auto it = env.var_trees->find(cvd); it != env.var_trees->end()) {
+                        return it->second;
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+            for (const LambdaCapture& cap : le->captures()) {
+                if (le->isInitCapture(&cap) && cap.capturesVariable()) {
+                    if (const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        if (const Expr* init = var->getInit()) {
+                            const CaptureStateTree t =
+                                eval_ctor_expr_capture_tree(init, env, st, visited_ctors,
+                                                            depth + 1);
+                            if (t.any_ref_lambda() || t.any_local_borrow()) {
+                                out.has_root_ref_lambda = true;
+                                return out;
+                            }
+                        }
+                    }
+                } else if (cap.capturesVariable() && env.var_trees) {
+                    if (const ValueDecl* cvd = canonical_value_decl(cap.getCapturedVar())) {
+                        if (const auto it = env.var_trees->find(cvd); it != env.var_trees->end()) {
+                            if (it->second.any_ref_lambda() || it->second.any_local_borrow()) {
+                                out.has_root_ref_lambda = true;
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+            for (const Expr* init : le->capture_inits()) {
+                if (!init) continue;
+                const CaptureStateTree t =
+                    eval_ctor_expr_capture_tree(init, env, st, visited_ctors, depth + 1);
+                if (t.any_ref_lambda() || t.any_local_borrow()) {
+                    out.has_root_ref_lambda = true;
+                    return out;
+                }
+            }
+            return out;
+        }
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() == CK_ArrayToPointerDecay) return out;
+            return eval_ctor_expr_capture_tree(cast->getSubExpr(), env, st, visited_ctors,
+                                               depth + 1);
+        }
+
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            return eval_ctor_expr_capture_tree(fcast->getSubExpr(), env, st, visited_ctors,
+                                               depth + 1);
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return eval_ctor_expr_capture_tree(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), env, st, visited_ctors,
+                    depth + 1);
+            }
+            out.join_from(eval_ctor_expr_capture_tree(cond->getTrueExpr(), env, st, visited_ctors,
+                                                      depth + 1));
+            out.join_from(eval_ctor_expr_capture_tree(cond->getFalseExpr(), env, st, visited_ctors,
+                                                      depth + 1));
+            return out;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_Assign) {
+                return eval_ctor_expr_capture_tree(bo->getRHS(), env, st, visited_ctors, depth + 1);
+            }
+            return out;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
+                return eval_ctor_expr_capture_tree(ocall->getArg(1), env, st, visited_ctors,
+                                                   depth + 1);
+            }
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                const CaptureStateTree base_tree =
+                    eval_ctor_expr_capture_tree(ocall->getArg(0), env, st, visited_ctors,
+                                                depth + 1);
+                if (const std::optional<unsigned> cidx =
+                        extract_const_unsigned_index(ocall->getArg(1))) {
+                    return slice_capture_tree(base_tree, CaptureElemPath{*cidx}, ocall->getType());
+                }
+                if (base_tree.any_ref_lambda() && can_hold_callback_capture(ocall->getType())) {
+                    out.has_root_ref_lambda = true;
+                }
+                return out;
+            }
+            if (can_hold_callback_capture(ocall->getType())) {
+                for (const Expr* arg : ocall->arguments()) {
+                    if (eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1)
+                            .any_ref_lambda()) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && is_std_array_type(obj->getType())) {
+                std::optional<unsigned> elem_idx;
+                bool is_elem_access = false;
+                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                    is_elem_access = true;
+                    elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                } else if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "at" && mcall->getNumArgs() >= 1) {
+                        is_elem_access = true;
+                        elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                    } else if (name == "front" && mcall->getNumArgs() == 0) {
+                        is_elem_access = true;
+                        elem_idx = 0u;
+                    } else if (name == "back" && mcall->getNumArgs() == 0) {
+                        is_elem_access = true;
+                        if (const std::optional<unsigned> sz =
+                                extract_std_array_size(obj->getType());
+                            sz && *sz > 0) {
+                            elem_idx = *sz - 1u;
+                        }
+                    }
+                }
+                if (is_elem_access) {
+                    const CaptureStateTree base_tree =
+                        eval_ctor_expr_capture_tree(obj, env, st, visited_ctors, depth + 1);
+                    if (elem_idx) {
+                        return slice_capture_tree(base_tree, CaptureElemPath{*elem_idx},
+                                                  mcall->getType());
+                    }
+                    if (base_tree.any_ref_lambda() &&
+                        can_hold_callback_capture(mcall->getType())) {
+                        out.has_root_ref_lambda = true;
+                    }
+                    return out;
+                }
+            }
+            if (can_hold_callback_capture(mcall->getType())) {
+                if (obj &&
+                    eval_ctor_expr_capture_tree(obj, env, st, visited_ctors, depth + 1)
+                        .any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    return out;
+                }
+                for (const Expr* arg : mcall->arguments()) {
+                    if (eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1)
+                            .any_ref_lambda()) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                return eval_ctor_expr_capture_tree(call->getArg(0), env, st, visited_ctors,
+                                                   depth + 1);
+            }
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "exchange" && call->getNumArgs() >= 2) {
+                        return eval_ctor_expr_capture_tree(call->getArg(0), env, st, visited_ctors,
+                                                           depth + 1);
+                    }
+                    if (name == "make_pair" || name == "make_tuple" || name == "tie" ||
+                        name == "forward_as_tuple") {
+                        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                            const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                                call->getArg(i), env, st, visited_ctors, depth + 1);
+                            if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                        }
+                        return out;
+                    }
+                }
+            }
+            if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                const CaptureStateTree base_tree = eval_ctor_expr_capture_tree(
+                    call->getArg(0), env, st, visited_ctors, depth + 1);
+                return slice_capture_tree(base_tree, CaptureElemPath{*idx}, call->getType());
+            }
+            if (can_hold_callback_capture(call->getType())) {
+                for (const Expr* arg : call->arguments()) {
+                    if (eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1)
+                            .any_ref_lambda()) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+            if (ctor->getNumArgs() == 1) {
+                const QualType elem0_ty = extract_tuple_type_element_type(ctor->getType(), 0);
+                if ((cd && cd->isCopyOrMoveConstructor()) ||
+                    (is_tuple_or_pair_type(ctor->getType()) &&
+                     is_tuple_or_pair_type(ctor->getArg(0)->getType()) &&
+                     !is_tuple_or_pair_type(elem0_ty))) {
+                    return eval_ctor_expr_capture_tree(ctor->getArg(0), env, st, visited_ctors,
+                                                       depth + 1);
+                }
+            }
+            if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                (parent->getName() == "pair" || parent->getName() == "tuple" ||
+                 parent->getName() == "tuple_pair")) {
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                        ctor->getArg(i), env, st, visited_ctors, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            return extract_user_ctor_capture_tree(ctor, &env, st, visited_ctors, depth + 1);
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const QualType ty = ile->getType().getNonReferenceType().getCanonicalType();
+            if (is_std_array_type(ty) && ile->getNumInits() == 1) {
+                if (const auto* inner_ile =
+                        dyn_cast_or_null<InitListExpr>(strip_transparent(ile->getInit(0)))) {
+                    for (unsigned i = 0; i < inner_ile->getNumInits(); ++i) {
+                        const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                            inner_ile->getInit(i), env, st, visited_ctors, depth + 1);
+                        if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                    }
+                    return out;
+                }
+            }
+            if (ty->isArrayType()) {
+                for (unsigned i = 0; i < ile->getNumInits(); ++i) {
+                    const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                        ile->getInit(i), env, st, visited_ctors, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            if (rd && !is_std_array_type(ty)) {
+                if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
+                    const unsigned num_bases = rd->getNumBases();
+                    for (unsigned i = 0; i < ile->getNumInits(); ++i) {
+                        const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                            ile->getInit(i), env, st, visited_ctors, depth + 1);
+                        if (elem.empty()) continue;
+                        if (i < num_bases) {
+                            out.join_from(elem);
+                        } else {
+                            out.add_shifted(CaptureElemPath{*base_offset + (i - num_bases)}, elem);
+                        }
+                    }
+                    return out;
+                }
+            }
+            for (const Expr* init : ile->inits()) {
+                if (eval_ctor_expr_capture_tree(init, env, st, visited_ctors, depth + 1)
+                        .any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    break;
+                }
+            }
+            return out;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            const QualType ty = plie->getType().getNonReferenceType().getCanonicalType();
+            const auto inits = plie->getInitExprs();
+            if (ty->isArrayType()) {
+                for (unsigned i = 0; i < inits.size(); ++i) {
+                    const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                        inits[i], env, st, visited_ctors, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            if (rd && !is_std_array_type(ty)) {
+                if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
+                    const unsigned num_bases = rd->getNumBases();
+                    for (unsigned i = 0; i < inits.size(); ++i) {
+                        const CaptureStateTree elem = eval_ctor_expr_capture_tree(
+                            inits[i], env, st, visited_ctors, depth + 1);
+                        if (elem.empty()) continue;
+                        if (i < num_bases) {
+                            out.join_from(elem);
+                        } else {
+                            out.add_shifted(CaptureElemPath{*base_offset + (i - num_bases)}, elem);
+                        }
+                    }
+                    return out;
+                }
+            }
+            for (const Expr* init : inits) {
+                if (eval_ctor_expr_capture_tree(init, env, st, visited_ctors, depth + 1)
+                        .any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    break;
+                }
+            }
+            return out;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
+                CaptureStateTree base_tree;
+                if (me->isArrow()) {
+                    if (isa_and_nonnull<CXXThisExpr>(strip_place_casts(me->getBase()))) {
+                        if (env.this_tree) base_tree = *env.this_tree;
+                    }
+                } else {
+                    base_tree = eval_ctor_expr_capture_tree(me->getBase(), env, st, visited_ctors,
+                                                            depth + 1);
+                }
+                if (const std::optional<unsigned> fidx = member_expr_capture_index(me)) {
+                    return slice_capture_tree(base_tree, CaptureElemPath{*fidx}, fd->getType());
+                }
+                if (base_tree.has_root_ref_lambda && can_hold_callback_capture(fd->getType())) {
+                    out.has_root_ref_lambda = true;
+                }
+            }
+            return out;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const Expr* arr_base = unwrap_array_decay(ase->getBase());
+            const CaptureStateTree base_tree = eval_ctor_expr_capture_tree(
+                arr_base ? arr_base : ase->getBase(), env, st, visited_ctors, depth + 1);
+            if (const std::optional<unsigned> cidx = extract_const_unsigned_index(ase->getIdx())) {
+                return slice_capture_tree(base_tree, CaptureElemPath{*cidx}, ase->getType());
+            }
+            if (base_tree.any_ref_lambda() && can_hold_callback_capture(ase->getType())) {
+                out.has_root_ref_lambda = true;
+            }
+            return out;
+        }
+
+        return out;
+    }
+
+    // Evaluates a statement in a visible constructor body, updating `this_tree` and `var_trees`.
+    // Returns true if the statement may exit/jump out of normal sequential flow (return/throw/goto).
+    bool eval_ctor_body_stmt(
+        const Stmt* s,
+        llvm::DenseMap<const ValueDecl*, CaptureStateTree>& var_trees,
+        CaptureStateTree& this_tree,
+        bool unconditional,
+        const CfgState& st,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited_ctors,
+        unsigned depth) const {
+        if (!s || depth > 12) return false;
+
+        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s) || isa<GotoStmt>(s)) {
+            return true;
+        }
+
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            bool cur_uncond = unconditional;
+            bool any_exit = false;
+            for (const Stmt* child : cs->body()) {
+                if (eval_ctor_body_stmt(child, var_trees, this_tree, cur_uncond, st,
+                                        visited_ctors, depth + 1)) {
+                    cur_uncond = false;
+                    any_exit = true;
+                }
+            }
+            return any_exit;
+        }
+
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast_or_null<VarDecl>(d);
+                if (!vd) continue;
+                const ValueDecl* cvd = canonical_value_decl(vd);
+                CtorEvalEnv env{&var_trees, &this_tree};
+                CaptureStateTree init_tree =
+                    vd->getInit()
+                        ? eval_ctor_expr_capture_tree(vd->getInit(), env, st, visited_ctors,
+                                                      depth + 1)
+                        : CaptureStateTree{};
+                if (unconditional) {
+                    if (init_tree.empty()) var_trees.erase(cvd);
+                    else var_trees[cvd] = std::move(init_tree);
+                } else if (!init_tree.empty()) {
+                    var_trees[cvd].join_from(init_tree);
+                }
+            }
+            return false;
+        }
+
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            bool may_exit = false;
+            if (ifs->getInit()) {
+                may_exit |= eval_ctor_body_stmt(ifs->getInit(), var_trees, this_tree,
+                                                unconditional, st, visited_ctors, depth + 1);
+            }
+            if (ifs->getConditionVariableDeclStmt()) {
+                may_exit |= eval_ctor_body_stmt(ifs->getConditionVariableDeclStmt(), var_trees,
+                                                this_tree, unconditional && !may_exit, st,
+                                                visited_ctors, depth + 1);
+            }
+            if (ifs->getThen()) {
+                may_exit |= eval_ctor_body_stmt(ifs->getThen(), var_trees, this_tree, false, st,
+                                                visited_ctors, depth + 1);
+            }
+            if (ifs->getElse()) {
+                may_exit |= eval_ctor_body_stmt(ifs->getElse(), var_trees, this_tree, false, st,
+                                                visited_ctors, depth + 1);
+            }
+            return may_exit;
+        }
+
+        if (const auto* sw = dyn_cast<SwitchStmt>(s)) {
+            return eval_ctor_body_stmt(sw->getBody(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* ws = dyn_cast<WhileStmt>(s)) {
+            return eval_ctor_body_stmt(ws->getBody(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* dw = dyn_cast<DoStmt>(s)) {
+            return eval_ctor_body_stmt(dw->getBody(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* fs = dyn_cast<ForStmt>(s)) {
+            bool may_exit = false;
+            if (fs->getInit()) {
+                may_exit |= eval_ctor_body_stmt(fs->getInit(), var_trees, this_tree,
+                                                unconditional, st, visited_ctors, depth + 1);
+            }
+            may_exit |= eval_ctor_body_stmt(fs->getBody(), var_trees, this_tree, false, st,
+                                            visited_ctors, depth + 1);
+            return may_exit;
+        }
+        if (const auto* frs = dyn_cast<CXXForRangeStmt>(s)) {
+            return eval_ctor_body_stmt(frs->getBody(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
+            bool may_exit = eval_ctor_body_stmt(ts->getTryBlock(), var_trees, this_tree, false, st,
+                                                visited_ctors, depth + 1);
+            for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
+                may_exit |= eval_ctor_body_stmt(ts->getHandler(i)->getHandlerBlock(), var_trees,
+                                                this_tree, false, st, visited_ctors, depth + 1);
+            }
+            return may_exit;
+        }
+        if (const auto* as = dyn_cast<AttributedStmt>(s)) {
+            return eval_ctor_body_stmt(as->getSubStmt(), var_trees, this_tree, unconditional, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* ls = dyn_cast<LabelStmt>(s)) {
+            return eval_ctor_body_stmt(ls->getSubStmt(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+        if (const auto* cs = dyn_cast<SwitchCase>(s)) {
+            return eval_ctor_body_stmt(cs->getSubStmt(), var_trees, this_tree, false, st,
+                                       visited_ctors, depth + 1);
+        }
+
+        const auto* e = dyn_cast<Expr>(s);
+        if (!e) return false;
+        e = strip_transparent(e);
+        if (!e) return false;
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                bool may_exit = eval_ctor_body_stmt(bo->getLHS(), var_trees, this_tree,
+                                                    unconditional, st, visited_ctors, depth + 1);
+                may_exit |= eval_ctor_body_stmt(bo->getRHS(), var_trees, this_tree,
+                                                unconditional && !may_exit, st, visited_ctors,
+                                                depth + 1);
+                return may_exit;
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                CtorEvalEnv env{&var_trees, &this_tree};
+                CaptureStateTree rhs_tree = eval_ctor_expr_capture_tree(
+                    bo->getRHS(), env, st, visited_ctors, depth + 1);
+                CaptureElemPath lhs_path;
+                QualType lhs_ty;
+                if (resolve_ctor_this_path(bo->getLHS(), lhs_path, lhs_ty)) {
+                    if (!can_hold_callback_capture(lhs_ty)) {
+                        rhs_tree.has_root_ref_lambda = false;
+                        rhs_tree.elem_ref_lambdas.clear();
+                    }
+                    if (unconditional) this_tree.overwrite_prefix(lhs_path, rhs_tree);
+                    else this_tree.add_shifted(lhs_path, rhs_tree);
+                } else if (expr_is_rooted_at_this(bo->getLHS())) {
+                    if (rhs_tree.any_ref_lambda()) this_tree.has_root_ref_lambda = true;
+                } else if (const auto* lhs_dre =
+                               dyn_cast_or_null<DeclRefExpr>(strip_place_casts(bo->getLHS()))) {
+                    if (const ValueDecl* cvd = canonical_value_decl(lhs_dre->getDecl())) {
+                        if (unconditional) {
+                            if (rhs_tree.empty()) var_trees.erase(cvd);
+                            else var_trees[cvd] = std::move(rhs_tree);
+                        } else if (!rhs_tree.empty()) {
+                            var_trees[cvd].join_from(rhs_tree);
+                        }
+                    }
+                }
+                return false;
+            }
+            return false;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (ocall->getOperator() == OO_Equal && ocall->getNumArgs() == 2) {
+                CtorEvalEnv env{&var_trees, &this_tree};
+                CaptureStateTree rhs_tree = eval_ctor_expr_capture_tree(
+                    ocall->getArg(1), env, st, visited_ctors, depth + 1);
+                CaptureElemPath lhs_path;
+                QualType lhs_ty;
+                if (resolve_ctor_this_path(ocall->getArg(0), lhs_path, lhs_ty)) {
+                    if (!can_hold_callback_capture(lhs_ty)) {
+                        rhs_tree.has_root_ref_lambda = false;
+                        rhs_tree.elem_ref_lambdas.clear();
+                    }
+                    if (unconditional) this_tree.overwrite_prefix(lhs_path, rhs_tree);
+                    else this_tree.add_shifted(lhs_path, rhs_tree);
+                } else if (expr_is_rooted_at_this(ocall->getArg(0))) {
+                    if (rhs_tree.any_ref_lambda()) this_tree.has_root_ref_lambda = true;
+                } else if (const auto* lhs_dre = dyn_cast_or_null<DeclRefExpr>(
+                               strip_place_casts(ocall->getArg(0)))) {
+                    if (const ValueDecl* cvd = canonical_value_decl(lhs_dre->getDecl())) {
+                        if (unconditional) {
+                            if (rhs_tree.empty()) var_trees.erase(cvd);
+                            else var_trees[cvd] = std::move(rhs_tree);
+                        } else if (!rhs_tree.empty()) {
+                            var_trees[cvd].join_from(rhs_tree);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
+        auto apply_swap_in_ctor = [&](const Expr* a, const Expr* b) {
+            CtorEvalEnv env{&var_trees, &this_tree};
+            const CaptureStateTree ta =
+                eval_ctor_expr_capture_tree(a, env, st, visited_ctors, depth + 1);
+            const CaptureStateTree tb =
+                eval_ctor_expr_capture_tree(b, env, st, visited_ctors, depth + 1);
+            auto write_target = [&](const Expr* dst, CaptureStateTree incoming) {
+                CaptureElemPath path;
+                QualType ty;
+                if (resolve_ctor_this_path(dst, path, ty)) {
+                    if (!can_hold_callback_capture(ty)) {
+                        incoming.has_root_ref_lambda = false;
+                        incoming.elem_ref_lambdas.clear();
+                    }
+                    if (unconditional) this_tree.overwrite_prefix(path, incoming);
+                    else this_tree.add_shifted(path, incoming);
+                } else if (expr_is_rooted_at_this(dst)) {
+                    if (incoming.any_ref_lambda()) this_tree.has_root_ref_lambda = true;
+                } else if (const auto* dre =
+                               dyn_cast_or_null<DeclRefExpr>(strip_place_casts(dst))) {
+                    if (const ValueDecl* cvd = canonical_value_decl(dre->getDecl())) {
+                        if (unconditional) {
+                            if (incoming.empty()) var_trees.erase(cvd);
+                            else var_trees[cvd] = std::move(incoming);
+                        } else if (!incoming.empty()) {
+                            var_trees[cvd].join_from(incoming);
+                        }
+                    }
+                }
+            };
+            write_target(a, tb);
+            write_target(b, ta);
+        };
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && md->getIdentifier() && md->getName() == "swap" &&
+                mcall->getNumArgs() == 1) {
+                apply_swap_in_ctor(obj, mcall->getArg(0));
+                return false;
+            }
+            CtorEvalEnv env{&var_trees, &this_tree};
+            bool any_tainted_arg = false;
+            for (const Expr* arg : mcall->arguments()) {
+                if (eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1)
+                        .any_ref_lambda()) {
+                    any_tainted_arg = true;
+                    break;
+                }
+            }
+            if (any_tainted_arg && obj) {
+                CaptureElemPath obj_path;
+                QualType obj_ty;
+                if (resolve_ctor_this_path(obj, obj_path, obj_ty)) {
+                    if (obj_path.empty()) {
+                        this_tree.has_root_ref_lambda = true;
+                    } else if (can_hold_callback_capture(obj_ty)) {
+                        CaptureStateTree tainted;
+                        tainted.has_root_ref_lambda = true;
+                        this_tree.add_shifted(obj_path, tainted);
+                    }
+                } else if (expr_is_rooted_at_this(obj)) {
+                    this_tree.has_root_ref_lambda = true;
+                }
+            }
+            return false;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->getIdentifier() && callee->getName() == "swap" &&
+                    call->getNumArgs() == 2) {
+                    apply_swap_in_ctor(call->getArg(0), call->getArg(1));
+                    return false;
+                }
+            }
+            CtorEvalEnv env{&var_trees, &this_tree};
+            bool any_tainted_arg = false;
+            for (const Expr* arg : call->arguments()) {
+                if (eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1)
+                        .any_ref_lambda()) {
+                    any_tainted_arg = true;
+                    break;
+                }
+            }
+            if (any_tainted_arg) {
+                for (const Expr* arg : call->arguments()) {
+                    CaptureElemPath arg_path;
+                    QualType arg_ty;
+                    const Expr* stripped = strip_place_casts(arg);
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        stripped = strip_place_casts(uo->getSubExpr());
+                    }
+                    if (resolve_ctor_this_path(stripped, arg_path, arg_ty)) {
+                        if (arg_path.empty()) {
+                            this_tree.has_root_ref_lambda = true;
+                        } else if (can_hold_callback_capture(arg_ty)) {
+                            CaptureStateTree tainted;
+                            tainted.has_root_ref_lambda = true;
+                            this_tree.add_shifted(arg_path, tainted);
+                        }
+                    } else if (expr_is_rooted_at_this(arg)) {
+                        this_tree.has_root_ref_lambda = true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        return false;
+    }
+
+    CaptureStateTree extract_user_ctor_capture_tree(
+        const CXXConstructExpr* ctor,
+        const CtorEvalEnv* caller_env,
+        const CfgState& st,
+        llvm::SmallPtrSetImpl<const CXXConstructorDecl*>& visited_ctors,
+        unsigned depth) const {
+        CaptureStateTree out;
+        if (!ctor) return out;
+
+        llvm::SmallVector<CaptureStateTree, 4> arg_trees;
+        arg_trees.reserve(ctor->getNumArgs());
+        bool any_arg_ref_lambda = false;
+        bool any_arg_local_borrow = false;
+        for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+            CaptureStateTree t =
+                caller_env ? eval_ctor_expr_capture_tree(ctor->getArg(i), *caller_env, st,
+                                                         visited_ctors, depth + 1)
+                           : extract_expr_capture_tree(ctor->getArg(i), st, depth + 1);
+            if (t.any_ref_lambda()) any_arg_ref_lambda = true;
+            if (t.any_local_borrow()) any_arg_local_borrow = true;
+            arg_trees.push_back(std::move(t));
+        }
+
+        if (!any_arg_ref_lambda && !any_arg_local_borrow) {
+            if (!caller_env && expr_borrows_local_storage(ctor, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+        const CXXConstructorDecl* cd_def =
+            cd ? dyn_cast_or_null<CXXConstructorDecl>(cd->getDefinition()) : nullptr;
+        bool is_inherited_fallback = false;
+        if (cd && !cd_def && cd->isInheritingConstructor()) {
+            if (const CXXConstructorDecl* inherited =
+                    cd->getInheritedConstructor().getConstructor()) {
+                cd_def = dyn_cast_or_null<CXXConstructorDecl>(inherited->getDefinition());
+                if (cd_def) is_inherited_fallback = true;
+            }
+        }
+
+        const bool can_analyze_def =
+            cd_def && parent && !parent->isInStdNamespace() && !cd_def->isDeleted() &&
+            depth <= 8 && visited_ctors.insert(cd_def).second;
+        if (!can_analyze_def) {
+            if (any_arg_ref_lambda) {
+                taint_opaque_record_fields(parent, out);
+            }
+            if (!caller_env && expr_borrows_local_storage(ctor, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        llvm::DenseMap<const ValueDecl*, CaptureStateTree> var_trees;
+        const unsigned n_bind = std::min<unsigned>(arg_trees.size(), cd_def->getNumParams());
+        for (unsigned i = 0; i < n_bind; ++i) {
+            if (const ParmVarDecl* param = cd_def->getParamDecl(i)) {
+                if (!arg_trees[i].empty()) {
+                    var_trees[canonical_value_decl(param)] = arg_trees[i];
+                }
+            }
+        }
+
+        const bool has_flat_layout = record_base_field_offset(parent).has_value();
+        for (const CXXCtorInitializer* init : cd_def->inits()) {
+            if (!init) continue;
+            const Expr* init_expr = init->getInit();
+            if (!init_expr) continue;
+            CtorEvalEnv env{&var_trees, &out};
+            const CaptureStateTree init_tree =
+                eval_ctor_expr_capture_tree(init_expr, env, st, visited_ctors, depth + 1);
+
+            if (init->isDelegatingInitializer()) {
+                out = init_tree;
+                continue;
+            }
+            if (init->isBaseInitializer()) {
+                if (has_flat_layout) {
+                    out.join_from(init_tree);
+                } else if (init_tree.any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                }
+                continue;
+            }
+            if (init->isMemberInitializer()) {
+                const FieldDecl* fd = init->getMember();
+                if (!fd) continue;
+                const std::optional<unsigned> fidx =
+                    (is_inherited_fallback && !has_flat_layout) ? std::nullopt
+                                                                : field_capture_index(fd);
+                if (fidx) {
+                    CaptureStateTree field_tree = init_tree;
+                    if (!can_hold_callback_capture(fd->getType())) {
+                        field_tree.has_root_ref_lambda = false;
+                        field_tree.elem_ref_lambdas.clear();
+                    }
+                    if (!field_tree.empty()) {
+                        out.add_shifted(CaptureElemPath{*fidx}, field_tree);
+                    }
+                } else if (init_tree.any_ref_lambda() &&
+                           can_hold_callback_capture(fd->getType())) {
+                    out.has_root_ref_lambda = true;
+                }
+                continue;
+            }
+            if (init->isIndirectMemberInitializer()) {
+                if (init_tree.any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                }
+                continue;
+            }
+        }
+
+        if (const Stmt* body = cd_def->getBody()) {
+            eval_ctor_body_stmt(body, var_trees, out, /*unconditional=*/true, st, visited_ctors,
+                                depth + 1);
+        }
+
+        visited_ctors.erase(cd_def);
+        if (!caller_env && expr_borrows_local_storage(ctor, st)) {
+            out.has_root_local_borrow = true;
+        }
+        return out;
+    }
+
     CaptureStateTree extract_expr_capture_tree(const Expr* e,
                                                const CfgState& st,
                                                unsigned depth = 0) const {
@@ -7127,8 +8508,9 @@ private:
                     extract_expr_capture_tree(ocall->getArg(0), st, depth + 1);
                 if (const std::optional<unsigned> cidx =
                         extract_const_unsigned_index(ocall->getArg(1))) {
-                    out = base_tree.slice(CaptureElemPath{*cidx});
-                } else if (base_tree.any_ref_lambda()) {
+                    out = slice_capture_tree(base_tree, CaptureElemPath{*cidx}, ocall->getType());
+                } else if (base_tree.any_ref_lambda() &&
+                           can_hold_callback_capture(ocall->getType())) {
                     out.has_root_ref_lambda = true;
                 }
                 if (!out.has_root_local_borrow && expr_borrows_local_storage(ocall, st)) {
@@ -7170,17 +8552,20 @@ private:
                         cast<MemberExpr>(mcall->getCallee()->IgnoreParens())->isArrow();
                     CaptureStateTree base_tree;
                     if (is_arrow) {
+                        const QualType obj_ty = extract_deref_element_type(obj->getType());
                         const CallbackSlotTargetSet ptr_targets =
                             resolve_callback_ptr_targets(obj, st);
                         for (const CallbackSlotTarget& slot : ptr_targets.targets) {
-                            base_tree.join_from(lookup_slot_capture_tree(slot, st));
+                            base_tree.join_from(lookup_slot_capture_tree(slot, st, obj_ty));
                         }
                     } else {
                         base_tree = extract_expr_capture_tree(obj, st, depth + 1);
                     }
                     if (elem_idx) {
-                        out = base_tree.slice(CaptureElemPath{*elem_idx});
-                    } else if (base_tree.any_ref_lambda()) {
+                        out = slice_capture_tree(base_tree, CaptureElemPath{*elem_idx},
+                                                 mcall->getType());
+                    } else if (base_tree.any_ref_lambda() &&
+                               can_hold_callback_capture(mcall->getType())) {
                         out.has_root_ref_lambda = true;
                     }
                     if (!out.has_root_local_borrow && expr_borrows_local_storage(mcall, st)) {
@@ -7210,13 +8595,14 @@ private:
                     for (const TupleElementCallbackRef& entry : elem_refs) {
                         if (entry.index != *idx) continue;
                         for (const CallbackSlotTarget& slot : entry.targets.targets) {
-                            out.join_from(lookup_slot_capture_tree(slot, st));
+                            out.join_from(lookup_slot_capture_tree(slot, st, call->getType()));
                         }
                     }
                 }
                 const CaptureStateTree base_tree =
                     extract_expr_capture_tree(call->getArg(0), st, depth + 1);
-                out.join_from(base_tree.slice(CaptureElemPath{*idx}));
+                out.join_from(
+                    slice_capture_tree(base_tree, CaptureElemPath{*idx}, call->getType()));
                 if (!out.has_root_local_borrow && expr_borrows_local_storage(call, st)) {
                     out.has_root_local_borrow = true;
                 }
@@ -7265,16 +8651,9 @@ private:
                 }
                 return out;
             }
-            for (const Expr* arg : ctor->arguments()) {
-                if (extract_expr_capture_tree(arg, st, depth + 1).any_ref_lambda()) {
-                    out.has_root_ref_lambda = true;
-                    break;
-                }
-            }
-            if (expr_borrows_local_storage(ctor, st)) {
-                out.has_root_local_borrow = true;
-            }
-            return out;
+            llvm::SmallPtrSet<const CXXConstructorDecl*, 4> visited_ctors;
+            return extract_user_ctor_capture_tree(ctor, /*caller_env=*/nullptr, st, visited_ctors,
+                                                  depth);
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(e)) {
@@ -7290,17 +8669,30 @@ private:
                     return out;
                 }
             }
-            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
-            const bool is_decomposable =
-                ty->isArrayType() ||
-                (rd && rd->hasDefinition() && rd->getNumBases() == 0 && !is_std_array_type(ty));
-            if (is_decomposable) {
+            if (ty->isArrayType()) {
                 for (unsigned i = 0; i < ile->getNumInits(); ++i) {
                     const CaptureStateTree elem =
                         extract_expr_capture_tree(ile->getInit(i), st, depth + 1);
                     if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
                 }
                 return out;
+            }
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            if (rd && !is_std_array_type(ty)) {
+                if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
+                    const unsigned num_bases = rd->getNumBases();
+                    for (unsigned i = 0; i < ile->getNumInits(); ++i) {
+                        const CaptureStateTree elem =
+                            extract_expr_capture_tree(ile->getInit(i), st, depth + 1);
+                        if (elem.empty()) continue;
+                        if (i < num_bases) {
+                            out.join_from(elem);
+                        } else {
+                            out.add_shifted(CaptureElemPath{*base_offset + (i - num_bases)}, elem);
+                        }
+                    }
+                    return out;
+                }
             }
             for (const Expr* init : ile->inits()) {
                 if (extract_expr_capture_tree(init, st, depth + 1).any_ref_lambda()) {
@@ -7316,18 +8708,31 @@ private:
 
         if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
             const QualType ty = plie->getType().getNonReferenceType().getCanonicalType();
-            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
-            const bool is_decomposable =
-                ty->isArrayType() ||
-                (rd && rd->hasDefinition() && rd->getNumBases() == 0 && !is_std_array_type(ty));
             const auto inits = plie->getInitExprs();
-            if (is_decomposable) {
+            if (ty->isArrayType()) {
                 for (unsigned i = 0; i < inits.size(); ++i) {
                     const CaptureStateTree elem =
                         extract_expr_capture_tree(inits[i], st, depth + 1);
                     if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
                 }
                 return out;
+            }
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            if (rd && !is_std_array_type(ty)) {
+                if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
+                    const unsigned num_bases = rd->getNumBases();
+                    for (unsigned i = 0; i < inits.size(); ++i) {
+                        const CaptureStateTree elem =
+                            extract_expr_capture_tree(inits[i], st, depth + 1);
+                        if (elem.empty()) continue;
+                        if (i < num_bases) {
+                            out.join_from(elem);
+                        } else {
+                            out.add_shifted(CaptureElemPath{*base_offset + (i - num_bases)}, elem);
+                        }
+                    }
+                    return out;
+                }
             }
             for (const Expr* init : inits) {
                 if (extract_expr_capture_tree(init, st, depth + 1).any_ref_lambda()) {
@@ -7345,8 +8750,11 @@ private:
                 if (const auto tcit = st.tuple_elem_callback_refs.find(cvd);
                     tcit != st.tuple_elem_callback_refs.end()) {
                     for (const TupleElementCallbackRef& entry : tcit->second) {
+                        const QualType ety =
+                            extract_tuple_type_element_type(dre->getType(), entry.index);
                         for (const CallbackSlotTarget& slot : entry.targets.targets) {
-                            const CaptureStateTree slot_tree = lookup_slot_capture_tree(slot, st);
+                            const CaptureStateTree slot_tree =
+                                lookup_slot_capture_tree(slot, st, ety);
                             if (!slot_tree.empty()) {
                                 out.add_shifted(CaptureElemPath{entry.index}, slot_tree);
                             }
@@ -7356,14 +8764,16 @@ private:
             }
             const CallbackSlotTargetSet targets = resolve_callback_targets(dre, st);
             for (const CallbackSlotTarget& slot : targets.targets) {
-                out.join_from(lookup_slot_capture_tree(slot, st));
+                out.join_from(lookup_slot_capture_tree(slot, st, dre->getType()));
                 if (slot.path.empty()) {
                     if (const auto tcit = st.tuple_elem_callback_refs.find(slot.base);
                         tcit != st.tuple_elem_callback_refs.end()) {
                         for (const TupleElementCallbackRef& entry : tcit->second) {
+                            const QualType ety =
+                                extract_tuple_type_element_type(dre->getType(), entry.index);
                             for (const CallbackSlotTarget& eslot : entry.targets.targets) {
                                 const CaptureStateTree slot_tree =
-                                    lookup_slot_capture_tree(eslot, st);
+                                    lookup_slot_capture_tree(eslot, st, ety);
                                 if (!slot_tree.empty()) {
                                     out.add_shifted(CaptureElemPath{entry.index}, slot_tree);
                                 }
@@ -7380,7 +8790,22 @@ private:
 
         if (const auto* me = dyn_cast<MemberExpr>(e)) {
             if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
-                if (const std::optional<unsigned> fidx = field_capture_index(fd)) {
+                auto extract_base_tree = [&]() {
+                    CaptureStateTree base_tree;
+                    if (me->isArrow()) {
+                        const QualType base_obj_ty =
+                            extract_deref_element_type(me->getBase()->getType());
+                        const CallbackSlotTargetSet ptr_targets =
+                            resolve_callback_ptr_targets(me->getBase(), st);
+                        for (const CallbackSlotTarget& slot : ptr_targets.targets) {
+                            base_tree.join_from(lookup_slot_capture_tree(slot, st, base_obj_ty));
+                        }
+                    } else {
+                        base_tree = extract_expr_capture_tree(me->getBase(), st, depth + 1);
+                    }
+                    return base_tree;
+                };
+                if (const std::optional<unsigned> fidx = member_expr_capture_index(me)) {
                     if (fd->getType()->isReferenceType()) {
                         TupleElementCallbackRefList elem_refs;
                         extract_tuple_elem_callback_refs_from_base(me->getBase(), me->isArrow(), st,
@@ -7388,21 +8813,18 @@ private:
                         for (const TupleElementCallbackRef& entry : elem_refs) {
                             if (entry.index != *fidx) continue;
                             for (const CallbackSlotTarget& slot : entry.targets.targets) {
-                                out.join_from(lookup_slot_capture_tree(slot, st));
+                                out.join_from(lookup_slot_capture_tree(slot, st, fd->getType()));
                             }
                         }
                     }
-                    CaptureStateTree base_tree;
-                    if (me->isArrow()) {
-                        const CallbackSlotTargetSet ptr_targets =
-                            resolve_callback_ptr_targets(me->getBase(), st);
-                        for (const CallbackSlotTarget& slot : ptr_targets.targets) {
-                            base_tree.join_from(lookup_slot_capture_tree(slot, st));
-                        }
-                    } else {
-                        base_tree = extract_expr_capture_tree(me->getBase(), st, depth + 1);
+                    const CaptureStateTree base_tree = extract_base_tree();
+                    out.join_from(
+                        slice_capture_tree(base_tree, CaptureElemPath{*fidx}, fd->getType()));
+                } else if (can_hold_callback_capture(fd->getType())) {
+                    const CaptureStateTree base_tree = extract_base_tree();
+                    if (base_tree.has_root_ref_lambda) {
+                        out.has_root_ref_lambda = true;
                     }
-                    out.join_from(base_tree.slice(CaptureElemPath{*fidx}));
                 }
             }
             if (!out.has_root_local_borrow && expr_borrows_local_storage(me, st)) {
@@ -7417,15 +8839,16 @@ private:
                     extract_expr_capture_tree(arr_base, st, depth + 1);
                 if (const std::optional<unsigned> cidx =
                         extract_const_unsigned_index(ase->getIdx())) {
-                    out = base_tree.slice(CaptureElemPath{*cidx});
-                } else if (base_tree.any_ref_lambda()) {
+                    out = slice_capture_tree(base_tree, CaptureElemPath{*cidx}, ase->getType());
+                } else if (base_tree.any_ref_lambda() &&
+                           can_hold_callback_capture(ase->getType())) {
                     out.has_root_ref_lambda = true;
                 }
             } else {
                 const CallbackSlotTargetSet targets =
                     resolve_callback_ptr_targets(ase->getBase(), st);
                 for (const CallbackSlotTarget& slot : targets.targets) {
-                    out.join_from(lookup_slot_capture_tree(slot, st));
+                    out.join_from(lookup_slot_capture_tree(slot, st, ase->getType()));
                 }
             }
             if (!out.has_root_local_borrow && expr_borrows_local_storage(ase, st)) {
@@ -7439,7 +8862,7 @@ private:
                 const CallbackSlotTargetSet targets =
                     resolve_callback_ptr_targets(uo->getSubExpr(), st);
                 for (const CallbackSlotTarget& slot : targets.targets) {
-                    out.join_from(lookup_slot_capture_tree(slot, st));
+                    out.join_from(lookup_slot_capture_tree(slot, st, uo->getType()));
                 }
             }
             if (!out.has_root_local_borrow && expr_borrows_local_storage(uo, st)) {
@@ -7480,15 +8903,19 @@ private:
                     if (const auto crit = st.callback_refs.find(vd);
                         crit != st.callback_refs.end()) {
                         for (const CallbackSlotTarget& slot : crit->second.targets) {
-                            const CaptureStateTree t = lookup_slot_capture_tree(slot, st);
+                            const CaptureStateTree t =
+                                lookup_slot_capture_tree(slot, st, vd->getType());
                             if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                         }
                     }
                     if (const auto tcit = st.tuple_elem_callback_refs.find(vd);
                         tcit != st.tuple_elem_callback_refs.end()) {
                         for (const TupleElementCallbackRef& entry : tcit->second) {
+                            const QualType ety =
+                                extract_tuple_type_element_type(vd->getType(), entry.index);
                             for (const CallbackSlotTarget& slot : entry.targets.targets) {
-                                const CaptureStateTree t = lookup_slot_capture_tree(slot, st);
+                                const CaptureStateTree t =
+                                    lookup_slot_capture_tree(slot, st, ety);
                                 if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                             }
                         }
@@ -7498,7 +8925,8 @@ private:
                         for (const ContainerKey& ck : rit->second.keys) {
                             if (const std::optional<CallbackSlotTarget> slot =
                                     container_key_to_callback_slot(ck)) {
-                                const CaptureStateTree t = lookup_slot_capture_tree(*slot, st);
+                                const CaptureStateTree t =
+                                    lookup_slot_capture_tree(*slot, st, vd->getType());
                                 if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                             }
                         }
@@ -7508,7 +8936,8 @@ private:
                         for (const AliasTarget& target : ait->second.targets) {
                             if (const std::optional<CallbackSlotTarget> slot =
                                     alias_target_to_callback_slot(target)) {
-                                const CaptureStateTree t = lookup_slot_capture_tree(*slot, st);
+                                const CaptureStateTree t =
+                                    lookup_slot_capture_tree(*slot, st, vd->getType());
                                 if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                             }
                             if (const AliasInfo* info = lookup_alias_target(target, st)) {
@@ -9355,7 +10784,8 @@ private:
                     if (!entry.targets.targets.empty() || entry.targets.may_escape) {
                         st.callback_refs[cbd] = entry.targets;
                         if (entry.targets.may_be_unknown) {
-                            CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                            CaptureStateTree elem_tree =
+                                slice_capture_tree(init_tree, CaptureElemPath{cur_idx}, bty);
                             elem_tree.has_root_local_borrow = false;
                             store_decl_capture_tree(cbd, elem_tree, st);
                         }
@@ -9365,7 +10795,8 @@ private:
                 }
                 if (matched_ref) continue;
 
-                CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                CaptureStateTree elem_tree =
+                    slice_capture_tree(init_tree, CaptureElemPath{cur_idx}, bty);
                 if (!is_local_borrow_value_type(bty)) {
                     elem_tree.has_root_local_borrow = false;
                 }
@@ -9384,13 +10815,15 @@ private:
                     elem_targets.may_escape = init_targets.may_escape;
                     st.callback_refs[cbd] = std::move(elem_targets);
                     if (init_targets.may_be_unknown) {
-                        CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                        CaptureStateTree elem_tree =
+                            slice_capture_tree(init_tree, CaptureElemPath{cur_idx}, bty);
                         elem_tree.has_root_local_borrow = false;
                         store_decl_capture_tree(cbd, elem_tree, st);
                     }
                     continue;
                 }
-                CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                CaptureStateTree elem_tree =
+                    slice_capture_tree(init_tree, CaptureElemPath{cur_idx}, bty);
                 if (!is_local_borrow_value_type(bty)) {
                     elem_tree.has_root_local_borrow = false;
                 }
@@ -9399,7 +10832,8 @@ private:
             }
 
             // Owning structured binding (`auto [a, b] = ...;` or `auto&& [a, b] = temp;`).
-            CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+            CaptureStateTree elem_tree =
+                slice_capture_tree(init_tree, CaptureElemPath{cur_idx}, bty);
             if (!is_local_borrow_value_type(bty)) {
                 elem_tree.has_root_local_borrow = false;
             }
@@ -9572,9 +11006,16 @@ private:
         const CallbackSlotTargetSet t1 = is_arrow_e1 ? resolve_callback_ptr_targets(e1, st)
                                                      : resolve_callback_targets(e1, st);
 
+        const QualType ty0 =
+            e0 ? (is_arrow_e0 ? extract_deref_element_type(e0->getType()) : e0->getType())
+               : QualType();
+        const QualType ty1 =
+            e1 ? (is_arrow_e1 ? extract_deref_element_type(e1->getType()) : e1->getType())
+               : QualType();
+
         CaptureStateTree tree0;
         for (const CallbackSlotTarget& slot : t0.targets) {
-            tree0.join_from(lookup_slot_capture_tree(slot, st));
+            tree0.join_from(lookup_slot_capture_tree(slot, st, ty0));
         }
         if (!is_arrow_e0) {
             tree0.join_from(extract_expr_capture_tree(e0, st));
@@ -9582,7 +11023,7 @@ private:
 
         CaptureStateTree tree1;
         for (const CallbackSlotTarget& slot : t1.targets) {
-            tree1.join_from(lookup_slot_capture_tree(slot, st));
+            tree1.join_from(lookup_slot_capture_tree(slot, st, ty1));
         }
         if (!is_arrow_e1) {
             tree1.join_from(extract_expr_capture_tree(e1, st));
@@ -9636,12 +11077,14 @@ private:
             updates.emplace_back(slot, next);
         };
         for (const CallbackSlotTarget& slot : t0.targets) {
-            CaptureStateTree next = t0.is_must_alias() ? tree1 : lookup_slot_capture_tree(slot, st);
+            CaptureStateTree next =
+                t0.is_must_alias() ? tree1 : lookup_slot_capture_tree(slot, st, ty0);
             if (!t0.is_must_alias()) next.join_from(tree1);
             record(slot, next);
         }
         for (const CallbackSlotTarget& slot : t1.targets) {
-            CaptureStateTree next = t1.is_must_alias() ? tree0 : lookup_slot_capture_tree(slot, st);
+            CaptureStateTree next =
+                t1.is_must_alias() ? tree0 : lookup_slot_capture_tree(slot, st, ty1);
             if (!t1.is_must_alias()) next.join_from(tree0);
             record(slot, next);
         }

@@ -14553,4 +14553,419 @@ auto ok_sb_local_borrow_return_safe_sibling() {
     return [tag]() { return tag; };
 }
 
+// ============================================================================
+// Round 33: User-defined constructor capture state preservation on member access
+// (visible member initializers, delegating ctors, base initializers, ctor body
+// assignments, reference fields, and opaque out-of-line constructors).
+// ============================================================================
+
+template <class F>
+struct R33Box {
+    F cb;
+    explicit R33Box(F f) : cb(f) {}
+};
+
+template <class F1, class F2>
+struct R33Box2 {
+    F1 bad;
+    F2 safe;
+    R33Box2(F1 a, F2 b) : bad(std::move(a)), safe(std::move(b)) {}
+};
+
+struct R33FnBox {
+    std::function<int()> cb;
+    template <class F>
+    explicit R33FnBox(F f) : cb(std::move(f)) {}
+};
+
+template <class F>
+struct R33DelegBox {
+    F cb;
+    int tag;
+    R33DelegBox(F f, int t) : cb(std::move(f)), tag(t) {}
+    explicit R33DelegBox(F f) : R33DelegBox(std::move(f), 0) {}
+};
+
+template <class F1, class F2>
+struct R33DerivedBox : R33Box<F1> {
+    F2 safe;
+    R33DerivedBox(F1 a, F2 b) : R33Box<F1>(std::move(a)), safe(std::move(b)) {}
+};
+
+template <class F>
+struct R33OuterBox {
+    R33Box<F> inner;
+    int tag;
+    R33OuterBox(F f, int t) : inner(std::move(f)), tag(t) {}
+};
+
+struct R33BodyAssignBox {
+    std::function<int()> cb;
+    std::function<int()> safe;
+    template <class F1, class F2>
+    R33BodyAssignBox(F1 a, F2 b) {
+        auto tmp = std::move(a);
+        cb = std::move(tmp);
+        safe = std::move(b);
+    }
+};
+
+struct R33BodyCondBox {
+    std::function<int()> cb;
+    template <class F>
+    R33BodyCondBox(F f, bool cond) {
+        if (cond) {
+            cb = std::move(f);
+        }
+    }
+};
+
+struct R33BodyEarlyRetBox {
+    std::function<int()> cb;
+    template <class F>
+    R33BodyEarlyRetBox(F f, bool early) : cb(std::move(f)) {
+        if (early) return;
+        cb = []() { return 0; };
+    }
+};
+
+struct R33BodyOverwriteBox {
+    std::function<int()> cb;
+    template <class F>
+    explicit R33BodyOverwriteBox(F f) : cb(std::move(f)) {
+        cb = []() { return 0; };
+    }
+};
+
+struct R33BodyHelperBox {
+    std::function<int()> cb;
+    int tag = 0;
+    void store_cb(const std::function<int()>& f);
+    explicit R33BodyHelperBox(const std::function<int()>& f) {
+        store_cb(f);
+    }
+};
+
+struct R33MultiBase1 {
+    std::function<int()> cb1;
+};
+
+struct R33MultiBase2 {
+    std::function<int()> cb2;
+};
+
+struct R33MultiBox : R33MultiBase1, R33MultiBase2 {
+    int tag = 0;
+    template <class F1, class F2>
+    R33MultiBox(F1 a, F2 b) {
+        cb1 = std::move(a);
+        cb2 = std::move(b);
+    }
+};
+
+template <class F>
+struct [[clang::annotate("safecpp.allow_view_field")]] R33RefBox {
+    F& cb;
+    explicit R33RefBox(F& f) : cb(f) {}
+};
+
+struct R33TagFromCallBox {
+    int tag;
+    template <class F>
+    explicit R33TagFromCallBox(F f) : tag(f()) {}
+};
+
+struct R33OpaqueBox {
+    std::function<int()> cb;
+    int tag;
+    explicit R33OpaqueBox(const std::function<int()>& f);
+};
+
+struct R33OpaqueInner {
+    std::function<int()> cb;
+    int tag;
+};
+
+struct R33OpaqueNested {
+    R33OpaqueInner inner;
+    int outer_tag;
+    explicit R33OpaqueNested(const std::function<int()>& f);
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R33OpaqueErased {
+    std::function<int()> cb;
+    void* raw_ctx;
+    int tag;
+    explicit R33OpaqueErased(const std::function<int()>& f);
+};
+
+struct R33OpaqueFnBox {
+    std::function<int()> cb;
+    int tag;
+    explicit R33OpaqueFnBox(const std::function<int()>& f);
+};
+
+template <class F>
+void r33_async_sink(SAFECPP_ASYNC_RETAINED F f) {
+    (void)f;
+}
+
+// --- Positive (MUST warn): visible user-defined constructors ---
+
+auto bad_r33_ctor_member_return() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_ctor_temp_member_return() {
+    int x = 1;
+    return R33Box([&x] { return x; }).cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_ctor_structured_binding_return() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    auto [cb] = b;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_ctor_std_move_member_return() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    return std::move(b.cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_r33_ctor_member_async_and_global_sinks() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    r33_async_sink(b.cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    g_int_cb = b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_ctor_member_ref_and_ptr() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    auto& r = b.cb;
+    return r; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_ctor_member_arrow_ptr() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    auto* p = &b;
+    return p->cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_deleg_ctor_member_return() {
+    int x = 1;
+    R33DelegBox b([&x] { return x; });
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_derived_base_init_return() {
+    int x = 1;
+    R33DerivedBox b([&x] { return x; }, [] { return 0; });
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r33_nested_outer_ctor_return() {
+    int x = 1;
+    R33OuterBox o([&x] { return x; }, 7);
+    return o.inner.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_body_assign_ctor_return() {
+    int x = 1;
+    R33BodyAssignBox b([&x] { return x; }, [] { return 0; });
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_body_cond_ctor_return(bool cond) {
+    int x = 1;
+    R33BodyCondBox b([&x] { return x; }, cond);
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_body_early_ret_ctor_return(bool early) {
+    int x = 1;
+    R33BodyEarlyRetBox b([&x] { return x; }, early);
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_body_helper_method_ctor_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33BodyHelperBox b(f);
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_multi_base_ctor_return() {
+    int x = 1;
+    R33MultiBox m([&x] { return x; }, [] { return 0; });
+    return m.cb1; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_ref_field_ctor_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33RefBox b(f);
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Positive (MUST warn): opaque out-of-line constructors ---
+
+std::function<int()> bad_r33_opaque_ctor_member_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueBox b(f);
+    return b.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_opaque_ctor_temp_member_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    return R33OpaqueBox(f).cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_opaque_ctor_sb_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueBox b(f);
+    auto [cb, tag] = b;
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_opaque_ctor_ref_sb_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueBox b(f);
+    auto& [cb, tag] = b;
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_opaque_nested_ref_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueNested o(f);
+    auto& r = o.inner.cb;
+    return r; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r33_opaque_erased_cb_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueErased e(f);
+    return e.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Negative (MUST NOT warn): safe sibling, overwrite, non-callable scalar, by-value ---
+
+auto ok_r33_ctor_safe_sibling_field() {
+    int x = 1;
+    R33Box2 b([&x] { return x; }, [] { return 42; });
+    use_int(b.bad());
+    return b.safe;
+}
+
+auto ok_r33_ctor_temp_safe_sibling_field() {
+    int x = 1;
+    return R33Box2([&x] { return x; }, [] { return 42; }).safe;
+}
+
+auto ok_r33_ctor_sb_safe_sibling() {
+    int x = 1;
+    R33Box2 b([&x] { return x; }, [] { return 42; });
+    auto [bad, safe] = b;
+    use_int(bad());
+    return safe;
+}
+
+auto ok_r33_derived_safe_sibling() {
+    int x = 1;
+    R33DerivedBox b([&x] { return x; }, [] { return 42; });
+    use_int(b.cb());
+    return b.safe;
+}
+
+std::function<int()> ok_r33_body_assign_safe_sibling() {
+    int x = 1;
+    R33BodyAssignBox b([&x] { return x; }, [] { return 42; });
+    use_int(b.cb());
+    return b.safe;
+}
+
+std::function<int()> ok_r33_ctor_overwrite_field_clears() {
+    int x = 1;
+    R33FnBox b([&x] { return x; });
+    b.cb = [] { return 0; };
+    return b.cb;
+}
+
+std::function<int()> ok_r33_ctor_overwrite_through_ref_clears() {
+    int x = 1;
+    R33FnBox b([&x] { return x; });
+    auto& r = b.cb;
+    r = [] { return 0; };
+    return b.cb;
+}
+
+std::function<int()> ok_r33_body_uncond_overwrite_clears() {
+    int x = 1;
+    R33BodyOverwriteBox b([&x] { return x; });
+    return b.cb;
+}
+
+std::function<int()> ok_r33_ref_field_ctor_cleared_referent() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33RefBox b(f);
+    f = [] { return 0; };
+    return b.cb;
+}
+
+int ok_r33_non_callable_scalar_fields() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33DelegBox d([&x] { return x; });
+    R33OpaqueBox o(f);
+    R33OpaqueErased e(f);
+    R33OpaqueNested n(f);
+    R33TagFromCallBox t([&x] { return x; });
+    R33BodyHelperBox h(f);
+    R33MultiBox m([&x] { return x; }, [] { return 0; });
+    return d.tag + o.tag + e.tag + n.inner.tag + n.outer_tag + t.tag + h.tag + m.tag;
+}
+
+auto ok_r33_by_value_capture_in_box() {
+    int x = 1;
+    std::function<int()> f;
+    f = [x] { return x; };
+    R33Box b([x] { return x; });
+    R33OpaqueBox o(f);
+    (void)o.tag;
+    return b.cb;
+}
+
+std::function<int()> ok_r33_opaque_fn_box_overwrite_clears() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x] { return x; };
+    R33OpaqueFnBox b(f);
+    b.cb = [] { return 0; };
+    return b.cb;
+}
+
 }  // namespace lifetime_ext_tests

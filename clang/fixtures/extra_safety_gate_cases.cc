@@ -895,16 +895,33 @@ int good_opt_checks(TestOptional<int> opt,
         sum += popt->x;
     }
 
+    std::optional<int> s_val_ctor(42);
+    sum += *s_val_ctor;
+
+    std::optional<int> s_emplaced;
+    s_emplaced.emplace(9);
+    sum += s_emplaced.value();
+
+    std::optional<int> s_assigned;
+    s_assigned = 11;
+    sum += *s_assigned;
+
     TestOptional<int> engaged(42);
-    sum += *engaged;
+    if (engaged.has_value()) {
+        sum += *engaged;
+    }
 
     TestOptional<int> emplaced;
     emplaced.emplace(9);
-    sum += emplaced.value();
+    if (emplaced.has_value()) {
+        sum += emplaced.value();
+    }
 
     TestOptional<int> assigned;
     assigned = 11;
-    sum += *assigned;
+    if (assigned) {
+        sum += *assigned;
+    }
 
     if (opt.has_value() == false) {
         return sum;
@@ -1431,11 +1448,27 @@ bool good_expected_wrapping_empty_optional_and_expected() {
     return exp_opt->has_value() || exp_exp->has_value();
 }
 
-bool good_stub_nested_optional_and_expected() {
+bool good_stub_nested_optional_and_expected_guarded() {
     TestOptional<int> inner;
     TestOptional<TestOptional<int>> outer_opt(inner);
     TestExpected<TestOptional<int>, int> outer_exp(inner);
-    return outer_opt->has_value() || outer_exp->has_value();
+    bool res = false;
+    if (outer_opt.has_value()) {
+        res = res || outer_opt->has_value();
+    }
+    if (outer_exp.has_value()) {
+        res = res || outer_exp->has_value();
+    }
+    return res;
+}
+
+bool bad_stub_nested_optional_and_expected_unguarded() {
+    TestOptional<int> inner;
+    TestOptional<TestOptional<int>> outer_opt(inner);
+    TestExpected<TestOptional<int>, int> outer_exp(inner);
+    bool a = outer_opt->has_value();  // expected-warning {{unchecked dereference of optional/expected value}}
+    bool b = outer_exp->has_value();  // expected-warning {{unchecked dereference of optional/expected value}}
+    return a || b;
 }
 
 long good_converting_engaged_std_optional() {
@@ -14007,6 +14040,346 @@ int good_r37_local_probe_self_refinement(R37Probe p) {
         sum += *g_r37_opt + *p;
     }
     return sum + *local;
+}
+
+// ============================================================================
+// Round 38: Restrict constructor/assign/emplace/reset engagement guarantees
+// to known standard optional/expected types
+// ============================================================================
+
+struct R38PtrProbe {
+    int* p = nullptr;
+    R38PtrProbe() = default;
+    R38PtrProbe(int* ptr) : p(ptr) {}
+    R38PtrProbe(int* ptr, bool) : p(ptr) {}
+    R38PtrProbe(NulloptT) : p(nullptr) {}
+    R38PtrProbe& operator=(int* ptr) {
+        p = ptr;
+        return *this;
+    }
+    R38PtrProbe& operator=(NulloptT) {
+        p = nullptr;
+        return *this;
+    }
+    void emplace(int* ptr) { p = ptr; }
+    void reset(int* ptr = nullptr) { p = ptr; }
+    bool has_value() const { return p != nullptr; }
+    explicit operator bool() const { return p != nullptr; }
+    int& operator*() const { return *p; }
+    int* operator->() const { return p; }
+    int& value() const { return *p; }
+};
+
+struct R38AggProbe {
+    int* p;
+    bool has_value() const { return p != nullptr; }
+    int& operator*() const { return *p; }
+};
+
+struct R38DmiProbeHolder {
+    R38PtrProbe p{nullptr};
+    int bad() { return *p; }  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct R38CtorInitProbeHolder {
+    R38PtrProbe p;
+    R38CtorInitProbeHolder() : p(nullptr) {
+        (void)*p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+};
+
+struct R38DerivedResetOpt : std::optional<int> {
+    using std::optional<int>::optional;
+    int marker = (reset(), 0);
+};
+
+// Positive cases (must warn)
+int bad_r38_probe_ctor_nullptr() {
+    R38PtrProbe p(nullptr);
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_nonnull() {
+    int x = 1;
+    R38PtrProbe p(&x);
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_multi_arg() {
+    R38PtrProbe p(nullptr, true);
+    return p.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_implicit() {
+    R38PtrProbe p = nullptr;
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_brace() {
+    R38PtrProbe p{nullptr};
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_temp() {
+    return *R38PtrProbe(nullptr);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_ctor_const_ref() {
+    const R38PtrProbe& r = nullptr;
+    return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_assign_nullptr() {
+    R38PtrProbe p;
+    p = nullptr;
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_assign_nonnull() {
+    int x = 1;
+    R38PtrProbe p;
+    p = &x;
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_explicit_assign_nullptr() {
+    R38PtrProbe p;
+    p.operator=(nullptr);
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_explicit_assign_ret_deref() {
+    int x = 1;
+    R38PtrProbe p;
+    return *(p.operator=(&x));  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_emplace_nullptr() {
+    R38PtrProbe p;
+    p.emplace(nullptr);
+    return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_emplace_nonnull() {
+    int x = 1;
+    R38PtrProbe p;
+    p.emplace(&x);
+    return p.value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_reset_invalidates_guard() {
+    int x = 1;
+    R38PtrProbe p(&x);
+    if (p.has_value()) {
+        p.reset(&x);
+        return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r38_probe_reset_does_not_prune_branch(std::optional<int> other) {
+    int x = 1;
+    R38PtrProbe p(&x);
+    p.reset(&x);
+    if (p.has_value()) {
+        return *other;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r38_probe_nullopt_ctor_does_not_prune_branch(std::optional<int> other) {
+    R38PtrProbe p(kNullopt);
+    if (p.has_value()) {
+        return *other;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r38_probe_copy_ctor_from_guarded(R38PtrProbe p) {
+    if (p.has_value()) {
+        R38PtrProbe copy(p);
+        return *copy;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r38_probe_copy_assign_from_guarded(R38PtrProbe p) {
+    R38PtrProbe q;
+    if (p.has_value()) {
+        q = p;
+        return *q;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r38_agg_probe_init_list() {
+    R38AggProbe a{nullptr};
+    return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_agg_probe_paren_init() {
+    R38AggProbe a(nullptr);
+    return *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_probe_const_lambda_capture() {
+    const R38PtrProbe p(nullptr);
+    auto f = [p] {
+        return *p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    };
+    return f();
+}
+
+int bad_r38_derived_opt_ctor() {
+    R38DerivedResetOpt d(42);
+    return *d;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_derived_opt_copy_to_std_opt() {
+    R38DerivedResetOpt d(42);
+    std::optional<int> o(d);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+long bad_r38_derived_opt_converting_assign_to_std_opt() {
+    R38DerivedResetOpt d(42);
+    std::optional<long> o;
+    o = d;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_derived_opt_emplace_and_assign() {
+    R38DerivedResetOpt d1;
+    d1.emplace(42);
+    int a = *d1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    R38DerivedResetOpt d2;
+    d2 = 42;
+    int b = *d2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return a + b;
+}
+
+int bad_r38_temp_std_opt_explicit_nullopt_assign() {
+    return *(std::optional<int>(1).operator=(std::nullopt));  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_std_opt_assign_empty_brace() {
+    std::optional<int> o = 42;
+    o = {};
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_std_expected_unexpect_default_err() {
+    std::expected<int, int> e(std::unexpect);
+    return *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r38_expected_wrapping_nullopt_inner_deref() {
+    std::expected<std::optional<int>, int> e(std::nullopt);
+    return **e;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+int good_r38_probe_explicit_guards() {
+    int x = 5;
+    int sum = 0;
+
+    R38PtrProbe p1(nullptr);
+    if (p1.has_value()) {
+        sum += *p1;
+    }
+
+    R38PtrProbe p2(&x);
+    if (p2) {
+        sum += *p2 + p2.value();
+    }
+
+    R38PtrProbe p3(&x);
+    p3.reset(&x);
+    if (p3.has_value()) {
+        sum += *p3;
+    }
+
+    R38PtrProbe p4(&x);
+    if (!p4.has_value()) {
+        SAFECPP_TRAP("empty probe");
+    }
+    sum += *p4;
+
+    R38AggProbe agg{&x};
+    if (agg.has_value()) {
+        sum += *agg;
+    }
+
+    R38DerivedResetOpt d(42);
+    if (d.has_value()) {
+        sum += *d;
+    }
+    return sum;
+}
+
+int good_r38_std_optional_and_expected_ctors() {
+    int sum = 0;
+
+    std::optional<int> o1(42);
+    sum += *o1;
+    std::optional<int> o2 = 42;
+    sum += *o2;
+    std::optional<int> o3{42};
+    sum += *o3;
+    std::optional<int> o4(std::in_place, 42);
+    sum += *o4;
+    std::optional<OptPoint> o5(std::in_place, 1, 2);
+    sum += o5->x;
+    auto o6 = std::make_optional(42);
+    sum += *o6;
+    auto o7 = std::make_optional<OptPoint>(1, 2);
+    sum += o7->x;
+    std::optional<int> o8(o1);
+    sum += *o8;
+    std::optional<long> o9(o1);
+    sum += static_cast<int>(*o9);
+    std::optional<int> o10(std::move(o2));
+    sum += *o10;
+    std::optional<int> o11;
+    o11.emplace(7);
+    sum += *o11;
+    std::optional<int> o12;
+    o12 = 8;
+    sum += *o12;
+    std::optional<int> o13;
+    sum += *(o13.operator=(9));
+    std::optional<std::unexpected<int>> o14(std::unexpected(1));
+    sum += o14->error();
+    std::optional<std::optional<int>> o15(std::in_place, std::nullopt);
+    sum += o15->has_value() ? 1 : 0;
+
+    std::expected<int, int> e1;
+    sum += *e1;
+    std::expected<int, int> e2(42);
+    sum += *e2;
+    std::expected<int, int> e3(std::in_place, 42);
+    sum += *e3;
+    std::expected<int, int> e4(e2);
+    sum += *e4;
+    std::expected<long, long> e5(e2);
+    sum += static_cast<int>(*e5);
+    std::expected<int, int> e6 = std::unexpected(1);
+    e6 = 5;
+    sum += *e6;
+    std::expected<int, int> e7 = std::unexpected(1);
+    e7.emplace(6);
+    sum += *e7;
+    std::expected<int, int> e8 = std::unexpected(1);
+    e8 = {};
+    sum += *e8;
+    std::expected<void, int> e9;
+    e9.value();
+    std::expected<void, int> e10(std::in_place);
+    e10.value();
+    std::expected<std::optional<int>, int> e11(std::nullopt);
+    sum += e11->has_value() ? 1 : 0;
+
+    return sum;
 }
 
 

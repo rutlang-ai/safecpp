@@ -4840,6 +4840,51 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return is_std_expected_type(qt) ? EngageState::Engaged : EngageState::Empty;
     }
 
+    bool is_std_nullopt_tag_type(QualType qt) const {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType();
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd || !rd->getIdentifier()) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (def->getName() != "nullopt_t") return false;
+        if (!def->isInStdNamespace() && !is_in_std_subnamespace(def, "experimental")) {
+            return false;
+        }
+        return is_system_header_loc(def->getLocation());
+    }
+
+    bool is_std_unexpect_or_unexpected_type(QualType qt) const {
+        if (qt.isNull()) return false;
+        qt = qt.getNonReferenceType();
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd || !rd->getIdentifier()) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace()) return false;
+        const llvm::StringRef name = def->getName();
+        if (name == "unexpect_t") {
+            return is_system_header_loc(def->getLocation());
+        }
+        if (name == "unexpected") {
+            if (!is_std_non_user_specialized(def)) return false;
+            const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
+            if (!spec) return false;
+            if (const ClassTemplateDecl* tmpl = spec->getSpecializedTemplate()) {
+                return is_system_header_loc(tmpl->getLocation());
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool is_std_empty_ctor_or_assign_arg(QualType target_opt_ty, QualType arg_ty) const {
+        if (is_std_expected_type(target_opt_ty)) {
+            return is_std_unexpect_or_unexpected_type(arg_ty);
+        }
+        return is_std_nullopt_tag_type(arg_ty);
+    }
+
     bool record_has_call_operator(const CXXRecordDecl* def, unsigned depth = 0) {
         if (!def || depth > 4) return false;
         if (def->isLambda()) return true;
@@ -5481,6 +5526,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     }
 
     EngageState eval_optional_construct(const CXXConstructExpr* ctor, const OptCfgState& st) {
+        if (!is_std_optional_or_expected_type(ctor->getType())) {
+            return EngageState::MaybeEmpty;
+        }
         unsigned explicit_args = 0;
         const Expr* first_arg = nullptr;
         for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
@@ -5490,7 +5538,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             ++explicit_args;
         }
         if (explicit_args == 0) return default_construct_engagement(ctor->getType());
-        if (first_arg && is_nullopt_or_unexpected_type(first_arg->getType())) {
+        if (first_arg && is_std_empty_ctor_or_assign_arg(ctor->getType(), first_arg->getType())) {
             return EngageState::Empty;
         }
         if (explicit_args == 1 && first_arg && is_optional_like_type(first_arg->getType())) {
@@ -5579,7 +5627,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
-            if (is_optional_like_type(ctor->getType())) {
+            if (is_std_optional_or_expected_type(ctor->getType())) {
                 return eval_optional_construct(ctor, st);
             }
             return EngageState::MaybeEmpty;
@@ -5588,11 +5636,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (const auto* ile = dyn_cast<InitListExpr>(e)) {
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (!sem) sem = ile;
-            if (is_optional_like_type(sem->getType())) {
+            if (is_std_optional_or_expected_type(sem->getType())) {
                 if (sem->getNumInits() == 0) return default_construct_engagement(sem->getType());
                 if (sem->getNumInits() == 1) {
                     const Expr* init0 = sem->getInit(0);
-                    if (is_nullopt_or_unexpected_type(init0->getType())) return EngageState::Empty;
+                    if (is_std_empty_ctor_or_assign_arg(sem->getType(), init0->getType())) {
+                        return EngageState::Empty;
+                    }
                     if (is_optional_like_type(init0->getType())) {
                         if (is_engagement_preserving_optional_op(sem->getType(), init0->getType(),
                                                                  nullptr)) {
@@ -5608,23 +5658,30 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
-            const CXXRecordDecl* rd = mcall->getRecordDecl();
             const CXXMethodDecl* md = mcall->getMethodDecl();
             const QualType recv_ty = unwrap_call_receiver_type(mcall->getImplicitObjectArgument());
-            if (md && ((rd && is_optional_like_record(rd)) || is_optional_like_type(recv_ty)) &&
+            const QualType eff_obj_ty = !recv_ty.isNull() ? recv_ty : mcall->getObjectType();
+            if (md && is_std_optional_method_on_receiver(eff_obj_ty, md) &&
                 md->getOverloadedOperator() == OO_Equal && mcall->getNumArgs() == 1) {
-                return eval_optional_member_receiver(mcall, st);
+                if (auto pk = extract_optional_member_receiver(mcall, st)) {
+                    return st.lookup(*pk);
+                }
             }
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (const FunctionDecl* callee = call->getDirectCallee()) {
-                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                if (callee->getIdentifier()) {
                     const llvm::StringRef name = callee->getName();
-                    if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                    if (callee->isInStdNamespace() && (name == "move" || name == "forward") &&
+                        call->getNumArgs() == 1) {
                         return eval_engagement(call->getArg(0), st);
                     }
-                    if (name == "make_optional") {
+                    if (name == "make_optional" &&
+                        (callee->isInStdNamespace() ||
+                         is_in_std_subnamespace(callee, "experimental")) &&
+                        is_system_header_loc(callee->getLocation()) &&
+                        is_std_optional_or_expected_type(call->getType())) {
                         return EngageState::Engaged;
                     }
                 }
@@ -10221,32 +10278,33 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (auto pk = extract_optional_member_receiver(mcall, st)) {
                         EngageState rhs_state = EngageState::MaybeEmpty;
                         bool is_preserving_assign = false;
-                        if (is_nullopt_or_unexpected_type(rhs_ty)) {
-                            rhs_state = EngageState::Empty;
-                        } else if (is_optional_like_type(rhs_ty)) {
-                            if (is_engagement_preserving_optional_op(lhs_ty, rhs_ty, md)) {
+                        if (is_std_opt_assign) {
+                            const QualType rhs_param_ty = rhs->getType();
+                            if (is_std_empty_ctor_or_assign_arg(lhs_ty, rhs_param_ty)) {
+                                rhs_state = EngageState::Empty;
+                            } else if (is_optional_like_type(rhs_param_ty) &&
+                                       is_engagement_preserving_optional_op(lhs_ty, rhs_param_ty,
+                                                                            md)) {
                                 rhs_state = eval_engagement(rhs, st);
                                 is_preserving_assign = true;
                             } else {
                                 rhs_state = EngageState::Engaged;
                             }
-                        } else {
-                            rhs_state = EngageState::Engaged;
                         }
-                        if (is_preserving_assign) {
-                            if (!is_std_opt_assign) {
-                                apply_opt_arg_escapes(md, nullptr, args, /*arg_offset=*/0, st,
-                                                      /*record_escapes=*/true);
-                                invalidate_custom_opt_receiver_subfields(
-                                    mcall->getImplicitObjectArgument(), /*const_only=*/false, st);
-                                st.invalidate_escaped_bools();
-                                st.invalidate_escaped_places();
-                                st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(lhs_ty) ||
-                                       optional_payload_ops_may_have_side_effects(lhs_ty) ||
-                                       optional_payload_ops_may_have_side_effects(rhs_ty) ||
-                                       optional_preserving_conversion_may_have_side_effects(
-                                           lhs_ty, rhs_ty)) {
+                        if (!is_std_opt_assign) {
+                            apply_opt_arg_escapes(md, nullptr, args, /*arg_offset=*/0, st,
+                                                  /*record_escapes=*/true);
+                            invalidate_custom_opt_receiver_subfields(
+                                mcall->getImplicitObjectArgument(), /*const_only=*/false, st);
+                            st.invalidate_escaped_bools();
+                            st.invalidate_escaped_places();
+                            st.invalidate_globals();
+                        } else if (is_preserving_assign) {
+                            if (dtor_may_mutate_type(lhs_ty) ||
+                                optional_payload_ops_may_have_side_effects(lhs_ty) ||
+                                optional_payload_ops_may_have_side_effects(rhs_ty) ||
+                                optional_preserving_conversion_may_have_side_effects(lhs_ty,
+                                                                                     rhs_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10254,13 +10312,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         } else {
                             apply_opt_forwarding_arg_effects(md, args, /*arg_offset=*/0, lhs_ty, st,
                                                              /*record_escapes=*/true);
-                            if (!is_std_opt_assign) {
-                                invalidate_custom_opt_receiver_subfields(
-                                    mcall->getImplicitObjectArgument(), /*const_only=*/false, st);
-                                st.invalidate_escaped_bools();
-                                st.invalidate_escaped_places();
-                                st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(lhs_ty)) {
+                            if (dtor_may_mutate_type(lhs_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10285,7 +10337,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(eff_obj_ty)) {
+                                st.set_place(*pk, EngageState::MaybeEmpty);
+                                return;
+                            }
+                            if (dtor_may_mutate_type(eff_obj_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10294,15 +10349,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             return;
                         }
                         if (name == "emplace") {
-                            apply_opt_forwarding_arg_effects(md, args, 0, eff_obj_ty, st,
-                                                             /*record_escapes=*/true);
                             if (!is_std_opt) {
+                                apply_opt_arg_escapes(md, nullptr, args, 0, st,
+                                                      /*record_escapes=*/true);
                                 invalidate_custom_opt_receiver_subfields(
                                     mcall->getImplicitObjectArgument(), md->isConst(), st);
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(eff_obj_ty)) {
+                                st.set_place(*pk, EngageState::MaybeEmpty);
+                                return;
+                            }
+                            apply_opt_forwarding_arg_effects(md, args, 0, eff_obj_ty, st,
+                                                             /*record_escapes=*/true);
+                            if (dtor_may_mutate_type(eff_obj_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10398,32 +10458,32 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (auto pk = extract_opt_place(lhs, true, st)) {
                         EngageState rhs_state = EngageState::MaybeEmpty;
                         bool is_preserving_assign = false;
-                        if (is_nullopt_or_unexpected_type(rhs_ty)) {
-                            rhs_state = EngageState::Empty;
-                        } else if (is_optional_like_type(rhs_ty)) {
-                            if (is_engagement_preserving_optional_op(lhs_ty, rhs_ty, md)) {
+                        if (is_std_opt_assign) {
+                            const QualType rhs_param_ty = rhs->getType();
+                            if (is_std_empty_ctor_or_assign_arg(lhs_ty, rhs_param_ty)) {
+                                rhs_state = EngageState::Empty;
+                            } else if (is_optional_like_type(rhs_param_ty) &&
+                                       is_engagement_preserving_optional_op(lhs_ty, rhs_param_ty,
+                                                                            md)) {
                                 rhs_state = eval_engagement(rhs, st);
                                 is_preserving_assign = true;
                             } else {
                                 rhs_state = EngageState::Engaged;
                             }
-                        } else {
-                            rhs_state = EngageState::Engaged;
                         }
-                        if (is_preserving_assign) {
-                            if (!is_std_opt_assign) {
-                                apply_opt_arg_escapes(callee, nullptr, args, /*arg_offset=*/1, st,
-                                                      /*record_escapes=*/true);
-                                invalidate_custom_opt_receiver_subfields(lhs, /*const_only=*/false,
-                                                                         st);
-                                st.invalidate_escaped_bools();
-                                st.invalidate_escaped_places();
-                                st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(lhs_ty) ||
-                                       optional_payload_ops_may_have_side_effects(lhs_ty) ||
-                                       optional_payload_ops_may_have_side_effects(rhs_ty) ||
-                                       optional_preserving_conversion_may_have_side_effects(
-                                           lhs_ty, rhs_ty)) {
+                        if (!is_std_opt_assign) {
+                            apply_opt_arg_escapes(callee, nullptr, args, /*arg_offset=*/1, st,
+                                                  /*record_escapes=*/true);
+                            invalidate_custom_opt_receiver_subfields(lhs, /*const_only=*/false, st);
+                            st.invalidate_escaped_bools();
+                            st.invalidate_escaped_places();
+                            st.invalidate_globals();
+                        } else if (is_preserving_assign) {
+                            if (dtor_may_mutate_type(lhs_ty) ||
+                                optional_payload_ops_may_have_side_effects(lhs_ty) ||
+                                optional_payload_ops_may_have_side_effects(rhs_ty) ||
+                                optional_preserving_conversion_may_have_side_effects(lhs_ty,
+                                                                                     rhs_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10431,13 +10491,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         } else {
                             apply_opt_forwarding_arg_effects(callee, args, /*arg_offset=*/1, lhs_ty,
                                                              st, /*record_escapes=*/true);
-                            if (!is_std_opt_assign) {
-                                invalidate_custom_opt_receiver_subfields(lhs, /*const_only=*/false,
-                                                                         st);
-                                st.invalidate_escaped_bools();
-                                st.invalidate_escaped_places();
-                                st.invalidate_globals();
-                            } else if (dtor_may_mutate_type(lhs_ty)) {
+                            if (dtor_may_mutate_type(lhs_ty)) {
                                 st.invalidate_escaped_bools();
                                 st.invalidate_escaped_places();
                                 st.invalidate_globals();
@@ -10960,7 +11014,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 const Expr* lhs = bo->getLHS();
                 const Expr* rhs = bo->getRHS();
                 if (bo->getOpcode() == BO_Assign && is_optional_like_type(lhs->getType())) {
-                    const EngageState rhs_es = eval_engagement(rhs, st);
+                    const EngageState rhs_es = is_std_optional_or_expected_type(lhs->getType())
+                                                   ? eval_engagement(rhs, st)
+                                                   : EngageState::MaybeEmpty;
                     if (auto pk = extract_opt_place(lhs, true, st)) {
                         st.set_place(*pk, rhs_es);
                     } else {

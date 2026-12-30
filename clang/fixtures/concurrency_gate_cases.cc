@@ -286,6 +286,7 @@ template <typename CharT, typename Traits = char_traits<CharT>, typename Alloc =
 struct basic_string {
     CharT* _M_p = nullptr;
 };
+using string = basic_string<char>;
 
 template <typename T, size_t Extent = static_cast<size_t>(-1)>
 struct span {
@@ -7583,8 +7584,8 @@ void test_r23_materialized_temporary_escape_ok(const int& param_ref) {
     r23_spawn_plain(R23Plain{42});
     r23_spawn_holder(R23RefHolder{r23_global_int});
 
-    // Forwarding / rvalue-reference parameters and std::thread value args.
-    r23_spawn_rval(42);
+    // Forwarding-reference parameters, static-storage rvalue refs, and std::thread value args.
+    r23_spawn_rval(std::move(r23_global_int));
     r23_spawn_fwd_tpl(42);
     r23_spawn_fwd_tpl(R23String("hi"));
     std::thread t(r23_thread_int_fn, 42);
@@ -8754,6 +8755,446 @@ void test_r26_lambda_capture_clean_ok(std::mutex& m,
         R26RefHolder rh{std::unique_lock<std::mutex>(m)};
         (void)rh;
     }
+}
+
+// =========================================================================
+// Round 27:
+// 1. Preserve closure guard ownership on conditional unlock/release and
+//    restrict call-operator updates to the specific capture fields affected.
+// 2. Check explicit non-forwarding rvalue-reference parameters on
+//    SAFECPP_SPAWN_THREAD boundaries for lifetime escapes.
+// =========================================================================
+namespace {
+
+int r27_global_int = 7;
+std::string r27_global_str{};
+UnsafeCell r27_global_cell{};
+
+SAFECPP_SPAWN_THREAD void r27_spawn_int_rref(int&& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r27_spawn_const_int_rref(const int&& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r27_spawn_str_rref(std::string&& s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r27_spawn_cell_rref(UnsafeCell&& c) { (void)c; }
+SAFECPP_SPAWN_THREAD void r27_spawn_int_val(int x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r27_spawn_str_val(std::string s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r27_spawn_default_rref(int&& x = 42) { (void)x; }
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r27_spawn_fwd(T&& x) {
+    (void)x;
+}
+
+template <typename... Args>
+SAFECPP_SPAWN_THREAD void r27_spawn_fwd_pack(Args&&... args) {
+    ((void)args, ...);
+}
+
+SAFECPP_SPAWN_THREAD void r27_spawn_auto_fwd(auto&& x) { (void)x; }
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r27_spawn_const_tpl_rref(const T&& x) {
+    (void)x;
+}
+
+template <typename T>
+struct R27ClassSpawner {
+    SAFECPP_SPAWN_THREAD void spawn(T&& x) const { (void)x; }
+
+    template <typename U>
+    SAFECPP_SPAWN_THREAD void spawn_mixed(T&& a, U&& b) const {
+        (void)a;
+        (void)b;
+    }
+};
+
+struct R27SpawnRRefCtor {
+    SAFECPP_SPAWN_THREAD explicit R27SpawnRRefCtor(int&& x) { (void)x; }
+};
+
+void r27_thread_str_fn(std::string s) { (void)s; }
+
+}  // namespace
+
+// --- Thread 1 negative (must-diagnose) tests ---
+
+// Exact Codex repro: conditional unlock must preserve ownership.
+void test_r27_lambda_cond_unlock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool unlock) mutable {
+        if (unlock) g.unlock();
+    };
+    task(false);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_early_return_unlock_double_bad(std::mutex& m, bool skip) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool s) mutable {
+        if (s) return;
+        g.unlock();
+    };
+    task(skip);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_short_circuit_unlock_double_bad(std::mutex& m, bool cond) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        (void)(c && (g.unlock(), true));
+    };
+    task(cond);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_ternary_unlock_double_bad(std::mutex& m, bool cond) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        c ? g.unlock() : (void)0;
+    };
+    task(cond);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_cond_helper_unlock_double_bad(std::mutex& m, bool cond) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        if (c) r26_unlock_helper(g);
+    };
+    task(cond);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_loop_unlock_double_bad(std::mutex& m, bool cond) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        while (c) {
+            g.unlock();
+            break;
+        }
+    };
+    task(cond);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_unlock_then_relock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        g.unlock();
+        g.lock();
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_unlock_then_cond_relock_double_bad(std::mutex& m, bool relock) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool r) mutable {
+        g.unlock();
+        if (r) g.lock();
+    };
+    task(relock);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_noop_std_move_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)std::move(g); };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_cond_release_leak_bad(std::mutex& m, bool rel) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool r) mutable {
+        if (r) (void)g.release();
+    };
+    task(rel);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r27_lambda_cond_release_double_bad(std::mutex& m, bool rel) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool r) mutable {
+        if (r) (void)g.release();
+    };
+    task(rel);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_unlock_or_release_leak_bad(std::mutex& m, bool cond) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        if (c) {
+            g.unlock();
+        } else {
+            (void)g.release();
+        }
+    };
+    task(cond);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r27_lambda_move_local_then_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        auto tmp = std::move(g);
+        (void)tmp.release();
+    };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r27_lambda_multi_capture_only_one_unlocked_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                 g2 = std::unique_lock<std::mutex>(m2)]() mutable { g1.unlock(); };
+    task();
+    m1.lock();
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r27_lambda_multi_capture_one_released_other_owned_double_bad(std::mutex& m1,
+                                                                       std::mutex& m2) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                 g2 = std::unique_lock<std::mutex>(m2)]() mutable { (void)g1.release(); };
+    task();
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r27_lambda_multi_capture_swap_each_other_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                 g2 = std::unique_lock<std::mutex>(m2)]() mutable { g1.swap(g2); };
+    task();
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r27_lambda_multi_capture_move_assign_other_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                 g2 = std::unique_lock<std::mutex>(m2)]() mutable { g1 = std::move(g2); };
+    task();
+    m1.lock();
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r27_lambda_generic_if_constexpr_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](auto tag) mutable {
+        if constexpr (sizeof(tag) == 1) {
+            g.unlock();
+        }
+    };
+    task(42);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r27_lambda_ptr_alias_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        auto* p = &g;
+        (void)p->release();
+    };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r27_lambda_mutated_ptr_cond_release_leak_bad(std::mutex& m, bool rel) {
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool r) mutable {
+        std::unique_lock<std::mutex>* p = nullptr;
+        if (r) p = &g;
+        if (p) (void)p->release();
+    };
+    task(rel);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r27_lambda_moved_closure_partial_unlock_double_bad(std::mutex& m1, std::mutex& m2) {
+    auto task1 = [g1 = std::unique_lock<std::mutex>(m1),
+                  g2 = std::unique_lock<std::mutex>(m2)]() mutable { g1.unlock(); };
+    auto task2 = std::move(task1);
+    task2();
+    m1.lock();
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+// --- Thread 1 positive (clean) tests ---
+
+void test_r27_lambda_guard_clean_ok(std::mutex& m1, std::mutex& m2, bool cond) {
+    // Conditional unlock with no manual re-lock cleans up at scope exit (no false leak).
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)](bool unlock) mutable {
+            if (unlock) g.unlock();
+        };
+        task(cond);
+    }
+    m1.lock();
+    m1.unlock();
+
+    // Unconditional unlock on all branches releases ownership cleanly.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)](bool c) mutable {
+            if (c) {
+                g.unlock();
+            } else {
+                g.unlock();
+            }
+        };
+        task(cond);
+        m1.lock();
+        m1.unlock();
+    }
+
+    // Unconditional unlock across early-return and fallthrough paths.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)](bool c) mutable {
+            if (c) {
+                g.unlock();
+                return;
+            }
+            g.unlock();
+        };
+        task(cond);
+        m1.lock();
+        m1.unlock();
+    }
+
+    // Unconditional unlock via do-while executing at least once.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)]() mutable {
+            do {
+                g.unlock();
+            } while (false);
+        };
+        task();
+        m1.lock();
+        m1.unlock();
+    }
+
+    // Unconditional move to local unique_lock without release unlocks on call exit.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)]() mutable {
+            auto tmp = std::move(g);
+            (void)tmp;
+        };
+        task();
+        m1.lock();
+        m1.unlock();
+    }
+
+    // Unconditional unlock of one capture leaves the other owned until scope exit.
+    {
+        auto task = [g1 = std::unique_lock<std::mutex>(m1),
+                     g2 = std::unique_lock<std::mutex>(m2)]() mutable { g1.unlock(); };
+        task();
+        m1.lock();
+        m1.unlock();
+    }
+    m2.lock();
+    m2.unlock();
+
+    // Generic lambda with if constexpr true branch unconditionally unlocks.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)](auto tag) mutable {
+            if constexpr (sizeof(tag) == 1) {
+                g.unlock();
+            }
+        };
+        task('a');
+        m1.lock();
+        m1.unlock();
+    }
+
+    // Unconditional unlock via non-mutated local pointer alias.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1)]() mutable {
+            auto* p = &g;
+            p->unlock();
+        };
+        task();
+        m1.lock();
+        m1.unlock();
+    }
+}
+
+// --- Thread 2 negative (must-diagnose) tests ---
+
+void test_r27_explicit_rvalue_ref_escape_bad() {
+    int local = 10;
+    std::string local_str{};
+
+    // Exact Codex repro: temporary bound to explicit int&& spawn parameter.
+    r27_spawn_int_rref(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_int_rref(local + 1); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_int_rref(std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_int_rref(static_cast<int&&>(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Explicit const int&& and std::string&& parameters.
+    r27_spawn_const_int_rref(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_const_int_rref(std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_str_rref(std::string{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_str_rref(std::move(local_str)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Non-forwarding template rvalue references (const T&&, class-template T&&).
+    r27_spawn_const_tpl_rref(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r27_spawn_const_tpl_rref(std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R27ClassSpawner<int> spawner{};
+    spawner.spawn(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    spawner.spawn(std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    spawner.spawn_mixed(42, 99); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Annotated constructor and default argument taking explicit int&&.
+    R27SpawnRRefCtor ctor_tmp(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)ctor_tmp;
+    R27SpawnRRefCtor ctor_local(std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)ctor_local;
+    r27_spawn_default_rref(); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Non-Sync static object passed to explicit rvalue-reference parameter.
+    r27_spawn_cell_rref(std::move(r27_global_cell)); // expected-warning {{non-Sync type shared across thread boundary}}
+}
+
+// --- Thread 2 positive (clean) tests ---
+
+void test_r27_explicit_rvalue_ref_clean_ok() {
+    int local = 10;
+    std::string local_str{};
+    static int s_int = 5;
+    static std::string s_str{};
+
+    // Static / global storage bound to explicit rvalue-reference parameters stays clean.
+    r27_spawn_int_rref(std::move(r27_global_int));
+    r27_spawn_int_rref(std::move(s_int));
+    r27_spawn_const_int_rref(std::move(r27_global_int));
+    r27_spawn_str_rref(std::move(r27_global_str));
+    r27_spawn_str_rref(std::move(s_str));
+    r27_spawn_const_tpl_rref(std::move(r27_global_int));
+
+    R27ClassSpawner<int> spawner{};
+    spawner.spawn(std::move(r27_global_int));
+    spawner.spawn_mixed(std::move(r27_global_int), 99);
+    spawner.spawn_mixed(std::move(s_int), local);
+
+    R27SpawnRRefCtor ctor_global(std::move(r27_global_int));
+    (void)ctor_global;
+
+    // Deduced forwarding references remain exempt.
+    r27_spawn_fwd(42);
+    r27_spawn_fwd(local);
+    r27_spawn_fwd(std::string{});
+    r27_spawn_fwd(std::move(local_str));
+    r27_spawn_fwd_pack(42, local, std::string{}, std::move(local_str));
+    r27_spawn_auto_fwd(42);
+    r27_spawn_auto_fwd(local);
+    r27_spawn_auto_fwd(std::string{});
+
+    // By-value parameters and std::thread-style ctors remain clean.
+    r27_spawn_int_val(42);
+    r27_spawn_int_val(std::move(local));
+    r27_spawn_str_val(std::string{});
+    r27_spawn_str_val(std::move(local_str));
+    std::thread t1(r27_thread_str_fn, std::string{});
+    t1.detach();
+    std::thread t2(r27_thread_str_fn, std::move(local_str));
+    t2.detach();
 }
 
 #pragma clang diagnostic pop

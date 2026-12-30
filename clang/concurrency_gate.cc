@@ -2377,6 +2377,15 @@ bool is_std_thread_type(QualType ty) {
     return is_std_thread_record(rd);
 }
 
+struct ResolvedThreadMemberCall {
+    const CXXMethodDecl* method = nullptr;
+    const Expr* receiver = nullptr;
+    const Expr* swap_arg = nullptr;
+};
+
+ResolvedThreadMemberCall resolve_std_thread_member_call(const ASTContext& ctx,
+                                                        const CallExpr* call);
+
 // Fast pre-check to skip CFG construction when a function never calls
 // std::thread::detach() or std::jthread::detach().
 class ThreadDetachDetector : public RecursiveASTVisitor<ThreadDetachDetector> {
@@ -2454,10 +2463,9 @@ public:
         return RecursiveASTVisitor<ThreadDetachDetector>::TraverseIfStmt(s);
     }
 
-    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
-        const CXXMethodDecl* md = call->getMethodDecl();
-        if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
-        if (is_std_thread_record(md->getParent())) {
+    bool VisitCallExpr(const CallExpr* call) {
+        const ResolvedThreadMemberCall resolved = resolve_std_thread_member_call(ctx, call);
+        if (resolved.method && resolved.method->getName() == "detach") {
             found = true;
             return false;
         }
@@ -2476,6 +2484,7 @@ struct ResolvedCallTarget {
     const FunctionDecl* callee = nullptr;
     unsigned arg_offset = 0;
     const Expr* receiver = nullptr;
+    bool via_std_invoke = false;
 };
 
 llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& ctx,
@@ -2712,19 +2721,103 @@ public:
         return true;
     }
 
-    bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
-        const CXXMethodDecl* md = call->getMethodDecl();
-        if (!md || !md->getIdentifier() || md->getName() != "detach") return true;
-        if (!is_std_thread_record(md->getParent())) return true;
-        const Expr* obj = strip_wrappers(call->getImplicitObjectArgument());
-        if (!obj) return true;
-        if (const auto* dre = dyn_cast<DeclRefExpr>(obj)) {
-            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-                detached_vars.insert(vd->getCanonicalDecl());
+    void mark_detached_receiver(const Expr* e,
+                                llvm::SmallPtrSetImpl<const VarDecl*>& visited,
+                                unsigned depth = 0) {
+        if (!e || depth > 16) return;
+        e = strip_wrappers(e);
+        if (!e) return;
+        if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            mark_detached_receiver(fce->getSubExpr(), visited, depth + 1);
+            return;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+                mark_detached_receiver(uo->getSubExpr(), visited, depth + 1);
             }
-        } else if (const CXXConstructExpr* ctor = find_thread_ctor(obj)) {
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                mark_detached_receiver(bo->getRHS(), visited, depth + 1);
+            }
+            return;
+        }
+        if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+            mark_detached_receiver(co->getTrueExpr(), visited, depth + 1);
+            mark_detached_receiver(co->getFalseExpr(), visited, depth + 1);
+            return;
+        }
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+            mark_detached_receiver(ref_inner, visited, depth + 1);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1 &&
+                (fn->getName() == "move" || fn->getName() == "forward" ||
+                 fn->getName() == "addressof")) {
+                mark_detached_receiver(call->getArg(0), visited, depth + 1);
+                return;
+            }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = mce->getMethodDecl();
+                if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                    ((md->getIdentifier() && md->getName() == "get") ||
+                     isa<CXXConversionDecl>(md))) {
+                    mark_detached_receiver(mce->getImplicitObjectArgument(), visited, depth + 1);
+                    return;
+                }
+            }
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                ctor->getNumArgs() >= 1) {
+                mark_detached_receiver(ctor->getArg(0), visited, depth + 1);
+                return;
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                mark_detached_receiver(sem->getInit(0), visited, depth + 1);
+                return;
+            }
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                const QualType vty = vd->getType();
+                const bool is_alias_var =
+                    !isa<ParmVarDecl>(vd) && vd->getAnyInitializer() &&
+                    (vty->isReferenceType() ||
+                     (vty->isPointerType() && vty.isConstQualified()) ||
+                     (is_tracked_rw_type(vty) &&
+                      (vd->isConstexpr() || vty.isConstQualified())));
+                if (is_alias_var && visited.insert(canon).second) {
+                    mark_detached_receiver(vd->getAnyInitializer(), visited, depth + 1);
+                    visited.erase(canon);
+                    return;
+                }
+                detached_vars.insert(canon);
+            }
+            return;
+        }
+        if (const CXXConstructExpr* ctor = find_thread_ctor(e)) {
             detached_ctors.insert(ctor);
         }
+    }
+
+    bool VisitCallExpr(const CallExpr* call) {
+        const ResolvedThreadMemberCall resolved = resolve_std_thread_member_call(ctx, call);
+        if (!resolved.method || resolved.method->getName() != "detach" || !resolved.receiver) {
+            return true;
+        }
+        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+        mark_detached_receiver(resolved.receiver, visited);
         return true;
     }
 
@@ -3319,14 +3412,19 @@ llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& 
             if (!fn) continue;
             if (is_pmf) {
                 if (call->getNumArgs() < 2) continue;
-                out.push_back(ResolvedCallTarget{fn, /*arg_offset=*/2, call->getArg(1)});
+                out.push_back(ResolvedCallTarget{fn, /*arg_offset=*/2, call->getArg(1),
+                                                 /*via_std_invoke=*/true});
             } else {
                 const auto* md = dyn_cast<CXXMethodDecl>(fn);
+                const bool is_explicit_obj_lambda =
+                    md && md->isExplicitObjectMemberFunction() &&
+                    isa_and_nonnull<LambdaExpr>(stripped_fn);
+                const unsigned arg_offset = is_explicit_obj_lambda ? 0u : 1u;
                 const Expr* recv =
                     (md && !md->isStatic() && !md->isExplicitObjectMemberFunction())
                         ? call->getArg(0)
                         : nullptr;
-                out.push_back(ResolvedCallTarget{fn, /*arg_offset=*/1, recv});
+                out.push_back(ResolvedCallTarget{fn, arg_offset, recv, /*via_std_invoke=*/true});
             }
         }
         return out;
@@ -3340,7 +3438,11 @@ llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& 
         if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
             rd && !is_within_std_namespace(rd->getDeclContext())) {
             if (const CXXMethodDecl* md = resolve_invoked_record_call_op(ctx, call, rd)) {
-                out.push_back(ResolvedCallTarget{md, /*arg_offset=*/1, call->getArg(0)});
+                const bool is_explicit_obj = md->isExplicitObjectMemberFunction();
+                const unsigned arg_offset = is_explicit_obj ? 0u : 1u;
+                const Expr* recv =
+                    (!md->isStatic() && !is_explicit_obj) ? call->getArg(0) : nullptr;
+                out.push_back(ResolvedCallTarget{md, arg_offset, recv, /*via_std_invoke=*/true});
             }
         }
     }
@@ -3482,6 +3584,195 @@ const CXXMethodDecl* resolve_definite_member_call_method(const ASTContext& ctx,
     if (!call) return nullptr;
     if (const CXXMethodDecl* direct = call->getMethodDecl()) return direct;
     return resolve_definite_const_method(ctx, call->getCallee());
+}
+
+ResolvedThreadMemberCall resolve_std_thread_member_call(const ASTContext& ctx,
+                                                        const CallExpr* call) {
+    if (!call) return {};
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+        if (md && md->getIdentifier() && is_std_thread_record(md->getParent())) {
+            const Expr* recv = get_member_call_receiver(mce);
+            const Expr* swap_arg =
+                (md->getName() == "swap" && mce->getNumArgs() == 1) ? mce->getArg(0) : nullptr;
+            return ResolvedThreadMemberCall{md, recv, swap_arg};
+        }
+        return {};
+    }
+
+    const FunctionDecl* direct = call->getDirectCallee();
+    if (!direct || !direct->getIdentifier() ||
+        (direct->getName() != "invoke" && direct->getName() != "invoke_r") ||
+        !is_in_std_namespace(direct->getDeclContext()) || call->getNumArgs() < 2) {
+        return {};
+    }
+
+    const Expr* fn_arg = call->getArg(0);
+    llvm::SmallPtrSet<const VarDecl*, 4> unwrapped_rws;
+    for (unsigned step = 0; step < 16 && fn_arg; ++step) {
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
+            fn_arg = ref_inner;
+            continue;
+        }
+        const Expr* stripped = strip_wrappers(fn_arg);
+        if (!stripped) break;
+        if (const auto* c = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* cfn = c->getDirectCallee();
+                cfn && cfn->getIdentifier() && is_in_std_namespace(cfn->getDeclContext()) &&
+                c->getNumArgs() == 1 &&
+                (cfn->getName() == "move" || cfn->getName() == "forward")) {
+                fn_arg = c->getArg(0);
+                continue;
+            }
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(stripped)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                vd && !isa<ParmVarDecl>(vd) && !vd->getType().isVolatileQualified()) {
+                const QualType vty = vd->getType();
+                const bool is_const_rw =
+                    (vd->isConstexpr() || vty.isConstQualified() ||
+                     (vty->isReferenceType() &&
+                      !vty.getNonReferenceType().isVolatileQualified() &&
+                      vty.getNonReferenceType().isConstQualified())) &&
+                    get_std_template_first_type_arg(vty.getNonReferenceType(), "reference_wrapper")
+                        .has_value();
+                if (is_const_rw && vd->getAnyInitializer() &&
+                    unwrapped_rws.insert(vd->getCanonicalDecl()).second) {
+                    fn_arg = vd->getAnyInitializer();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    const CXXMethodDecl* md = resolve_definite_const_method(ctx, fn_arg);
+    if (!md || !md->getIdentifier() || !is_std_thread_record(md->getParent())) {
+        return {};
+    }
+    const Expr* recv = call->getArg(1);
+    const Expr* swap_arg =
+        (md->getName() == "swap" && call->getNumArgs() == 3) ? call->getArg(2) : nullptr;
+    return ResolvedThreadMemberCall{md, recv, swap_arg};
+}
+
+// Check whether a reference to `target_pointee` can bind directly to a glvalue
+// of type `src_type` without materializing a temporary (same or qualification-
+// similar canonical type, or public base class of `src_type`).
+bool types_are_reference_compatible(const ASTContext& ctx,
+                                    QualType target_pointee,
+                                    QualType src_type) {
+    if (target_pointee.isNull() || src_type.isNull() || target_pointee->isDependentType() ||
+        src_type->isDependentType()) {
+        return true;
+    }
+    const QualType t1 =
+        ctx.getCanonicalType(target_pointee.getNonReferenceType()).getUnqualifiedType();
+    const QualType t2 =
+        ctx.getCanonicalType(src_type.getNonReferenceType()).getUnqualifiedType();
+    if (t1 == t2) return true;
+    if (ctx.hasSimilarType(t1, t2)) return true;
+    if (const CXXRecordDecl* rd1 = t1->getAsCXXRecordDecl()) {
+        if (const CXXRecordDecl* rd2 = t2->getAsCXXRecordDecl()) {
+            const CXXRecordDecl* def1 = rd1->getDefinition();
+            const CXXRecordDecl* def2 = rd2->getDefinition();
+            if (def1 && def2 && def2->isDerivedFrom(def1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Returns true if `src_ty` is a class with a non-deleted conversion operator
+// returning a reference whose pointee is reference-compatible with
+// `target_pointee` (so binding does not materialize a temporary).
+bool has_ref_compatible_conversion_op(const ASTContext& ctx,
+                                      QualType target_pointee,
+                                      QualType src_ty,
+                                      bool target_is_rval_ref) {
+    if (src_ty.isNull() || src_ty->isDependentType()) return false;
+    const CXXRecordDecl* rd = src_ty.getNonReferenceType()->getAsCXXRecordDecl();
+    if (!rd || !rd->hasDefinition()) return false;
+    for (const NamedDecl* nd : rd->getVisibleConversionFunctions()) {
+        const auto* conv = dyn_cast_or_null<CXXConversionDecl>(nd->getUnderlyingDecl());
+        if (!conv || conv->isDeleted()) continue;
+        const QualType ret = conv->getConversionType();
+        if (!ret->isReferenceType()) continue;
+        if (target_is_rval_ref && !ret->isRValueReferenceType()) continue;
+        if (types_are_reference_compatible(ctx, target_pointee, ret)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// If `e` is an inline `std::ref(x)` / `std::cref(x)` / `std::reference_wrapper<U>(x)`
+// construction from a non-reference_wrapper referent expression `x`, peel all
+// wrapper layers and return `x`. Returns nullptr for `reference_wrapper` variables.
+const Expr* unwrap_inline_ref_wrapper(const Expr* e) {
+    if (!e) return nullptr;
+    const Expr* cur = e;
+    const Expr* last_inner = nullptr;
+    for (unsigned step = 0; step < 16 && cur; ++step) {
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(cur, ref_inner) && ref_inner) {
+            last_inner = ref_inner;
+            cur = ref_inner;
+            continue;
+        }
+        const Expr* stripped = strip_wrappers(cur);
+        if (!stripped) break;
+        if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(stripped)) {
+            if (is_tracked_rw_type(fce->getType())) {
+                cur = fce->getSubExpr();
+                continue;
+            }
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(stripped)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                ctor->getNumArgs() >= 1) {
+                const Expr* arg0 = ctor->getArg(0);
+                if (arg0) {
+                    if (!is_tracked_rw_type(arg0->getType())) {
+                        last_inner = arg0;
+                    }
+                    cur = arg0;
+                    continue;
+                }
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                const Expr* arg0 = sem->getInit(0);
+                if (arg0) {
+                    if (!is_tracked_rw_type(arg0->getType())) {
+                        last_inner = arg0;
+                    }
+                    cur = arg0;
+                    continue;
+                }
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() &&
+                (fn->getName() == "move" || fn->getName() == "forward") &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1 &&
+                is_tracked_rw_type(call->getArg(0)->getType())) {
+                cur = call->getArg(0);
+                continue;
+            }
+        }
+        break;
+    }
+    if (last_inner && !is_tracked_rw_type(last_inner->getType())) {
+        return last_inner;
+    }
+    return nullptr;
 }
 
 bool is_std_mutex_acquire_method_name(llvm::StringRef name) {
@@ -5946,6 +6237,11 @@ void record_thread_rhs_ctors(const Expr* e,
                              llvm::DenseSet<const CXXConstructExpr*>& out,
                              unsigned depth = 0) {
     if (!e || depth > 16) return;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+        record_thread_rhs_ctors(ref_inner, out, depth + 1);
+        return;
+    }
     e = strip_wrappers(e);
     if (!e) return;
     if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
@@ -5965,9 +6261,19 @@ void record_thread_rhs_ctors(const Expr* e,
         }
         return;
     }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+            record_thread_rhs_ctors(mce->getImplicitObjectArgument(), out, depth + 1);
+            return;
+        }
+    }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         if (const FunctionDecl* fn = call->getDirectCallee();
-            fn && fn->getIdentifier() && fn->getName() == "move" &&
+            fn && fn->getIdentifier() &&
+            (fn->getName() == "move" || fn->getName() == "forward" ||
+             fn->getName() == "addressof") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
             record_thread_rhs_ctors(call->getArg(0), out, depth + 1);
         }
@@ -5984,9 +6290,21 @@ void record_thread_rhs_ctors(const Expr* e,
         }
         return;
     }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+            record_thread_rhs_ctors(sem->getInit(0), out, depth + 1);
+        }
+        return;
+    }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
-        if (!cd || !is_std_thread_record(cd->getParent())) return;
+        if (!cd) return;
+        if (is_std_record_named(cd->getParent(), "reference_wrapper") && ctor->getNumArgs() >= 1) {
+            record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
+            return;
+        }
+        if (!is_std_thread_record(cd->getParent())) return;
         out.insert(ctor);
         if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
             record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
@@ -6001,6 +6319,11 @@ void extract_thread_rhs(const ASTContext& ctx,
                         bool is_conditional = false,
                         unsigned depth = 0) {
     if (!e || depth > 16) return;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+        extract_thread_rhs(ctx, ref_inner, state, out, is_conditional, depth + 1);
+        return;
+    }
     e = strip_wrappers(e);
     if (!e) return;
     if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
@@ -6020,9 +6343,20 @@ void extract_thread_rhs(const ASTContext& ctx,
         }
         return;
     }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+            extract_thread_rhs(ctx, mce->getImplicitObjectArgument(), state, out, is_conditional,
+                               depth + 1);
+            return;
+        }
+    }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         if (const FunctionDecl* fn = call->getDirectCallee();
-            fn && fn->getIdentifier() && fn->getName() == "move" &&
+            fn && fn->getIdentifier() &&
+            (fn->getName() == "move" || fn->getName() == "forward" ||
+             fn->getName() == "addressof") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
             extract_thread_rhs(ctx, call->getArg(0), state, out, is_conditional, depth + 1);
         }
@@ -6039,9 +6373,21 @@ void extract_thread_rhs(const ASTContext& ctx,
         }
         return;
     }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+            extract_thread_rhs(ctx, sem->getInit(0), state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
-        if (!cd || !is_std_thread_record(cd->getParent())) return;
+        if (!cd) return;
+        if (is_std_record_named(cd->getParent(), "reference_wrapper") && ctor->getNumArgs() >= 1) {
+            extract_thread_rhs(ctx, ctor->getArg(0), state, out, is_conditional, depth + 1);
+            return;
+        }
+        if (!is_std_thread_record(cd->getParent())) return;
         if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
             extract_thread_rhs(ctx, ctor->getArg(0), state, out, is_conditional, depth + 1);
         } else if (ctor->getNumArgs() > 0) {
@@ -6051,10 +6397,17 @@ void extract_thread_rhs(const ASTContext& ctx,
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-            vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() && vd->hasInit() &&
-            is_std_thread_type(vd->getType())) {
-            extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
-            return;
+            vd && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+            const QualType vty = vd->getType();
+            if (vty->isReferenceType() && is_std_thread_type(vty)) {
+                extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
+                return;
+            }
+            if ((vd->isConstexpr() || vty.isConstQualified()) &&
+                !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
+                extract_thread_rhs(ctx, vd->getInit(), state, out, is_conditional, depth + 1);
+                return;
+            }
         }
     }
     MutexKey key = extract_mutex_key(ctx, e);
@@ -6072,8 +6425,15 @@ void extract_thread_rhs(const ASTContext& ctx,
 
 MutexKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned depth = 0) {
     if (!e || depth > 16) return {};
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+        return extract_thread_lhs_key(ctx, ref_inner, depth + 1);
+    }
     e = strip_wrappers(e);
     if (!e) return {};
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        return extract_thread_lhs_key(ctx, fce->getSubExpr(), depth + 1);
+    }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Comma) {
             return extract_thread_lhs_key(ctx, bo->getRHS(), depth + 1);
@@ -6085,11 +6445,37 @@ MutexKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned d
             return extract_thread_lhs_key(ctx, op->getArg(0), depth + 1);
         }
     }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+            ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+            return extract_thread_lhs_key(ctx, mce->getImplicitObjectArgument(), depth + 1);
+        }
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+            ctor->getNumArgs() >= 1) {
+            return extract_thread_lhs_key(ctx, ctor->getArg(0), depth + 1);
+        }
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+            return extract_thread_lhs_key(ctx, sem->getInit(0), depth + 1);
+        }
+    }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-            vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() && vd->hasInit() &&
-            is_std_thread_type(vd->getType())) {
-            return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1);
+            vd && !isa<ParmVarDecl>(vd) && vd->hasInit()) {
+            const QualType vty = vd->getType();
+            if (vty->isReferenceType() && is_std_thread_type(vty)) {
+                return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1);
+            }
+            if ((vd->isConstexpr() || vty.isConstQualified()) &&
+                !vty.isVolatileQualified() && is_tracked_rw_type(vty)) {
+                return extract_thread_lhs_key(ctx, vd->getInit(), depth + 1);
+            }
         }
     }
     return extract_mutex_key(ctx, e);
@@ -7898,6 +8284,277 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
         }
+    }
+
+    // Model target-parameter conversions for arguments forwarded through
+    // `std::invoke` / `std::invoke_r` (whose inner `std::__invoke_impl`
+    // conversions are intentionally not traversed).
+    void check_invoked_thread_arg(const Expr* arg,
+                                  const FunctionDecl* target_fn,
+                                  unsigned param_idx,
+                                  SourceLocation spawn_loc,
+                                  SourceRange spawn_range,
+                                  bool check_stack,
+                                  bool is_pthread_arg) {
+        if (!arg || arg->isTypeDependent() || arg->isValueDependent()) return;
+        if (!target_fn || param_idx >= target_fn->getNumParams()) {
+            check_thread_arg(arg, spawn_loc, spawn_range, check_stack, is_pthread_arg,
+                             /*param_is_lval_ref=*/false);
+            return;
+        }
+        const ParmVarDecl* param = target_fn->getParamDecl(param_idx);
+        if (!param || param->getType().isNull() || param->getType()->isDependentType()) {
+            check_thread_arg(arg, spawn_loc, spawn_range, check_stack, is_pthread_arg,
+                             /*param_is_lval_ref=*/false);
+            return;
+        }
+
+        const QualType param_ty = param->getType();
+        const bool param_ref = !is_pthread_arg && param_is_explicit_ref(target_fn, param_idx);
+        const QualType target_ty = param_ty.getNonReferenceType();
+
+        SourceLocation loc = spawn_loc;
+        SourceRange range = spawn_range;
+        if (arg->getExprLoc().isValid()) loc = arg->getExprLoc();
+        if (arg->getSourceRange().isValid()) range = arg->getSourceRange();
+
+        const Expr* stripped = is_pthread_arg ? strip_void_ptr_casts(arg) : strip_wrappers(arg);
+        if (!stripped || stripped->isTypeDependent()) return;
+        const QualType arg_ty = stripped->getType().getNonReferenceType();
+        const auto arg_rw_inner = get_std_template_first_type_arg(arg_ty, "reference_wrapper");
+        const auto target_rw_inner =
+            get_std_template_first_type_arg(target_ty, "reference_wrapper");
+
+        const auto cfg_it = cfg_arg_prov.find(arg);
+        const bool has_cfg_prov = cfg_it != cfg_arg_prov.end();
+
+        // Case A: Target parameter is an explicit reference (T&, const T&, or non-forwarding T&&).
+        if (param_ref) {
+            const bool target_is_rval_ref = param_ty->isRValueReferenceType();
+
+            // Subcase A1: Argument is a std::reference_wrapper<U> converting via operator U&()
+            // to bind a reference parameter that is not itself a reference to reference_wrapper.
+            if (arg_rw_inner && !types_are_reference_compatible(context, target_ty, arg_ty)) {
+                const QualType unwrapped_ty = arg_rw_inner->getNonReferenceType();
+                const bool ref_compat =
+                    types_are_reference_compatible(context, target_ty, unwrapped_ty);
+                const bool materializes_temp =
+                    target_is_rval_ref
+                        ? !has_ref_compatible_conversion_op(context, target_ty, unwrapped_ty,
+                                                            /*target_is_rval_ref=*/true)
+                        : (!ref_compat &&
+                           !has_ref_compatible_conversion_op(context, target_ty, unwrapped_ty,
+                                                             /*target_is_rval_ref=*/false));
+                if (materializes_temp && check_stack) {
+                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                }
+                if (!ref_compat && type_shares_not_sync(context, target_ty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (const Expr* inner_expr = unwrap_inline_ref_wrapper(arg)) {
+                    check_thread_arg(inner_expr, loc, range, check_stack,
+                                     /*is_pthread_arg=*/false, /*param_is_lval_ref=*/true,
+                                     /*force_loc=*/true);
+                    return;
+                }
+                if (type_shares_not_sync(context, unwrapped_ty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (check_stack) {
+                    const Expr* ref_inner = nullptr;
+                    const Expr* rw_expr = is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
+                    const bool rw_local =
+                        has_cfg_prov ? cfg_it->second.rw_local
+                                     : expr_ref_wrapper_targets_local_stack(rw_expr, context);
+                    if (rw_local) {
+                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                    }
+                }
+                if (const CXXRecordDecl* rd = unwrapped_ty->getAsCXXRecordDecl();
+                    rd && rd->isLambda()) {
+                    check_lambda_closure(rd, loc, range, /*is_inline_lambda=*/false, check_stack);
+                } else if (auto sp_inner =
+                               get_std_template_first_type_arg(unwrapped_ty, "shared_ptr")) {
+                    if (type_shares_not_sync(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(*sp_inner, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                }
+                return;
+            }
+
+            // Subcase A2: Direct reference binding to `arg` (or to reference_wrapper itself).
+            const bool ref_compat = types_are_reference_compatible(context, target_ty, arg_ty);
+            bool materializes_temp = false;
+            if (!ref_compat) {
+                materializes_temp = !has_ref_compatible_conversion_op(context, target_ty, arg_ty,
+                                                                      target_is_rval_ref);
+            } else if (target_is_rval_ref && arg->isLValue()) {
+                materializes_temp = !has_ref_compatible_conversion_op(context, target_ty, arg_ty,
+                                                                      /*target_is_rval_ref=*/true);
+            } else if (!arg->isGLValue()) {
+                materializes_temp = true;
+            }
+            if (materializes_temp && check_stack) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+            }
+            if (!ref_compat && type_shares_not_sync(context, target_ty)) {
+                report(loc, range, DiagKind::NotSync, kDiagNotSync);
+            }
+            check_thread_arg(arg, spawn_loc, spawn_range, check_stack, /*is_pthread_arg=*/false,
+                             /*param_is_lval_ref=*/true);
+            return;
+        }
+
+        // Deduced forwarding reference parameter (e.g. template <class T> void spawn(T&&)):
+        // preserve existing forwarding semantics.
+        if (param_ty->isReferenceType()) {
+            check_thread_arg(arg, spawn_loc, spawn_range, check_stack, is_pthread_arg,
+                             /*param_is_lval_ref=*/false);
+            return;
+        }
+
+        // Case B: Non-reference by-value target parameter `target_ty`.
+        const Expr* cur_arg = arg;
+        const Expr* cur_stripped = stripped;
+        QualType cur_ty = arg_ty;
+        bool unwrapped_from_ref = false;
+
+        if (arg_rw_inner && !target_rw_inner) {
+            if (const Expr* inner_expr = unwrap_inline_ref_wrapper(arg)) {
+                cur_arg = inner_expr;
+                cur_stripped = is_pthread_arg ? strip_void_ptr_casts(cur_arg)
+                                              : strip_wrappers(cur_arg);
+                if (!cur_stripped || cur_stripped->isTypeDependent()) return;
+                cur_ty = cur_stripped->getType().getNonReferenceType();
+                unwrapped_from_ref = true;
+            } else {
+                // Non-inline std::reference_wrapper<U> variable converted to by-value `target_ty`.
+                const QualType u_ty = arg_rw_inner->getNonReferenceType();
+                if (const CXXRecordDecl* rd = u_ty->getAsCXXRecordDecl(); rd && rd->isLambda()) {
+                    check_lambda_closure(rd, loc, range, /*is_inline_lambda=*/false, check_stack);
+                } else if (auto sp_inner =
+                               get_std_template_first_type_arg(u_ty, "shared_ptr")) {
+                    if (type_shares_not_sync(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, *sp_inner)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(*sp_inner, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                } else if (u_ty->isPointerType() || u_ty->isArrayType()) {
+                    const QualType pointee = u_ty->isPointerType()
+                                                 ? u_ty->getPointeeType()
+                                                 : unwrap_array_type(context, u_ty);
+                    if (type_shares_not_sync(context, pointee)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (is_pthread_arg && type_is_not_send(context, pointee)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                } else {
+                    if (type_is_not_send(context, u_ty) || type_is_not_send(context, target_ty)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                    if (record_shares_not_sync(context, u_ty) ||
+                        record_shares_not_sync(context, target_ty)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    llvm::SmallPtrSet<const CXXRecordDecl*, 8> visited_lambdas;
+                    llvm::SmallPtrSet<const RecordDecl*, 8> visited_records;
+                    check_record_lambda_fields(u_ty, loc, range, check_stack, visited_lambdas,
+                                               visited_records);
+                }
+                if (auto sp_t = get_std_template_first_type_arg(target_ty, "shared_ptr")) {
+                    if (type_shares_not_sync(context, *sp_t)) {
+                        report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                    }
+                    if (type_is_not_send(context, *sp_t)) {
+                        report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                    }
+                }
+                if (check_stack &&
+                    ((is_tracked_view_type(target_ty) && !is_tracked_view_type(u_ty) &&
+                      (u_ty->isRecordType() || u_ty->isArrayType())) ||
+                     (record_has_reference_field(context, target_ty) &&
+                      !types_are_reference_compatible(context, target_ty, u_ty)))) {
+                    const Expr* ref_inner = nullptr;
+                    const Expr* rw_expr = is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
+                    const bool rw_local =
+                        has_cfg_prov ? cfg_it->second.rw_local
+                                     : expr_ref_wrapper_targets_local_stack(rw_expr, context);
+                    if (rw_local) {
+                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Check converted target value type properties (e.g. implicit conversion to NotSend,
+        // non-Sync-sharing record, or shared_ptr<NotSend/NotSync>).
+        if (!types_are_reference_compatible(context, target_ty, cur_ty)) {
+            if (auto sp_t = get_std_template_first_type_arg(target_ty, "shared_ptr")) {
+                if (type_shares_not_sync(context, *sp_t)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+                if (type_is_not_send(context, *sp_t)) {
+                    report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                }
+            } else {
+                if (type_is_not_send(context, target_ty)) {
+                    report(loc, range, DiagKind::NotSend, kDiagNotSend);
+                }
+                if (record_shares_not_sync(context, target_ty)) {
+                    report(loc, range, DiagKind::NotSync, kDiagNotSync);
+                }
+            }
+        }
+
+        const auto cur_cfg_it = cfg_arg_prov.find(cur_arg);
+        const bool cur_has_cfg_prov = cur_cfg_it != cfg_arg_prov.end();
+        auto cur_lval_is_local = [&]() -> bool {
+            return cur_has_cfg_prov ? cur_cfg_it->second.lval_local
+                                    : expr_is_local_stack_lvalue(cur_arg, context);
+        };
+
+        // Non-owning view parameter (std::string_view / std::span) initialized from a local
+        // owning record (e.g. local std::string / std::vector / std::array or temporary).
+        if (check_stack && is_tracked_view_type(target_ty) && !is_tracked_view_type(cur_ty) &&
+            cur_ty->isRecordType() && cur_lval_is_local()) {
+            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+        }
+
+        // Record parameter containing reference fields initialized by converting from a local.
+        if (check_stack && record_has_reference_field(context, target_ty) &&
+            !is_tracked_view_type(target_ty) && !target_rw_inner &&
+            !types_are_reference_compatible(context, target_ty, cur_ty) && cur_lval_is_local()) {
+            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+        }
+
+        // Converting a stack pointer/array (e.g. `char local_buf[8]`) into an owning record
+        // that cannot retain stack provenance (e.g. `std::string`) copies the data rather than
+        // escaping the stack address. Still check lambda closures normally.
+        const bool cur_is_lambda =
+            cur_ty->getAsCXXRecordDecl() && cur_ty->getAsCXXRecordDecl()->isLambda();
+        const bool owning_copy_suppresses_stack =
+            !cur_is_lambda && target_ty->isRecordType() &&
+            !type_can_hold_stack_prov(context, target_ty) &&
+            !types_are_reference_compatible(context, target_ty, cur_ty);
+
+        check_thread_arg(cur_arg, unwrapped_from_ref ? loc : spawn_loc,
+                         unwrapped_from_ref ? range : spawn_range,
+                         check_stack && !owning_copy_suppresses_stack, is_pthread_arg,
+                         /*param_is_lval_ref=*/false, /*force_loc=*/unwrapped_from_ref);
     }
 
     // -----------------------------------------------------------------------
@@ -13263,19 +13920,33 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
-            eval_thread_stmt(mce->getImplicitObjectArgument(), state, handled_ctors, collect,
-                             cfg_stmts, unevaluated_stmts, false);
-            for (const Expr* a : mce->arguments()) {
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const Expr* obj = get_member_call_receiver(mce)) {
+                    eval_thread_stmt(obj, state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
+                }
+                if (const auto* bo = dyn_cast_or_null<BinaryOperator>(
+                        strip_wrappers(mce->getCallee()));
+                    bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                    eval_thread_stmt(bo->getRHS(), state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
+                }
+            } else {
+                eval_thread_stmt(call->getCallee(), state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+            }
+            for (const Expr* a : call->arguments()) {
                 eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
                                  false);
             }
-            const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && md->getIdentifier() && is_std_thread_record(md->getParent())) {
-                const llvm::StringRef name = md->getName();
+            const ResolvedThreadMemberCall resolved =
+                resolve_std_thread_member_call(context, call);
+            if (resolved.method && resolved.receiver) {
+                const llvm::StringRef name = resolved.method->getName();
                 if (name == "detach") {
                     ThreadRhsInfo obj;
-                    extract_thread_rhs(context, mce->getImplicitObjectArgument(), state, obj);
+                    extract_thread_rhs(context, resolved.receiver, state, obj);
                     if (collect) {
                         for (const CXXConstructExpr* c : obj.ctors) {
                             detached_thread_ctors.insert(c);
@@ -13286,25 +13957,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (name == "join") {
                     ThreadRhsInfo obj;
-                    extract_thread_rhs(context, mce->getImplicitObjectArgument(), state, obj);
+                    extract_thread_rhs(context, resolved.receiver, state, obj);
                     for (const MutexKey& k : obj.definite_keys) {
                         state.var_ctors.erase(k);
                     }
-                } else if (name == "swap" && mce->getNumArgs() == 1) {
-                    MutexKey k1 = extract_thread_lhs_key(context, mce->getImplicitObjectArgument());
-                    MutexKey k2 = extract_thread_lhs_key(context, mce->getArg(0));
+                } else if (name == "swap" && resolved.swap_arg) {
+                    MutexKey k1 = extract_thread_lhs_key(context, resolved.receiver);
+                    MutexKey k2 = extract_thread_lhs_key(context, resolved.swap_arg);
                     swap_thread_keys(state, k1, k2);
                 }
-            }
-            return;
-        }
-
-        if (const auto* call = dyn_cast<CallExpr>(s)) {
-            eval_thread_stmt(call->getCallee(), state, handled_ctors, collect, cfg_stmts,
-                             unevaluated_stmts, false);
-            for (const Expr* a : call->arguments()) {
-                eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
-                                 false);
+                return;
             }
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
@@ -13494,12 +14156,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
                                is_std_thread_type(op->getArg(0)->getType())) {
                         record_thread_rhs_ctors(op->getArg(1), handled_ctors);
-                    } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(st)) {
-                        const CXXMethodDecl* md = mce->getMethodDecl();
-                        if (md && md->getIdentifier() && md->getName() == "detach" &&
-                            is_std_thread_record(md->getParent())) {
-                            record_thread_rhs_ctors(mce->getImplicitObjectArgument(),
-                                                    handled_ctors);
+                    } else if (const auto* call = dyn_cast<CallExpr>(st)) {
+                        const ResolvedThreadMemberCall resolved =
+                            resolve_std_thread_member_call(context, call);
+                        if (resolved.method && resolved.method->getName() == "detach" &&
+                            resolved.receiver) {
+                            record_thread_rhs_ctors(resolved.receiver, handled_ctors);
                         }
                     }
                 } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
@@ -13608,9 +14270,33 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         dst.lval_local |= expr_is_local_stack_lvalue(arg, context, 0, &prov_ctx);
         dst.ptr_local |= expr_points_to_local_stack(arg, context, 0, &prov_ctx);
         const Expr* ref_inner = nullptr;
-        const Expr* rw_expr = is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
+        const bool is_ref_call = is_std_ref_or_cref_call(arg, ref_inner);
+        const Expr* rw_expr = is_ref_call ? arg : stripped;
         dst.rw_local |= expr_ref_wrapper_targets_local_stack(rw_expr, context, 0, &prov_ctx);
         dst.agg_local |= expr_agg_carries_local_stack(stripped, context, 0, &prov_ctx);
+
+        // Also snapshot unwrapped referents of inline std::ref / reference_wrapper /
+        // std::move / std::forward expressions so std::invoke target-conversion
+        // unwrapping can query flow-sensitive CFG provenance on the inner expression.
+        if (is_ref_call && ref_inner) {
+            record_spawn_arg_prov(ref_inner, is_pthread_arg, prov_ctx, depth + 1);
+        } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(stripped)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                ctor->getNumArgs() >= 1) {
+                record_spawn_arg_prov(ctor->getArg(0), is_pthread_arg, prov_ctx, depth + 1);
+            }
+        } else if (const auto* call_e = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* cfn = call_e->getDirectCallee();
+                cfn && cfn->getIdentifier() &&
+                (cfn->getName() == "move" || cfn->getName() == "forward") &&
+                is_in_std_namespace(cfn->getDeclContext()) && call_e->getNumArgs() == 1) {
+                record_spawn_arg_prov(call_e->getArg(0), is_pthread_arg, prov_ctx, depth + 1);
+            }
+        } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(stripped);
+                   fce && is_tracked_rw_type(fce->getType())) {
+            record_spawn_arg_prov(fce->getSubExpr(), is_pthread_arg, prov_ctx, depth + 1);
+        }
 
         const Expr* init_expr = stripped;
         while (const auto* fce = dyn_cast_or_null<CXXFunctionalCastExpr>(init_expr)) {
@@ -13727,8 +14413,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (has_param && param_is_explicit_lvalue_ref(callee, pidx) &&
                 !pty.getNonReferenceType().isConstQualified() &&
                 is_tracked_slot_type(ctx, pty)) {
+                const Expr* slot_arg = arg;
+                if (!is_tracked_rw_type(pty)) {
+                    if (const Expr* inner = unwrap_inline_ref_wrapper(arg)) {
+                        slot_arg = inner;
+                    }
+                }
                 bool unknown_deref = false;
-                TrackedSlot slot = resolve_tracked_slot(arg, state, unknown_deref);
+                TrackedSlot slot = resolve_tracked_slot(slot_arg, state, unknown_deref);
                 if (slot.valid()) {
                     targets.push_back({std::move(slot), pty.getNonReferenceType(),
                                        static_cast<int>(i)});
@@ -14462,14 +15154,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         md && !md->isStatic() && !md->isExplicitObjectMemberFunction() &&
                         !md->isConst() && target.receiver) {
                         const Expr* recv_expr = target.receiver;
-                        const Expr* ref_inner = nullptr;
-                        if (is_std_ref_or_cref_call(recv_expr, ref_inner) && ref_inner) {
-                            recv_expr = ref_inner;
+                        if (const Expr* inner = unwrap_inline_ref_wrapper(recv_expr)) {
+                            recv_expr = inner;
                         }
-                        if (const Expr* stripped_r = strip_wrappers(recv_expr);
-                            stripped_r &&
-                            !stripped_r->getType().getNonReferenceType()->isPointerType()) {
-                            mutable_receiver = recv_expr;
+                        if (const Expr* stripped_r = strip_wrappers(recv_expr)) {
+                            if (const auto* uo = dyn_cast<UnaryOperator>(stripped_r);
+                                uo && uo->getOpcode() == UO_AddrOf) {
+                                recv_expr = uo->getSubExpr();
+                                stripped_r = strip_wrappers(recv_expr);
+                            } else if (const auto* rc = dyn_cast<CallExpr>(stripped_r)) {
+                                if (const FunctionDecl* rfn = rc->getDirectCallee();
+                                    rfn && rfn->getIdentifier() &&
+                                    is_in_std_namespace(rfn->getDeclContext()) &&
+                                    rc->getNumArgs() == 1 &&
+                                    (rfn->getName() == "addressof" || rfn->getName() == "move" ||
+                                     rfn->getName() == "forward")) {
+                                    recv_expr = rc->getArg(0);
+                                    stripped_r = strip_wrappers(recv_expr);
+                                }
+                            }
+                            if (stripped_r &&
+                                !stripped_r->getType().getNonReferenceType()->isPointerType()) {
+                                mutable_receiver = recv_expr;
+                            }
                         }
                     }
                     apply_call_arg_mutations(context, args, fn, target.arg_offset, state, prov_ctx,
@@ -14825,9 +15532,16 @@ public:
             if (has_any_annotation(fn, kAnnSpawnThread)) {
                 for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                     const unsigned param_idx = i - arg_offset;
-                    const bool param_ref = param_is_explicit_ref(fn, param_idx);
-                    check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
-                                     /*check_stack=*/true, /*is_pthread_arg=*/false, param_ref);
+                    if (target.via_std_invoke) {
+                        check_invoked_thread_arg(call->getArg(i), fn, param_idx,
+                                                 call->getExprLoc(), call->getSourceRange(),
+                                                 /*check_stack=*/true, /*is_pthread_arg=*/false);
+                    } else {
+                        const bool param_ref = param_is_explicit_ref(fn, param_idx);
+                        check_thread_arg(call->getArg(i), call->getExprLoc(),
+                                         call->getSourceRange(), /*check_stack=*/true,
+                                         /*is_pthread_arg=*/false, param_ref);
+                    }
                 }
             }
 
@@ -14873,9 +15587,15 @@ public:
             // Check (a): pthread_create(thread, attr, start_routine, arg)
             if (name == "pthread_create" && is_global_or_std_context(fn->getDeclContext())) {
                 if (call->getNumArgs() >= arg_offset + 4) {
-                    check_thread_arg(call->getArg(arg_offset + 3), call->getExprLoc(),
-                                     call->getSourceRange(), /*check_stack=*/true,
-                                     /*is_pthread_arg=*/true, /*param_is_lval_ref=*/false);
+                    if (target.via_std_invoke) {
+                        check_invoked_thread_arg(call->getArg(arg_offset + 3), fn, 3,
+                                                 call->getExprLoc(), call->getSourceRange(),
+                                                 /*check_stack=*/true, /*is_pthread_arg=*/true);
+                    } else {
+                        check_thread_arg(call->getArg(arg_offset + 3), call->getExprLoc(),
+                                         call->getSourceRange(), /*check_stack=*/true,
+                                         /*is_pthread_arg=*/true, /*param_is_lval_ref=*/false);
+                    }
                 }
             }
 

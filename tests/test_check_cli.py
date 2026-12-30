@@ -3532,6 +3532,148 @@ void test_r34_real_invoke_stack_bad(R34RealExecutor& exec) {
         self.assertIn('stack address or local reference passed across thread boundary',
                       out_r34_spawn)
 
+        # Round 35: real <functional>/<string>/<string_view>/<thread> tests for
+        # (1) std::invoke / std::invoke_r target-parameter conversions
+        # (2) indirect std::thread::detach / join resolution (PMF & std::invoke)
+        # (GCC 14 libstdc++ and libc++ compatible).
+        r35_src = self.root / 'conc_r35_real_invoke_and_detach.cc'
+        r35_src.write_text('''#include "safecpp/concurrency.h"
+#include <functional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+struct SAFECPP_NOT_SEND R35RealHandle {
+    int fd = 0;
+};
+
+SAFECPP_SPAWN_THREAD void r35_real_spawn_const_long_ref(const long&);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_int_ref(int&);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_const_int_ref(const int&);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_long_val(long);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_const_str_ref(const std::string&);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_str_val(std::string);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_sv_val(std::string_view);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_ptr_val(int*);
+SAFECPP_SPAWN_THREAD void r35_real_spawn_handle_val(R35RealHandle);
+
+static int g_r35_real_int = 7;
+static std::string g_r35_real_str = "global";
+static R35RealHandle g_r35_real_handle{};
+
+void test_r35_real_ok(void (std::thread::*param_op)(), bool cond) {
+    int local = 0;
+    char local_buf[8] = "hi";
+
+    // Target conversions through std::invoke / std::invoke_r: safe cases.
+    std::invoke(&r35_real_spawn_int_ref, std::ref(g_r35_real_int));
+    std::invoke_r<void>(&r35_real_spawn_int_ref, std::ref(g_r35_real_int));
+    std::invoke(&r35_real_spawn_const_int_ref, std::cref(g_r35_real_int));
+    auto rw = std::ref(local);
+    rw = std::ref(g_r35_real_int);
+    std::invoke(&r35_real_spawn_int_ref, rw);
+    std::invoke(&r35_real_spawn_long_val, g_r35_real_int);
+    std::invoke(&r35_real_spawn_long_val, std::ref(local));
+    std::invoke(&r35_real_spawn_str_val, local_buf);
+    std::invoke(&r35_real_spawn_sv_val, g_r35_real_str);
+    int* p = &local;
+    p = &g_r35_real_int;
+    std::invoke(&r35_real_spawn_ptr_val, std::ref(p));
+
+    // Indirect std::thread::join and mutable PMF: safe cases.
+    constexpr auto kJoin = &std::thread::join;
+    constexpr auto kDetach = &std::thread::detach;
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke(&std::thread::join, t);
+        if (t.joinable()) {
+            std::invoke(&std::thread::detach, t);
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        (t.*kJoin)();
+        if (t.joinable()) {
+            (t.*kDetach)();
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        void (std::thread::*mut_fn)() = &std::thread::detach;
+        if (cond) {
+            mut_fn = &std::thread::join;
+        }
+        if (cond) {
+            (t.*mut_fn)();
+            std::invoke(mut_fn, t);
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        if (cond) {
+            (t.*param_op)();
+        }
+    }
+}
+
+#ifdef TEST_BAD_R35_INVOKE_CONVERSIONS
+void test_r35_real_invoke_conversions_bad() {
+    int local = 0;
+    int* local_ptr = &local;
+    std::string local_str = "local";
+
+    std::invoke(&r35_real_spawn_const_long_ref, g_r35_real_int);
+    std::invoke(&r35_real_spawn_const_long_ref, std::ref(g_r35_real_int));
+    std::invoke(&r35_real_spawn_const_str_ref, "literal");
+    std::invoke(&r35_real_spawn_int_ref, std::ref(local));
+    std::invoke(&r35_real_spawn_sv_val, local_str);
+    std::invoke(&r35_real_spawn_ptr_val, std::ref(local_ptr));
+    std::invoke(&r35_real_spawn_handle_val, std::ref(g_r35_real_handle));
+}
+#endif
+
+#ifdef TEST_BAD_R35_INDIRECT_DETACH
+void test_r35_real_indirect_detach_invoke_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; });
+    std::invoke(&std::thread::detach, t);
+}
+
+void test_r35_real_indirect_detach_invoke_ref_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; });
+    std::invoke(&std::thread::detach, std::ref(t));
+}
+
+void test_r35_real_indirect_detach_pmf_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; });
+    constexpr auto kDetach = &std::thread::detach;
+    (t.*kDetach)();
+}
+
+void test_r35_real_indirect_detach_pmf_ptr_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; });
+    constexpr auto kDetach = &std::thread::detach;
+    ((&t)->*kDetach)();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r35_src)
+        out_r35_conv = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                    r35_src, '--', '-DTEST_BAD_R35_INVOKE_CONVERSIONS')
+        self.assertIn('concurrency=7', out_r35_conv)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r35_conv)
+        self.assertIn('non-Send type transferred across thread boundary', out_r35_conv)
+        out_r35_det = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r35_src, '--', '-DTEST_BAD_R35_INDIRECT_DETACH')
+        self.assertIn('concurrency=4', out_r35_det)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r35_det)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

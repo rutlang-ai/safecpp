@@ -12327,4 +12327,360 @@ void test_r34_invoke_spawn_and_stack_ok(R34Executor& exec,
     (void)std::invoke(&pthread_create, &tid, nullptr, &r34_pthread_worker, p);
 }
 
+// ===========================================================================
+// Round 35 regressions:
+//   (1) Model target-parameter conversions when unwrapping std::invoke /
+//       std::invoke_r (temporary materialization on incompatible reference
+//       bindings, std::reference_wrapper unwrapping for ref and value params,
+//       view/owning conversions, explicit-object receivers)
+//   (2) Resolve indirect std::thread / std::jthread detach/join/swap calls
+//       via constant PMFs and std::invoke / std::invoke_r consistently across
+//       ThreadDetachDetector, analyze_thread_detach_cfg, and fallback collector
+// ===========================================================================
+
+// --- Issue 1: std::invoke / std::invoke_r target-parameter conversions ---
+
+struct R35Base {
+    int v = 0;
+};
+struct R35Derived : R35Base {
+    int extra = 0;
+};
+
+struct R35OwnedStr {
+    int len = 0;
+    R35OwnedStr() = default;
+    R35OwnedStr(const char*) : len(1) {}
+    operator std::basic_string_view<char>() const { return {}; }
+};
+
+struct SAFECPP_NOT_SEND R35NotSendFromInt {
+    int fd = 0;
+    R35NotSendFromInt(int x) : fd(x) {}
+};
+
+SAFECPP_SPAWN_THREAD void r35_spawn_const_long_ref(const long&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_rval_long_ref(long&&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_rval_int_ref(int&&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_int_ref(int&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_int_ref(const int&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_long_val(long) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_base_ref(const R35Base&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_str_ref(const R35OwnedStr&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_owned_str_val(R35OwnedStr) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_view_val(std::basic_string_view<char>) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_ptr_val(int*) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_ptr_ref(int*&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_int_ptr_ref(int* const&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_cptr_cref(const int* const&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_void_ptr_ref(void* const&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_const_rw_ref(const std::reference_wrapper<int>&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_handle_val(R34NotSendHandle) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_handle_cref(const R34NotSendHandle&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_ns_val(R34NotSyncState) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_ns_cref(const R34NotSyncState&) {}
+SAFECPP_SPAWN_THREAD void r35_spawn_ns_from_int(R35NotSendFromInt) {}
+
+struct SAFECPP_NOT_SEND R35Executor {
+    SAFECPP_SPAWN_THREAD void spawn_int_ref(int&) {}
+    SAFECPP_SPAWN_THREAD void spawn_const_long_ref(const long&) {}
+};
+
+struct R35ExplicitObj {
+    SAFECPP_SPAWN_THREAD void spawn(this const R35ExplicitObj&, int&) {}
+    SAFECPP_SPAWN_THREAD void operator()(this const R35ExplicitObj&, int&) {}
+};
+
+static int g_r35_int = 11;
+static int g_r35_arr[4] = {1, 2, 3, 4};
+static int* g_r35_int_ptr = &g_r35_int;
+static const char* g_r35_cstr = "global";
+static R35Derived g_r35_derived{};
+static R35OwnedStr g_r35_owned_str{};
+static R34NotSendHandle g_r35_handle{};
+static R34NotSyncState g_r35_ns{};
+static R35ExplicitObj g_r35_eobj{};
+static auto g_r35_rw = std::ref(g_r35_int);
+
+void test_r35_invoke_target_conversions_bad(R35Executor& exec) {
+    int local = 0;
+    int* local_ptr = &local;
+    int* local_ptr_to_global = &g_r35_int;
+    R35OwnedStr local_owned_str{};
+    R35ExplicitObj local_eobj{};
+
+    // Incompatible reference binding materializes a temporary on __invoke_impl stack.
+    std::invoke(&r35_spawn_const_long_ref, g_r35_int); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke_r<void>(&r35_spawn_const_long_ref, g_r35_int); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_long_ref, std::ref(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_long_ref, std::cref(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw_global = std::ref(g_r35_int);
+    std::invoke(&r35_spawn_const_long_ref, rw_global); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_str_ref, g_r35_cstr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_str_ref, "literal"); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_void_ptr_ref, g_r35_int_ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_int_ptr_ref, g_r35_arr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_int_ref, 42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_rval_long_ref, std::move(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_rval_int_ref, std::move(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::reference_wrapper targeting local stack (direct and flow-sensitive).
+    std::invoke(&r35_spawn_int_ref, std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_const_int_ref, std::cref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw_local = std::ref(g_r35_int);
+    rw_local = std::ref(local);
+    std::invoke(&r35_spawn_int_ref, rw_local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_int_ref, std::ref(rw_local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Target parameter expecting const reference_wrapper<int>& binds to the temporary wrapper!
+    std::invoke(&r35_spawn_const_rw_ref, std::ref(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // By-value parameter conversions through std::ref and implicit conversions.
+    std::invoke(&r35_spawn_handle_val, std::ref(g_r35_handle)); // expected-warning {{non-Send type transferred across thread boundary}}
+    auto rw_handle = std::ref(g_r35_handle);
+    std::invoke(&r35_spawn_handle_val, rw_handle); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&r35_spawn_ns_from_int, 7); // expected-warning {{non-Send type transferred across thread boundary}}
+    std::invoke(&r35_spawn_ptr_val, std::ref(local_ptr)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_ptr_ref, std::ref(local_ptr_to_global)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_view_val, local_owned_str); // expected-warning {{stack address or local reference passed across thread boundary}}
+    char local_buf[8]{};
+    std::basic_string_view<char> local_sv{local_buf, 4};
+    std::invoke(&r35_spawn_view_val, std::ref(local_sv)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&r35_spawn_ns_cref, std::ref(g_r35_ns)); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    // PMF and explicit-object (deducing-this) target conversions.
+    std::invoke(&R35Executor::spawn_const_long_ref, exec, g_r35_int); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&R35Executor::spawn_int_ref, exec, std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&R35ExplicitObj::spawn, std::ref(local_eobj), std::ref(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(std::ref(local_eobj), std::ref(g_r35_int)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&R35ExplicitObj::spawn, std::ref(g_r35_eobj), std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void test_r35_invoke_target_conversions_ok() {
+    int local = 0;
+    char local_buf[8] = "hi";
+    R35Executor local_exec{};
+
+    // Compatible reference bindings with std::ref / std::cref / derived-to-base / xvalue global.
+    std::invoke(&r35_spawn_int_ref, std::ref(g_r35_int));
+    std::invoke_r<void>(&r35_spawn_int_ref, std::ref(g_r35_int));
+    std::invoke(&r35_spawn_const_int_ref, std::ref(g_r35_int));
+    std::invoke(&r35_spawn_const_int_ref, std::cref(g_r35_int));
+    std::invoke(&r35_spawn_const_int_ref, std::move(g_r35_int));
+    std::invoke(&r35_spawn_rval_int_ref, std::move(g_r35_int));
+    std::invoke(&r35_spawn_const_base_ref, g_r35_derived);
+    std::invoke(&r35_spawn_const_base_ref, std::ref(g_r35_derived));
+    std::invoke(&r35_spawn_const_cptr_cref, g_r35_int_ptr);
+    std::invoke(&r35_spawn_const_rw_ref, g_r35_rw);
+
+    // Flow-sensitively overwritten reference_wrapper targeting global -> safe.
+    auto rw = std::ref(local);
+    rw = std::ref(g_r35_int);
+    std::invoke(&r35_spawn_int_ref, rw);
+    std::invoke(&r35_spawn_const_int_ref, rw);
+    std::invoke(&r35_spawn_int_ref, std::ref(rw));
+
+    // By-value parameter conversions: no reference escape.
+    std::invoke(&r35_spawn_long_val, g_r35_int);
+    std::invoke(&r35_spawn_long_val, local);
+    std::invoke(&r35_spawn_long_val, std::ref(local));
+    std::invoke(&r35_spawn_owned_str_val, local_buf);
+    std::invoke(&r35_spawn_view_val, g_r35_owned_str);
+    std::basic_string_view<char> sv{local_buf, 4};
+    sv = std::basic_string_view<char>{g_r34_str, 6};
+    std::invoke(&r35_spawn_view_val, std::ref(sv));
+
+    // Flow-sensitively overwritten pointer passed by value via std::ref -> safe.
+    int* p = &local;
+    p = &g_r35_int;
+    std::invoke(&r35_spawn_ptr_val, std::ref(p));
+
+    // Send/Sync semantics preserved across ref vs value conversions.
+    std::invoke(&r35_spawn_handle_cref, std::ref(g_r35_handle));
+    std::invoke(&r35_spawn_ns_val, std::ref(g_r35_ns));
+
+    // PMF and explicit-object safe bindings.
+    std::invoke(&R35Executor::spawn_int_ref, local_exec, std::ref(g_r35_int));
+    std::invoke(&R35ExplicitObj::spawn, std::ref(g_r35_eobj), std::ref(g_r35_int));
+    std::invoke(std::ref(g_r35_eobj), std::ref(g_r35_int));
+}
+
+// --- Issue 2: Indirect std::thread / std::jthread detach & join resolution ---
+
+void test_r35_indirect_detach_invoke_bad() {
+    int local = 0;
+    std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::invoke(&std::thread::detach, t);
+}
+
+void test_r35_indirect_detach_invoke_ptr_ref_bad() {
+    int local = 0;
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::thread::detach, &t);
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::thread::detach, std::ref(t));
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::thread::detach, std::addressof(t));
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        constexpr auto kDetach = &std::thread::detach;
+        std::invoke(std::ref(kDetach), std::ref(t));
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke_r<void>(&std::thread::detach, t);
+    }
+    {
+        std::invoke(&std::thread::detach, std::thread([&local] { ++local; })); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void test_r35_indirect_detach_pmf_and_jthread_bad() {
+    int local = 0;
+    constexpr auto kDetach = &std::thread::detach;
+    constexpr auto kJDetach = &std::jthread::detach;
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        (t.*kDetach)();
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        ((&t)->*kDetach)();
+    }
+    {
+        (std::thread([&local] { ++local; }).*kDetach)(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::jthread jt([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::jthread::detach, jt);
+    }
+    {
+        std::jthread jt([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        (jt.*kJDetach)();
+    }
+    {
+        std::thread t1([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::thread t2;
+        std::invoke(&std::thread::swap, t1, t2);
+        std::invoke(&std::thread::detach, t2);
+    }
+    {
+        int* p = &g_r35_int;
+        p = &local;
+        std::thread t([p] { (void)p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::thread::detach, t);
+    }
+}
+
+void test_r35_indirect_join_and_mutable_pmf_ok(void (std::thread::*param_op)(), bool cond) {
+    int local = 0;
+    constexpr auto kJoin = &std::thread::join;
+    constexpr auto kDetach = &std::thread::detach;
+    constexpr auto kJJoin = &std::jthread::join;
+
+    // Indirect join calls: never detached -> safe.
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke(&std::thread::join, t);
+    }
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke(&std::thread::join, &t);
+    }
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke(&std::thread::join, std::ref(t));
+    }
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke_r<void>(&std::thread::join, t);
+    }
+    {
+        std::thread t([&local] { ++local; });
+        (t.*kJoin)();
+    }
+    {
+        std::thread t([&local] { ++local; });
+        ((&t)->*kJoin)();
+    }
+    {
+        std::jthread jt([&local] { ++local; });
+        (jt.*kJJoin)();
+    }
+
+    // Indirect join clears thread state before a subsequent conditional detach in the same CFG.
+    {
+        std::thread t([&local] { ++local; });
+        std::invoke(&std::thread::join, t);
+        if (t.joinable()) {
+            std::invoke(&std::thread::detach, t);
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        (t.*kJoin)();
+        if (t.joinable()) {
+            (t.*kDetach)();
+        }
+    }
+    {
+        std::thread t1([&local] { ++local; });
+        std::thread t2;
+        std::invoke(&std::thread::swap, std::ref(t1), std::ref(t2));
+        std::invoke(&std::thread::join, t2);
+        std::invoke(&std::thread::detach, t1);
+    }
+
+    // Flow-sensitive pointer overwritten to global before indirect detach -> safe.
+    {
+        int* p = &local;
+        p = &g_r35_int;
+        std::thread t([p] { (void)p; });
+        std::invoke(&std::thread::detach, t);
+    }
+
+    // Mutable, runtime-ambiguous, and parameter PMFs must not false-positive.
+    {
+        std::thread t([&local] { ++local; });
+        void (std::thread::*mut_fn)() = &std::thread::detach;
+        if (cond) {
+            mut_fn = &std::thread::join;
+        }
+        if (cond) {
+            (t.*mut_fn)();
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        void (std::thread::*mut_fn)() = &std::thread::detach;
+        if (cond) {
+            mut_fn = &std::thread::join;
+        }
+        if (cond) {
+            std::invoke(mut_fn, t);
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        const auto ambig_fn = cond ? &std::thread::detach : &std::thread::join;
+        if (!cond) {
+            (t.*ambig_fn)();
+            std::invoke(ambig_fn, t);
+        }
+    }
+    {
+        std::thread t([&local] { ++local; });
+        if (cond) {
+            (t.*param_op)();
+            std::invoke(param_op, t);
+        }
+    }
+}
+
 #pragma clang diagnostic pop

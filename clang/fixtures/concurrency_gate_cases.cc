@@ -633,6 +633,14 @@ void swap(shared_lock<Mutex>& a, shared_lock<Mutex>& b) noexcept {
     a.swap(b);
 }
 
+template <typename L1, typename L2, typename... Ln>
+void lock(L1&, L2&, Ln&...) {}
+
+template <typename L1, typename L2, typename... Ln>
+int try_lock(L1&, L2&, Ln&...) {
+    return -1;
+}
+
 }  // namespace std
 
 extern "C" {
@@ -7010,6 +7018,363 @@ void test_r21_try_shared_lock_then_exclusive_lock_bad(std::shared_mutex& m) {
         m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
         m.unlock();
     }
+}
+
+// ===========================================================================
+// Round 22: Nested pointer non-Sync sharing & std::lock / std::try_lock
+// ===========================================================================
+
+UnsafeCell g_r22_cell{};
+UnsafeCell* g_r22_cell_ptr = &g_r22_cell;
+UnsafeCell** g_r22_cell_pptr = &g_r22_cell_ptr;
+UnsafeCell* g_r22_cell_arr[2] = {&g_r22_cell, &g_r22_cell};
+int g_r22_int = 0;
+int* g_r22_int_ptr = &g_r22_int;
+SafeData g_r22_safe{};
+SafeData* g_r22_safe_ptr = &g_r22_safe;
+SafeData** g_r22_safe_pptr = &g_r22_safe_ptr;
+
+struct R22Packet {
+    UnsafeCell** ptr;
+};
+
+struct R22DeepPacket {
+    UnsafeCell*** ptr;
+};
+
+struct R22ConstPtrPacket {
+    UnsafeCell* const* ptr;
+};
+
+struct R22RefPtrPacket {
+    UnsafeCell*& ref;
+};
+
+struct R22ArrPtrPacket {
+    UnsafeCell* (*arr)[2];
+};
+
+struct R22BadNode {
+    R22BadNode** next;
+    UnsafeCell** cell;
+};
+
+struct R22SafeNode {
+    R22SafeNode* next;
+    R22SafeNode** prev;
+    int** val;
+};
+
+struct R22SafePacket {
+    int** ptr;
+    SafeData*** deep;
+    void (*cb)(UnsafeCell*);
+};
+
+struct R22ThisWithNestedPtr {
+    UnsafeCell** ptr = &g_r22_cell_ptr;
+    void spawn_bad() {
+        std::thread t([this]() { (void)ptr; }); // expected-warning {{non-Sync type shared across thread boundary}}
+        t.join();
+    }
+};
+
+void r22_consume_packet(R22Packet) {}
+void r22_consume_safe_packet(R22SafePacket) {}
+void r22_consume_safe_node(R22SafeNode) {}
+void r22_consume_cell_ppp(UnsafeCell***) {}
+
+void test_r22_nested_ptr_not_sync_bad() {
+    R22Packet p{&g_r22_cell_ptr};
+    custom_spawn(p); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::thread t1(r22_consume_packet, p); // expected-warning {{non-Sync type shared across thread boundary}}
+    t1.join();
+
+    R22DeepPacket dp{&g_r22_cell_pptr};
+    custom_spawn(dp); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R22ConstPtrPacket cp{&g_r22_cell_ptr};
+    custom_spawn(cp); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R22RefPtrPacket rp{g_r22_cell_ptr};
+    custom_spawn(rp); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R22ArrPtrPacket ap{&g_r22_cell_arr};
+    custom_spawn(ap); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    R22BadNode bn{nullptr, &g_r22_cell_ptr};
+    custom_spawn(bn); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::shared_ptr<UnsafeCell*> sp_ptr(&g_r22_cell_ptr);
+    custom_spawn(sp_ptr); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::shared_ptr<UnsafeCell**> sp_pptr(&g_r22_cell_pptr);
+    custom_spawn(sp_pptr); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::vector<UnsafeCell**> vec_pptr;
+    custom_spawn(vec_pptr); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    std::unique_ptr<UnsafeCell*> up_ptr;
+    custom_spawn(std::move(up_ptr)); // expected-warning {{non-Sync type shared across thread boundary}}
+
+    UnsafeCell*** ppp = &g_r22_cell_pptr;
+    custom_spawn(ppp); // expected-warning {{non-Sync type shared across thread boundary}}
+    std::thread t2(r22_consume_cell_ppp, ppp); // expected-warning {{non-Sync type shared across thread boundary}}
+    t2.join();
+
+    UnsafeCell** pp = &g_r22_cell_ptr;
+    std::thread t3([pp]() { (void)pp; }); // expected-warning {{non-Sync type shared across thread boundary}}
+    t3.join();
+}
+
+void test_r22_nested_ptr_safe_ok() {
+    R22SafePacket sp{&g_r22_int_ptr, &g_r22_safe_pptr, nullptr};
+    custom_spawn(sp);
+    std::thread t1(r22_consume_safe_packet, sp);
+    t1.join();
+
+    R22SafeNode sn{nullptr, nullptr, &g_r22_int_ptr};
+    custom_spawn(sn);
+    std::thread t2(r22_consume_safe_node, sn);
+    t2.join();
+}
+
+// --- std::lock / std::try_lock positive (diagnostic expected) cases ---
+
+void test_r22_std_lock_leak_only_bad(std::mutex& a, std::mutex& b) {
+    std::lock(a, b);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_lock_partial_unlock_leak_bad(std::mutex& a, std::mutex& b) {
+    std::lock(a, b);
+    a.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_lock_then_double_lock_bad(std::mutex& a, std::mutex& b) {
+    std::lock(a, b);
+    a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    a.unlock();
+    b.unlock();
+}
+
+void test_r22_lock_then_std_lock_double_bad(std::mutex& a, std::mutex& b) {
+    a.lock();
+    std::lock(a, b); // expected-warning {{double lock of non-recursive mutex on same path}}
+    a.unlock();
+    b.unlock();
+}
+
+void test_r22_std_lock_self_deadlock_bad(std::mutex& a) {
+    std::lock(a, a); // expected-warning {{double lock of non-recursive mutex on same path}}
+    a.unlock();
+}
+
+void test_r22_std_lock_ptr_alias_self_deadlock_bad(std::mutex& a) {
+    std::mutex* p = &a;
+    std::lock(*p, a); // expected-warning {{double lock of non-recursive mutex on same path}}
+    a.unlock();
+}
+
+void test_r22_std_lock_deferred_unique_lock_then_double_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    std::lock(lk1, lk2);
+    a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    a.unlock();
+}
+
+void test_r22_std_lock_deferred_unique_lock_release_leak_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    std::lock(lk1, lk2);
+    (void)lk1.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_lock_already_owning_unique_lock_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk1(a);
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    std::lock(lk1, lk2); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r22_std_lock_duplicate_deferred_locks_bad(std::mutex& a) {
+    std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+    std::unique_lock<std::mutex> lk2(a, std::defer_lock);
+    std::lock(lk1, lk2); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r22_std_lock_mixed_raw_and_deferred_leak_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    std::lock(a, lk2);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_lock_deferred_shared_lock_wrong_unlock_bad(std::shared_mutex& sm, std::mutex& a) {
+    std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+    std::unique_lock<std::mutex> ul(a, std::defer_lock);
+    std::lock(sl, ul);
+    auto* p = sl.release();
+    p->unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_try_lock_ignored_leak_bad(std::mutex& a, std::mutex& b) {
+    (void)std::try_lock(a, b);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_try_lock_partial_unlock_leak_bad(std::mutex& a, std::mutex& b) {
+    if (std::try_lock(a, b) == -1) {
+        a.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_try_lock_double_lock_bad(std::mutex& a, std::mutex& b) {
+    if (std::try_lock(a, b) == -1) {
+        a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        a.unlock();
+        b.unlock();
+    }
+}
+
+void test_r22_std_try_lock_truthiness_bug_leak_bad(std::mutex& a, std::mutex& b) {
+    int r = std::try_lock(a, b);
+    if (r) {
+        a.unlock();
+        b.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r22_std_try_lock_deferred_unique_lock_double_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    if (std::try_lock(lk1, lk2) == -1) {
+        a.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        a.unlock();
+    }
+}
+
+void test_r22_std_try_lock_deferred_unique_lock_release_leak_bad(std::mutex& a, std::mutex& b) {
+    std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+    std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+    if (std::try_lock(lk1, lk2) == -1) {
+        (void)lk1.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- std::lock / std::try_lock negative (clean) cases ---
+
+void test_r22_std_lock_ok(std::mutex& a,
+                          std::mutex& b,
+                          std::mutex& c,
+                          std::recursive_mutex& rm,
+                          std::shared_mutex& sm,
+                          bool cond) {
+    {
+        std::lock(a, b);
+        a.unlock();
+        b.unlock();
+    }
+    {
+        std::lock(a, b);
+        std::lock_guard<std::mutex> g1(a, std::adopt_lock);
+        std::lock_guard<std::mutex> g2(b, std::adopt_lock);
+        (void)g1;
+        (void)g2;
+    }
+    {
+        std::lock(a, b);
+        std::scoped_lock<std::mutex, std::mutex> g(std::adopt_lock, a, b);
+        (void)g;
+    }
+    {
+        std::lock(a, b, c);
+        a.unlock();
+        b.unlock();
+        c.unlock();
+    }
+    {
+        std::lock(rm, rm);
+        rm.unlock();
+        rm.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        std::lock(lk1, lk2);
+    }
+    {
+        std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        std::lock(lk1, lk2);
+        lk1.unlock();
+    }
+    {
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        std::unique_lock<std::mutex> ul(a, std::defer_lock);
+        std::lock(sl, ul);
+    }
+    {
+        std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        if (cond) {
+            std::lock(lk1, lk2);
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        std::lock(a, lk2);
+        a.unlock();
+    }
+    {
+        std::mutex* p = &a;
+        std::lock(*p, b);
+        a.unlock();
+        b.unlock();
+    }
+}
+
+void test_r22_std_try_lock_ok(std::mutex& a, std::mutex& b) {
+    if (std::try_lock(a, b) == -1) {
+        a.unlock();
+        b.unlock();
+    }
+    {
+        int r = std::try_lock(a, b);
+        if (r < 0) {
+            std::lock_guard<std::mutex> g1(a, std::adopt_lock);
+            std::lock_guard<std::mutex> g2(b, std::adopt_lock);
+            (void)g1;
+            (void)g2;
+        }
+    }
+    {
+        bool ok = (std::try_lock(a, b) == -1);
+        if (ok) {
+            a.unlock();
+            b.unlock();
+        }
+    }
+    {
+        while (std::try_lock(a, b) != -1) {
+            do_work();
+        }
+        a.unlock();
+        b.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        if (std::try_lock(lk1, lk2) == -1) {
+            do_work();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk1(a, std::defer_lock);
+        std::unique_lock<std::mutex> lk2(b, std::defer_lock);
+        (void)std::try_lock(lk1, lk2);
+    }
+    if (std::try_lock(a, b) != -1) {
+        return;
+    }
+    a.unlock();
+    b.unlock();
 }
 
 #pragma clang diagnostic pop

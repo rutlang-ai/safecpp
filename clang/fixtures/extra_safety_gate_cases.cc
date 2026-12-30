@@ -14548,6 +14548,581 @@ void bad_r39_agg_rref_escapes_ptr_alias(SAFECPP_OUT_PARAM int* out) {
     *p = 1;
 }
 
+// ============================================================================
+// Round 40 regression tests: PRRT_kwDOWaTJHM7KdBBz
+// Inspect namespace-scope / ADL / using-declared / template / hidden-friend
+// comparison operators on record types (both equality and ordering) before
+// declaring payload comparisons pure, while keeping plain defaulted records
+// with no matching non-member operators pure (zero false positives).
+// ============================================================================
+
+static std::optional<int> g_r40_opt;
+
+// 1. Exact Codex reproducer: defaulted <=>, deleted ==, non-friend operator<.
+struct R40CodexX {
+    int v = 0;
+    auto operator<=>(const R40CodexX&) const = default;
+    bool operator==(const R40CodexX&) const = delete;
+};
+bool operator<(const R40CodexX& a, const R40CodexX& b) {
+    g_r40_opt.reset();
+    return a.v < b.v;
+}
+
+// 2. Defaulted <=> (no deleted ==) with non-friend operator<.
+struct R40OrdX {
+    int v = 0;
+    auto operator<=>(const R40OrdX&) const = default;
+};
+bool operator<(const R40OrdX& a, const R40OrdX& b) {
+    g_r40_opt.reset();
+    return a.v < b.v;
+}
+
+struct R40OuterMember {
+    R40OrdX x;
+    auto operator<=>(const R40OuterMember&) const = default;
+};
+
+struct R40OuterBase : R40OrdX {
+    int extra = 0;
+    auto operator<=>(const R40OuterBase&) const = default;
+};
+
+// 3. Defaulted == / <=> with non-friend operator!= and namespace-scope-only operator==.
+struct R40NeX {
+    int v = 0;
+    bool operator==(const R40NeX&) const = default;
+};
+bool operator!=(const R40NeX& a, const R40NeX& b) {
+    g_r40_opt.reset();
+    return a.v != b.v;
+}
+
+struct R40NsEqOnly {
+    int v = 0;
+};
+bool operator==(const R40NsEqOnly& a, const R40NsEqOnly& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+struct R40NsEqOnlyHash {
+    std::size_t operator()(const R40NsEqOnly& x) const noexcept {
+        return static_cast<std::size_t>(x.v);
+    }
+};
+
+struct R40NsEqNonConst {
+    int v = 0;
+    auto operator<=>(const R40NsEqNonConst&) const = default;
+};
+bool operator==(R40NsEqNonConst& a, R40NsEqNonConst& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+
+// 4. Inline namespaces (both directions) and using-declarations (concrete + template).
+namespace r40_inline_outer {
+inline namespace v1 {
+struct X {
+    int v = 0;
+    auto operator<=>(const X&) const = default;
+};
+}  // namespace v1
+bool operator<(const X& a, const X& b) {
+    g_r40_opt.reset();
+    return a.v < b.v;
+}
+}  // namespace r40_inline_outer
+
+namespace r40_inline_inner {
+struct X {
+    int v = 0;
+    auto operator<=>(const X&) const = default;
+};
+inline namespace v1 {
+bool operator<(const X& a, const X& b) {
+    g_r40_opt.reset();
+    return a.v < b.v;
+}
+}  // namespace v1
+}  // namespace r40_inline_inner
+
+namespace r40_using_ns {
+struct X {
+    int v = 0;
+    auto operator<=>(const X&) const = default;
+};
+}  // namespace r40_using_ns
+namespace r40_using_ops {
+bool operator<(const r40_using_ns::X& a, const r40_using_ns::X& b) {
+    g_r40_opt.reset();
+    return a.v < b.v;
+}
+}  // namespace r40_using_ops
+namespace r40_using_ns {
+using r40_using_ops::operator<;
+}
+
+namespace r40_using_tmpl_ns {
+template <class T>
+struct Box {
+    T v = {};
+    auto operator<=>(const Box&) const = default;
+};
+}  // namespace r40_using_tmpl_ns
+namespace r40_using_tmpl_ops {
+template <class T>
+bool operator==(r40_using_tmpl_ns::Box<T>& a, r40_using_tmpl_ns::Box<T>& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+}  // namespace r40_using_tmpl_ops
+namespace r40_using_tmpl_ns {
+using r40_using_tmpl_ops::operator==;
+}  // namespace r40_using_tmpl_ns
+
+// 5. Enclosing class & enclosing class template hidden friends.
+struct R40Enclosing {
+    struct X {
+        int v = 0;
+        auto operator<=>(const X&) const = default;
+    };
+    friend bool operator<(const X& a, const X& b) {
+        g_r40_opt.reset();
+        return a.v < b.v;
+    }
+};
+
+template <class T>
+struct R40EnclosingT {
+    struct X {
+        T v = {};
+        auto operator<=>(const X&) const = default;
+    };
+    friend bool operator<(const X& a, const X& b) {
+        g_r40_opt.reset();
+        return a.v < b.v;
+    }
+};
+
+// 6. Base class in associated namespace with non-friend operator<.
+namespace r40_base_ns {
+struct Base {
+    int a = 0;
+    auto operator<=>(const Base&) const = default;
+};
+bool operator<(const Base& x, const Base& y) {
+    g_r40_opt.reset();
+    return x.a < y.a;
+}
+}  // namespace r40_base_ns
+
+struct R40Derived : r40_base_ns::Base {
+    int b = 0;
+    auto operator<=>(const R40Derived&) const = default;
+};
+
+// 7. Function templates: constrained, unconstrained in ADL namespace, Box<T>,
+//    template-arg associated namespace, and member template.
+struct R40ConstrainedX {
+    int v = 0;
+    auto operator<=>(const R40ConstrainedX&) const = default;
+};
+template <class T>
+    requires std::is_same_v<T, R40ConstrainedX>
+bool operator==(T& a, T& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+
+namespace r40_tmpl_ns {
+template <class T>
+struct Box {
+    T v = {};
+    auto operator<=>(const Box&) const = default;
+};
+template <class T>
+bool operator==(Box<T>& a, Box<T>& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+}  // namespace r40_tmpl_ns
+
+template <class T>
+struct R40Box {
+    T v = {};
+    auto operator<=>(const R40Box&) const = default;
+};
+template <class T>
+    requires std::is_same_v<T, int>
+bool operator==(R40Box<T>& a, R40Box<T>& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+
+namespace r40_tagged_box_ns {
+template <class Tag>
+struct TaggedBox {
+    int v = 0;
+    auto operator<=>(const TaggedBox&) const = default;
+};
+}  // namespace r40_tagged_box_ns
+
+namespace r40_tag_ns {
+struct Tag {};
+template <class T>
+bool operator==(r40_tagged_box_ns::TaggedBox<T>& a, r40_tagged_box_ns::TaggedBox<T>& b) {
+    g_r40_opt.reset();
+    return a.v == b.v;
+}
+}  // namespace r40_tag_ns
+
+struct R40MemberTmplX {
+    int v = 0;
+    auto operator<=>(const R40MemberTmplX&) const = default;
+    template <class T>
+    bool operator<(const T& o) const {
+        g_r40_opt.reset();
+        return v < o.v;
+    }
+};
+
+// 8. Plain defaulted records with NO matching non-member comparison operators.
+struct R40Plain {
+    int a = 0;
+    auto operator<=>(const R40Plain&) const = default;
+};
+
+struct R40PlainFriend {
+    int a = 0;
+    friend auto operator<=>(const R40PlainFriend&, const R40PlainFriend&) = default;
+};
+
+struct R40PlainOuter {
+    R40Plain p;
+    auto operator<=>(const R40PlainOuter&) const = default;
+};
+
+// Positive cases (MUST warn)
+
+int bad_r40_codex_repro_optional_lt(std::optional<R40CodexX> a, std::optional<R40CodexX> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_set_find(const std::set<R40CodexX>& s, const R40CodexX& k) {
+    g_r40_opt.emplace(1);
+    (void)s.find(k);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_set_lt(const std::set<R40CodexX>& a, const std::set<R40CodexX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_pair_lt(const std::pair<R40CodexX, int>& a, const std::pair<R40CodexX, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_tuple_lt(const std::tuple<R40CodexX>& a, const std::tuple<R40CodexX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_array_lt(const std::array<R40CodexX, 2>& a, const std::array<R40CodexX, 2>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_vector_lt(const std::vector<R40CodexX>& a, const std::vector<R40CodexX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_codex_variant_lt(const std::variant<R40CodexX>& a, const std::variant<R40CodexX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ord_optional_lt(std::optional<R40OrdX> a, std::optional<R40OrdX> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ord_optional_value_lt(std::optional<R40OrdX> a, const R40OrdX& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_outer_member_lt(const R40OuterMember& a, const R40OuterMember& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_outer_member_optional_lt(std::optional<R40OuterMember> a,
+                                     std::optional<R40OuterMember> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_outer_base_lt(const R40OuterBase& a, const R40OuterBase& b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_outer_base_optional_lt(std::optional<R40OuterBase> a, std::optional<R40OuterBase> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_optional(std::optional<R40NeX> a, std::optional<R40NeX> b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_expected(std::expected<R40NeX, int> a, std::expected<R40NeX, int> b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_vector(const std::vector<R40NeX>& a, const std::vector<R40NeX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_pair(const std::pair<R40NeX, int>& a, const std::pair<R40NeX, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_tuple(const std::tuple<R40NeX>& a, const std::tuple<R40NeX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_array(const std::array<R40NeX, 2>& a, const std::array<R40NeX, 2>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ne_variant(const std::variant<R40NeX>& a, const std::variant<R40NeX>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a != b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ns_eq_only_optional(std::optional<R40NsEqOnly> a, std::optional<R40NsEqOnly> b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ns_eq_only_expected(std::expected<R40NsEqOnly, int> a,
+                                std::expected<R40NsEqOnly, int> b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ns_eq_only_unordered_set(const std::unordered_set<R40NsEqOnly, R40NsEqOnlyHash>& s,
+                                     const R40NsEqOnly& k) {
+    g_r40_opt.emplace(1);
+    (void)s.find(k);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_ns_eq_nonconst_optional(std::optional<R40NsEqNonConst> a,
+                                    std::optional<R40NsEqNonConst> b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_inline_outer_optional_lt(std::optional<r40_inline_outer::X> a,
+                                     std::optional<r40_inline_outer::X> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_inline_inner_optional_lt(std::optional<r40_inline_inner::X> a,
+                                     std::optional<r40_inline_inner::X> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_using_concrete_optional_lt(std::optional<r40_using_ns::X> a,
+                                       std::optional<r40_using_ns::X> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_using_tmpl_pair_ref_eq(const std::pair<r40_using_tmpl_ns::Box<int>&, int>& a,
+                                   const std::pair<r40_using_tmpl_ns::Box<int>&, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_enclosing_friend_optional_lt(std::optional<R40Enclosing::X> a,
+                                         std::optional<R40Enclosing::X> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_enclosing_tmpl_friend_optional_lt(std::optional<R40EnclosingT<int>::X> a,
+                                              std::optional<R40EnclosingT<int>::X> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_derived_base_ns_optional_lt(std::optional<R40Derived> a, std::optional<R40Derived> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_constrained_tmpl_pair_ref_eq(const std::pair<R40ConstrainedX&, int>& a,
+                                         const std::pair<R40ConstrainedX&, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_adl_tmpl_pair_ref_eq(const std::pair<r40_tmpl_ns::Box<int>&, int>& a,
+                                 const std::pair<r40_tmpl_ns::Box<int>&, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_box_int_constrained_pair_ref_eq(const std::pair<R40Box<int>&, int>& a,
+                                            const std::pair<R40Box<int>&, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_tagged_box_pair_ref_eq(
+    const std::pair<r40_tagged_box_ns::TaggedBox<r40_tag_ns::Tag>&, int>& a,
+    const std::pair<r40_tagged_box_ns::TaggedBox<r40_tag_ns::Tag>&, int>& b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r40_member_tmpl_optional_lt(std::optional<R40MemberTmplX> a,
+                                    std::optional<R40MemberTmplX> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    return *g_r40_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (MUST NOT warn — zero false positives)
+
+int good_r40_plain_optional_and_containers(std::optional<R40Plain> a,
+                                           std::optional<R40Plain> b,
+                                           std::expected<R40Plain, int> e1,
+                                           std::expected<R40Plain, int> e2,
+                                           const std::vector<R40Plain>& v1,
+                                           const std::vector<R40Plain>& v2,
+                                           const std::array<R40Plain, 2>& ar1,
+                                           const std::array<R40Plain, 2>& ar2,
+                                           const std::pair<R40Plain, int>& p1,
+                                           const std::pair<R40Plain, int>& p2,
+                                           const std::tuple<R40Plain>& t1,
+                                           const std::tuple<R40Plain>& t2,
+                                           const std::variant<R40Plain>& va1,
+                                           const std::variant<R40Plain>& va2,
+                                           const std::set<R40Plain>& s1,
+                                           const std::set<R40Plain>& s2) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    (void)(a <= b);
+    (void)(a == b);
+    (void)(a != b);
+    (void)(a <=> b);
+    (void)(e1 == e2);
+    (void)(e1 != e2);
+    (void)(v1 < v2);
+    (void)(v1 == v2);
+    (void)(ar1 < ar2);
+    (void)(ar1 == ar2);
+    (void)(p1 < p2);
+    (void)(p1 == p2);
+    (void)(t1 < t2);
+    (void)(t1 == t2);
+    (void)(va1 < va2);
+    (void)(va1 == va2);
+    (void)s1.find(R40Plain{1});
+    (void)(s1 < s2);
+    (void)(s1 == s2);
+    return *g_r40_opt;
+}
+
+int good_r40_plain_defaulted_friend_optional(std::optional<R40PlainFriend> a,
+                                             std::optional<R40PlainFriend> b) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    (void)(a == b);
+    return *g_r40_opt;
+}
+
+int good_r40_plain_outer_defaulted(const R40PlainOuter& o1,
+                                   const R40PlainOuter& o2,
+                                   std::optional<R40PlainOuter> a,
+                                   std::optional<R40PlainOuter> b) {
+    g_r40_opt.emplace(1);
+    (void)(o1 < o2);
+    (void)(o1 == o2);
+    (void)(a < b);
+    (void)(a == b);
+    return *g_r40_opt;
+}
+
+int good_r40_box_double_unmatched_constraint(std::optional<R40Box<double>> a,
+                                             std::optional<R40Box<double>> b,
+                                             const std::pair<R40Box<double>&, int>& p1,
+                                             const std::pair<R40Box<double>&, int>& p2) {
+    g_r40_opt.emplace(1);
+    (void)(a < b);
+    (void)(a == b);
+    (void)(p1 == p2);
+    return *g_r40_opt;
+}
+
+int good_r40_ord_only_eq_is_pure(std::optional<R40OrdX> a, std::optional<R40OrdX> b) {
+    g_r40_opt.emplace(1);
+    (void)(a == b);
+    return *g_r40_opt;
+}
+
 
 
 

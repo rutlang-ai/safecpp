@@ -897,6 +897,21 @@ bool is_std_weak_ptr_record(const CXXRecordDecl* rd) {
     return is_std_named_record_or_base(rd, "weak_ptr");
 }
 
+bool is_std_enable_shared_from_this_record(const CXXRecordDecl* rd) {
+    return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+           rd->getName() == "enable_shared_from_this";
+}
+
+bool is_std_shared_from_this_method(const CXXMethodDecl* md) {
+    return md && md->getIdentifier() && md->getName() == "shared_from_this" &&
+           md->getNumParams() == 0 && is_std_enable_shared_from_this_record(md->getParent());
+}
+
+bool is_std_weak_from_this_method(const CXXMethodDecl* md) {
+    return md && md->getIdentifier() && md->getName() == "weak_from_this" &&
+           md->getNumParams() == 0 && is_std_enable_shared_from_this_record(md->getParent());
+}
+
 bool is_std_shared_ptr_cast_call(const CallExpr* call, bool* is_dynamic_out = nullptr) {
     if (!call || call->getNumArgs() != 1) return false;
     const FunctionDecl* callee = call->getDirectCallee();
@@ -4880,6 +4895,189 @@ private:
         return false;
     }
 
+    SmartPtrPointeeState build_esft_state_from_keys(const ContainerKeyList& target_keys,
+                                                    bool target_may_unknown,
+                                                    const ContainerKeyList& origins,
+                                                    const void* fallback_site) const {
+        ContainerKeyList direct_pointee_owners;
+        bool all_direct_pointees = !target_keys.empty() && !target_may_unknown;
+        for (const ContainerKey& tk : target_keys) {
+            if (tk.steps.size() >= 2 &&
+                tk.steps.back().kind == ContainerStep::Kind::WildcardElem &&
+                !tk.steps.back().is_indirect) {
+                ContainerKey parent = tk;
+                parent.steps.pop_back();
+                if (is_smart_ptr_pointee_key(parent)) {
+                    add_unique_container_key(direct_pointee_owners, parent);
+                    continue;
+                }
+            }
+            all_direct_pointees = false;
+        }
+        if (all_direct_pointees && !direct_pointee_owners.empty()) {
+            SmartPtrPointeeState res;
+            res.keys = std::move(direct_pointee_owners);
+            res.is_shared = true;
+            return res;
+        }
+        if (!target_keys.empty() || !origins.empty()) {
+            SmartPtrPointeeState res;
+            res.is_shared = true;
+            res.may_be_empty = true;
+            res.has_stored_alias = true;
+            res.stored_keys = target_keys;
+            res.stored_alias_origins = origins;
+            if (res.stored_alias_origins.empty()) {
+                res.stored_alias_origins = target_keys;
+            }
+            res.stored_may_be_unknown = target_may_unknown;
+            if (!direct_pointee_owners.empty()) {
+                res.keys = std::move(direct_pointee_owners);
+            } else if (target_keys.empty()) {
+                for (const ContainerKey& o : origins) {
+                    if (is_smart_ptr_pointee_key(o)) {
+                        add_unique_container_key(res.keys, o);
+                    }
+                }
+                if (res.keys.empty()) {
+                    res.keys.push_back(make_alloc_site_key(fallback_site));
+                }
+            } else {
+                res.keys.push_back(make_alloc_site_key(fallback_site));
+            }
+            return res;
+        }
+        return SmartPtrPointeeState::make_single(make_alloc_site_key(fallback_site),
+                                                 /*shared=*/true);
+    }
+
+    SmartPtrPointeeState extract_enable_shared_from_this_pointee(const Expr* obj,
+                                                                 bool is_arrow,
+                                                                 const void* fallback_site,
+                                                                 CfgState& st,
+                                                                 unsigned depth = 0) const {
+        if (!obj || depth > 8) {
+            return SmartPtrPointeeState::make_single(make_alloc_site_key(fallback_site),
+                                                     /*shared=*/true);
+        }
+        const Expr* cur = obj;
+        while (cur) {
+            cur = strip_transparent(cur);
+            if (!cur) break;
+            if (const auto* cast = dyn_cast<CastExpr>(cur)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        cur = cast->getSubExpr();
+                        continue;
+                    default:
+                        break;
+                }
+            }
+            break;
+        }
+        if (!cur) {
+            return SmartPtrPointeeState::make_single(make_alloc_site_key(fallback_site),
+                                                     /*shared=*/true);
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(cur)) {
+            SmartPtrPointeeState t = extract_enable_shared_from_this_pointee(
+                cond->getTrueExpr(), is_arrow, fallback_site, st, depth + 1);
+            SmartPtrPointeeState f = extract_enable_shared_from_this_pointee(
+                cond->getFalseExpr(), is_arrow, fallback_site, st, depth + 1);
+            t.join_from(f);
+            return t;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cur)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return extract_enable_shared_from_this_pointee(bo->getRHS(), is_arrow,
+                                                               fallback_site, st, depth + 1);
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
+            if (!is_arrow && uo->getOpcode() == UO_Deref) {
+                return extract_enable_shared_from_this_pointee(uo->getSubExpr(), /*is_arrow=*/true,
+                                                               fallback_site, st, depth + 1);
+            }
+            if (is_arrow && uo->getOpcode() == UO_AddrOf) {
+                return extract_enable_shared_from_this_pointee(uo->getSubExpr(), /*is_arrow=*/false,
+                                                               fallback_site, st, depth + 1);
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(cur)) {
+            if (call->getNumArgs() == 1 &&
+                (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                 is_std_to_address_call(call))) {
+                return extract_enable_shared_from_this_pointee(call->getArg(0), is_arrow,
+                                                               fallback_site, st, depth + 1);
+            }
+        }
+
+        const Expr* sp_expr = nullptr;
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cur)) {
+            const OverloadedOperatorKind ook = ocall->getOperator();
+            if (ocall->getNumArgs() >= 1 &&
+                ((is_arrow && ook == OO_Arrow) || (!is_arrow && ook == OO_Star))) {
+                if (is_std_shared_ptr_record(unwrapped_receiver_record(ocall->getArg(0), false))) {
+                    sp_expr = ocall->getArg(0);
+                }
+            }
+        } else if (const auto* mc = dyn_cast<CXXMemberCallExpr>(cur)) {
+            if (const CXXMethodDecl* mcd = mc->getMethodDecl()) {
+                const auto* me = dyn_cast_or_null<MemberExpr>(strip_transparent(mc->getCallee()));
+                const bool mc_is_arrow = me ? me->isArrow() : false;
+                const Expr* mc_obj = mc->getImplicitObjectArgument();
+                const CXXRecordDecl* mc_rd =
+                    mc_obj ? unwrapped_receiver_record(mc_obj, mc_is_arrow) : nullptr;
+                const OverloadedOperatorKind ook = mcd->getOverloadedOperator();
+                const bool is_get =
+                    mcd->getIdentifier() && mcd->getName() == "get" && mc->getNumArgs() == 0;
+                if (!mc_is_arrow && is_std_shared_ptr_record(mc_rd) &&
+                    ((is_arrow && (is_get || ook == OO_Arrow)) ||
+                     (!is_arrow && ook == OO_Star))) {
+                    sp_expr = mc_obj;
+                }
+            }
+        }
+
+        if (sp_expr) {
+            SmartPtrPointeeState sp = extract_smart_ptr_value_pointees(
+                sp_expr, /*is_shared=*/true, fallback_site, st,
+                /*src_cks_out=*/nullptr, /*src_may_be_unknown_out=*/nullptr,
+                /*materialize_src_if_shared=*/true);
+            if (sp.has_stored_alias) {
+                return build_esft_state_from_keys(sp.stored_keys, sp.stored_may_be_unknown,
+                                                  sp.stored_alias_origins, fallback_site);
+            }
+            sp.is_shared = true;
+            sp.guaranteed_shared_keys.clear();
+            sp.may_mutate_on_call = false;
+            if (sp.keys.empty()) {
+                sp = SmartPtrPointeeState::make_single(make_alloc_site_key(fallback_site),
+                                                       /*shared=*/true);
+                sp.may_be_empty = true;
+            }
+            return sp;
+        }
+
+        ContainerKeyList origins;
+        extract_alias_origins(cur, st, origins, false);
+        if (is_arrow) {
+            TrackedKeySet ptr_keys;
+            extract_container_ptr_keys(cur, st, ptr_keys);
+            return build_esft_state_from_keys(ptr_keys.keys, ptr_keys.may_be_unknown, origins,
+                                              fallback_site);
+        }
+        ContainerKeyList ref_keys;
+        extract_container_keys(cur, st, ref_keys);
+        return build_esft_state_from_keys(ref_keys, expr_container_may_be_unknown(cur, st),
+                                          origins, fallback_site);
+    }
+
     SmartPtrPointeeState extract_smart_ptr_value_pointees(
         const Expr* e,
         bool is_shared,
@@ -4965,6 +5163,16 @@ private:
                     res.guaranteed_shared_keys.clear();
                 }
                 return res;
+            }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (is_std_shared_from_this_method(mcall->getMethodDecl())) {
+                    const Expr* recv_obj = mcall->getImplicitObjectArgument();
+                    const auto* me =
+                        dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                    const bool recv_is_arrow = me ? me->isArrow() : false;
+                    return extract_enable_shared_from_this_pointee(
+                        recv_obj, recv_is_arrow, fallback_site ? fallback_site : mcall, st);
+                }
             }
         }
 
@@ -5535,6 +5743,16 @@ private:
                 return extract_weak_ptr_value_pointees(call->getArg(0), st, src_cks_out,
                                                        src_may_be_unknown_out);
             }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (is_std_weak_from_this_method(mcall->getMethodDecl())) {
+                    const Expr* recv_obj = mcall->getImplicitObjectArgument();
+                    const auto* me =
+                        dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                    const bool recv_is_arrow = me ? me->isArrow() : false;
+                    return normalize_weak_ptr_state(extract_enable_shared_from_this_pointee(
+                        recv_obj, recv_is_arrow, mcall, st));
+                }
+            }
         }
         const QualType ty = unwrapped->getType().getNonReferenceType().getCanonicalType();
         const CXXRecordDecl* rd = ty.isNull() ? nullptr : ty->getAsCXXRecordDecl();
@@ -5653,10 +5871,12 @@ private:
         (void)obj_may_unknown;
     }
 
-    static void clear_container_elem_weak_ptrs(const ContainerKeyList& obj_cks,
-                                               bool obj_may_unknown,
-                                               bool whole_container,
-                                               CfgState& st) {
+    static void clear_container_elem_weak_ptrs(
+        const ContainerKeyList& obj_cks,
+        bool obj_may_unknown,
+        bool whole_container,
+        CfgState& st,
+        std::optional<ContainerStep> exact_erase_key = std::nullopt) {
         if (obj_cks.empty()) return;
         if (whole_container && is_exact_single_container_key(obj_cks) && !obj_may_unknown) {
             const ContainerKey& root = obj_cks[0];
@@ -5665,6 +5885,18 @@ private:
                                [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
                                    return entry.first.steps.size() > root.steps.size() &&
                                           root.is_prefix_of(entry.first);
+                               }),
+                st.weak_ptr_pointees.end());
+        } else if (!whole_container && exact_erase_key &&
+                   exact_erase_key->kind == ContainerStep::Kind::ConstIndex &&
+                   is_exact_single_container_key(obj_cks) && !obj_may_unknown) {
+            const ContainerKey& root = obj_cks[0];
+            st.weak_ptr_pointees.erase(
+                std::remove_if(st.weak_ptr_pointees.begin(), st.weak_ptr_pointees.end(),
+                               [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                                   return entry.first.steps.size() > root.steps.size() &&
+                                          root.is_prefix_of(entry.first) &&
+                                          entry.first.steps[root.steps.size()] == *exact_erase_key;
                                }),
                 st.weak_ptr_pointees.end());
         }
@@ -6655,6 +6887,9 @@ private:
                     key_arg = mcall->getArg(0);
                 }
             }
+        } else if ((name == "erase" || name == "extract") && mcall->getNumArgs() == 1 &&
+                   mcall->getArg(0) && !is_iterator_like_type(mcall->getArg(0)->getType())) {
+            key_arg = mcall->getArg(0);
         }
         if (!key_arg || isa<CXXDefaultArgExpr>(key_arg)) return std::nullopt;
         return extract_subscript_step(key_arg, /*indirect=*/false);
@@ -6828,6 +7063,7 @@ private:
     static bool is_temp_smart_ptr_ownership_preserving_method(const CXXMethodDecl* md,
                                                               const CXXRecordDecl* recv_rd) {
         if (!md) return true;
+        if (is_std_shared_from_this_method(md) || is_std_weak_from_this_method(md)) return true;
         if (is_method_const_receiver(md)) {
             const CXXRecordDecl* eff_rd = recv_rd ? recv_rd : md->getParent();
             return !record_has_mutable_smart_ptr_field(eff_rd);
@@ -7661,12 +7897,17 @@ private:
         }
     }
 
-    static void destroy_container_elem_smart_ptrs(const ContainerKeyList& obj_cks,
-                                                  bool obj_may_unknown,
-                                                  const CXXRecordDecl* recv_rd,
-                                                  bool whole_container,
-                                                  CfgState& st) {
+    static void destroy_container_elem_smart_ptrs(
+        const ContainerKeyList& obj_cks,
+        bool obj_may_unknown,
+        const CXXRecordDecl* recv_rd,
+        bool whole_container,
+        CfgState& st,
+        std::optional<ContainerStep> exact_erase_key = std::nullopt) {
         if (obj_cks.empty()) return;
+        const bool has_exact_erase_key =
+            !whole_container && exact_erase_key &&
+            exact_erase_key->kind == ContainerStep::Kind::ConstIndex;
         auto is_strict_descendant = [&](const ContainerKey& entry_ck) {
             for (const ContainerKey& obj_ck : obj_cks) {
                 if (entry_ck.steps.size() > obj_ck.steps.size() && obj_ck.is_prefix_of(entry_ck)) {
@@ -7675,9 +7916,20 @@ private:
             }
             return false;
         };
+        auto is_matching_descendant = [&](const ContainerKey& entry_ck) {
+            for (const ContainerKey& obj_ck : obj_cks) {
+                if (entry_ck.steps.size() > obj_ck.steps.size() && obj_ck.is_prefix_of(entry_ck)) {
+                    if (!has_exact_erase_key ||
+                        entry_ck.steps[obj_ck.steps.size()].may_match(*exact_erase_key)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
 
-        const bool strong_whole =
-            whole_container && is_exact_single_container_key(obj_cks) && !obj_may_unknown;
+        const bool exact_single_obj = is_exact_single_container_key(obj_cks) && !obj_may_unknown;
+        const bool strong_whole = whole_container && exact_single_obj;
         if (strong_whole) {
             llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> destroyed;
             st.smart_ptr_pointees.erase(
@@ -7694,13 +7946,35 @@ private:
                                               empty_excl, st);
             }
         } else {
+            llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> destroyed;
+            if (has_exact_erase_key && exact_single_obj) {
+                const ContainerKey& root = obj_cks[0];
+                st.smart_ptr_pointees.erase(
+                    std::remove_if(st.smart_ptr_pointees.begin(), st.smart_ptr_pointees.end(),
+                                   [&](const std::pair<ContainerKey, SmartPtrPointeeState>& entry) {
+                                       if (entry.first.steps.size() > root.steps.size() &&
+                                           root.is_prefix_of(entry.first) &&
+                                           entry.first.steps[root.steps.size()] ==
+                                               *exact_erase_key) {
+                                           destroyed.push_back(entry);
+                                           return true;
+                                       }
+                                       return false;
+                                   }),
+                    st.smart_ptr_pointees.end());
+            }
             ContainerKeyList excluded_owners;
             llvm::SmallVector<std::pair<ContainerKeyList, bool>, 4> to_invalidate;
             for (auto& entry : st.smart_ptr_pointees) {
-                if (!is_strict_descendant(entry.first)) continue;
+                if (!is_matching_descendant(entry.first)) continue;
+                entry.second.may_be_empty = true;
                 entry.second.guaranteed_shared_keys.clear();
                 add_unique_container_key(excluded_owners, entry.first);
                 to_invalidate.emplace_back(entry.second.keys, entry.second.is_shared);
+            }
+            for (const auto& entry : destroyed) {
+                invalidate_smart_ptr_pointees(entry.second.keys, entry.second.is_shared,
+                                              excluded_owners, st);
             }
             for (const auto& item : to_invalidate) {
                 invalidate_smart_ptr_pointees(item.first, item.second, excluded_owners, st);
@@ -7726,6 +8000,10 @@ private:
                             }
                         }
                         if (!prefix_ok) continue;
+                        if (has_exact_erase_key &&
+                            !o.steps[obj_ck.steps.size()].may_match(*exact_erase_key)) {
+                            continue;
+                        }
                         // Find the first indirect WildcardElem step after `obj_ck`.
                         size_t indirect_idx = o.steps.size();
                         for (size_t i = obj_ck.steps.size(); i < o.steps.size(); ++i) {
@@ -7752,7 +8030,7 @@ private:
                         if (find_smart_ptr_pointee(elem_owner, st)) continue;
                         bool held_outside = false;
                         for (const auto& entry : st.smart_ptr_pointees) {
-                            if (is_strict_descendant(entry.first)) continue;
+                            if (is_matching_descendant(entry.first)) continue;
                             if (llvm::is_contained(entry.second.keys, default_pointee)) {
                                 held_outside = true;
                                 break;
@@ -7782,7 +8060,8 @@ private:
                                             bool dst_may_unknown,
                                             bool move_src,
                                             bool erase_first_const_index,
-                                            CfgState& st) {
+                                            CfgState& st,
+                                            bool partial_move_src = false) {
         if (src_cks.empty() || dst_cks.empty()) return;
         llvm::SmallVector<std::pair<ContainerKey, SmartPtrPointeeState>, 4> collected;
         const bool detach_src =
@@ -7812,16 +8091,22 @@ private:
                                }),
                 st.smart_ptr_pointees.end());
         } else {
-            for (const auto& entry : st.smart_ptr_pointees) {
+            const bool downgrade_src = move_src || partial_move_src;
+            for (auto& entry : st.smart_ptr_pointees) {
                 const ContainerKey* m = nullptr;
                 if (match_src(entry.first, m)) {
+                    if (downgrade_src) {
+                        entry.second.may_be_empty = true;
+                        entry.second.guaranteed_shared_keys.clear();
+                    }
                     collected.push_back(entry);
                 }
             }
         }
         if (collected.empty()) return;
 
-        const bool exact_dst = is_exact_single_container_key(dst_cks) && !dst_may_unknown;
+        const bool exact_dst =
+            !partial_move_src && is_exact_single_container_key(dst_cks) && !dst_may_unknown;
         for (const auto& entry : collected) {
             const ContainerKey* matched_src = nullptr;
             if (!match_src(entry.first, matched_src)) continue;
@@ -20876,10 +21161,16 @@ private:
                             whole_destr = true;
                         }
                     }
+                    const std::optional<ContainerStep> exact_erase_key =
+                        (!whole_destr && map_key_step &&
+                         map_key_step->kind == ContainerStep::Kind::ConstIndex)
+                            ? map_key_step
+                            : std::nullopt;
                     destroy_container_elem_smart_ptrs(
-                        obj_cks, expr_container_may_be_unknown(obj, st), recv_rd, whole_destr, st);
+                        obj_cks, expr_container_may_be_unknown(obj, st), recv_rd, whole_destr, st,
+                        exact_erase_key);
                     clear_container_elem_weak_ptrs(obj_cks, expr_container_may_be_unknown(obj, st),
-                                                   whole_destr, st);
+                                                   whole_destr, st, exact_erase_key);
                     if (whole_destr && !obj_cks.empty()) {
                         const RefCallableTargetList empty_refs;
                         set_ref_callable_targets_for_keys(
@@ -20976,6 +21267,22 @@ private:
                         }
                     }
                 }
+                if (is_std_shared_from_this_method(md)) {
+                    SmartPtrPointeeState esft_state =
+                        extract_enable_shared_from_this_pointee(obj, is_arrow, mcall, st);
+                    if (discarded_smart_ptr_exprs.count(mcall) &&
+                        !cfg_temp_dtor_subexprs.count(mcall)) {
+                        const ContainerKeyList empty_excl;
+                        invalidate_smart_ptr_pointees(esft_state.keys, /*is_shared=*/true,
+                                                      empty_excl, st);
+                        st.expr_pointees.erase(mcall);
+                    } else {
+                        st.expr_pointees[mcall] = std::move(esft_state);
+                    }
+                } else if (is_std_weak_from_this_method(md)) {
+                    st.weak_expr_pointees[mcall] = normalize_weak_ptr_state(
+                        extract_enable_shared_from_this_pointee(obj, is_arrow, mcall, st));
+                }
                 if (is_std_unique_ptr_record(recv_rd) && md->getIdentifier() &&
                     md->getName() == "release" && mcall->getNumArgs() == 0) {
                     if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
@@ -21037,7 +21344,8 @@ private:
                                         arg_cks, expr_container_may_be_unknown(src_arg, st),
                                         obj_cks, expr_container_may_be_unknown(obj, st),
                                         /*move_src=*/replace_source,
-                                        /*erase_first_const_index=*/is_node_list, st);
+                                        /*erase_first_const_index=*/is_node_list, st,
+                                        /*partial_move_src=*/!replace_source);
                                 }
                             }
                         }

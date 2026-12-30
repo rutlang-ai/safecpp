@@ -1553,6 +1553,21 @@ public:
     shared_ptr<T> lock() const noexcept;
 };
 
+template <typename T>
+class enable_shared_from_this {
+protected:
+    constexpr enable_shared_from_this() noexcept = default;
+    enable_shared_from_this(const enable_shared_from_this&) noexcept = default;
+    enable_shared_from_this& operator=(const enable_shared_from_this&) noexcept { return *this; }
+    ~enable_shared_from_this() = default;
+
+public:
+    shared_ptr<T> shared_from_this();
+    shared_ptr<const T> shared_from_this() const;
+    weak_ptr<T> weak_from_this() noexcept;
+    weak_ptr<const T> weak_from_this() const noexcept;
+};
+
 template <typename T, typename... Args>
 shared_ptr<T> make_shared(Args&&...);
 
@@ -19255,6 +19270,452 @@ void bad_r43_named_callable_and_wrapper_ownership(bool cond, R42Resettable& para
     p44.reset();
     std::invoke(r43_opaque_drop_ref, r44);
     use_int(*it44); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ============================================================================
+// Round 44 regression tests:
+//   1. Partial container destruction downgrades exact element smart-ptr owners
+//      (while exact map::erase/extract of a distinct constant key preserves siblings)
+//   2. std::enable_shared_from_this::shared_from_this() / weak_from_this()
+//      preserve shared ownership and stored-pointer identity
+// ============================================================================
+
+struct R44SpBox {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct R44Item : std::enable_shared_from_this<R44Item> {
+    std::vector<int> values{42};
+
+    int bad_member_self_clear() {
+        auto self = shared_from_this();
+        auto it = self->values.begin();
+        values.clear();
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    int bad_member_self_mutates_this() {
+        auto self = shared_from_this();
+        auto it = values.begin();
+        self->values.clear();
+        return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+};
+
+struct R44DerivedItem : R44Item {};
+
+struct R44ItemWithSp : std::enable_shared_from_this<R44ItemWithSp> {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct R44WrapperItem {
+    R44Item item;
+};
+
+void ok_r44_partial_destruction_and_shared_from_this(
+    std::map<int, std::shared_ptr<std::vector<int>>>& param_map) {
+    // 1. Erasing/extracting a distinct constant key in std::map / std::unordered_map
+    //    preserves definite ownership of other constant keys.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m1;
+    m1[0] = p1;
+    m1.erase(1);
+    auto it1 = p1->begin();
+    p1.reset();
+    use_int(*it1);
+
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    std::unordered_map<int, std::shared_ptr<std::vector<int>>> um2;
+    um2[0] = p2;
+    um2.erase(1);
+    auto it2 = p2->begin();
+    p2.reset();
+    use_int(*it2);
+
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m3;
+    m3[0] = p3;
+    m3[1] = p3;
+    m3.erase(0);
+    auto it3 = p3->begin();
+    p3.reset();
+    use_int(*it3);
+
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m4;
+    m4[0] = p4;
+    (void)m4.extract(1);
+    auto it4 = p4->begin();
+    p4.reset();
+    use_int(*it4);
+
+    // Parameter map: erasing distinct constant key 1 does not invalidate m[0]->begin().
+    auto itp = param_map[0]->begin();
+    param_map.erase(1);
+    use_int(*itp);
+
+    // Popping from vector when p itself is not reset keeps *p alive.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners5(1);
+    owners5[0] = p5;
+    owners5.pop_back();
+    auto it5 = p5->begin();
+    use_int(*it5);
+
+    // 2. shared_from_this() genuinely shares ownership of the managed object.
+    auto a1 = std::make_shared<R44Item>();
+    auto b1 = a1->shared_from_this();
+    auto ia1 = a1->values.begin();
+    a1.reset();
+    use_int(*ia1);
+    (void)b1;
+
+    auto a2 = std::make_shared<R44Item>();
+    auto b2 = (*a2).shared_from_this();
+    auto ia2 = a2->values.begin();
+    a2.reset();
+    use_int(*ia2);
+    (void)b2;
+
+    auto a3 = std::make_shared<R44Item>();
+    auto b3 = a3.get()->shared_from_this();
+    auto ia3 = a3->values.begin();
+    a3.reset();
+    use_int(*ia3);
+    (void)b3;
+
+    auto a4 = std::make_shared<R44Item>();
+    R44Item* raw4 = a4.get();
+    auto b4 = raw4->shared_from_this();
+    auto ia4 = a4->values.begin();
+    a4.reset();
+    use_int(*ia4);
+    (void)b4;
+
+    auto a5 = std::make_shared<R44Item>();
+    R44Item& ref5 = *a5;
+    auto b5 = ref5.shared_from_this();
+    auto ia5 = a5->values.begin();
+    a5.reset();
+    use_int(*ia5);
+    (void)b5;
+
+    auto a6 = std::make_shared<R44Item>();
+    const R44Item& cref6 = *a6;
+    auto b6 = cref6.shared_from_this();
+    auto ia6 = a6->values.begin();
+    a6.reset();
+    use_int(*ia6);
+    (void)b6;
+
+    // Chained shared_from_this() keeps pointee alive until all owners reset.
+    auto a7 = std::make_shared<R44Item>();
+    auto b7 = a7->shared_from_this();
+    auto c7 = b7->shared_from_this();
+    auto ia7 = a7->values.begin();
+    a7.reset();
+    b7.reset();
+    use_int(*ia7);
+    (void)c7;
+
+    // Aliasing shared_ptr pointing to another shared_ptr-managed Item:
+    // alias->shared_from_this() shares real_item's control block.
+    auto owner8 = std::make_shared<std::vector<int>>(1, 7);
+    auto real8 = std::make_shared<R44Item>();
+    std::shared_ptr<R44Item> alias8(owner8, real8.get());
+    auto b8 = alias8->shared_from_this();
+    auto ia8 = real8->values.begin();
+    real8.reset();
+    use_int(*ia8);
+    (void)b8;
+
+    // Calling non-const shared_from_this() does not downgrade smart_ptr fields of Item.
+    auto v9 = std::make_shared<std::vector<int>>(1, 42);
+    R44ItemWithSp local9;
+    local9.sp = v9;
+    auto b9 = local9.shared_from_this();
+    auto iv9 = v9->begin();
+    v9.reset();
+    use_int(*iv9);
+    (void)b9;
+}
+
+void bad_r44_partial_destruction_and_shared_from_this(int runtime_k) {
+    // --- Finding 1: partial destruction downgrades exact element owners ---
+
+    // 1. Direct Codex repro: vector exact key owners[0] + pop_back + p.reset().
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners1(1);
+    owners1[0] = p1;
+    owners1.pop_back();
+    auto it1 = p1->begin();
+    p1.reset();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 2. Iterator from owners[0]->begin() before pop_back() + p.reset().
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners2(1);
+    owners2[0] = p2;
+    auto it2 = owners2[0]->begin();
+    owners2.pop_back();
+    p2.reset();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 3. Nested subobject owners[0].sp + pop_back + p.reset().
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<R44SpBox> owners3(1);
+    owners3[0].sp = p3;
+    owners3.pop_back();
+    auto it3 = p3->begin();
+    p3.reset();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 4. vector::erase(it) / vector::resize(1) / std::erase / std::erase_if on exact owners[0].
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners4(1);
+    owners4[0] = p4;
+    owners4.erase(owners4.begin());
+    auto it4 = p4->begin();
+    p4.reset();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners5(1);
+    owners5[0] = p5;
+    owners5.resize(1);
+    auto it5 = p5->begin();
+    p5.reset();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners6(1);
+    owners6[0] = p6;
+    std::erase(owners6, p6);
+    auto it6 = p6->begin();
+    p6.reset();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners7(1);
+    owners7[0] = p7;
+    std::erase_if(owners7, [](const auto&) { return true; });
+    auto it7 = p7->begin();
+    p7.reset();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 5. deque exact dq[0] + pop_front() / pop_back() + p.reset().
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    std::deque<std::shared_ptr<std::vector<int>>> dq8;
+    dq8[0] = p8;
+    dq8.pop_front();
+    auto it8 = p8->begin();
+    p8.reset();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 6. map::erase(0) / map::erase(runtime_k) / map::erase(it) / map::extract(0) /
+    //    unordered_map::erase(0) on exact m[0].
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m9;
+    m9[0] = p9;
+    m9.erase(0);
+    auto it9 = p9->begin();
+    p9.reset();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m10;
+    m10[0] = p10;
+    m10.erase(runtime_k);
+    auto it10 = p10->begin();
+    p10.reset();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m11;
+    m11[0] = p11;
+    m11.erase(m11.begin());
+    auto it11 = p11->begin();
+    p11.reset();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m12;
+    m12[0] = p12;
+    (void)m12.extract(0);
+    auto it12 = p12->begin();
+    p12.reset();
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    std::unordered_map<int, std::shared_ptr<std::vector<int>>> um13;
+    um13[0] = p13;
+    um13.erase(0);
+    auto it13 = p13->begin();
+    p13.reset();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 7. list::pop_front() and partial splice/merge moving out elements.
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    std::list<std::shared_ptr<std::vector<int>>> lst14;
+    lst14.push_back(p14);
+    lst14.pop_front();
+    auto it14 = p14->begin();
+    p14.reset();
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m15a, m15b;
+    m15b[0] = p15;
+    m15a.merge(m15b);
+    m15a.clear();
+    auto it15 = p15->begin();
+    p15.reset();
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    std::list<std::shared_ptr<std::vector<int>>> l16a, l16b;
+    l16b.push_back(p16);
+    l16a.splice(l16a.end(), l16b, l16b.begin());
+    l16a.clear();
+    auto it16 = p16->begin();
+    p16.reset();
+    use_int(*it16); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 8. Full destruction (clear / empty assign) still invalidates cleanly.
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners17(1);
+    owners17[0] = p17;
+    owners17.clear();
+    auto it17 = p17->begin();
+    p17.reset();
+    use_int(*it17); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // --- Finding 2: enable_shared_from_this::shared_from_this / weak_from_this ---
+
+    // 9. Direct Codex repro: b = a->shared_from_this(); it = b->values.begin(); a->values.clear().
+    auto a1 = std::make_shared<R44Item>();
+    auto b1 = a1->shared_from_this();
+    auto ia1 = b1->values.begin();
+    a1->values.clear();
+    use_int(*ia1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 10. Reverse direction: it = a->values.begin(); b->values.clear().
+    auto a2 = std::make_shared<R44Item>();
+    auto b2 = a2->shared_from_this();
+    auto ia2 = a2->values.begin();
+    b2->values.clear();
+    use_int(*ia2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 11. Both owners reset invalidates pointee.
+    auto a3 = std::make_shared<R44Item>();
+    auto b3 = a3->shared_from_this();
+    auto ia3 = a3->values.begin();
+    a3.reset();
+    b3.reset();
+    use_int(*ia3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 12. (*a).shared_from_this(), a.get()->shared_from_this(), raw ptr, ref, const ref.
+    auto a4 = std::make_shared<R44Item>();
+    auto b4 = (*a4).shared_from_this();
+    auto ia4 = b4->values.begin();
+    a4->values.clear();
+    use_int(*ia4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a5 = std::make_shared<R44Item>();
+    auto b5 = a5.get()->shared_from_this();
+    auto ia5 = b5->values.begin();
+    a5->values.clear();
+    use_int(*ia5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a6 = std::make_shared<R44Item>();
+    R44Item* raw6 = a6.get();
+    auto b6 = raw6->shared_from_this();
+    auto ia6 = b6->values.begin();
+    a6->values.clear();
+    use_int(*ia6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a7 = std::make_shared<R44Item>();
+    R44Item& ref7 = *a7;
+    auto b7 = ref7.shared_from_this();
+    auto ia7 = b7->values.begin();
+    a7->values.clear();
+    use_int(*ia7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a8 = std::make_shared<R44Item>();
+    const R44Item& cref8 = *a8;
+    auto b8 = cref8.shared_from_this();
+    auto ia8 = b8->values.begin();
+    a8->values.clear();
+    use_int(*ia8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 13. weak_from_this() + lock() preserves identity, and weak_from_this() does not own.
+    auto a9 = std::make_shared<R44Item>();
+    auto w9 = a9->weak_from_this();
+    auto b9 = w9.lock();
+    auto ia9 = b9->values.begin();
+    a9->values.clear();
+    use_int(*ia9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a10 = std::make_shared<R44Item>();
+    auto b10 = a10->weak_from_this().lock();
+    auto ia10 = b10->values.begin();
+    a10->values.clear();
+    use_int(*ia10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a11 = std::make_shared<R44Item>();
+    auto w11 = a11->weak_from_this();
+    auto ia11 = a11->values.begin();
+    a11.reset();
+    use_int(*ia11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)w11;
+
+    // 14. Derived class & direct temporary dereference.
+    auto a12 = std::make_shared<R44DerivedItem>();
+    auto b12 = a12->shared_from_this();
+    auto ia12 = b12->values.begin();
+    a12->values.clear();
+    use_int(*ia12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto a13 = std::make_shared<R44Item>();
+    auto ia13 = a13->shared_from_this()->values.begin();
+    a13->values.clear();
+    use_int(*ia13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 15. Aliasing shared_ptr: b owns real_item's control block, NOT owner's control block.
+    auto owner14 = std::make_shared<std::vector<int>>(1, 7);
+    auto real14 = std::make_shared<R44Item>();
+    std::shared_ptr<R44Item> alias14(owner14, real14.get());
+    auto b14 = alias14->shared_from_this();
+    auto ia14 = b14->values.begin();
+    real14->values.clear();
+    use_int(*ia14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto owner15 = std::make_shared<std::vector<int>>(1, 7);
+    auto real15 = std::make_shared<R44Item>();
+    std::shared_ptr<R44Item> alias15(owner15, real15.get());
+    auto b15 = alias15->shared_from_this();
+    auto io15 = owner15->begin();
+    alias15.reset();
+    owner15.reset();
+    use_int(*io15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b15;
+
+    // 16. Subobject aliasing shared_ptr: preserves stored alias without claiming box ownership.
+    auto box16 = std::make_shared<R44WrapperItem>();
+    std::shared_ptr<R44Item> alias16(box16, &box16->item);
+    auto b16 = alias16->shared_from_this();
+    auto ia16 = b16->values.begin();
+    box16->item.values.clear();
+    use_int(*ia16); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto box17 = std::make_shared<R44WrapperItem>();
+    std::shared_ptr<R44Item> alias17(box17, &box17->item);
+    auto b17 = alias17->shared_from_this();
+    auto ia17 = box17->item.values.begin();
+    alias17.reset();
+    box17.reset();
+    use_int(*ia17); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)b17;
 }
 
 }  // namespace lifetime_ext_tests

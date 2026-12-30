@@ -5428,6 +5428,513 @@ int ok_named_callable_and_wrapper_safe() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round44_partial_destruction_and_shared_from_this_real_stl(self):
+        src = self.root / 'r44_partial_destr_and_esft.cc'
+        src.write_text(r'''
+#include <deque>
+#include <list>
+#include <map>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+struct SpBox {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct Item : std::enable_shared_from_this<Item> {
+    std::vector<int> values{42};
+};
+
+struct DerivedItem : Item {};
+
+struct ItemWithSp : std::enable_shared_from_this<ItemWithSp> {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct WrapperItem {
+    Item item;
+};
+
+int bad_cases(int runtime_k) {
+    int acc = 0;
+
+#ifdef TEST_VECTOR_EXACT_POP_BACK_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        owners.pop_back();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_VECTOR_EXACT_IT_BEFORE_POP_BACK_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        auto it = owners[0]->begin();
+        owners.pop_back();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_VECTOR_NESTED_SUBOBJ_POP_BACK_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<SpBox> owners(1);
+        owners[0].sp = p;
+        owners.pop_back();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_VECTOR_EXACT_ERASE_IT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        owners.erase(owners.begin());
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_VECTOR_EXACT_RESIZE_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        owners.resize(1);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_STD_ERASE_EXACT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        std::erase(owners, p);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_STD_ERASE_IF_EXACT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::vector<std::shared_ptr<std::vector<int>>> owners(1);
+        owners[0] = p;
+        std::erase_if(owners, [](const auto&) { return true; });
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_DEQUE_EXACT_POP_FRONT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::deque<std::shared_ptr<std::vector<int>>> dq(1);
+        dq[0] = p;
+        dq.pop_front();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_EXACT_ERASE_KEY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::map<int, std::shared_ptr<std::vector<int>>> m;
+        m[0] = p;
+        m.erase(0);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_RUNTIME_ERASE_KEY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::map<int, std::shared_ptr<std::vector<int>>> m;
+        m[0] = p;
+        m.erase(runtime_k);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_EXTRACT_KEY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::map<int, std::shared_ptr<std::vector<int>>> m;
+        m[0] = p;
+        (void)m.extract(0);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UNORDERED_MAP_ERASE_KEY_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::unordered_map<int, std::shared_ptr<std::vector<int>>> um;
+        um[0] = p;
+        um.erase(0);
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_LIST_POP_FRONT_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::list<std::shared_ptr<std::vector<int>>> lst;
+        lst.push_back(p);
+        lst.pop_front();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_MERGE_CLEAR_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::map<int, std::shared_ptr<std::vector<int>>> m1, m2;
+        m2[0] = p;
+        m1.merge(m2);
+        m1.clear();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_LIST_PARTIAL_SPLICE_CLEAR_BAD
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        std::list<std::shared_ptr<std::vector<int>>> l1, l2;
+        l2.push_back(p);
+        l1.splice(l1.end(), l2, l2.begin());
+        l1.clear();
+        auto it = p->begin();
+        p.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_A_CLEAR_B_IT_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = a->shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_B_CLEAR_A_IT_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = a->shared_from_this();
+        auto it = a->values.begin();
+        b->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_BOTH_RESET_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = a->shared_from_this();
+        auto it = a->values.begin();
+        a.reset();
+        b.reset();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_DEREF_RECEIVER_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = (*a).shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_GET_RECEIVER_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = a.get()->shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_RAW_PTR_ALIAS_BAD
+    {
+        auto a = std::make_shared<Item>();
+        Item* raw = a.get();
+        auto b = raw->shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_REF_ALIAS_BAD
+    {
+        auto a = std::make_shared<Item>();
+        Item& ref = *a;
+        auto b = ref.shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_CONST_OVERLOAD_BAD
+    {
+        auto a = std::make_shared<Item>();
+        const Item& cref = *a;
+        auto b = cref.shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_WEAK_FROM_THIS_LOCK_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto w = a->weak_from_this();
+        auto b = w.lock();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_WEAK_FROM_THIS_CHAINED_LOCK_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto b = a->weak_from_this().lock();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_WEAK_FROM_THIS_NO_OWN_BAD
+    {
+        auto a = std::make_shared<Item>();
+        auto w = a->weak_from_this();
+        auto it = a->values.begin();
+        a.reset();
+        acc += *it;
+        (void)w;
+    }
+#endif
+
+#ifdef TEST_ESFT_DERIVED_ITEM_BAD
+    {
+        auto a = std::make_shared<DerivedItem>();
+        auto b = a->shared_from_this();
+        auto it = b->values.begin();
+        a->values.clear();
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_ESFT_ALIASING_OWNER_RESET_BAD
+    {
+        auto owner = std::make_shared<std::vector<int>>(1, 7);
+        auto real_item = std::make_shared<Item>();
+        std::shared_ptr<Item> alias(owner, real_item.get());
+        auto b = alias->shared_from_this();
+        auto it = owner->begin();
+        alias.reset();
+        owner.reset();
+        acc += *it;
+        (void)b;
+    }
+#endif
+
+#ifdef TEST_ESFT_ALIASING_REAL_CLEAR_BAD
+    {
+        auto owner = std::make_shared<std::vector<int>>(1, 7);
+        auto real_item = std::make_shared<Item>();
+        std::shared_ptr<Item> alias(owner, real_item.get());
+        auto b = alias->shared_from_this();
+        auto it = b->values.begin();
+        real_item->values.clear();
+        acc += *it;
+    }
+#endif
+
+    return acc;
+}
+
+int ok_cases(std::map<int, std::shared_ptr<std::vector<int>>>& param_map) {
+    int acc = 0;
+
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m1;
+    m1[0] = p1;
+    m1.erase(1);
+    auto it1 = p1->begin();
+    p1.reset();
+    acc += *it1;
+
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    std::unordered_map<int, std::shared_ptr<std::vector<int>>> um2;
+    um2[0] = p2;
+    um2.erase(1);
+    auto it2 = p2->begin();
+    p2.reset();
+    acc += *it2;
+
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    std::map<int, std::shared_ptr<std::vector<int>>> m3;
+    m3[0] = p3;
+    m3[1] = p3;
+    m3.erase(0);
+    auto it3 = p3->begin();
+    p3.reset();
+    acc += *it3;
+
+    auto itp = param_map[0]->begin();
+    param_map.erase(1);
+    acc += *itp;
+
+    auto a1 = std::make_shared<Item>();
+    auto b1 = a1->shared_from_this();
+    auto ia1 = a1->values.begin();
+    a1.reset();
+    acc += *ia1;
+    (void)b1;
+
+    auto a2 = std::make_shared<Item>();
+    Item* raw2 = a2.get();
+    auto b2 = raw2->shared_from_this();
+    auto ia2 = a2->values.begin();
+    a2.reset();
+    acc += *ia2;
+    (void)b2;
+
+    auto a3 = std::make_shared<Item>();
+    Item& ref3 = *a3;
+    auto b3 = ref3.shared_from_this();
+    auto ia3 = a3->values.begin();
+    a3.reset();
+    acc += *ia3;
+    (void)b3;
+
+    auto a4 = std::make_shared<Item>();
+    const Item& cref4 = *a4;
+    auto b4 = cref4.shared_from_this();
+    auto ia4 = a4->values.begin();
+    a4.reset();
+    acc += *ia4;
+    (void)b4;
+
+    auto owner5 = std::make_shared<int>(7);
+    auto real5 = std::make_shared<Item>();
+    std::shared_ptr<Item> alias5(owner5, real5.get());
+    auto b5 = alias5->shared_from_this();
+    auto ia5 = real5->values.begin();
+    real5.reset();
+    acc += *ia5;
+    (void)b5;
+
+    auto v6 = std::make_shared<std::vector<int>>(1, 42);
+    ItemWithSp local6;
+    local6.sp = v6;
+    auto b6 = local6.shared_from_this();
+    auto iv6 = v6->begin();
+    v6.reset();
+    acc += *iv6;
+    (void)b6;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n#include <map>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_VECTOR_EXACT_POP_BACK_BAD',
+            '-DTEST_VECTOR_EXACT_IT_BEFORE_POP_BACK_BAD',
+            '-DTEST_VECTOR_NESTED_SUBOBJ_POP_BACK_BAD',
+            '-DTEST_VECTOR_EXACT_ERASE_IT_BAD',
+            '-DTEST_VECTOR_EXACT_RESIZE_BAD',
+            '-DTEST_STD_ERASE_EXACT_BAD',
+            '-DTEST_STD_ERASE_IF_EXACT_BAD',
+            '-DTEST_DEQUE_EXACT_POP_FRONT_BAD',
+            '-DTEST_MAP_EXACT_ERASE_KEY_BAD',
+            '-DTEST_MAP_RUNTIME_ERASE_KEY_BAD',
+            '-DTEST_MAP_EXTRACT_KEY_BAD',
+            '-DTEST_UNORDERED_MAP_ERASE_KEY_BAD',
+            '-DTEST_LIST_POP_FRONT_BAD',
+            '-DTEST_MAP_MERGE_CLEAR_BAD',
+            '-DTEST_LIST_PARTIAL_SPLICE_CLEAR_BAD',
+            '-DTEST_ESFT_A_CLEAR_B_IT_BAD',
+            '-DTEST_ESFT_B_CLEAR_A_IT_BAD',
+            '-DTEST_ESFT_BOTH_RESET_BAD',
+            '-DTEST_ESFT_DEREF_RECEIVER_BAD',
+            '-DTEST_ESFT_GET_RECEIVER_BAD',
+            '-DTEST_ESFT_RAW_PTR_ALIAS_BAD',
+            '-DTEST_ESFT_REF_ALIAS_BAD',
+            '-DTEST_ESFT_CONST_OVERLOAD_BAD',
+            '-DTEST_ESFT_WEAK_FROM_THIS_LOCK_BAD',
+            '-DTEST_ESFT_WEAK_FROM_THIS_CHAINED_LOCK_BAD',
+            '-DTEST_ESFT_WEAK_FROM_THIS_NO_OWN_BAD',
+            '-DTEST_ESFT_DERIVED_ITEM_BAD',
+            '-DTEST_ESFT_ALIASING_OWNER_RESET_BAD',
+            '-DTEST_ESFT_ALIASING_REAL_CLEAR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

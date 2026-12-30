@@ -244,6 +244,139 @@ constexpr auto&& get(tuple_pair<T1, T2>&& p) noexcept {
     }
 }
 
+struct ignore_t {
+    template <typename T>
+    constexpr const ignore_t& operator=(const T&) const noexcept {
+        return *this;
+    }
+};
+inline constexpr ignore_t ignore{};
+
+template <typename... Ts>
+class [[clang::annotate("safecpp.allow_view_field")]] tuple {
+public:
+    constexpr tuple() = default;
+    constexpr void swap(tuple&) noexcept {}
+};
+
+template <typename T>
+struct is_tuple_specialization {
+    static constexpr bool value = false;
+};
+template <typename... Ts>
+struct is_tuple_specialization<tuple<Ts...>> {
+    static constexpr bool value = true;
+};
+
+template <typename Head, typename... Tail>
+class [[clang::annotate("safecpp.allow_view_field")]] tuple<Head, Tail...> {
+public:
+    Head head_;
+    tuple<Tail...> tail_;
+
+    constexpr tuple() = default;
+    constexpr tuple(const tuple&) = default;
+    constexpr tuple(tuple&&) = default;
+    template <typename U, typename... Us>
+        requires(sizeof...(Us) == sizeof...(Tail) &&
+                 !(sizeof...(Us) == 0 &&
+                   is_tuple_specialization<typename remove_reference<U>::type>::value))
+    constexpr tuple(U&& h, Us&&... t)
+        : head_(std::forward<U>(h)), tail_(std::forward<Us>(t)...) {}
+    template <typename UHead, typename... UTail>
+        requires(sizeof...(UTail) == sizeof...(Tail))
+    constexpr tuple(const tuple<UHead, UTail...>& o)
+        : head_(o.head_), tail_(o.tail_) {}
+    template <typename UHead, typename... UTail>
+        requires(sizeof...(UTail) == sizeof...(Tail))
+    constexpr tuple(tuple<UHead, UTail...>&& o)
+        : head_(std::forward<UHead>(o.head_)), tail_(std::move(o.tail_)) {}
+    template <typename U1, typename U2>
+        requires(sizeof...(Tail) == 1)
+    constexpr tuple(const pair<U1, U2>& p) : head_(p.first), tail_(p.second) {}
+
+    constexpr tuple& operator=(const tuple& o) {
+        head_ = o.head_;
+        tail_ = o.tail_;
+        return *this;
+    }
+    template <typename UHead, typename... UTail>
+        requires(sizeof...(UTail) == sizeof...(Tail))
+    constexpr tuple& operator=(const tuple<UHead, UTail...>& o) {
+        head_ = o.head_;
+        tail_ = o.tail_;
+        return *this;
+    }
+    template <typename U1, typename U2>
+        requires(sizeof...(Tail) == 1)
+    constexpr tuple& operator=(const pair<U1, U2>& p) {
+        head_ = p.first;
+        tail_.head_ = p.second;
+        return *this;
+    }
+    constexpr void swap(tuple& o) noexcept {
+        std::swap(head_, o.head_);
+        tail_.swap(o.tail_);
+    }
+};
+
+template <typename... Ts>
+struct tuple_size<tuple<Ts...>> {
+    static constexpr size_t value = sizeof...(Ts);
+};
+
+template <size_t I, typename Head, typename... Tail>
+struct tuple_element<I, tuple<Head, Tail...>> {
+    using type = typename tuple_element<I - 1, tuple<Tail...>>::type;
+};
+
+template <typename Head, typename... Tail>
+struct tuple_element<0, tuple<Head, Tail...>> {
+    using type = Head;
+};
+
+template <size_t I, typename Head, typename... Tail>
+constexpr auto& get(tuple<Head, Tail...>& t) noexcept {
+    if constexpr (I == 0) {
+        return t.head_;
+    } else {
+        return get<I - 1>(t.tail_);
+    }
+}
+
+template <size_t I, typename Head, typename... Tail>
+constexpr const auto& get(const tuple<Head, Tail...>& t) noexcept {
+    if constexpr (I == 0) {
+        return t.head_;
+    } else {
+        return get<I - 1>(t.tail_);
+    }
+}
+
+template <size_t I, typename Head, typename... Tail>
+constexpr auto&& get(tuple<Head, Tail...>&& t) noexcept {
+    if constexpr (I == 0) {
+        return static_cast<Head&&>(t.head_);
+    } else {
+        return get<I - 1>(std::move(t.tail_));
+    }
+}
+
+template <typename... Ts>
+constexpr tuple<typename remove_reference<Ts>::type...> make_tuple(Ts&&... args) {
+    return tuple<typename remove_reference<Ts>::type...>(std::forward<Ts>(args)...);
+}
+
+template <typename... Ts>
+constexpr tuple<Ts&...> tie(Ts&... args) noexcept {
+    return tuple<Ts&...>(args...);
+}
+
+template <typename... Ts>
+constexpr tuple<Ts&&...> forward_as_tuple(Ts&&... args) noexcept {
+    return tuple<Ts&&...>(std::forward<Ts>(args)...);
+}
+
 template <typename T>
 class [[clang::annotate("safecpp.allow_view_field")]] vector {
     T* buf_ = nullptr;
@@ -283,7 +416,9 @@ public:
     T* data() { return buf_; }
     const T* data() const { return buf_; }
     T& front() { return buf_[0]; }
+    const T& front() const { return buf_[0]; }
     T& back() { return buf_[sz_ - 1]; }
+    const T& back() const { return buf_[sz_ - 1]; }
     T& at(size_t i) { return buf_[i]; }
     T& operator[](size_t i) { return buf_[i]; }
     size_t size() const { return sz_; }
@@ -421,7 +556,9 @@ public:
     iterator begin() { return iterator{buf_}; }
     iterator end() { return iterator{buf_ + sz_}; }
     T& front() { return buf_[0]; }
+    const T& front() const { return buf_[0]; }
     T& back() { return buf_[sz_ - 1]; }
+    const T& back() const { return buf_[sz_ - 1]; }
     T& operator[](size_t i) { return buf_[i]; }
     void push_front(const T&) { ++sz_; }
     void push_back(const T&) { ++sz_; }
@@ -454,6 +591,78 @@ public:
     void append_range(R&&) {
         ++sz_;
     }
+    void swap(deque& o) noexcept {
+        auto* b = buf_;
+        buf_ = o.buf_;
+        o.buf_ = b;
+    }
+};
+
+template <typename T, typename Container = deque<T>>
+class [[clang::annotate("safecpp.allow_view_field")]] queue {
+    Container c_;
+
+public:
+    queue() = default;
+    T& front() { return c_.front(); }
+    const T& front() const { return c_.front(); }
+    T& back() { return c_.back(); }
+    const T& back() const { return c_.back(); }
+    void push(const T& v) { c_.push_back(v); }
+    void push(T&& v) { c_.push_back(std::move(v)); }
+    template <typename R>
+    void push_range(R&& rg) {
+        c_.append_range(std::forward<R>(rg));
+    }
+    template <typename... Args>
+    decltype(auto) emplace(Args&&... args) {
+        return c_.emplace_back(std::forward<Args>(args)...);
+    }
+    void pop() { c_.pop_front(); }
+    void swap(queue& o) noexcept { c_.swap(o.c_); }
+};
+
+template <typename T, typename Container = deque<T>>
+class [[clang::annotate("safecpp.allow_view_field")]] stack {
+    Container c_;
+
+public:
+    stack() = default;
+    T& top() { return c_.back(); }
+    const T& top() const { return c_.back(); }
+    void push(const T& v) { c_.push_back(v); }
+    void push(T&& v) { c_.push_back(std::move(v)); }
+    template <typename R>
+    void push_range(R&& rg) {
+        c_.append_range(std::forward<R>(rg));
+    }
+    template <typename... Args>
+    decltype(auto) emplace(Args&&... args) {
+        return c_.emplace_back(std::forward<Args>(args)...);
+    }
+    void pop() { c_.pop_back(); }
+    void swap(stack& o) noexcept { c_.swap(o.c_); }
+};
+
+template <typename T, typename Container = vector<T>>
+class [[clang::annotate("safecpp.allow_view_field")]] priority_queue {
+    Container c_;
+
+public:
+    priority_queue() = default;
+    const T& top() const { return c_.front(); }
+    void push(const T& v) { c_.push_back(v); }
+    void push(T&& v) { c_.push_back(std::move(v)); }
+    template <typename R>
+    void push_range(R&& rg) {
+        c_.append_range(std::forward<R>(rg));
+    }
+    template <typename... Args>
+    void emplace(Args&&... args) {
+        (void)c_.emplace_back(std::forward<Args>(args)...);
+    }
+    void pop() { c_.pop_back(); }
+    void swap(priority_queue& o) noexcept { c_.swap(o.c_); }
 };
 
 template <typename T>
@@ -488,7 +697,9 @@ public:
     const_iterator end() const { return const_iterator{buf_ + sz_}; }
     const_iterator cend() const { return const_iterator{buf_ + sz_}; }
     T& front() { return buf_[0]; }
+    const T& front() const { return buf_[0]; }
     T& back() { return buf_[sz_ - 1]; }
+    const T& back() const { return buf_[sz_ - 1]; }
     size_t size() const { return sz_; }
 
     void push_back(const T&) { ++sz_; }
@@ -10821,6 +11032,690 @@ int bad_assign_expr_propagates_already_invalidated_ptr() {
     int* q = nullptr;
     int* r = (q = p); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     return *r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// ============================================================================
+// Round 25:
+//   (1) PRRT_kwDOWaTJHM7KTC_u: Invalidate element aliases when container
+//       adapters (std::queue, std::stack, std::priority_queue) pop / mutate,
+//       and track top()/emplace() aliases accurately per underlying container.
+//   (2) PRRT_kwDOWaTJHM7KTC_w: Preserve referent identity for reference-valued
+//       tuple/pair elements (std::tie, std::forward_as_tuple, std::tuple<T&>,
+//       std::pair<T&, ...>, structured bindings, whole-tuple assign, swaps).
+// ============================================================================
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] CustomRingBuf {
+    T* buf_ = nullptr;
+    std::size_t sz_ = 0;
+
+public:
+    T& front() { return buf_[0]; }
+    const T& front() const { return buf_[0]; }
+    T& back() { return buf_[sz_ - 1]; }
+    const T& back() const { return buf_[sz_ - 1]; }
+    void push_back(const T&) { ++sz_; }
+    template <typename... Args>
+    T& emplace_back(Args&&...) {
+        ++sz_;
+        return buf_[sz_ - 1];
+    }
+    template <typename R>
+    void append_range(R&&) {
+        ++sz_;
+    }
+    void pop_front() {
+        if (sz_ > 0) --sz_;
+    }
+    void swap(CustomRingBuf& o) noexcept {
+        auto* b = buf_;
+        buf_ = o.buf_;
+        o.buf_ = b;
+    }
+};
+
+// --- PRRT_kwDOWaTJHM7KTC_u: Positive (must warn) ---
+
+int bad_queue_front_pop_dangling() {
+    std::queue<int> q;
+    q.push(1);
+    int& r = q.front();
+    q.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_queue_back_pop_dangling() {
+    std::queue<int> q;
+    q.push(1);
+    int& r = q.back();
+    q.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_queue_emplace_pop_dangling() {
+    std::queue<int> q;
+    int& r = q.emplace(1);
+    q.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_queue_swap_dangling() {
+    std::queue<int> q1, q2;
+    q1.push(1);
+    int& r = q1.front();
+    q1.swap(q2);
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_queue_nested_container_pop_dangling() {
+    std::queue<std::vector<int>> q;
+    std::vector<int> v;
+    v.push_back(1);
+    q.push(v);
+    auto it = q.front().begin();
+    q.pop();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_queue_custom_buf_push_emplace_push_range_dangling(const std::vector<int>& src) {
+    std::queue<int, CustomRingBuf<int>> q;
+    q.push(1);
+    int& r1 = q.front();
+    q.push(2);
+    int& r2 = q.front();
+    (void)q.emplace(3);
+    int& r3 = q.front();
+    q.push_range(src);
+    return r1 + r2 + r3; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_stack_top_pop_dangling() {
+    std::stack<int> s;
+    s.push(1);
+    int& r = s.top();
+    s.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_stack_emplace_pop_dangling() {
+    std::stack<int> s;
+    int& r = s.emplace(1);
+    s.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_stack_swap_dangling() {
+    std::stack<int> s1, s2;
+    s1.push(1);
+    int& r = s1.top();
+    s1.swap(s2);
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_stack_nested_container_pop_dangling() {
+    std::stack<std::vector<int>> s;
+    std::vector<int> v;
+    v.push_back(1);
+    s.push(v);
+    auto it = s.top().begin();
+    s.pop();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_stack_vector_backed_push_emplace_push_range_dangling(const std::vector<int>& src) {
+    std::stack<int, std::vector<int>> s;
+    s.push(1);
+    int& r1 = s.top();
+    s.push(2);
+    int& r2 = s.top();
+    (void)s.emplace(3);
+    int& r3 = s.top();
+    s.push_range(src);
+    return r1 + r2 + r3; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_priority_queue_top_pop_dangling() {
+    std::priority_queue<int> pq;
+    pq.push(1);
+    const int& r = pq.top();
+    pq.pop();
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_priority_queue_top_push_emplace_push_range_swap_dangling(const std::vector<int>& src) {
+    std::priority_queue<int> pq, pq2;
+    pq.push(1);
+    const int& r1 = pq.top();
+    pq.push(2);
+    const int& r2 = pq.top();
+    pq.emplace(3);
+    const int& r3 = pq.top();
+    pq.push_range(src);
+    const int& r4 = pq.top();
+    pq.swap(pq2);
+    return r1 + r2 + r3 + r4; // expected-warning 4 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_priority_queue_deque_backed_pop_and_push_dangling() {
+    std::priority_queue<int, std::deque<int>> pq;
+    pq.push(1);
+    const int& r1 = pq.top();
+    pq.push(2);
+    const int& r2 = pq.top();
+    pq.pop();
+    return r1 + r2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- PRRT_kwDOWaTJHM7KTC_u: Negative (must NOT warn) ---
+
+int ok_queue_read_before_pop() {
+    std::queue<int> q;
+    q.push(1);
+    int val = q.front();
+    q.pop();
+    return val;
+}
+
+int ok_queue_front_bound_after_pop() {
+    std::queue<int> q;
+    q.push(1);
+    q.push(2);
+    q.pop();
+    int& r = q.front();
+    return r;
+}
+
+int ok_queue_deque_and_list_push_preserve_ref(const std::vector<int>& src) {
+    std::queue<int> q;
+    q.push(1);
+    int& r = q.front();
+    q.push(2);
+    (void)q.emplace(3);
+    q.push_range(src);
+
+    std::queue<int, std::list<int>> ql;
+    ql.push(1);
+    int& rl = ql.front();
+    ql.push(2);
+    (void)ql.emplace(3);
+    return r + rl;
+}
+
+int ok_stack_deque_and_list_push_and_read_before_pop(const std::vector<int>& src) {
+    std::stack<int> s;
+    s.push(1);
+    int& r = s.top();
+    s.push(2);
+    (void)s.emplace(3);
+    s.push_range(src);
+    int val = r;
+    s.pop();
+    int& r2 = s.top();
+
+    std::stack<int, std::list<int>> sl;
+    sl.push(1);
+    int& rl = sl.top();
+    sl.push(2);
+    return val + r2 + rl;
+}
+
+int ok_priority_queue_read_before_pop_and_rebind_after() {
+    std::priority_queue<int> pq;
+    pq.push(1);
+    pq.push(2);
+    int val = pq.top();
+    pq.pop();
+    const int& r = pq.top();
+    return val + r;
+}
+
+int ok_queue_raw_ptr_value_copy_before_pop(int* ext) {
+    std::queue<int*> q;
+    q.push(ext);
+    int* p = q.front();
+    q.pop();
+    return *p;
+}
+
+// --- PRRT_kwDOWaTJHM7KTC_w: Positive (must warn) ---
+
+int bad_tie_rebind_clears_new_target() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    std::get<0>(refs) = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_forward_as_tuple_rebind_clears_new_target() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::forward_as_tuple(it);
+    std::get<0>(refs) = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_direct_tuple_ref_ctor_rebind() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    std::tuple<decltype(it)&> refs(it);
+    std::get<0>(refs) = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_pair_ref_first_rebind() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    int n = 0;
+    std::pair<decltype(it)&, int&> refs{it, n};
+    refs.first = b.begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_direct_rebind_then_read_via_get() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    it = b.begin();
+    b.clear();
+    return *std::get<0>(refs); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_whole_tuple_assign_rebinds_referent() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    refs = std::make_tuple(b.begin());
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_temp_tie_assign_pair_rebinds_referents() {
+    std::vector<int> a, b, c;
+    a.push_back(1);
+    b.push_back(2);
+    c.push_back(3);
+    auto it1 = a.begin();
+    auto it2 = a.begin();
+    std::tie(it1, it2) = std::make_pair(b.begin(), c.begin());
+    b.clear();
+    c.clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_temp_tie_assign_map_emplace(std::map<int, int>& m) {
+    auto it = m.end();
+    bool ok = false;
+    std::tie(it, ok) = m.emplace(1, 2);
+    m.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_temp_tie_self_swap_assign() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::tie(it1, it2) = std::tie(it2, it1);
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_swap_via_get() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto refs = std::tie(it1);
+    std::swap(std::get<0>(refs), it2);
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_tuple_member_swap() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto r1 = std::tie(it1);
+    auto r2 = std::tie(it2);
+    r1.swap(r2);
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_structured_binding_rebinds_original() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = a.begin();
+    auto [r0, r1] = std::tie(it1, it2);
+    (void)r1;
+    r0 = b.begin();
+    b.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_structured_binding_observes_direct_rebind() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto [r0] = std::tie(it);
+    it = b.begin();
+    b.clear();
+    return *r0; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_container_ptr_rebind_and_deref() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    std::vector<int>* vp = &a;
+    auto refs = std::tie(vp);
+    std::get<0>(refs) = &b;
+    auto it = vp->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_container_ptr_direct_rebind_then_get_mutate() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    std::vector<int>* vp = &a;
+    auto refs = std::tie(vp);
+    vp = &b;
+    auto it = b.begin();
+    std::get<0>(refs)->clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_container_ref_mutate_via_get() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto it = a.begin();
+    auto refs = std::tie(a);
+    std::get<0>(refs).clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_container_ref_structured_binding() {
+    std::vector<int> a;
+    a.push_back(1);
+    auto [ra] = std::tie(a);
+    auto it = ra.begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_conditional_may_alias_weak_rebind(bool cond) {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = a.begin();
+    auto refs = cond ? std::tie(it1) : std::tie(it2);
+    std::get<0>(refs) = b.begin();
+    b.clear();
+    return *it1 + *it2; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_conditional_weak_rebind_preserves_old_origin(bool cond) {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = a.begin();
+    auto refs = cond ? std::tie(it1) : std::tie(it2);
+    std::get<0>(refs) = b.begin();
+    a.clear();
+    return *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_tie_elem_ref_write_after_clear() {
+    std::vector<int> v;
+    v.push_back(1);
+    auto refs = std::tie(v[0]);
+    v.clear();
+    std::get<0>(refs) = 42; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_unordered_map_rehash_preserves_is_iterator(std::unordered_map<int, int>& um) {
+    auto it = um.begin();
+    auto refs = std::tie(it);
+    auto it2 = std::get<0>(refs);
+    um.rehash(64);
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_copied_ref_tuple_updates_origin() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs1 = std::tie(it);
+    auto refs2 = refs1;
+    std::get<0>(refs2) = b.begin();
+    b.clear();
+    return *std::get<0>(refs1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_tie_exchange_via_get_returns_old_and_rebinds() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    auto old = std::exchange(std::get<0>(refs), b.begin());
+    a.clear();
+    b.clear();
+    return *old + *it; // expected-warning 2 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- PRRT_kwDOWaTJHM7KTC_w: Negative (must NOT warn) ---
+
+int ok_tie_rebind_clears_old_target() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    std::get<0>(refs) = b.begin();
+    a.clear();
+    return *it;
+}
+
+int ok_forward_as_tuple_rebind_clears_old_target() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::forward_as_tuple(it);
+    std::get<0>(refs) = b.begin();
+    a.clear();
+    return *it;
+}
+
+int ok_tie_direct_rebind_old_cleared_read_via_get() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    it = b.begin();
+    a.clear();
+    return *std::get<0>(refs);
+}
+
+int ok_tie_whole_tuple_assign_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    refs = std::make_tuple(b.begin());
+    a.clear();
+    return *it;
+}
+
+int ok_temp_tie_rebinds_previously_invalidated_iter(std::map<int, int>& m) {
+    auto it = m.begin();
+    m.clear();
+    bool ok = false;
+    std::tie(it, ok) = m.emplace(1, 2);
+    return *it;
+}
+
+int ok_tie_rebind_previously_invalidated_iter_via_get() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    a.clear();
+    std::get<0>(refs) = b.begin();
+    return *it;
+}
+
+int ok_tie_swap_via_get_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto refs = std::tie(it1);
+    std::swap(std::get<0>(refs), it2);
+    a.clear();
+    return *it1;
+}
+
+int ok_tie_tuple_member_swap_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    auto r1 = std::tie(it1);
+    auto r2 = std::tie(it2);
+    r1.swap(r2);
+    a.clear();
+    return *it1;
+}
+
+int ok_tie_structured_binding_rebind_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto [r0] = std::tie(it);
+    r0 = b.begin();
+    a.clear();
+    return *it;
+}
+
+int ok_tie_structured_binding_direct_rebind_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto [r0] = std::tie(it);
+    it = b.begin();
+    a.clear();
+    return *r0;
+}
+
+int ok_tie_container_ptr_rebind_old_cleared() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    std::vector<int>* vp = &a;
+    auto refs = std::tie(vp);
+    std::get<0>(refs) = &b;
+    auto it = vp->begin();
+    a.clear();
+    return *it;
+}
+
+int ok_value_tuple_copy_from_tie_is_independent_snapshot() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    std::tuple<decltype(it)> val_t = refs;
+    it = b.begin();
+    b.clear();
+    return *std::get<0>(val_t);
+}
+
+int ok_tie_ref_alias_to_invalidated_get_rebound_before_use() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = std::tie(it);
+    a.clear();
+    auto& r = std::get<0>(refs);
+    r = b.begin();
+    return *it;
+}
+
+void bad_tie_string_view_whole_tuple_assign_from_string() {
+    std::string s1 = "a", s2 = "b";
+    std::string_view sv = s1;
+    auto refs = std::tie(sv);
+    refs = std::make_tuple(s2);
+    s2.clear();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_tie_string_view_whole_tuple_assign_old_cleared() {
+    std::string s1 = "a", s2 = "b";
+    std::string_view sv = s1;
+    auto refs = std::tie(sv);
+    refs = std::make_tuple(s2);
+    s1.clear();
+    use_sv(sv);
+}
+
+int bad_tie_cond_local_and_param_weak_rebind(bool cond, std::vector<int>::iterator& ext_it) {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto it = a.begin();
+    auto refs = cond ? std::tie(it) : std::tie(ext_it);
+    std::get<0>(refs) = b.begin();
+    a.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_queue_string_view_pop_dangling() {
+    std::queue<std::string> q;
+    q.push(std::string("hello"));
+    std::string_view sv = q.front();
+    q.pop();
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

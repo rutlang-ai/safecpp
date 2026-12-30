@@ -1922,6 +1922,11 @@ struct SmartPtrPointeeState {
     bool may_be_empty = false;
     bool may_be_unknown = false;
     bool is_shared = false;
+    // True when this owned smart pointer is stored inside a type-erased callable wrapper
+    // (`std::function`, `std::move_only_function`, `std::copyable_function`) whose target
+    // callable may mutate its captured/member state when invoked (even through a `const`
+    // `operator()`).
+    bool may_mutate_on_call = false;
 
     static SmartPtrPointeeState make_empty(bool shared) {
         SmartPtrPointeeState s;
@@ -2002,6 +2007,10 @@ struct SmartPtrPointeeState {
             is_shared = true;
             changed = true;
         }
+        if (other.may_mutate_on_call && !may_mutate_on_call) {
+            may_mutate_on_call = true;
+            changed = true;
+        }
         if (!guaranteed_shared_keys.empty()) {
             ContainerKeyList kept;
             for (const ContainerKey& ck : guaranteed_shared_keys) {
@@ -2026,6 +2035,7 @@ struct SmartPtrPointeeState {
         if (elem.may_be_empty) may_be_empty = true;
         if (elem.may_be_unknown) may_be_unknown = true;
         if (elem.is_shared) is_shared = true;
+        if (elem.may_mutate_on_call) may_mutate_on_call = true;
         if (exact_container && elem.is_shared && !elem.may_be_empty && !elem.may_be_unknown &&
             elem.keys.size() == 1) {
             add_unique_container_key(guaranteed_shared_keys, elem.keys[0]);
@@ -2420,6 +2430,34 @@ inline bool add_tuple_elem_callback_ref(TupleElementCallbackRefList& out,
     return true;
 }
 
+struct RefCallableTarget {
+    ContainerKey key;
+    const CXXRecordDecl* record = nullptr;
+    bool only_mutable_callable = false;
+
+    bool operator==(const RefCallableTarget& other) const {
+        return key == other.key && record == other.record &&
+               only_mutable_callable == other.only_mutable_callable;
+    }
+};
+
+using RefCallableTargetList = llvm::SmallVector<RefCallableTarget, 2>;
+
+inline bool add_unique_ref_callable_target(RefCallableTargetList& out,
+                                           const RefCallableTarget& t) {
+    for (RefCallableTarget& existing : out) {
+        if (existing.key == t.key && existing.record == t.record) {
+            if (!t.only_mutable_callable && existing.only_mutable_callable) {
+                existing.only_mutable_callable = false;
+                return true;
+            }
+            return false;
+        }
+    }
+    out.push_back(t);
+    return true;
+}
+
 struct CfgState {
     bool initialized = false;
     bool terminated = false;
@@ -2478,6 +2516,11 @@ struct CfgState {
     // holding smart pointers), keyed by their `CXXBindTemporaryExpr` and destroyed at
     // `CFGTemporaryDtor` when the enclosing full-expression ends.
     llvm::DenseMap<const CXXBindTemporaryExpr*, TempSmartPtrState> temp_smart_ptrs;
+    // Check (b): callable wrappers (`std::reference_wrapper`, `std::function`,
+    // `std::move_only_function`, `std::copyable_function`) holding a non-owning reference
+    // (via `std::ref` / `std::cref`) to named target object(s) whose tracked smart-pointer
+    // ownership may be mutated when the wrapper is invoked.
+    std::vector<std::pair<ContainerKey, RefCallableTargetList>> ref_callable_targets;
 
     // Check (c): local variables / owning bindings currently holding a ref/this-capturing lambda.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
@@ -2795,6 +2838,7 @@ struct CfgState {
             weak_ptr_pointees = other.weak_ptr_pointees;
             weak_expr_pointees = other.weak_expr_pointees;
             temp_smart_ptrs = other.temp_smart_ptrs;
+            ref_callable_targets = other.ref_callable_targets;
             alias_refs = other.alias_refs;
             alias_ptrs = other.alias_ptrs;
             container_refs = other.container_refs;
@@ -3039,6 +3083,22 @@ struct CfgState {
                 TempSmartPtrState joined = entry.second;
                 joined.may_be_dead = true;
                 temp_smart_ptrs[entry.first] = std::move(joined);
+                changed = true;
+            }
+        }
+        for (const auto& other_entry : other.ref_callable_targets) {
+            bool found = false;
+            for (auto& existing : ref_callable_targets) {
+                if (existing.first == other_entry.first) {
+                    found = true;
+                    for (const RefCallableTarget& t : other_entry.second) {
+                        if (add_unique_ref_callable_target(existing.second, t)) changed = true;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                ref_callable_targets.emplace_back(other_entry.first, other_entry.second);
                 changed = true;
             }
         }
@@ -4940,12 +5000,15 @@ private:
     void downgrade_temp_smart_ptr_access(const Expr* e,
                                          bool is_arrow,
                                          bool invalidate_old,
-                                         CfgState& st) const {
+                                         CfgState& st,
+                                         bool only_mutable_callable = false) const {
         if (!e) return;
         if (!is_arrow) {
             if (const auto* cond = dyn_cast_or_null<ConditionalOperator>(strip_transparent(e))) {
-                downgrade_temp_smart_ptr_access(cond->getTrueExpr(), false, invalidate_old, st);
-                downgrade_temp_smart_ptr_access(cond->getFalseExpr(), false, invalidate_old, st);
+                downgrade_temp_smart_ptr_access(cond->getTrueExpr(), false, invalidate_old, st,
+                                                only_mutable_callable);
+                downgrade_temp_smart_ptr_access(cond->getFalseExpr(), false, invalidate_old, st,
+                                                only_mutable_callable);
                 return;
             }
         }
@@ -4961,6 +5024,7 @@ private:
                 if (sub.step &&
                     (*sub.step == *acc.step || (acc.alt_step && *sub.step == *acc.alt_step))) {
                     matched_any = true;
+                    if (only_mutable_callable && !sub.state.may_mutate_on_call) continue;
                     sub.state.may_be_empty = true;
                     sub.state.guaranteed_shared_keys.clear();
                     if (invalidate_old && !sub.state.keys.empty()) {
@@ -4976,7 +5040,8 @@ private:
             }
         }
         llvm::SmallVector<std::pair<ContainerKeyList, bool>, 4> old_items;
-        if (tit->second.is_direct_smart_ptr) {
+        if (tit->second.is_direct_smart_ptr &&
+            (!only_mutable_callable || tit->second.direct_state.may_mutate_on_call)) {
             tit->second.direct_state.may_be_empty = true;
             tit->second.direct_state.guaranteed_shared_keys.clear();
             if (invalidate_old && !tit->second.direct_state.keys.empty()) {
@@ -4985,6 +5050,7 @@ private:
             }
         }
         for (TempSmartPtrSubobject& sub : tit->second.subobjects) {
+            if (only_mutable_callable && !sub.state.may_mutate_on_call) continue;
             sub.state.may_be_empty = true;
             sub.state.guaranteed_shared_keys.clear();
             if (invalidate_old && !sub.state.keys.empty()) {
@@ -4995,6 +5061,132 @@ private:
             invalidate_smart_ptr_pointees(item.first, item.second, empty_excl, st,
                                           InvalidationKind::All, acc.bte);
         }
+    }
+
+    static void downgrade_named_smart_ptr_owners(const ContainerKeyList& obj_cks,
+                                                 const CXXRecordDecl* recv_rd,
+                                                 bool invalidate_old,
+                                                 bool only_mutable_callable,
+                                                 CfgState& st) {
+        if (obj_cks.empty()) return;
+        auto matches_obj = [&](const ContainerKey& entry_ck) {
+            for (const ContainerKey& obj_ck : obj_cks) {
+                if (obj_ck.is_prefix_of(entry_ck)) return true;
+            }
+            return false;
+        };
+
+        ContainerKeyList excluded_owners;
+        llvm::SmallVector<std::pair<ContainerKeyList, bool>, 4> to_invalidate;
+        for (auto& entry : st.smart_ptr_pointees) {
+            if (!matches_obj(entry.first)) continue;
+            if (only_mutable_callable && !entry.second.may_mutate_on_call) continue;
+            entry.second.may_be_empty = true;
+            entry.second.guaranteed_shared_keys.clear();
+            add_unique_container_key(excluded_owners, entry.first);
+            if (invalidate_old && !entry.second.keys.empty()) {
+                to_invalidate.emplace_back(entry.second.keys, entry.second.is_shared);
+            }
+        }
+        for (const auto& item : to_invalidate) {
+            invalidate_smart_ptr_pointees(item.first, item.second, excluded_owners, st);
+        }
+
+        // Also handle unmaterialized default smart-pointer pointees owned directly by `obj_cks`
+        // or by subobjects/fields of `obj_cks` (e.g., parameter `Resettable& r` calling `r.drop()`,
+        // or `std::invoke(&std::shared_ptr<T>::reset, param_p)`).
+        if (invalidate_old && !only_mutable_callable && recv_rd &&
+            record_may_contain_owning_smart_ptr(recv_rd)) {
+            ContainerKeyList default_to_invalidate;
+            if (is_std_owning_smart_ptr_record(recv_rd)) {
+                const bool direct_is_shared = is_std_shared_ptr_record(recv_rd);
+                for (const ContainerKey& obj_ck : obj_cks) {
+                    if (find_smart_ptr_pointee(obj_ck, st)) continue;
+                    const ContainerKey def_pt = make_default_smart_ptr_pointee_key(obj_ck);
+                    if (!direct_is_shared ||
+                        !another_shared_ptr_must_own(def_pt, excluded_owners, st)) {
+                        add_unique_container_key(default_to_invalidate, def_pt);
+                    }
+                }
+            } else {
+                auto scan_origins = [&](const ContainerKeyList& origins) {
+                    for (const ContainerKey& o : origins) {
+                        for (const ContainerKey& obj_ck : obj_cks) {
+                            if (o.base != obj_ck.base ||
+                                o.steps.size() <= obj_ck.steps.size() + 1) {
+                                continue;
+                            }
+                            bool prefix_ok = true;
+                            for (size_t i = 0; i < obj_ck.steps.size(); ++i) {
+                                if (!obj_ck.steps[i].may_match(o.steps[i])) {
+                                    prefix_ok = false;
+                                    break;
+                                }
+                            }
+                            if (!prefix_ok) continue;
+                            size_t indirect_idx = o.steps.size();
+                            for (size_t i = obj_ck.steps.size(); i < o.steps.size(); ++i) {
+                                if (o.steps[i].kind == ContainerStep::Kind::Field) {
+                                    const QualType fty =
+                                        o.steps[i].field ? o.steps[i].field->getType() : QualType();
+                                    if (!fty.isNull() &&
+                                        (fty->isPointerType() || fty->isReferenceType())) {
+                                        break;
+                                    }
+                                } else if (o.steps[i].is_indirect) {
+                                    if (o.steps[i].kind == ContainerStep::Kind::WildcardElem &&
+                                        i > obj_ck.steps.size()) {
+                                        indirect_idx = i;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (indirect_idx >= o.steps.size()) continue;
+                            ContainerKey elem_owner = o;
+                            elem_owner.steps.truncate(indirect_idx);
+                            ContainerKey default_pointee = o;
+                            default_pointee.steps.truncate(indirect_idx + 1);
+                            if (find_smart_ptr_pointee(elem_owner, st)) continue;
+                            if (!another_shared_ptr_must_own(default_pointee, excluded_owners,
+                                                             st)) {
+                                add_unique_container_key(default_to_invalidate, default_pointee);
+                            }
+                        }
+                    }
+                };
+                for (const auto& entry : st.aliases) scan_origins(entry.second.origins);
+                for (const auto& entry : st.tuple_elem_aliases) {
+                    for (const TupleElementAlias& elem : entry.second) {
+                        scan_origins(elem.info.origins);
+                    }
+                }
+                for (const auto& entry : st.exchange_aliases) {
+                    scan_origins(entry.second.info.origins);
+                }
+                for (const auto& entry : st.exchange_tuple_elem_aliases) {
+                    for (const TupleElementAlias& elem : entry.second) {
+                        scan_origins(elem.info.origins);
+                    }
+                }
+            }
+            st.invalidate_containers(default_to_invalidate);
+        }
+    }
+
+    void downgrade_smart_ptr_access(const Expr* e,
+                                    bool is_arrow,
+                                    const CXXRecordDecl* recv_rd,
+                                    bool invalidate_old,
+                                    bool only_mutable_callable,
+                                    CfgState& st) const {
+        if (!e) return;
+        ContainerKeyList cks;
+        extract_container_keys(e, st, cks);
+        if (!cks.empty()) {
+            downgrade_named_smart_ptr_owners(cks, recv_rd, invalidate_old, only_mutable_callable,
+                                             st);
+        }
+        downgrade_temp_smart_ptr_access(e, is_arrow, invalidate_old, st, only_mutable_callable);
     }
 
     void update_temp_smart_ptr_target(const Expr* obj,
@@ -5827,6 +6019,25 @@ private:
             }
             return non_default_args == 1;
         }
+        if (is_std_function_record(crd)) {
+            unsigned non_default_args = 0;
+            const Expr* single_arg = nullptr;
+            for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                const Expr* ca = ctor->getArg(i);
+                if (ca && !isa<CXXDefaultArgExpr>(ca)) {
+                    ++non_default_args;
+                    single_arg = ca;
+                }
+            }
+            if (non_default_args == 1 && single_arg) {
+                const QualType aty = single_arg->getType().getNonReferenceType().getCanonicalType();
+                if (!aty.isNull() && !aty->isNullPtrType() && !aty->isPointerType() &&
+                    !is_std_function_record(aty->getAsCXXRecordDecl())) {
+                    return true;
+                }
+            }
+            return false;
+        }
         if (crd->isInStdNamespace() && is_container_record_type(ty)) {
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
@@ -5997,14 +6208,33 @@ private:
                 }
                 const bool guarantees_retention =
                     ctor_guarantees_smart_ptr_retention(ctor, ty, is_same_type_copy_or_move);
+                const bool fn_ctor_mutates =
+                    !is_same_type_copy_or_move && std_function_ctor_may_mutate(ctor, crd);
+                const bool wrapper_holds_mut_fn =
+                    !is_same_type_copy_or_move && !fn_ctor_mutates &&
+                    record_may_contain_mutable_std_function(crd);
                 for (const auto& dk : col.composite_detach_keys) {
                     set_smart_ptr_pointee_exact(
                         dk.first, SmartPtrPointeeState::make_empty(dk.second), st);
+                }
+                bool any_arg_mut_callable = false;
+                if (wrapper_holds_mut_fn) {
+                    for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                        const Expr* ca = ctor->getArg(i);
+                        if (ca && !isa<CXXDefaultArgExpr>(ca) &&
+                            callable_expr_may_mutate_owned_smart_ptrs(ca)) {
+                            any_arg_mut_callable = true;
+                            break;
+                        }
+                    }
                 }
                 for (SmartPtrPointeeState& sp : col.states) {
                     if (!guarantees_retention) {
                         sp.may_be_empty = true;
                         sp.guaranteed_shared_keys.clear();
+                    }
+                    if (fn_ctor_mutates || any_arg_mut_callable) {
+                        sp.may_mutate_on_call = true;
                     }
                     ts.subobjects.push_back(TempSmartPtrSubobject{std::nullopt, std::move(sp)});
                 }
@@ -6086,12 +6316,526 @@ private:
         Whole = 2,
     };
 
+    static bool is_method_const_receiver(const CXXMethodDecl* md) {
+        if (!md) return false;
+        if (md->isExplicitObjectMemberFunction()) {
+            if (md->getNumParams() < 1) return false;
+            const QualType self_ty = md->getParamDecl(0)->getType();
+            if (self_ty->isReferenceType()) {
+                return self_ty.getNonReferenceType().isConstQualified();
+            }
+            return self_ty.isConstQualified();
+        }
+        return md->isConst();
+    }
+
+    static bool method_invokes_mutable_receiver(const CXXMethodDecl* md, bool is_rvalue_call) {
+        if (!md || md->isStatic()) return false;
+        if (md->isExplicitObjectMemberFunction()) {
+            if (md->getNumParams() < 1) return true;
+            const QualType self_ty = md->getParamDecl(0)->getType();
+            if (self_ty->isReferenceType()) {
+                return !self_ty.getNonReferenceType().isConstQualified();
+            }
+            return is_rvalue_call && !self_ty.isConstQualified();
+        }
+        return !md->isConst();
+    }
+
+    static bool std_function_has_const_signature(const CXXRecordDecl* rd) {
+        if (!is_std_function_record(rd)) return false;
+        const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+        if (!cts || cts->getTemplateArgs().size() < 1 ||
+            cts->getTemplateArgs()[0].getKind() != TemplateArgument::Type) {
+            return false;
+        }
+        const QualType sig = cts->getTemplateArgs()[0].getAsType().getCanonicalType();
+        if (const auto* fpt = sig->getAs<FunctionProtoType>()) {
+            return fpt->isConst();
+        }
+        return false;
+    }
+
+    static bool record_callable_may_mutate_owned_smart_ptrs(const CXXRecordDecl* rd,
+                                                            bool is_rvalue_call = false) {
+        if (!rd) return true;
+        if (is_std_function_record(rd)) return false;
+        if (!rd->hasDefinition()) return true;
+        if (record_has_mutable_smart_ptr_field(rd)) return true;
+        if (rd->isLambda()) {
+            if (const CXXMethodDecl* call_op = rd->getLambdaCallOperator()) {
+                return method_invokes_mutable_receiver(call_op, is_rvalue_call);
+            }
+            return true;
+        }
+        bool found_any = false;
+        auto check_record = [&](auto& self, const CXXRecordDecl* cur, unsigned depth) -> bool {
+            if (!cur || !cur->hasDefinition() || depth > 8) return false;
+            for (const Decl* d : cur->decls()) {
+                const CXXMethodDecl* md = nullptr;
+                if (const auto* m = dyn_cast<CXXMethodDecl>(d)) {
+                    md = m;
+                } else if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(d)) {
+                    md = dyn_cast_or_null<CXXMethodDecl>(ftd->getTemplatedDecl());
+                } else if (const auto* usd = dyn_cast<UsingShadowDecl>(d)) {
+                    const NamedDecl* target = usd->getTargetDecl();
+                    if (const auto* m = dyn_cast_or_null<CXXMethodDecl>(target)) {
+                        md = m;
+                    } else if (const auto* ftd = dyn_cast_or_null<FunctionTemplateDecl>(target)) {
+                        md = dyn_cast_or_null<CXXMethodDecl>(ftd->getTemplatedDecl());
+                    }
+                }
+                if (md && md->getOverloadedOperator() == OO_Call) {
+                    found_any = true;
+                    if (method_invokes_mutable_receiver(md, is_rvalue_call)) {
+                        return true;
+                    }
+                }
+            }
+            for (const CXXBaseSpecifier& base : cur->bases()) {
+                const QualType bty = base.getType().getCanonicalType();
+                if (const CXXRecordDecl* brd = bty->getAsCXXRecordDecl()) {
+                    if (self(self, brd, depth + 1)) return true;
+                }
+            }
+            return false;
+        };
+        if (check_record(check_record, rd, 0)) return true;
+        return !found_any;
+    }
+
+    static bool callable_expr_may_mutate_owned_smart_ptrs(const Expr* e, unsigned depth = 0) {
+        if (!e || depth > 8) return true;
+        const Expr* u = strip_smart_ptr_value_wrappers(e);
+        if (!u) return true;
+        if (const auto* cond = dyn_cast<ConditionalOperator>(u)) {
+            return callable_expr_may_mutate_owned_smart_ptrs(cond->getTrueExpr(), depth + 1) ||
+                   callable_expr_may_mutate_owned_smart_ptrs(cond->getFalseExpr(), depth + 1);
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(u)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return callable_expr_may_mutate_owned_smart_ptrs(bo->getRHS(), depth + 1);
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(u)) {
+            if (call->getNumArgs() == 1 && is_std_identity_ref_call(call)) {
+                return callable_expr_may_mutate_owned_smart_ptrs(call->getArg(0), depth + 1);
+            }
+        }
+        if (const auto* le = dyn_cast<LambdaExpr>(u)) {
+            const CXXMethodDecl* call_op = le->getCallOperator();
+            return !call_op ||
+                   method_invokes_mutable_receiver(call_op, /*is_rvalue_call=*/false);
+        }
+        const QualType ty = u->getType().getNonReferenceType().getCanonicalType();
+        if (ty.isNull() || ty->isNullPtrType()) return false;
+        if (const CXXRecordDecl* rd = ty->getAsCXXRecordDecl()) {
+            if (is_std_function_record(rd)) return false;
+            return record_callable_may_mutate_owned_smart_ptrs(rd, /*is_rvalue_call=*/false);
+        }
+        return false;
+    }
+
+    static bool std_function_ctor_may_mutate(const CXXConstructExpr* ctor,
+                                             const CXXRecordDecl* crd) {
+        if (!ctor || !is_std_function_record(crd) || std_function_has_const_signature(crd)) {
+            return false;
+        }
+        if (ctor->getNumArgs() < 1 || !ctor->getArg(0) || isa<CXXDefaultArgExpr>(ctor->getArg(0))) {
+            return false;
+        }
+        unsigned idx = 0;
+        const QualType a0ty = ctor->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+        if (const CXXRecordDecl* a0rd = a0ty.isNull() ? nullptr : a0ty->getAsCXXRecordDecl()) {
+            if (a0rd->isInStdNamespace() && a0rd->getIdentifier() &&
+                a0rd->getName() == "allocator_arg_t") {
+                idx = 2;
+            }
+        }
+        if (idx >= ctor->getNumArgs() || !ctor->getArg(idx) ||
+            isa<CXXDefaultArgExpr>(ctor->getArg(idx))) {
+            return false;
+        }
+        const Expr* target_arg = ctor->getArg(idx);
+        const QualType tty = target_arg->getType().getNonReferenceType().getCanonicalType();
+        if (const auto* cts = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+                tty.isNull() ? nullptr : tty->getAsCXXRecordDecl())) {
+            if (cts->isInStdNamespace() && cts->getIdentifier() &&
+                cts->getName() == "in_place_type_t" && cts->getTemplateArgs().size() >= 1 &&
+                cts->getTemplateArgs()[0].getKind() == TemplateArgument::Type) {
+                const QualType target_ty =
+                    cts->getTemplateArgs()[0].getAsType().getNonReferenceType().getCanonicalType();
+                return record_callable_may_mutate_owned_smart_ptrs(
+                    target_ty.isNull() ? nullptr : target_ty->getAsCXXRecordDecl(),
+                    /*is_rvalue_call=*/false);
+            }
+        }
+        return callable_expr_may_mutate_owned_smart_ptrs(target_arg);
+    }
+
+    static const Expr* unwrap_std_reference_wrapper_expr(const Expr* e,
+                                                         bool& out_is_const_ref,
+                                                         unsigned depth = 0) {
+        if (!e || depth > 8) return e;
+        const Expr* u = strip_smart_ptr_value_wrappers(e);
+        if (!u) return e;
+        if (const auto* call = dyn_cast<CallExpr>(u)) {
+            if (call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call)) {
+                    return unwrap_std_reference_wrapper_expr(call->getArg(0), out_is_const_ref,
+                                                             depth + 1);
+                }
+                if (const FunctionDecl* callee = call->getDirectCallee();
+                    callee && callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef fname = callee->getName();
+                    if (fname == "ref" || fname == "cref") {
+                        if (fname == "cref") out_is_const_ref = true;
+                        return unwrap_std_reference_wrapper_expr(call->getArg(0), out_is_const_ref,
+                                                                 depth + 1);
+                    }
+                }
+            }
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(u)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* crd = cd ? cd->getParent() : nullptr;
+            if (crd && crd->isInStdNamespace() && crd->getIdentifier() &&
+                crd->getName() == "reference_wrapper" && ctor->getNumArgs() == 1 &&
+                (!cd || !cd->isCopyOrMoveConstructor())) {
+                if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(crd);
+                    cts && cts->getTemplateArgs().size() >= 1 &&
+                    cts->getTemplateArgs()[0].getKind() == TemplateArgument::Type &&
+                    cts->getTemplateArgs()[0].getAsType().isConstQualified()) {
+                    out_is_const_ref = true;
+                }
+                return unwrap_std_reference_wrapper_expr(ctor->getArg(0), out_is_const_ref,
+                                                         depth + 1);
+            }
+        }
+        return e;
+    }
+
+    static bool record_has_mutable_smart_ptr_field(const CXXRecordDecl* rd, unsigned depth = 0) {
+        if (!rd || !rd->hasDefinition() || rd->isInStdNamespace() || depth > 4) return false;
+        for (const FieldDecl* fd : rd->fields()) {
+            if (!fd || fd->getType()->isReferenceType()) continue;
+            if (fd->isMutable() && type_may_contain_owning_smart_ptr(fd->getType())) {
+                return true;
+            }
+            const QualType fty = fd->getType().getCanonicalType();
+            if (const CXXRecordDecl* frd = fty->getAsCXXRecordDecl()) {
+                if (record_has_mutable_smart_ptr_field(frd, depth + 1)) return true;
+            }
+        }
+        for (const CXXBaseSpecifier& base : rd->bases()) {
+            const QualType bty = base.getType().getCanonicalType();
+            if (const CXXRecordDecl* brd = bty->getAsCXXRecordDecl()) {
+                if (record_has_mutable_smart_ptr_field(brd, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool record_may_contain_mutable_std_function(const CXXRecordDecl* rd,
+                                                        unsigned depth = 0) {
+        if (!rd || depth > 4) return false;
+        if (is_std_function_record(rd)) return !std_function_has_const_signature(rd);
+        if (rd->isInStdNamespace() && rd->getIdentifier()) {
+            const llvm::StringRef name = rd->getName();
+            if (name == "any") return true;
+            if (const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                if (name == "vector" || name == "deque" || name == "list" ||
+                    name == "forward_list" || name == "set" || name == "multiset" ||
+                    name == "unordered_set" || name == "unordered_multiset" ||
+                    name == "flat_set" || name == "flat_multiset" || name == "array" ||
+                    name == "stack" || name == "queue" || name == "priority_queue" ||
+                    name == "optional" || name == "expected" || name == "variant" ||
+                    name == "pair" || name == "tuple" || name == "map" || name == "multimap" ||
+                    name == "unordered_map" || name == "unordered_multimap" ||
+                    name == "flat_map" || name == "flat_multimap") {
+                    const TemplateArgumentList& targs = cts->getTemplateArgs();
+                    for (unsigned i = 0; i < targs.size(); ++i) {
+                        if (targs[i].getKind() == TemplateArgument::Type &&
+                            type_may_contain_mutable_std_function(targs[i].getAsType(),
+                                                                  depth + 1)) {
+                            return true;
+                        }
+                        if (targs[i].getKind() == TemplateArgument::Pack) {
+                            for (const TemplateArgument& pa : targs[i].pack_elements()) {
+                                if (pa.getKind() == TemplateArgument::Type &&
+                                    type_may_contain_mutable_std_function(pa.getAsType(),
+                                                                          depth + 1)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+            return false;
+        }
+        if (rd->hasDefinition()) {
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd && !fd->getType()->isReferenceType() &&
+                    type_may_contain_mutable_std_function(fd->getType(), depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool type_may_contain_mutable_std_function(QualType qt, unsigned depth = 0) {
+        if (qt.isNull() || depth > 4) return false;
+        qt = qt.getNonReferenceType().getCanonicalType();
+        if (const auto* cat = dyn_cast<ConstantArrayType>(qt.getTypePtr())) {
+            return type_may_contain_mutable_std_function(cat->getElementType(), depth + 1);
+        }
+        return record_may_contain_mutable_std_function(qt->getAsCXXRecordDecl(), depth);
+    }
+
+    static bool is_non_mutating_std_arg_call(const FunctionDecl* callee) {
+        if (!callee) return false;
+        if (callee->getBuiltinID() == Builtin::BI__builtin_addressof) return true;
+        if (!callee->getIdentifier()) return false;
+        if (!callee->isInStdNamespace() && !is_in_std_ranges_namespace(callee)) return false;
+        const llvm::StringRef name = callee->getName();
+        return name == "move" || name == "forward" || name == "move_if_noexcept" ||
+               name == "forward_like" || name == "as_const" || name == "addressof" ||
+               name == "launder" || name == "to_address" || name == "ref" || name == "cref" ||
+               name == "tie" || name == "forward_as_tuple" || name == "make_pair" ||
+               name == "make_tuple" || name == "get" || name == "get_if" || name == "any_cast" ||
+               name == "begin" || name == "end" || name == "rbegin" || name == "rend" ||
+               name == "cbegin" || name == "cend" || name == "crbegin" || name == "crend" ||
+               name == "data" || name == "cdata" || name == "size" || name == "ssize" ||
+               name == "empty" || name == "distance" || name == "next" || name == "prev" ||
+               name == "back_inserter" || name == "front_inserter" || name == "inserter" ||
+               name == "static_pointer_cast" || name == "dynamic_pointer_cast" ||
+               name == "const_pointer_cast" || name == "reinterpret_pointer_cast";
+    }
+
+    static bool is_unique_key_map_record(const CXXRecordDecl* rd) {
+        if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) return false;
+        const llvm::StringRef name = rd->getName();
+        return name == "map" || name == "unordered_map" || name == "flat_map";
+    }
+
+    std::optional<ContainerStep> extract_map_method_key_step(const CXXMethodDecl* md,
+                                                             const CXXRecordDecl* recv_rd,
+                                                             const CXXMemberCallExpr* mcall) const {
+        if (!md || !md->getIdentifier() || !mcall || !is_unique_key_map_record(recv_rd)) {
+            return std::nullopt;
+        }
+        const llvm::StringRef name = md->getName();
+        const Expr* key_arg = nullptr;
+        if (name == "insert_or_assign") {
+            if (mcall->getNumArgs() == 2) {
+                key_arg = mcall->getArg(0);
+            } else if (mcall->getNumArgs() == 3) {
+                key_arg = mcall->getArg(1);
+            }
+        } else if (name == "try_emplace") {
+            if (mcall->getNumArgs() >= 2 && mcall->getArg(0) &&
+                is_iterator_like_type(mcall->getArg(0)->getType())) {
+                key_arg = mcall->getArg(1);
+            } else if (mcall->getNumArgs() >= 1) {
+                key_arg = mcall->getArg(0);
+            }
+        } else if (name == "emplace") {
+            if (mcall->getNumArgs() == 2 && mcall->getArg(0) &&
+                !is_iterator_like_type(mcall->getArg(0)->getType())) {
+                const QualType a0ty =
+                    mcall->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+                const CXXRecordDecl* a0rd = a0ty.isNull() ? nullptr : a0ty->getAsCXXRecordDecl();
+                const bool is_pair_or_piecewise =
+                    a0rd && a0rd->isInStdNamespace() && a0rd->getIdentifier() &&
+                    (a0rd->getName() == "pair" || a0rd->getName() == "piecewise_construct_t");
+                if (!is_pair_or_piecewise) {
+                    key_arg = mcall->getArg(0);
+                }
+            }
+        }
+        if (!key_arg || isa<CXXDefaultArgExpr>(key_arg)) return std::nullopt;
+        return extract_subscript_step(key_arg, /*indirect=*/false);
+    }
+
+    void extract_ref_callable_targets(const Expr* e,
+                                      const CfgState& st,
+                                      RefCallableTargetList& out,
+                                      unsigned depth = 0) const {
+        if (!e || depth > 8) return;
+        const Expr* u = strip_smart_ptr_value_wrappers(e);
+        if (!u) return;
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(u)) {
+            extract_ref_callable_targets(cond->getTrueExpr(), st, out, depth + 1);
+            extract_ref_callable_targets(cond->getFalseExpr(), st, out, depth + 1);
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(u)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_ref_callable_targets(bo->getRHS(), st, out, depth + 1);
+                return;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(u)) {
+            if (call->getNumArgs() == 1 && is_std_identity_ref_call(call)) {
+                extract_ref_callable_targets(call->getArg(0), st, out, depth + 1);
+                return;
+            }
+        }
+
+        bool rw_const = false;
+        const Expr* unwrapped_rw = unwrap_std_reference_wrapper_expr(u, rw_const);
+        if (unwrapped_rw && unwrapped_rw != u) {
+            ContainerKeyList cks;
+            extract_container_keys(unwrapped_rw, st, cks);
+            const CXXRecordDecl* target_rd = unwrapped_receiver_record(unwrapped_rw, false);
+            const bool target_const =
+                rw_const || unwrapped_rw->getType().getNonReferenceType().isConstQualified();
+            const bool only_mut =
+                target_const || is_std_function_record(target_rd) ||
+                !record_callable_may_mutate_owned_smart_ptrs(target_rd, /*is_rvalue_call=*/false);
+            for (const ContainerKey& ck : cks) {
+                add_unique_ref_callable_target(out, RefCallableTarget{ck, target_rd, only_mut});
+            }
+            return;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(u)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* crd = cd ? cd->getParent() : nullptr;
+            if (is_std_function_record(crd) || is_std_reference_wrapper_type(ctor->getType())) {
+                const bool force_const =
+                    is_std_function_record(crd) && std_function_has_const_signature(crd);
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const Expr* ca = ctor->getArg(i);
+                    if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
+                    RefCallableTargetList sub;
+                    extract_ref_callable_targets(ca, st, sub, depth + 1);
+                    for (RefCallableTarget& t : sub) {
+                        if (force_const) t.only_mutable_callable = true;
+                        add_unique_ref_callable_target(out, t);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Check tracked `std::reference_wrapper` / `std::function` variables in `st`.
+        ContainerKeyList src_cks;
+        extract_container_keys(u, st, src_cks);
+        for (const ContainerKey& sk : src_cks) {
+            for (const auto& entry : st.ref_callable_targets) {
+                if (sk.is_prefix_of(entry.first) || entry.first.is_prefix_of(sk)) {
+                    for (const RefCallableTarget& t : entry.second) {
+                        add_unique_ref_callable_target(out, t);
+                    }
+                }
+            }
+        }
+    }
+
+    static void set_ref_callable_targets_for_keys(const ContainerKeyList& dst_cks,
+                                                  bool dst_may_unknown,
+                                                  const RefCallableTargetList& targets,
+                                                  CfgState& st) {
+        if (dst_cks.empty()) return;
+        const bool exact_dst = is_exact_single_container_key(dst_cks) && !dst_may_unknown;
+        if (exact_dst) {
+            st.ref_callable_targets.erase(
+                std::remove_if(st.ref_callable_targets.begin(), st.ref_callable_targets.end(),
+                               [&](const std::pair<ContainerKey, RefCallableTargetList>& entry) {
+                                   return dst_cks[0].is_prefix_of(entry.first);
+                               }),
+                st.ref_callable_targets.end());
+        }
+        if (targets.empty()) return;
+        for (const ContainerKey& dk : dst_cks) {
+            bool found = false;
+            for (auto& entry : st.ref_callable_targets) {
+                if (entry.first == dk) {
+                    found = true;
+                    for (const RefCallableTarget& t : targets) {
+                        add_unique_ref_callable_target(entry.second, t);
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                st.ref_callable_targets.emplace_back(dk, targets);
+            }
+        }
+    }
+
+    void downgrade_ref_callable_targets_for_expr(const Expr* e, CfgState& st) const {
+        if (!e || st.ref_callable_targets.empty()) return;
+        ContainerKeyList cks;
+        extract_container_keys(e, st, cks);
+        if (cks.empty()) return;
+        RefCallableTargetList matched;
+        for (const ContainerKey& ck : cks) {
+            for (const auto& entry : st.ref_callable_targets) {
+                if (ck.is_prefix_of(entry.first) || entry.first.is_prefix_of(ck)) {
+                    for (const RefCallableTarget& t : entry.second) {
+                        add_unique_ref_callable_target(matched, t);
+                    }
+                }
+            }
+        }
+        for (const RefCallableTarget& t : matched) {
+            const ContainerKeyList single{t.key};
+            downgrade_named_smart_ptr_owners(single, t.record, /*invalidate_old=*/true,
+                                             t.only_mutable_callable, st);
+        }
+    }
+
+    void downgrade_potentially_mutated_call_arg(const Expr* arg,
+                                                QualType param_ty,
+                                                bool allow_ref_wrapper_target,
+                                                CfgState& st) const {
+        if (!arg || param_ty.isNull()) return;
+        const QualType canon = param_ty.getCanonicalType();
+        if (canon->isReferenceType()) {
+            const QualType pointee = canon.getNonReferenceType();
+            const CXXRecordDecl* arg_rd = unwrapped_receiver_record(arg, false);
+            if (!pointee.isConstQualified() || record_has_mutable_smart_ptr_field(arg_rd)) {
+                downgrade_smart_ptr_access(arg, /*is_arrow=*/false, arg_rd,
+                                           /*invalidate_old=*/true,
+                                           /*only_mutable_callable=*/false, st);
+            }
+        } else if (canon->isPointerType() && !canon->isFunctionPointerType()) {
+            const QualType pointee = canon->getPointeeType();
+            const CXXRecordDecl* arg_rd = unwrapped_receiver_record(arg, true);
+            if (!pointee.isConstQualified() || record_has_mutable_smart_ptr_field(arg_rd)) {
+                downgrade_smart_ptr_access(arg, /*is_arrow=*/true, arg_rd,
+                                           /*invalidate_old=*/true,
+                                           /*only_mutable_callable=*/false, st);
+            }
+        }
+        if (allow_ref_wrapper_target) {
+            RefCallableTargetList ref_targets;
+            extract_ref_callable_targets(arg, st, ref_targets);
+            for (const RefCallableTarget& t : ref_targets) {
+                const ContainerKeyList single{t.key};
+                downgrade_named_smart_ptr_owners(single, t.record, /*invalidate_old=*/true,
+                                                 t.only_mutable_callable, st);
+            }
+        }
+    }
+
     static bool is_temp_smart_ptr_ownership_preserving_method(const CXXMethodDecl* md,
                                                               const CXXRecordDecl* recv_rd) {
-        if (!md || md->isConst()) return true;
+        if (!md) return true;
+        if (is_method_const_receiver(md)) {
+            const CXXRecordDecl* eff_rd = recv_rd ? recv_rd : md->getParent();
+            return !record_has_mutable_smart_ptr_field(eff_rd);
+        }
         if (!recv_rd || !recv_rd->isInStdNamespace()) return false;
         const OverloadedOperatorKind ook = md->getOverloadedOperator();
         if (ook == OO_Star || ook == OO_Arrow || ook == OO_Subscript) return true;
+        if (ook == OO_Call && is_std_function_record(recv_rd)) return true;
         if (!md->getIdentifier()) return false;
         const llvm::StringRef name = md->getName();
         if (name == "emplace") {
@@ -6099,16 +6843,177 @@ private:
         }
         return name == "begin" || name == "end" || name == "rbegin" || name == "rend" ||
                name == "cbegin" || name == "cend" || name == "crbegin" || name == "crend" ||
+               name == "before_begin" || name == "cbefore_begin" ||
                name == "data" || name == "front" || name == "back" || name == "at" ||
                name == "top" || name == "value" || name == "error" || name == "find" ||
                name == "lower_bound" || name == "upper_bound" || name == "equal_range" ||
-               name == "get" || name == "use_count" || name == "empty" || name == "size" ||
+               name == "get" || name == "get_deleter" || name == "use_count" || name == "empty" ||
+               name == "size" || name == "capacity" || name == "max_size" ||
+               name == "bucket_count" || name == "load_factor" || name == "count" ||
+               name == "contains" || name == "index" || name == "valueless_by_exception" ||
                name == "has_value" || name == "reserve" || name == "shrink_to_fit" ||
+               name == "rehash" || name == "max_load_factor" || name == "sort" ||
+               name == "reverse" || name == "merge" || name == "splice" ||
+               name == "splice_after" ||
                name == "push_back" || name == "emplace_back" || name == "push_front" ||
                name == "emplace_front" || name == "push" || name == "insert" ||
-               name == "insert_after" || name == "emplace_after" || name == "emplace_hint" ||
-               name == "try_emplace" || name == "push_range" || name == "append_range" ||
-               name == "prepend_range" || name == "insert_range" || name == "insert_range_after";
+               name == "insert_after" || name == "emplace_after" ||
+               name == "emplace_hint" || name == "try_emplace" || name == "push_range" ||
+               name == "append_range" || name == "prepend_range" || name == "insert_range" ||
+               name == "insert_range_after";
+    }
+
+    void handle_method_or_callable_receiver_downgrade(const Expr* recv_expr,
+                                                      bool is_arrow,
+                                                      const CXXMethodDecl* md,
+                                                      const CXXRecordDecl* recv_rd,
+                                                      CfgState& st) const {
+        if (!recv_expr || !md) return;
+        const CXXRecordDecl* eff_rd = recv_rd ? recv_rd : md->getParent();
+        const OverloadedOperatorKind ook = md->getOverloadedOperator();
+        if (ook == OO_Call && !is_arrow &&
+            is_std_reference_wrapper_type(recv_expr->getType())) {
+            bool rw_const = false;
+            const Expr* target = unwrap_std_reference_wrapper_expr(recv_expr, rw_const);
+            if (target && target != recv_expr) {
+                const CXXRecordDecl* target_rd = unwrapped_receiver_record(target, false);
+                const bool target_const =
+                    rw_const || target->getType().getNonReferenceType().isConstQualified();
+                const bool only_mut =
+                    target_const || is_std_function_record(target_rd) ||
+                    !record_callable_may_mutate_owned_smart_ptrs(target_rd,
+                                                                 /*is_rvalue_call=*/false);
+                downgrade_smart_ptr_access(target, /*is_arrow=*/false, target_rd,
+                                           /*invalidate_old=*/true, only_mut, st);
+            } else {
+                downgrade_ref_callable_targets_for_expr(recv_expr, st);
+            }
+            return;
+        }
+        const bool preserves = is_temp_smart_ptr_ownership_preserving_method(md, eff_rd);
+        if (!preserves || ook == OO_Call) {
+            const bool only_mut = preserves;
+            downgrade_smart_ptr_access(recv_expr, is_arrow, eff_rd, /*invalidate_old=*/true,
+                                       only_mut, st);
+        }
+        if (ook == OO_Call) {
+            downgrade_ref_callable_targets_for_expr(recv_expr, st);
+        }
+    }
+
+    void handle_pmf_invocation_downgrade(const Expr* pmf_expr,
+                                         const Expr* recv_expr,
+                                         bool recv_is_ptr,
+                                         CfgState& st) const {
+        if (!pmf_expr || !recv_expr) return;
+        const QualType pmf_ty = pmf_expr->getType().getNonReferenceType().getCanonicalType();
+        const auto* mpt = pmf_ty->getAs<MemberPointerType>();
+        if (!mpt || !mpt->isMemberFunctionPointerType()) return;
+        const auto* fpt = mpt->getPointeeType()->getAs<FunctionProtoType>();
+
+        const CXXMethodDecl* target_md = nullptr;
+        const Expr* u_pmf = strip_transparent(pmf_expr);
+        while (const auto* cast = dyn_cast_or_null<CastExpr>(u_pmf)) {
+            u_pmf = strip_transparent(cast->getSubExpr());
+        }
+        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(u_pmf)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                if (const auto* dre =
+                        dyn_cast_or_null<DeclRefExpr>(strip_transparent(uo->getSubExpr()))) {
+                    target_md = dyn_cast_or_null<CXXMethodDecl>(dre->getDecl());
+                }
+            }
+        }
+
+        bool rw_const = false;
+        const Expr* eff_recv =
+            recv_is_ptr ? recv_expr : unwrap_std_reference_wrapper_expr(recv_expr, rw_const);
+        const bool eff_arrow =
+            recv_is_ptr || eff_recv->getType().getNonReferenceType()->isPointerType();
+        const CXXRecordDecl* recv_rd = unwrapped_receiver_record(eff_recv, eff_arrow);
+
+        // If `recv_expr` is an owning smart pointer (e.g. `std::invoke(&Widget::drop, sp)`),
+        // invoking a member of `Widget` operates on `*sp`, not on `sp`'s own pointer slot.
+        if (is_std_owning_smart_ptr_record(recv_rd)) {
+            const CXXRecordDecl* mpt_cls = mpt->getMostRecentCXXRecordDecl();
+            if (mpt_cls && recv_rd != mpt_cls && !recv_rd->isDerivedFrom(mpt_cls)) {
+                return;
+            }
+        }
+
+        if (target_md) {
+            handle_method_or_callable_receiver_downgrade(eff_recv, eff_arrow, target_md, recv_rd,
+                                                         st);
+            return;
+        }
+        if (fpt) {
+            if (!fpt->isConst()) {
+                downgrade_smart_ptr_access(eff_recv, eff_arrow, recv_rd, /*invalidate_old=*/true,
+                                           /*only_mutable_callable=*/false, st);
+            } else if (is_std_function_record(recv_rd)) {
+                downgrade_smart_ptr_access(eff_recv, eff_arrow, recv_rd, /*invalidate_old=*/true,
+                                           /*only_mutable_callable=*/true, st);
+            }
+        }
+    }
+
+    void handle_std_invoke_smart_ptr_effects(const CallExpr* call,
+                                             bool is_std_apply,
+                                             CfgState& st) const {
+        if (!call || call->getNumArgs() < 1) return;
+        const Expr* fn_arg = call->getArg(0);
+        if (!fn_arg) return;
+        const QualType fn_ty = fn_arg->getType().getNonReferenceType().getCanonicalType();
+        if (fn_ty->isMemberFunctionPointerType()) {
+            if (!is_std_apply && call->getNumArgs() >= 2) {
+                handle_pmf_invocation_downgrade(fn_arg, call->getArg(1), /*recv_is_ptr=*/false, st);
+            }
+            return;
+        }
+        if (fn_ty->isMemberDataPointerType()) return;
+
+        bool rw_const = false;
+        const Expr* eff_fn = unwrap_std_reference_wrapper_expr(fn_arg, rw_const);
+        if (!eff_fn) return;
+        if (eff_fn == fn_arg && is_std_reference_wrapper_type(eff_fn->getType())) {
+            downgrade_ref_callable_targets_for_expr(eff_fn, st);
+            return;
+        }
+        const QualType eff_ty = eff_fn->getType().getNonReferenceType().getCanonicalType();
+        const CXXRecordDecl* eff_rd = eff_ty.isNull() ? nullptr : eff_ty->getAsCXXRecordDecl();
+        if (eff_rd) {
+            const bool is_const_recv =
+                rw_const || eff_fn->getType().getNonReferenceType().isConstQualified();
+            const bool is_rvalue_call =
+                !fn_arg->isLValue() && !is_std_reference_wrapper_type(fn_arg->getType());
+            const bool only_mut =
+                is_const_recv || is_std_function_record(eff_rd) ||
+                !record_callable_may_mutate_owned_smart_ptrs(eff_rd, is_rvalue_call);
+            downgrade_smart_ptr_access(eff_fn, /*is_arrow=*/false, eff_rd, /*invalidate_old=*/true,
+                                       only_mut, st);
+            downgrade_ref_callable_targets_for_expr(eff_fn, st);
+            if (const auto* temp_le =
+                    dyn_cast_or_null<LambdaExpr>(strip_smart_ptr_value_wrappers(eff_fn))) {
+                if (!cfg_temp_dtor_subexprs.count(temp_le)) {
+                    destroy_temporary_lambda_smart_ptrs(temp_le, st);
+                }
+            }
+        }
+        // For `std::invoke(fn, args...)` (not `std::apply`), if `fn` has a known function-pointer
+        // or direct-function prototype with non-const ref/ptr parameters, downgrade matching args.
+        if (!is_std_apply && call->getNumArgs() >= 2) {
+            const FunctionProtoType* fpt = eff_ty->getAs<FunctionProtoType>();
+            if (!fpt && eff_ty->isPointerType()) {
+                fpt = eff_ty->getPointeeType()->getAs<FunctionProtoType>();
+            }
+            if (fpt) {
+                for (unsigned i = 1; i < call->getNumArgs() && (i - 1) < fpt->getNumParams(); ++i) {
+                    downgrade_potentially_mutated_call_arg(call->getArg(i),
+                                                           fpt->getParamType(i - 1),
+                                                           /*allow_ref_wrapper_target=*/true, st);
+                }
+            }
+        }
     }
 
     static ContainerElemDestructionKind container_elem_destruction_kind(
@@ -6568,6 +7473,11 @@ private:
                 !is_same_type_copy_or_move;
             const bool guarantees_retention =
                 ctor_guarantees_smart_ptr_retention(ctor, ctor_ty, is_same_type_copy_or_move);
+            const bool fn_ctor_mutates =
+                !is_same_type_copy_or_move && std_function_ctor_may_mutate(ctor, crd);
+            const bool wrapper_holds_mut_fn =
+                !is_same_type_copy_or_move && !fn_ctor_mutates &&
+                record_may_contain_mutable_std_function(crd);
             const size_t start_idx = out.states.size();
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
@@ -6581,13 +7491,24 @@ private:
                     !ca->isLValue() ||
                     (cp && cp->getType()->isRValueReferenceType() &&
                      !cp->getType().getNonReferenceType().isConstQualified());
+                const size_t arg_start = out.states.size();
                 collect_inserted_smart_ptr_states(ca, child_moved, allow_raw_ptr_adopt,
                                                   raw_adopt_is_shared, st, out, depth + 1);
+                if (wrapper_holds_mut_fn && callable_expr_may_mutate_owned_smart_ptrs(ca)) {
+                    for (size_t k = arg_start; k < out.states.size(); ++k) {
+                        out.states[k].may_mutate_on_call = true;
+                    }
+                }
             }
             if (!guarantees_retention) {
                 for (size_t k = start_idx; k < out.states.size(); ++k) {
                     out.states[k].may_be_empty = true;
                     out.states[k].guaranteed_shared_keys.clear();
+                }
+            }
+            if (fn_ctor_mutates) {
+                for (size_t k = start_idx; k < out.states.size(); ++k) {
+                    out.states[k].may_mutate_on_call = true;
                 }
             }
             return;
@@ -6647,7 +7568,9 @@ private:
         bool obj_may_unknown,
         const llvm::SmallVectorImpl<SmartPtrPointeeState>& states,
         bool shift_const_indices,
-        CfgState& st) {
+        CfgState& st,
+        const std::optional<ContainerStep>& key_step = std::nullopt,
+        bool overwrites_key = false) {
         if (obj_cks.empty()) return;
         const bool exact_container = is_exact_single_container_key(obj_cks) && !obj_may_unknown;
 
@@ -6687,10 +7610,40 @@ private:
         }
 
         if (states.empty()) return;
+        const bool use_const_key =
+            key_step && key_step->kind == ContainerStep::Kind::ConstIndex && !shift_const_indices;
         for (const ContainerKey& obj_ck : obj_cks) {
             if (obj_ck.steps.size() >= kMaxContainerPathDepth) continue;
             ContainerKey elem_ck = obj_ck;
-            elem_ck.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+            elem_ck.steps.push_back(
+                use_const_key ? *key_step : ContainerStep::make_wildcard(/*indirect=*/false));
+            if (use_const_key && exact_container && is_exact_container_key(elem_ck) &&
+                states.size() == 1) {
+                const SmartPtrPointeeState& s = states[0];
+                if (s.keys.empty() && !s.has_stored_alias) continue;
+                bool has_wildcard_sibling = false;
+                for (const auto& entry : st.smart_ptr_pointees) {
+                    if (entry.first.steps.size() == obj_ck.steps.size() + 1 &&
+                        obj_ck.is_prefix_of(entry.first) &&
+                        entry.first.steps.back().kind == ContainerStep::Kind::WildcardElem) {
+                        has_wildcard_sibling = true;
+                        break;
+                    }
+                }
+                if (overwrites_key) {
+                    set_smart_ptr_pointee_exact(elem_ck, s, st);
+                } else if (auto* existing = find_smart_ptr_pointee_mut(elem_ck, st)) {
+                    existing->join_from(s);
+                } else {
+                    SmartPtrPointeeState stored = s;
+                    if (has_wildcard_sibling) {
+                        stored.may_be_empty = true;
+                        stored.guaranteed_shared_keys.clear();
+                    }
+                    set_smart_ptr_pointee_exact(elem_ck, stored, st);
+                }
+                continue;
+            }
             for (const SmartPtrPointeeState& s : states) {
                 if (s.keys.empty() && !s.has_stored_alias) continue;
                 if (auto* existing = find_smart_ptr_pointee_mut(elem_ck, st)) {
@@ -7284,6 +8237,16 @@ private:
             set_smart_ptr_pointee_exact(dk.first, SmartPtrPointeeState::make_empty(dk.second), st);
         }
 
+        if (rhs && record_may_contain_mutable_std_function(lhs_recv_rd) &&
+            callable_expr_may_mutate_owned_smart_ptrs(rhs)) {
+            for (auto& entry : rhs_subtrees) {
+                entry.second.may_mutate_on_call = true;
+            }
+            for (SmartPtrPointeeState& s : incoming.states) {
+                s.may_mutate_on_call = true;
+            }
+        }
+
         // Destroy old elements owned by `lhs`.
         destroy_container_elem_smart_ptrs(lhs_cks, lhs_may_unknown, lhs_recv_rd,
                                           /*whole_container=*/true, st);
@@ -7413,6 +8376,9 @@ private:
         // containers, or nested closures holding smart pointers) with the closure's capture
         // fields under `dst_ck`.
         if (const auto* le = dyn_cast<LambdaExpr>(stripped)) {
+            const bool mark_mut_fn =
+                is_std_function_record(rd) && !std_function_has_const_signature(rd) &&
+                callable_expr_may_mutate_owned_smart_ptrs(le);
             for_each_lambda_by_value_capture(
                 le, [&](const FieldDecl* fd, const LambdaCapture&, const Expr* cap_init) {
                     if (dst_ck.steps.size() >= kMaxContainerPathDepth) return;
@@ -7421,6 +8387,13 @@ private:
                     install_smart_ptr_subobjects_from_expr(field_ck, fd->getType(), cap_init, st,
                                                            depth + 1);
                 });
+            if (mark_mut_fn) {
+                for (auto& entry : st.smart_ptr_pointees) {
+                    if (dst_ck.is_prefix_of(entry.first)) {
+                        entry.second.may_mutate_on_call = true;
+                    }
+                }
+            }
             return;
         }
 
@@ -7517,6 +8490,11 @@ private:
             bool direct_sp_is_shared = false;
             const bool direct_sp_elem =
                 container_direct_smart_ptr_elem_info(crd, direct_sp_is_shared);
+            const bool fn_ctor_mutates =
+                !is_same_type_copy_or_move && std_function_ctor_may_mutate(ctor, crd);
+            const bool wrapper_holds_mut_fn =
+                !is_same_type_copy_or_move && !fn_ctor_mutates &&
+                record_may_contain_mutable_std_function(crd);
             InsertedSmartPtrCollection incoming;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
@@ -7527,14 +8505,25 @@ private:
                     !ca->isLValue() ||
                     (cp && cp->getType()->isRValueReferenceType() &&
                      !cp->getType().getNonReferenceType().isConstQualified());
+                const size_t arg_start = incoming.states.size();
                 collect_inserted_smart_ptr_states(ca, child_moved,
                                                   /*allow_raw_ptr_adopt=*/direct_sp_elem &&
                                                       is_std_inline_owning_wrapper_record(crd),
                                                   direct_sp_is_shared, st, incoming);
+                if (wrapper_holds_mut_fn && callable_expr_may_mutate_owned_smart_ptrs(ca)) {
+                    for (size_t k = arg_start; k < incoming.states.size(); ++k) {
+                        incoming.states[k].may_mutate_on_call = true;
+                    }
+                }
             }
             for (const auto& dk : incoming.composite_detach_keys) {
                 set_smart_ptr_pointee_exact(dk.first, SmartPtrPointeeState::make_empty(dk.second),
                                             st);
+            }
+            if (fn_ctor_mutates) {
+                for (SmartPtrPointeeState& s : incoming.states) {
+                    s.may_mutate_on_call = true;
+                }
             }
             if (!incoming.states.empty()) {
                 store_container_elem_smart_ptrs(dst_cks, /*obj_may_unknown=*/false,
@@ -7619,14 +8608,32 @@ private:
                                return entry.first.base == cvd;
                            }),
             st.weak_ptr_pointees.end());
+        st.ref_callable_targets.erase(
+            std::remove_if(st.ref_callable_targets.begin(), st.ref_callable_targets.end(),
+                           [&](const std::pair<ContainerKey, RefCallableTargetList>& entry) {
+                               return entry.first.base == cvd;
+                           }),
+            st.ref_callable_targets.end());
 
         const QualType vty = cvd->getType();
         const bool is_ext_temp = is_lifetime_extended_temp_ref(dyn_cast<VarDecl>(cvd));
         if (vty.isNull() || (vty->isReferenceType() && !is_ext_temp)) return;
-        install_smart_ptr_subobjects_from_expr(ContainerKey{cvd, {}}, vty.getNonReferenceType(),
-                                               init, st);
-        install_weak_ptr_subobjects_from_expr(ContainerKey{cvd, {}}, vty.getNonReferenceType(),
-                                              init, st);
+        const QualType non_ref_vty = vty.getNonReferenceType();
+        const CXXRecordDecl* vrd = non_ref_vty.getCanonicalType()->getAsCXXRecordDecl();
+        if (init && (is_std_reference_wrapper_type(non_ref_vty) || is_std_function_record(vrd) ||
+                     record_may_contain_mutable_std_function(vrd))) {
+            RefCallableTargetList ref_targets;
+            extract_ref_callable_targets(init, st, ref_targets);
+            if (!ref_targets.empty()) {
+                if (is_std_function_record(vrd) && std_function_has_const_signature(vrd)) {
+                    for (RefCallableTarget& t : ref_targets) t.only_mutable_callable = true;
+                }
+                set_ref_callable_targets_for_keys(ContainerKeyList{ContainerKey{cvd, {}}},
+                                                  /*dst_may_unknown=*/false, ref_targets, st);
+            }
+        }
+        install_smart_ptr_subobjects_from_expr(ContainerKey{cvd, {}}, non_ref_vty, init, st);
+        install_weak_ptr_subobjects_from_expr(ContainerKey{cvd, {}}, non_ref_vty, init, st);
     }
 
     void update_smart_ptr_for_decomposition(const DecompositionDecl* dd,
@@ -7869,6 +8876,12 @@ private:
                                return llvm::is_contained(dying_bases, entry.first.base);
                            }),
             st.weak_ptr_pointees.end());
+        st.ref_callable_targets.erase(
+            std::remove_if(st.ref_callable_targets.begin(), st.ref_callable_targets.end(),
+                           [&](const std::pair<ContainerKey, RefCallableTargetList>& entry) {
+                               return llvm::is_contained(dying_bases, entry.first.base);
+                           }),
+            st.ref_callable_targets.end());
 
         const ContainerKeyList empty_excl;
         for (const auto& entry : destroyed) {
@@ -16061,8 +17074,10 @@ private:
         }
     }
 
-    void consume_moved_expr(const Expr* arg, CfgState& st) const {
-        consume_temp_smart_ptr_expr(arg, st);
+    void consume_moved_expr(const Expr* arg, CfgState& st, bool consume_temp = true) const {
+        if (consume_temp) {
+            consume_temp_smart_ptr_expr(arg, st);
+        }
         ConsumedMoveUpdateList moved_keys;
         collect_consumed_move_states(arg, st, moved_keys);
         for (const ConsumedMoveUpdate& entry : moved_keys) {
@@ -18422,6 +19437,19 @@ private:
                 } else {
                     handle_container_smart_ptr_assignment(lhs, rhs, assign_md, lhs_cks, lhs_recv_rd,
                                                           st);
+                    if (is_std_function_record(lhs_recv_rd) ||
+                        is_std_reference_wrapper_type(lhs_ty) ||
+                        record_may_contain_mutable_std_function(lhs_recv_rd)) {
+                        RefCallableTargetList ref_targets;
+                        extract_ref_callable_targets(rhs, st, ref_targets);
+                        if (is_std_function_record(lhs_recv_rd) &&
+                            std_function_has_const_signature(lhs_recv_rd)) {
+                            for (RefCallableTarget& t : ref_targets) t.only_mutable_callable = true;
+                        }
+                        set_ref_callable_targets_for_keys(lhs_cks,
+                                                          expr_container_may_be_unknown(lhs, st),
+                                                          ref_targets, st);
+                    }
                 }
                 const bool lhs_may_unk = expr_container_may_be_unknown(lhs, st);
                 const Expr* rhs_src = strip_smart_ptr_value_wrappers(rhs);
@@ -19011,6 +20039,8 @@ private:
                         (cd->isMoveConstructor() && i == 0) ||
                         (param && param->getType()->isRValueReferenceType() &&
                          !param->getType().getNonReferenceType().isConstQualified());
+                    const bool is_user_non_copy_move_ctor =
+                        rd && !rd->isInStdNamespace() && !cd->isCopyOrMoveConstructor();
                     if (consumes) {
                         if (is_std_owning_smart_ptr_record(rd) && i == 0) {
                             SmartPtrPointeeState temp_sp;
@@ -19019,6 +20049,11 @@ private:
                                 st.expr_pointees[ctor->getArg(i)] = std::move(temp_sp);
                             }
                         }
+                        if (is_user_non_copy_move_ctor && param) {
+                            downgrade_potentially_mutated_call_arg(
+                                ctor->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        }
                         consume_moved_expr(ctor->getArg(i), st);
                         if (!is_std_owning_smart_ptr_record(rd) && !is_std_weak_ptr_record(rd)) {
                             consume_smart_ptr_move_arg(ctor->getArg(i), /*save_expr_pointee=*/true,
@@ -19026,11 +20061,26 @@ private:
                         }
                     } else if (param && !param->getType()->isReferenceType()) {
                         consume_temp_smart_ptr_expr(ctor->getArg(i), st);
+                        if (is_user_non_copy_move_ctor) {
+                            downgrade_potentially_mutated_call_arg(
+                                ctor->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        }
                     } else if (!is_std_tuple_or_pair_ctor && param &&
                                param->getType()->isLValueReferenceType() &&
                                !param->getType().getNonReferenceType().isConstQualified()) {
-                        downgrade_temp_smart_ptr_access(ctor->getArg(i), /*is_arrow=*/false,
-                                                        /*invalidate_old=*/true, st);
+                        if (is_user_non_copy_move_ctor) {
+                            downgrade_potentially_mutated_call_arg(
+                                ctor->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        } else {
+                            downgrade_temp_smart_ptr_access(ctor->getArg(i), /*is_arrow=*/false,
+                                                            /*invalidate_old=*/true, st);
+                        }
+                    } else if (is_user_non_copy_move_ctor && param) {
+                        downgrade_potentially_mutated_call_arg(
+                            ctor->getArg(i), param->getType(),
+                            /*allow_ref_wrapper_target=*/true, st);
                     }
                     apply_out_param_effect(cd, i, ctor->getArg(i), st);
                     if (!is_std_tuple_or_pair_ctor) {
@@ -19311,6 +20361,16 @@ private:
             // Check (b)/(e): non-const T&& parameter consumes std::move(x), and SAFECPP_OUT_PARAM
             // restores MoveState::Valid / invalidates container aliases.
             if (callee && !iter_move_arg) {
+                const auto* omd = dyn_cast<CXXMethodDecl>(callee);
+                const bool defer_explicit_self_consume =
+                    omd && omd->isExplicitObjectMemberFunction() && !is_ranges_swap &&
+                    !is_ranges_iter_swap && ocall->getNumArgs() >= 1;
+                const bool ocall_may_mutate_named_args =
+                    !is_ranges_swap && !is_ranges_iter_swap &&
+                    !is_non_mutating_std_arg_call(callee) &&
+                    !(omd && is_in_std_ranges_namespace(omd)) &&
+                    !(omd && omd->getParent() && omd->getParent()->isInStdNamespace() &&
+                      !is_std_function_record(omd->getParent()));
                 for (unsigned i = arg_offset; i < ocall->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
                     if (param_has_async_retained(callee, pidx) ||
@@ -19319,19 +20379,44 @@ private:
                     }
                     if (pidx < callee->getNumParams()) {
                         const ParmVarDecl* param = callee->getParamDecl(pidx);
+                        const bool is_deferred_self = defer_explicit_self_consume && i == 0;
                         if (param && param->getType()->isRValueReferenceType() &&
                             !param->getType().getNonReferenceType().isConstQualified()) {
-                            consume_moved_expr(ocall->getArg(i), st);
-                            if (!is_ranges_swap && !is_ranges_iter_swap) {
+                            if (ocall_may_mutate_named_args && !is_deferred_self) {
+                                downgrade_potentially_mutated_call_arg(
+                                    ocall->getArg(i), param->getType(),
+                                    /*allow_ref_wrapper_target=*/true, st);
+                            }
+                            consume_moved_expr(ocall->getArg(i), st,
+                                               /*consume_temp=*/!is_deferred_self);
+                            if (!is_ranges_swap && !is_ranges_iter_swap && !is_deferred_self) {
                                 consume_smart_ptr_move_arg(ocall->getArg(i), false, st);
                             }
                         } else if (param && !param->getType()->isReferenceType()) {
-                            consume_temp_smart_ptr_expr(ocall->getArg(i), st);
-                        } else if (!is_ranges_swap && !is_ranges_iter_swap && param &&
-                                   param->getType()->isLValueReferenceType() &&
+                            if (!is_deferred_self) {
+                                consume_temp_smart_ptr_expr(ocall->getArg(i), st);
+                                if (ocall_may_mutate_named_args) {
+                                    downgrade_potentially_mutated_call_arg(
+                                        ocall->getArg(i), param->getType(),
+                                        /*allow_ref_wrapper_target=*/true, st);
+                                }
+                            }
+                        } else if (!is_ranges_swap && !is_ranges_iter_swap && !is_deferred_self &&
+                                   param && param->getType()->isLValueReferenceType() &&
                                    !param->getType().getNonReferenceType().isConstQualified()) {
-                            downgrade_temp_smart_ptr_access(ocall->getArg(i), /*is_arrow=*/false,
-                                                            /*invalidate_old=*/true, st);
+                            if (ocall_may_mutate_named_args) {
+                                downgrade_potentially_mutated_call_arg(
+                                    ocall->getArg(i), param->getType(),
+                                    /*allow_ref_wrapper_target=*/true, st);
+                            } else {
+                                downgrade_temp_smart_ptr_access(ocall->getArg(i),
+                                                                /*is_arrow=*/false,
+                                                                /*invalidate_old=*/true, st);
+                            }
+                        } else if (ocall_may_mutate_named_args && !is_deferred_self && param) {
+                            downgrade_potentially_mutated_call_arg(
+                                ocall->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
                         }
                         if (i >= first_out_arg) {
                             apply_out_param_effect(callee, pidx, ocall->getArg(i), st);
@@ -19341,11 +20426,20 @@ private:
                         }
                     }
                 }
-                if (const auto* omd = dyn_cast<CXXMethodDecl>(callee);
-                    omd && !is_ranges_swap && !is_ranges_iter_swap && ocall->getNumArgs() >= 1 &&
-                    !is_temp_smart_ptr_ownership_preserving_method(omd, omd->getParent())) {
-                    downgrade_temp_smart_ptr_access(ocall->getArg(0), /*is_arrow=*/false,
-                                                    /*invalidate_old=*/true, st);
+                if (omd && !is_ranges_swap && !is_ranges_iter_swap && ocall->getNumArgs() >= 1) {
+                    const CXXRecordDecl* eff_recv_rd =
+                        ocall_recv_rd ? ocall_recv_rd : omd->getParent();
+                    handle_method_or_callable_receiver_downgrade(
+                        ocall->getArg(0), /*is_arrow=*/false, omd, eff_recv_rd, st);
+                    if (defer_explicit_self_consume && omd->getNumParams() >= 1) {
+                        const ParmVarDecl* self_param = omd->getParamDecl(0);
+                        if (self_param &&
+                            (!self_param->getType()->isReferenceType() ||
+                             (self_param->getType()->isRValueReferenceType() &&
+                              !self_param->getType().getNonReferenceType().isConstQualified()))) {
+                            consume_temp_smart_ptr_expr(ocall->getArg(0), st);
+                        }
+                    }
                 }
             }
 
@@ -19502,11 +20596,14 @@ private:
                 md && obj && !mcall_iter_move_arg &&
                 is_container_smart_ptr_inserting_method(md, mcall_recv_rd);
             InsertedSmartPtrCollection inserted_sp;
+            RefCallableTargetList inserted_ref_targets;
             if (is_container_sp_insert) {
                 bool direct_sp_is_shared = false;
                 const bool allow_raw_adopt =
                     container_method_allows_raw_ptr_adopt(md) &&
                     container_direct_smart_ptr_elem_info(mcall_recv_rd, direct_sp_is_shared);
+                const bool recv_holds_mut_fn =
+                    record_may_contain_mutable_std_function(mcall_recv_rd);
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                     const Expr* arg = mcall->getArg(i);
                     if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
@@ -19517,8 +20614,17 @@ private:
                         !arg->isLValue() ||
                         (param && param->getType()->isRValueReferenceType() &&
                          !param->getType().getNonReferenceType().isConstQualified());
+                    const size_t arg_start = inserted_sp.states.size();
                     collect_inserted_smart_ptr_states(arg, arg_moved, allow_raw_adopt,
                                                       direct_sp_is_shared, st, inserted_sp);
+                    if (recv_holds_mut_fn) {
+                        if (callable_expr_may_mutate_owned_smart_ptrs(arg)) {
+                            for (size_t k = arg_start; k < inserted_sp.states.size(); ++k) {
+                                inserted_sp.states[k].may_mutate_on_call = true;
+                            }
+                        }
+                        extract_ref_callable_targets(arg, st, inserted_ref_targets);
+                    }
                 }
             }
 
@@ -19543,21 +20649,46 @@ private:
 
             // Check (b)/(e): consuming T&& arguments and SAFECPP_OUT_PARAM effects.
             if (md && !mcall_iter_move_arg) {
+                const bool mcall_may_mutate_named_args =
+                    !is_member_swap && !is_container_sp_insert &&
+                    !is_non_mutating_std_arg_call(md) &&
+                    !(mcall_recv_rd && mcall_recv_rd->isInStdNamespace() &&
+                      !is_std_function_record(mcall_recv_rd));
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                     const unsigned pidx = i + param_offset;
                     if (pidx >= md->getNumParams()) break;
                     const ParmVarDecl* param = md->getParamDecl(pidx);
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified()) {
+                        if (mcall_may_mutate_named_args) {
+                            downgrade_potentially_mutated_call_arg(
+                                mcall->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        }
                         consume_moved_expr(mcall->getArg(i), st);
                         consume_smart_ptr_move_arg(mcall->getArg(i), false, st);
                     } else if (param && !param->getType()->isReferenceType()) {
                         consume_temp_smart_ptr_expr(mcall->getArg(i), st);
+                        if (mcall_may_mutate_named_args) {
+                            downgrade_potentially_mutated_call_arg(
+                                mcall->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        }
                     } else if (!is_member_swap && param &&
                                param->getType()->isLValueReferenceType() &&
                                !param->getType().getNonReferenceType().isConstQualified()) {
-                        downgrade_temp_smart_ptr_access(mcall->getArg(i), /*is_arrow=*/false,
-                                                        /*invalidate_old=*/true, st);
+                        if (mcall_may_mutate_named_args) {
+                            downgrade_potentially_mutated_call_arg(
+                                mcall->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        } else {
+                            downgrade_temp_smart_ptr_access(mcall->getArg(i), /*is_arrow=*/false,
+                                                            /*invalidate_old=*/true, st);
+                        }
+                    } else if (mcall_may_mutate_named_args && param) {
+                        downgrade_potentially_mutated_call_arg(
+                            mcall->getArg(i), param->getType(),
+                            /*allow_ref_wrapper_target=*/true, st);
                     }
                     apply_out_param_effect(md, pidx, mcall->getArg(i), st);
                     invalidate_mut_ptr_ref_arg(param, mcall->getArg(i), st);
@@ -19728,6 +20859,11 @@ private:
                 }
                 const ContainerElemDestructionKind elem_destr =
                     container_elem_destruction_kind(md, recv_rd);
+                const std::optional<ContainerStep> map_key_step =
+                    extract_map_method_key_step(md, recv_rd, mcall);
+                const bool is_map_insert_or_assign =
+                    md->getIdentifier() && md->getName() == "insert_or_assign" &&
+                    is_unique_key_map_record(recv_rd);
                 if (elem_destr != ContainerElemDestructionKind::None) {
                     if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
                     bool whole_destr = (elem_destr == ContainerElemDestructionKind::Whole);
@@ -19744,6 +20880,11 @@ private:
                         obj_cks, expr_container_may_be_unknown(obj, st), recv_rd, whole_destr, st);
                     clear_container_elem_weak_ptrs(obj_cks, expr_container_may_be_unknown(obj, st),
                                                    whole_destr, st);
+                    if (whole_destr && !obj_cks.empty()) {
+                        const RefCallableTargetList empty_refs;
+                        set_ref_callable_targets_for_keys(
+                            obj_cks, expr_container_may_be_unknown(obj, st), empty_refs, st);
+                    }
                     if (obj_cks.empty()) {
                         const TempSmartPtrAccess acc = extract_temp_smart_ptr_access(obj, is_arrow);
                         if (acc.bte) {
@@ -19766,20 +20907,35 @@ private:
                             }
                         }
                     }
+                } else if (is_map_insert_or_assign) {
+                    if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
+                    if (!obj_cks.empty()) {
+                        ContainerKeyList target_cks;
+                        if (map_key_step) {
+                            append_container_step(obj_cks, *map_key_step, target_cks);
+                        } else {
+                            target_cks = obj_cks;
+                        }
+                        downgrade_named_smart_ptr_owners(target_cks, /*recv_rd=*/nullptr,
+                                                         /*invalidate_old=*/true,
+                                                         /*only_mutable_callable=*/false, st);
+                    }
+                    downgrade_temp_smart_ptr_access(obj, is_arrow, /*invalidate_old=*/true, st);
                 } else if (!is_member_swap && !handled_temp_smart_ptr_reset &&
                            !(is_std_unique_ptr_record(recv_rd) && md->getIdentifier() &&
-                             md->getName() == "release" && mcall->getNumArgs() == 0) &&
-                           !is_temp_smart_ptr_ownership_preserving_method(md, recv_rd)) {
-                    if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
-                    if (obj_cks.empty()) {
-                        downgrade_temp_smart_ptr_access(obj, is_arrow, /*invalidate_old=*/true, st);
-                    }
+                             md->getName() == "release" && mcall->getNumArgs() == 0)) {
+                    handle_method_or_callable_receiver_downgrade(obj, is_arrow, md, recv_rd, st);
                 }
                 if (is_container_sp_insert) {
                     if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
                     store_container_elem_smart_ptrs(
                         obj_cks, expr_container_may_be_unknown(obj, st), inserted_sp.states,
-                        container_method_shifts_const_indices(md), st);
+                        container_method_shifts_const_indices(md), st, map_key_step,
+                        /*overwrites_key=*/is_map_insert_or_assign);
+                    if (!inserted_ref_targets.empty() && !obj_cks.empty()) {
+                        set_ref_callable_targets_for_keys(
+                            obj_cks, /*dst_may_unknown=*/true, inserted_ref_targets, st);
+                    }
                 }
                 if (is_container_wp_insert && !inserted_wp_states.empty()) {
                     if (obj_cks.empty()) extract_container_keys(obj, st, obj_cks);
@@ -19887,6 +21043,15 @@ private:
                         }
                     }
                 }
+            } else if (!md && mcall->getCallee()) {
+                if (const auto* pm_bo =
+                        dyn_cast_or_null<BinaryOperator>(strip_transparent(mcall->getCallee()))) {
+                    if (pm_bo->getOpcode() == BO_PtrMemD || pm_bo->getOpcode() == BO_PtrMemI) {
+                        handle_pmf_invocation_downgrade(
+                            pm_bo->getRHS(), pm_bo->getLHS(),
+                            /*recv_is_ptr=*/pm_bo->getOpcode() == BO_PtrMemI, st);
+                    }
+                }
             }
 
             record_prvalue_smart_ptr_call_pointee(mcall, st);
@@ -19910,6 +21075,21 @@ private:
             const bool is_std_exchange =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 callee->getName() == "exchange" && call->getNumArgs() == 2;
+            const bool is_std_apply =
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                callee->getName() == "apply" && call->getNumArgs() == 2;
+            const bool is_std_invoke =
+                (callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                 (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                 call->getNumArgs() >= 1) ||
+                is_std_apply;
+            const bool is_std_invoke_pmf =
+                is_std_invoke && !is_std_apply && call->getNumArgs() >= 2 && call->getArg(0) &&
+                call->getArg(0)
+                    ->getType()
+                    .getNonReferenceType()
+                    .getCanonicalType()
+                    ->isMemberFunctionPointerType();
             const bool is_ref_tuple_factory =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 (callee->getName() == "tie" || callee->getName() == "forward_as_tuple");
@@ -20144,38 +21324,97 @@ private:
                 const bool is_tuple_factory =
                     callee->isInStdNamespace() && callee->getIdentifier() &&
                     (callee->getName() == "make_pair" || callee->getName() == "make_tuple");
+                const auto* emd = dyn_cast<CXXMethodDecl>(callee);
+                const bool defer_explicit_self =
+                    emd && emd->isExplicitObjectMemberFunction() && call->getNumArgs() >= 1;
+                const bool call_may_mutate_named_args =
+                    !is_tuple_factory && !is_ref_tuple_factory && !is_std_exchange &&
+                    !is_free_swap && !is_free_iter_swap && !is_shared_ptr_cast && !is_std_invoke &&
+                    !is_non_mutating_std_arg_call(callee) &&
+                    !(callee->isInStdNamespace() && callee->getIdentifier() &&
+                      (callee->getName() == "erase" || callee->getName() == "erase_if"));
                 for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
                     const ParmVarDecl* param = callee->getParamDecl(i);
+                    const bool is_deferred_invoke_recv =
+                        (is_std_invoke && !is_std_invoke_pmf && i == 0) ||
+                        (is_std_invoke_pmf && i == 1);
+                    const bool is_deferred_self = defer_explicit_self && i == 0;
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified() &&
                         !is_ref_tuple_factory) {
                         if (!is_tuple_factory && !is_std_exchange && !is_free_swap &&
-                            !is_free_iter_swap && !is_shared_ptr_cast) {
-                            downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
-                                                            /*invalidate_old=*/true, st);
+                            !is_free_iter_swap && !is_shared_ptr_cast &&
+                            !is_deferred_invoke_recv && !is_deferred_self) {
+                            if (call_may_mutate_named_args) {
+                                downgrade_potentially_mutated_call_arg(
+                                    call->getArg(i), param->getType(),
+                                    /*allow_ref_wrapper_target=*/true, st);
+                            } else {
+                                downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
+                                                                /*invalidate_old=*/true, st);
+                            }
                         }
                         if (!(is_shared_ptr_cast && is_dynamic_ptr_cast)) {
-                            consume_moved_expr(call->getArg(i), st);
+                            consume_moved_expr(
+                                call->getArg(i), st,
+                                /*consume_temp=*/!is_deferred_invoke_recv && !is_deferred_self);
                         } else {
                             consume_temp_smart_ptr_expr(call->getArg(i), st);
                         }
                         if (!is_std_exchange && !is_free_swap && !is_free_iter_swap &&
-                            !is_shared_ptr_cast) {
+                            !is_shared_ptr_cast && !is_deferred_invoke_recv && !is_deferred_self) {
                             consume_smart_ptr_move_arg(call->getArg(i), is_tuple_factory, st);
                         }
                     } else if (param && !param->getType()->isReferenceType()) {
-                        consume_temp_smart_ptr_expr(call->getArg(i), st);
+                        if (!is_deferred_self) {
+                            consume_temp_smart_ptr_expr(call->getArg(i), st);
+                            if (call_may_mutate_named_args) {
+                                downgrade_potentially_mutated_call_arg(
+                                    call->getArg(i), param->getType(),
+                                    /*allow_ref_wrapper_target=*/true, st);
+                            }
+                        }
                     } else if (!is_ref_tuple_factory && !is_std_exchange && !is_free_swap &&
-                               !is_free_iter_swap && param &&
+                               !is_free_iter_swap && !is_deferred_invoke_recv &&
+                               !is_deferred_self && param &&
                                param->getType()->isLValueReferenceType() &&
                                !param->getType().getNonReferenceType().isConstQualified()) {
-                        downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
-                                                        /*invalidate_old=*/true, st);
+                        if (call_may_mutate_named_args) {
+                            downgrade_potentially_mutated_call_arg(
+                                call->getArg(i), param->getType(),
+                                /*allow_ref_wrapper_target=*/true, st);
+                        } else {
+                            downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
+                                                            /*invalidate_old=*/true, st);
+                        }
+                    } else if (call_may_mutate_named_args && !is_deferred_invoke_recv &&
+                               !is_deferred_self && param) {
+                        downgrade_potentially_mutated_call_arg(
+                            call->getArg(i), param->getType(),
+                            /*allow_ref_wrapper_target=*/true, st);
                     }
                     apply_out_param_effect(callee, i, call->getArg(i), st);
                     if (!is_ref_tuple_factory && !is_std_exchange && !is_free_iter_swap) {
                         invalidate_mut_ptr_ref_arg(param, call->getArg(i), st);
                     }
+                }
+                if (defer_explicit_self) {
+                    const CXXRecordDecl* erecv_rd =
+                        unwrapped_receiver_record(call->getArg(0), false);
+                    handle_method_or_callable_receiver_downgrade(
+                        call->getArg(0), /*is_arrow=*/false, emd,
+                        erecv_rd ? erecv_rd : emd->getParent(), st);
+                    if (emd->getNumParams() >= 1) {
+                        const ParmVarDecl* self_param = emd->getParamDecl(0);
+                        if (self_param &&
+                            (!self_param->getType()->isReferenceType() ||
+                             (self_param->getType()->isRValueReferenceType() &&
+                              !self_param->getType().getNonReferenceType().isConstQualified()))) {
+                            consume_temp_smart_ptr_expr(call->getArg(0), st);
+                        }
+                    }
+                } else if (is_std_invoke) {
+                    handle_std_invoke_smart_ptr_effects(call, is_std_apply, st);
                 }
             } else if (!callee && call->getCallee()) {
                 const QualType cty = call->getCallee()->getType().getCanonicalType();
@@ -20188,10 +21427,17 @@ private:
                         const QualType pty = fpt->getParamType(i);
                         if (!pty->isReferenceType()) {
                             consume_temp_smart_ptr_expr(call->getArg(i), st);
-                        } else if (!pty.getNonReferenceType().isConstQualified()) {
-                            downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
-                                                            /*invalidate_old=*/true, st);
                         }
+                        downgrade_potentially_mutated_call_arg(
+                            call->getArg(i), pty, /*allow_ref_wrapper_target=*/true, st);
+                    }
+                }
+                if (const auto* pm_bo =
+                        dyn_cast_or_null<BinaryOperator>(strip_transparent(call->getCallee()))) {
+                    if (pm_bo->getOpcode() == BO_PtrMemD || pm_bo->getOpcode() == BO_PtrMemI) {
+                        handle_pmf_invocation_downgrade(
+                            pm_bo->getRHS(), pm_bo->getLHS(),
+                            /*recv_is_ptr=*/pm_bo->getOpcode() == BO_PtrMemI, st);
                     }
                 }
             }

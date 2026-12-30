@@ -4769,6 +4769,665 @@ int ok_cases(bool cond, std::shared_ptr<std::vector<int>> param_p) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round43_named_callable_and_wrapper_mutation_real_stl(self):
+        src = self.root / 'r43_named_callable_mutation_real_stl.cc'
+        src.write_text(r'''
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct Resettable {
+    std::shared_ptr<std::vector<int>> sp;
+    void drop() { sp.reset(); }
+    int peek() const { return sp ? static_cast<int>(sp->size()) : 0; }
+};
+
+void opaque_drop_ref(Resettable&);
+void opaque_drop_ptr(Resettable*);
+void opaque_peek_cref(const Resettable&);
+void opaque_peek_cptr(const Resettable*);
+
+struct MutFunctor {
+    std::shared_ptr<std::vector<int>> sp;
+    void operator()() { sp.reset(); }
+};
+
+struct ConstFunctor {
+    std::shared_ptr<std::vector<int>> sp;
+    int operator()() const { return sp ? static_cast<int>(sp->size()) : 0; }
+};
+
+struct ExplicitThisBox {
+    std::shared_ptr<std::vector<int>> sp;
+    void drop_this(this ExplicitThisBox& self) { self.sp.reset(); }
+    int peek_this(this const ExplicitThisBox& self) {
+        return self.sp ? static_cast<int>(self.sp->size()) : 0;
+    }
+};
+
+#ifdef TEST_MUTABLE_LAMBDA_CALL_BAD
+int bad_mutable_lambda_call() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    keep();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_BEFORE_RESET_BAD
+int bad_mutable_lambda_before_reset() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    keep();
+    p.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_OPERATOR_CALL_BAD
+int bad_mutable_lambda_operator_call() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    keep.operator()();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_STD_INVOKE_BAD
+int bad_mutable_lambda_std_invoke() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    std::invoke(keep);
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_STD_INVOKE_R_BAD
+int bad_mutable_lambda_std_invoke_r() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    std::invoke_r<void>(keep);
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_STD_REF_BAD
+int bad_mutable_lambda_std_ref() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    std::ref(keep)();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MUTABLE_LAMBDA_STD_APPLY_BAD
+int bad_mutable_lambda_std_apply() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    p.reset();
+    std::apply(keep, std::tuple<>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_GENERIC_MUTABLE_LAMBDA_STD_FUNCTION_BAD
+int bad_generic_mutable_lambda_std_function() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<void(int)> fn = [p](auto x) mutable {
+        (void)x;
+        p.reset();
+    };
+    p.reset();
+    fn(1);
+    return *it;
+}
+#endif
+
+#ifdef TEST_MOVE_ONLY_FUNCTION_MUTABLE_BAD
+#if defined(__cpp_lib_move_only_function)
+int bad_move_only_function_mutable() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::move_only_function<void()> fn = [p]() mutable { p.reset(); };
+    p.reset();
+    fn();
+    return *it;
+}
+#endif
+#endif
+
+#ifdef TEST_DEDUCING_THIS_MUT_LAMBDA_BAD
+int bad_deducing_this_mut_lambda() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p](this auto& self) {
+        (void)self;
+        p.reset();
+    };
+    p.reset();
+    keep();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DEDUCING_THIS_EXPLICIT_OP_CALL_BAD
+int bad_deducing_this_explicit_op_call() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p](this auto&& self) {
+        (void)self;
+        p.reset();
+    };
+    p.reset();
+    keep.operator()();
+    return *it;
+}
+#endif
+
+#ifdef TEST_DEDUCING_THIS_BY_VAL_MOVE_BAD
+int bad_deducing_this_by_val_move() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p](this auto self) {
+        (void)self;
+        p.reset();
+    };
+    p.reset();
+    std::move(keep)();
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_FUNCTION_MUTABLE_LAMBDA_BAD
+int bad_std_function_mutable_lambda() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<void()> fn = [p]() mutable { p.reset(); };
+    p.reset();
+    fn();
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_FUNCTION_ASSIGN_MUTABLE_BAD
+int bad_std_function_assign_mutable() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<void()> fn;
+    fn = [p]() mutable { p.reset(); };
+    p.reset();
+    std::invoke(fn);
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_FUNCTION_MUT_FUNCTOR_BAD
+int bad_std_function_mut_functor() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<void()> fn = MutFunctor{p};
+    p.reset();
+    fn();
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_FUNCTION_IN_VECTOR_BAD
+int bad_std_function_in_vector() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::function<void()>> cbs;
+    cbs.push_back([p]() mutable { p.reset(); });
+    p.reset();
+    cbs[0]();
+    return *it;
+}
+#endif
+
+#ifdef TEST_CONST_LAMBDA_WRAPPING_MUT_STD_FUNCTION_BAD
+int bad_const_lambda_wrapping_mut_std_function() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<void()> inner = [p]() mutable { p.reset(); };
+    auto outer = [inner = std::move(inner)] { inner(); };
+    p.reset();
+    outer();
+    return *it;
+}
+#endif
+
+#ifdef TEST_NAMED_RESETTABLE_DROP_BAD
+int bad_named_resettable_drop() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    Resettable r{p};
+    p.reset();
+    r.drop();
+    return *it;
+}
+#endif
+
+#ifdef TEST_NAMED_RESETTABLE_PMF_INVOKE_BAD
+int bad_named_resettable_pmf_invoke() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    Resettable r{p};
+    p.reset();
+    std::invoke(&Resettable::drop, r);
+    return *it;
+}
+#endif
+
+#ifdef TEST_NAMED_EXPLICIT_THIS_DROP_BAD
+int bad_named_explicit_this_drop() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    ExplicitThisBox box{p};
+    p.reset();
+    box.drop_this();
+    return *it;
+}
+#endif
+
+#ifdef TEST_NAMED_MUT_FUNCTOR_BAD
+int bad_named_mut_functor() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    MutFunctor f{p};
+    p.reset();
+    f();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPTIONAL_MUTABLE_LAMBDA_BAD
+int bad_optional_mutable_lambda() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    std::optional<decltype(keep)> opt(std::move(keep));
+    p.reset();
+    (*opt)();
+    return *it;
+}
+#endif
+
+#ifdef TEST_MAP_INSERT_OR_ASSIGN_OVERWRITE_BAD
+int bad_map_insert_or_assign_overwrite() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::map<int, std::shared_ptr<std::vector<int>>> m;
+    m.emplace(0, p);
+    p.reset();
+    m.insert_or_assign(0, nullptr);
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPTIONAL_STD_FUNCTION_CTOR_BAD
+int bad_optional_std_function_ctor() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::optional<std::function<void()>> ofn([p]() mutable { p.reset(); });
+    p.reset();
+    (*ofn)();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPTIONAL_STD_FUNCTION_EMPLACE_BAD
+int bad_optional_std_function_emplace() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::optional<std::function<void()>> ofn;
+    ofn.emplace([p]() mutable { p.reset(); });
+    p.reset();
+    (*ofn)();
+    return *it;
+}
+#endif
+
+#ifdef TEST_VECTOR_STD_FUNCTION_EMPLACE_BACK_BAD
+int bad_vector_std_function_emplace_back() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<std::function<void()>> v;
+    v.emplace_back([p]() mutable { p.reset(); });
+    p.reset();
+    v[0]();
+    return *it;
+}
+#endif
+
+#ifdef TEST_INVOKE_REF_LAMBDA_ARG_BAD
+int bad_invoke_ref_lambda_arg() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    auto invoke_ref = [](auto& f) { f(); };
+    p.reset();
+    invoke_ref(keep);
+    return *it;
+}
+#endif
+
+#ifdef TEST_STD_FUNCTION_STD_REF_BAD
+int bad_std_function_std_ref() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    std::function<void()> fn = std::ref(keep);
+    p.reset();
+    fn();
+    return *it;
+}
+#endif
+
+#ifdef TEST_LOCAL_REF_WRAPPER_CALL_BAD
+int bad_local_ref_wrapper_call() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = [p]() mutable { p.reset(); };
+    auto rw = std::ref(keep);
+    p.reset();
+    rw();
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPAQUE_DROP_REF_BAD
+int bad_opaque_drop_ref() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    Resettable r{p};
+    p.reset();
+    opaque_drop_ref(r);
+    return *it;
+}
+#endif
+
+#ifdef TEST_OPAQUE_DROP_PTR_BAD
+int bad_opaque_drop_ptr() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    Resettable r{p};
+    p.reset();
+    opaque_drop_ptr(&r);
+    return *it;
+}
+#endif
+
+int ok_named_callable_and_wrapper_safe() {
+    int acc = 0;
+
+    // Named const lambda invoked directly, via operator(), std::invoke, std::invoke_r, std::cref.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = [p1] { return p1->size(); };
+    p1.reset();
+    (void)keep1();
+    (void)keep1.operator()();
+    (void)std::invoke(keep1);
+    (void)std::invoke_r<std::size_t>(keep1);
+    (void)std::cref(keep1)();
+    acc += *it1;
+
+    // Uninvoked named mutable lambda.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = [p2]() mutable { p2.reset(); };
+    p2.reset();
+    acc += *it2;
+    (void)keep2;
+
+    // Invoked named mutable lambda while another live shared_ptr q3 owns the pointee.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto q3 = p3;
+    auto it3 = p3->begin();
+    auto keep3 = [p3]() mutable { p3.reset(); };
+    p3.reset();
+    keep3();
+    acc += *it3;
+    (void)q3;
+
+    // Named struct with const method (direct, std::invoke, PMF).
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    Resettable r4{p4};
+    p4.reset();
+    (void)r4.peek();
+    (void)std::invoke(&Resettable::peek, r4);
+    (void)(r4.*(&Resettable::peek))();
+    acc += *it4;
+
+    // Named std::function wrapping a const lambda or const functor.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    std::function<std::size_t()> fn5 = [p5] { return p5->size(); };
+    p5.reset();
+    (void)fn5();
+    (void)std::invoke(fn5);
+    acc += *it5;
+
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    std::function<int()> fn6 = ConstFunctor{p6};
+    p6.reset();
+    (void)fn6();
+    acc += *it6;
+
+    // Uninvoked std::function wrapping a mutable lambda.
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    std::function<void()> fn7 = [p7]() mutable { p7.reset(); };
+    p7.reset();
+    acc += *it7;
+    (void)fn7;
+
+    // C++23 deducing-this const lambda, by-value self on lvalue, and explicit-this const method.
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    auto keep8 = [p8](this const auto& self) {
+        (void)self;
+        return p8->size();
+    };
+    p8.reset();
+    (void)keep8();
+    (void)std::invoke(keep8);
+    acc += *it8;
+
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    auto keep9 = [p9](this auto self) {
+        (void)self;
+        p9.reset();
+    };
+    p9.reset();
+    keep9();
+    std::invoke(keep9);
+    acc += *it9;
+
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    ExplicitThisBox box10{p10};
+    p10.reset();
+    (void)box10.peek_this();
+    acc += *it10;
+
+    // Two copies of a mutable lambda: invoking only the first keeps the second owning p11.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    auto k11a = [p11]() mutable { p11.reset(); };
+    auto k11b = k11a;
+    p11.reset();
+    k11a();
+    acc += *it11;
+    (void)k11b;
+
+    // std::apply with const lambda and generic const lambda in std::function.
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    auto keep12 = [p12] { return p12->size(); };
+    p12.reset();
+    (void)std::apply(keep12, std::tuple<>{});
+    acc += *it12;
+
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    std::function<std::size_t(int)> fn13 = [p13](auto x) {
+        (void)x;
+        return p13->size();
+    };
+    p13.reset();
+    (void)fn13(1);
+    acc += *it13;
+
+#if defined(__cpp_lib_move_only_function)
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    std::move_only_function<std::size_t()> mfn14 = [p14] { return p14->size(); };
+    p14.reset();
+    (void)mfn14();
+    acc += *it14;
+#endif
+
+    // Different key insert_or_assign preserves existing key's shared_ptr.
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    std::unordered_map<int, std::shared_ptr<std::vector<int>>> m15;
+    m15.try_emplace(1, p15);
+    p15.reset();
+    m15.insert_or_assign(2, nullptr);
+    acc += *it15;
+
+    // In-place const lambdas inside optional<function> and vector<function>.
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = p16->begin();
+    std::optional<std::function<std::size_t()>> ofn16([p16] { return p16->size(); });
+    p16.reset();
+    (void)(*ofn16)();
+    acc += *it16;
+
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    std::vector<std::function<std::size_t()>> vfn17;
+    vfn17.emplace_back([p17] { return p17->size(); });
+    p17.reset();
+    (void)vfn17[0]();
+    acc += *it17;
+
+    // std::ref into std::function (uninvoked mutable, or invoked const) + const observers.
+    auto p18 = std::make_shared<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    auto keep18 = [p18]() mutable { p18.reset(); };
+    std::function<void()> fn18 = std::ref(keep18);
+    p18.reset();
+    acc += *it18;
+    (void)fn18;
+
+    auto p19 = std::make_shared<std::vector<int>>(1, 42);
+    auto it19 = p19->begin();
+    auto keep19 = [p19] { return p19->size(); };
+    std::function<std::size_t()> fn19 = std::ref(keep19);
+    p19.reset();
+    (void)fn19();
+    acc += *it19;
+
+    auto p20 = std::make_shared<std::vector<int>>(1, 42);
+    auto it20 = p20->begin();
+    Resettable r20{p20};
+    p20.reset();
+    opaque_peek_cref(r20);
+    opaque_peek_cptr(&r20);
+    std::invoke(opaque_peek_cref, r20);
+    acc += *it20;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <functional>\n#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_MUTABLE_LAMBDA_CALL_BAD',
+            '-DTEST_MUTABLE_LAMBDA_BEFORE_RESET_BAD',
+            '-DTEST_MUTABLE_LAMBDA_OPERATOR_CALL_BAD',
+            '-DTEST_MUTABLE_LAMBDA_STD_INVOKE_BAD',
+            '-DTEST_MUTABLE_LAMBDA_STD_INVOKE_R_BAD',
+            '-DTEST_MUTABLE_LAMBDA_STD_REF_BAD',
+            '-DTEST_MUTABLE_LAMBDA_STD_APPLY_BAD',
+            '-DTEST_GENERIC_MUTABLE_LAMBDA_STD_FUNCTION_BAD',
+            '-DTEST_DEDUCING_THIS_MUT_LAMBDA_BAD',
+            '-DTEST_DEDUCING_THIS_EXPLICIT_OP_CALL_BAD',
+            '-DTEST_DEDUCING_THIS_BY_VAL_MOVE_BAD',
+            '-DTEST_STD_FUNCTION_MUTABLE_LAMBDA_BAD',
+            '-DTEST_STD_FUNCTION_ASSIGN_MUTABLE_BAD',
+            '-DTEST_STD_FUNCTION_MUT_FUNCTOR_BAD',
+            '-DTEST_STD_FUNCTION_IN_VECTOR_BAD',
+            '-DTEST_CONST_LAMBDA_WRAPPING_MUT_STD_FUNCTION_BAD',
+            '-DTEST_NAMED_RESETTABLE_DROP_BAD',
+            '-DTEST_NAMED_RESETTABLE_PMF_INVOKE_BAD',
+            '-DTEST_NAMED_EXPLICIT_THIS_DROP_BAD',
+            '-DTEST_NAMED_MUT_FUNCTOR_BAD',
+            '-DTEST_OPTIONAL_MUTABLE_LAMBDA_BAD',
+            '-DTEST_MAP_INSERT_OR_ASSIGN_OVERWRITE_BAD',
+            '-DTEST_OPTIONAL_STD_FUNCTION_CTOR_BAD',
+            '-DTEST_OPTIONAL_STD_FUNCTION_EMPLACE_BAD',
+            '-DTEST_VECTOR_STD_FUNCTION_EMPLACE_BACK_BAD',
+            '-DTEST_INVOKE_REF_LAMBDA_ARG_BAD',
+            '-DTEST_STD_FUNCTION_STD_REF_BAD',
+            '-DTEST_LOCAL_REF_WRAPPER_CALL_BAD',
+            '-DTEST_OPAQUE_DROP_REF_BAD',
+            '-DTEST_OPAQUE_DROP_PTR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            mof_probe = subprocess.run(
+                ['clang++', '-std=c++23', *stdlib_flags, '-fsyntax-only', '-x', 'c++', '-'],
+                input='#include <functional>\nstd::move_only_function<void()> f;\n',
+                text=True,
+                capture_output=True,
+            )
+            stdlib_cases = list(cases)
+            if mof_probe.returncode == 0:
+                stdlib_cases.append('-DTEST_MOVE_ONLY_FUNCTION_MUTABLE_BAD')
+            for define in stdlib_cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

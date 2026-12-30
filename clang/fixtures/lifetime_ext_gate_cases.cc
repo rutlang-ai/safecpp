@@ -1581,11 +1581,54 @@ public:
     reference_wrapper(T& x) noexcept : ptr_(&x) {}
     T& get() const noexcept { return *ptr_; }
     operator T&() const noexcept { return *ptr_; }
+    template <typename... Args>
+    decltype(auto) operator()(Args&&... args) const {
+        return (*ptr_)(std::forward<Args>(args)...);
+    }
 };
 
 template <typename T>
 reference_wrapper<T> ref(T& x) noexcept {
     return reference_wrapper<T>(x);
+}
+
+template <typename T>
+reference_wrapper<const T> cref(const T& x) noexcept {
+    return reference_wrapper<const T>(x);
+}
+
+template <typename F, typename... Args>
+decltype(auto) invoke(F&& f, Args&&... args) {
+    return std::forward<F>(f)(std::forward<Args>(args)...);
+}
+
+template <typename R, typename C, typename Obj, typename... Args>
+R invoke(R (C::*pmf)(Args...), Obj&& obj, Args&&... args) {
+    return (std::forward<Obj>(obj).*pmf)(std::forward<Args>(args)...);
+}
+
+template <typename R, typename C, typename Obj, typename... Args>
+R invoke(R (C::*pmf)(Args...) const, Obj&& obj, Args&&... args) {
+    return (std::forward<Obj>(obj).*pmf)(std::forward<Args>(args)...);
+}
+
+template <typename R, typename C, typename Obj, typename... Args>
+R invoke(R (C::*pmf)(Args...), Obj* obj, Args&&... args) {
+    return (obj->*pmf)(std::forward<Args>(args)...);
+}
+
+template <typename R, typename C, typename Obj, typename... Args>
+R invoke(R (C::*pmf)(Args...) const, const Obj* obj, Args&&... args) {
+    return (obj->*pmf)(std::forward<Args>(args)...);
+}
+
+template <typename Ret, typename F, typename... Args>
+Ret invoke_r(F&& f, Args&&... args) {
+    if constexpr (__is_same(Ret, void)) {
+        (void)std::invoke(std::forward<F>(f), std::forward<Args>(args)...);
+    } else {
+        return static_cast<Ret>(std::invoke(std::forward<F>(f), std::forward<Args>(args)...));
+    }
 }
 
 struct nullopt_t {
@@ -18609,6 +18652,609 @@ void bad_r42_temp_shared_ptr_ownership(bool cond, std::size_t n) {
     int v33 = (r42_opaque_rref(std::move(std::array<std::shared_ptr<std::vector<int>>, 1>{p33}[0])),
                p33.reset(), *it33); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     use_int(v33);
+}
+
+// ===========================================================================
+// Round 43 (IC_kwDOWaTJHM8AAAAB6nG8hg):
+//   Update captured/member smart-pointer ownership when invoking named
+//   mutable lambdas, deducing-this lambdas/methods, std::function/
+//   move_only_function/copyable_function, std::invoke/invoke_r, PMFs, and
+//   non-const user wrapper methods.
+// ===========================================================================
+
+struct R43MutFunctor {
+    std::shared_ptr<std::vector<int>> sp;
+    void operator()();
+};
+
+struct R43ConstFunctor {
+    std::shared_ptr<std::vector<int>> sp;
+    int operator()() const;
+};
+
+struct R43MutableFieldBox {
+    mutable std::shared_ptr<std::vector<int>> sp;
+    void drop() const;
+};
+
+struct R43ExplicitThisBox {
+    std::shared_ptr<std::vector<int>> sp;
+    void drop_this(this R43ExplicitThisBox& self);
+    int peek_this(this const R43ExplicitThisBox& self);
+};
+
+void r43_opaque_drop_ref(R42Resettable&);
+void r43_opaque_drop_ptr(R42Resettable*);
+void r43_opaque_peek_cref(const R42Resettable&);
+void r43_opaque_peek_cptr(const R42Resettable*);
+
+int ok_r43_named_callable_and_wrapper_ownership_safe() {
+    int acc = 0;
+
+    // Named const (non-mutable) lambda invoked directly, via operator(), std::invoke, std::cref.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = [p1] { return p1->size(); };
+    p1.reset();
+    (void)keep1();
+    (void)keep1.operator()();
+    (void)std::invoke(keep1);
+    (void)std::invoke_r<std::size_t>(keep1);
+    (void)std::cref(keep1)();
+    acc += *it1;
+
+    // Uninvoked named mutable lambda still owns p2.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = [p2]() mutable { p2.reset(); };
+    p2.reset();
+    acc += *it2;
+    (void)keep2;
+
+    // Invoked named mutable lambda while another live shared_ptr q3 still owns the pointee.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto q3 = p3;
+    auto it3 = p3->begin();
+    auto keep3 = [p3]() mutable { p3.reset(); };
+    p3.reset();
+    keep3();
+    acc += *it3;
+    (void)q3;
+
+    // Named struct with const method called directly, via std::invoke, and via PMF.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    R42Resettable r4{p4};
+    p4.reset();
+    (void)r4.peek();
+    (void)std::invoke(&R42Resettable::peek, r4);
+    (void)(r4.*(&R42Resettable::peek))();
+    acc += *it4;
+
+    // Named const functor struct.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    R43ConstFunctor cf5{p5};
+    p5.reset();
+    (void)cf5();
+    acc += *it5;
+
+    // std::function / move_only_function / copyable_function wrapping a const lambda.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    std::function<int()> fn6 = [p6] { return static_cast<int>(p6->size()); };
+    p6.reset();
+    (void)fn6();
+    (void)fn6.operator()();
+    (void)std::invoke(fn6);
+    acc += *it6;
+
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    std::move_only_function<int()> mfn7 = [p7] { return static_cast<int>(p7->size()); };
+    p7.reset();
+    (void)mfn7();
+    (void)std::invoke(mfn7);
+    acc += *it7;
+
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    std::copyable_function<int()> cfn8 = [p8] { return static_cast<int>(p8->size()); };
+    p8.reset();
+    (void)cfn8();
+    acc += *it8;
+
+    // Uninvoked std::function wrapping a mutable lambda still keeps allocation alive.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    std::function<void()> fn9 = [p9]() mutable { p9.reset(); };
+    p9.reset();
+    acc += *it9;
+    (void)fn9;
+
+    // std::function reassigned from mutable lambda to const lambda stays valid when invoked.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    std::function<void()> fn10 = [p10]() mutable { p10.reset(); };
+    fn10 = [p10] { (void)p10->size(); };
+    p10.reset();
+    fn10();
+    acc += *it10;
+
+    // C++23 deducing-this const lambda and by-value self lambda called on lvalue.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    auto keep11 = [p11](this const auto& self) {
+        (void)self;
+        return p11->size();
+    };
+    p11.reset();
+    (void)keep11();
+    (void)keep11.operator()();
+    (void)std::invoke(keep11);
+    acc += *it11;
+
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    auto keep12 = [p12](this auto self) {
+        (void)self;
+        p12.reset();
+    };
+    p12.reset();
+    keep12();
+    std::invoke(keep12);
+    acc += *it12;
+
+    // C++23 explicit-this const struct method.
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    R43ExplicitThisBox box13{p13};
+    p13.reset();
+    (void)box13.peek_this();
+    acc += *it13;
+
+    // Const lambda capturing unique_ptr by move, invoked directly.
+    auto u14 = std::make_unique<std::vector<int>>(1, 42);
+    auto it14 = u14->begin();
+    auto keep14 = [u14 = std::move(u14)] { return u14->size(); };
+    (void)keep14();
+    acc += *it14;
+
+    // Temporary const lambda invoked via std::invoke inside comma expression.
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    acc += ((void)std::invoke([p15] { return p15->size(); }), (p15.reset(), *it15));
+
+    // Const lambda capturing both a mutable std::function (for p16a) and a separate shared_ptr
+    // p16b: invoking outer does NOT downgrade p16b.
+    auto p16a = std::make_shared<std::vector<int>>(1, 10);
+    auto p16b = std::make_shared<std::vector<int>>(1, 42);
+    auto it16b = p16b->begin();
+    std::function<void()> inner16 = [p16a]() mutable { p16a.reset(); };
+    auto outer16 = [inner16 = std::move(inner16), p16b] {
+        inner16();
+        return p16b->size();
+    };
+    p16a.reset();
+    p16b.reset();
+    (void)outer16();
+    acc += *it16b;
+
+    // Different constant map key insert_or_assign preserves existing key's shared_ptr.
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    std::map<int, std::shared_ptr<std::vector<int>>> m17;
+    m17.try_emplace(1, p17);
+    p17.reset();
+    m17.insert_or_assign(2, nullptr);
+    acc += *it17;
+
+    // In-place const lambda in std::optional<std::function> and std::vector<std::function>.
+    auto p18 = std::make_shared<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    std::optional<std::function<int()>> ofn18([p18] { return static_cast<int>(p18->size()); });
+    p18.reset();
+    (void)(*ofn18)();
+    acc += *it18;
+
+    auto p19 = std::make_shared<std::vector<int>>(1, 42);
+    auto it19 = p19->begin();
+    std::vector<std::function<int()>> vfn19;
+    vfn19.emplace_back([p19] { return static_cast<int>(p19->size()); });
+    p19.reset();
+    (void)vfn19[0]();
+    acc += *it19;
+
+    // std::ref into std::function: uninvoked mutable lambda or invoked const lambda stay clean.
+    auto p20 = std::make_shared<std::vector<int>>(1, 42);
+    auto it20 = p20->begin();
+    auto keep20 = [p20]() mutable { p20.reset(); };
+    std::function<void()> fn20 = std::ref(keep20);
+    p20.reset();
+    acc += *it20;
+    (void)fn20;
+
+    auto p21 = std::make_shared<std::vector<int>>(1, 42);
+    auto it21 = p21->begin();
+    auto keep21 = [p21] { return static_cast<int>(p21->size()); };
+    std::function<int()> fn21 = std::ref(keep21);
+    p21.reset();
+    (void)fn21();
+    acc += *it21;
+
+    // Const reference / const pointer observers do not downgrade named wrapper ownership.
+    auto p22 = std::make_shared<std::vector<int>>(1, 42);
+    auto it22 = p22->begin();
+    R42Resettable r22{p22};
+    p22.reset();
+    r43_opaque_peek_cref(r22);
+    r43_opaque_peek_cptr(&r22);
+    std::invoke(r43_opaque_peek_cref, r22);
+    acc += *it22;
+
+    return acc;
+}
+
+void bad_r43_named_callable_and_wrapper_ownership(bool cond, R42Resettable& param_r) {
+    // 1. Direct Codex P2 repro: named mutable lambda resets captured shared_ptr.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = [p1]() mutable { p1.reset(); };
+    p1.reset();
+    keep1();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 2. Reversed order: keep2() invoked before p2.reset().
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = [p2]() mutable { p2.reset(); };
+    keep2();
+    p2.reset();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 3. Explicit member call keep.operator()().
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    auto keep3 = [p3]() mutable { p3.reset(); };
+    p3.reset();
+    keep3.operator()();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 4. std::invoke(keep) and std::invoke_r<void>(keep).
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    auto keep4 = [p4]() mutable { p4.reset(); };
+    p4.reset();
+    std::invoke(keep4);
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    auto keep5 = [p5]() mutable { p5.reset(); };
+    p5.reset();
+    std::invoke_r<void>(keep5);
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 5. Reference alias, pointer alias, and std::ref wrapper to named mutable lambda.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    auto keep6 = [p6]() mutable { p6.reset(); };
+    auto& ref6 = keep6;
+    p6.reset();
+    ref6();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    auto keep7 = [p7]() mutable { p7.reset(); };
+    auto* ptr7 = &keep7;
+    p7.reset();
+    ptr7->operator()();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p8 = std::make_shared<std::vector<int>>(1, 42);
+    auto it8 = p8->begin();
+    auto keep8 = [p8]() mutable { p8.reset(); };
+    p8.reset();
+    std::ref(keep8)();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 6. Named mutable lambda moving unique_ptr.
+    auto u9 = std::make_unique<std::vector<int>>(1, 42);
+    auto it9 = u9->begin();
+    auto keep9 = [u9 = std::move(u9)]() mutable { u9.reset(); };
+    keep9();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 7. C++23 deducing-this mutable lambdas: this auto&, this auto&&, explicit operator(),
+    //    std::invoke, and by-value self with std::move(keep).
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    auto keep10 = [p10](this auto& self) {
+        (void)self;
+        p10.reset();
+    };
+    p10.reset();
+    keep10();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    auto keep11 = [p11](this auto&& self) {
+        (void)self;
+        p11.reset();
+    };
+    p11.reset();
+    keep11.operator()();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = p12->begin();
+    auto keep12 = [p12](this auto& self) {
+        (void)self;
+        p12.reset();
+    };
+    p12.reset();
+    std::invoke(keep12);
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p13 = std::make_shared<std::vector<int>>(1, 42);
+    auto it13 = p13->begin();
+    auto keep13 = [p13](this auto self) {
+        (void)self;
+        p13.reset();
+    };
+    p13.reset();
+    std::move(keep13)();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p14 = std::make_shared<std::vector<int>>(1, 42);
+    auto it14 = p14->begin();
+    auto keep14 = [p14](this auto self) {
+        (void)self;
+        p14.reset();
+    };
+    p14.reset();
+    std::invoke(std::move(keep14));
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 8. Named std::function / move_only_function / copyable_function wrapping mutable lambdas.
+    auto p15 = std::make_shared<std::vector<int>>(1, 42);
+    auto it15 = p15->begin();
+    std::function<void()> fn15 = [p15]() mutable { p15.reset(); };
+    p15.reset();
+    fn15();
+    use_int(*it15); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p16 = std::make_shared<std::vector<int>>(1, 42);
+    auto it16 = p16->begin();
+    std::function<void()> fn16;
+    fn16 = [p16]() mutable { p16.reset(); };
+    p16.reset();
+    std::invoke(fn16);
+    use_int(*it16); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p17 = std::make_shared<std::vector<int>>(1, 42);
+    auto it17 = p17->begin();
+    std::function<void()> fn17 =
+        cond ? std::function<void()>([p17]() mutable { p17.reset(); })
+             : std::function<void()>([p17] { (void)p17->size(); });
+    p17.reset();
+    fn17();
+    use_int(*it17); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p18 = std::make_shared<std::vector<int>>(1, 42);
+    auto it18 = p18->begin();
+    std::move_only_function<void()> mfn18 = [p18]() mutable { p18.reset(); };
+    p18.reset();
+    mfn18();
+    use_int(*it18); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p19 = std::make_shared<std::vector<int>>(1, 42);
+    auto it19 = p19->begin();
+    std::copyable_function<void()> cfn19 = [p19]() mutable { p19.reset(); };
+    p19.reset();
+    cfn19();
+    use_int(*it19); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Const lambda capturing moved mutable std::function still invalidates when invoked.
+    auto p20 = std::make_shared<std::vector<int>>(1, 42);
+    auto it20 = p20->begin();
+    std::function<void()> inner20 = [p20]() mutable { p20.reset(); };
+    auto outer20 = [inner20 = std::move(inner20)] { inner20(); };
+    p20.reset();
+    outer20();
+    use_int(*it20); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Vector of std::function wrapping mutable lambda.
+    auto p21 = std::make_shared<std::vector<int>>(1, 42);
+    auto it21 = p21->begin();
+    std::vector<std::function<void()>> cbs21;
+    cbs21.push_back([p21]() mutable { p21.reset(); });
+    p21.reset();
+    cbs21[0]();
+    use_int(*it21); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Temporary std::function wrapping mutable lambda inside comma expression.
+    auto p22 = std::make_shared<std::vector<int>>(1, 42);
+    auto it22 = p22->begin();
+    int v22 = (std::function<void()>([p22]() mutable { p22.reset(); })(),
+               p22.reset(), *it22); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v22);
+
+    // 9. Named structs / wrappers / functors with non-const methods or mutable smart-ptr fields.
+    auto p23 = std::make_shared<std::vector<int>>(1, 42);
+    auto it23 = p23->begin();
+    R42Resettable r23{p23};
+    p23.reset();
+    r23.drop();
+    use_int(*it23); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p24 = std::make_shared<std::vector<int>>(1, 42);
+    auto it24 = p24->begin();
+    R42Resettable r24{p24};
+    R42Resettable* rp24 = &r24;
+    p24.reset();
+    rp24->drop();
+    use_int(*it24); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p25 = std::make_shared<std::vector<int>>(1, 42);
+    auto it25 = p25->begin();
+    R42Resettable r25{p25};
+    p25.reset();
+    std::invoke(&R42Resettable::drop, r25);
+    use_int(*it25); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p26 = std::make_shared<std::vector<int>>(1, 42);
+    auto it26 = p26->begin();
+    R42Resettable r26{p26};
+    p26.reset();
+    (r26.*(&R42Resettable::drop))();
+    use_int(*it26); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p27 = std::make_shared<std::vector<int>>(1, 42);
+    auto it27 = p27->begin();
+    R43ExplicitThisBox box27{p27};
+    p27.reset();
+    box27.drop_this();
+    use_int(*it27); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p28 = std::make_shared<std::vector<int>>(1, 42);
+    auto it28 = p28->begin();
+    R43MutFunctor f28{p28};
+    p28.reset();
+    f28();
+    use_int(*it28); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p29 = std::make_shared<std::vector<int>>(1, 42);
+    auto it29 = p29->begin();
+    std::function<void()> fn29 = R43MutFunctor{p29};
+    p29.reset();
+    fn29();
+    use_int(*it29); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p30 = std::make_shared<std::vector<int>>(1, 42);
+    auto it30 = p30->begin();
+    R43MutableFieldBox mbox30{p30};
+    p30.reset();
+    mbox30.drop();
+    use_int(*it30); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Parameter wrapper calling non-const drop() invalidates unmaterialized field pointee.
+    auto it31 = param_r.a->begin();
+    param_r.drop();
+    use_int(*it31); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 10. Containers / optional / pair / structured binding holding a named mutable callable.
+    auto p32 = std::make_shared<std::vector<int>>(1, 42);
+    auto it32 = p32->begin();
+    std::optional<R43MutFunctor> opt32(R43MutFunctor{p32});
+    p32.reset();
+    (*opt32)();
+    use_int(*it32); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p32b = std::make_shared<std::vector<int>>(1, 42);
+    auto it32b = p32b->begin();
+    auto keep32b = [p32b]() mutable { p32b.reset(); };
+    std::vector<decltype(keep32b)> vec32b;
+    vec32b.push_back(std::move(keep32b));
+    p32b.reset();
+    vec32b[0]();
+    use_int(*it32b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p33 = std::make_shared<std::vector<int>>(1, 42);
+    auto it33 = p33->begin();
+    auto [k33, tag33] = std::make_pair([p33]() mutable { p33.reset(); }, 1);
+    p33.reset();
+    k33();
+    use_int(*it33); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    (void)tag33;
+
+    // 11. Temporary mutable lambda invoked via std::invoke inside comma expression.
+    auto p34 = std::make_shared<std::vector<int>>(1, 42);
+    auto it34 = p34->begin();
+    int v34 = (std::invoke([p34]() mutable { p34.reset(); }),
+               p34.reset(), *it34); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(v34);
+
+    // 12. Map insert_or_assign overwriting an existing key destroys its shared_ptr.
+    auto p35 = std::make_shared<std::vector<int>>(1, 42);
+    auto it35 = p35->begin();
+    std::map<int, std::shared_ptr<std::vector<int>>> m35;
+    m35.emplace(0, p35);
+    p35.reset();
+    m35.insert_or_assign(0, nullptr);
+    use_int(*it35); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 13. In-place std::function construction/emplace inside optional and vector.
+    auto p36 = std::make_shared<std::vector<int>>(1, 42);
+    auto it36 = p36->begin();
+    std::optional<std::function<void()>> ofn36([p36]() mutable { p36.reset(); });
+    p36.reset();
+    (*ofn36)();
+    use_int(*it36); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p37 = std::make_shared<std::vector<int>>(1, 42);
+    auto it37 = p37->begin();
+    std::optional<std::function<void()>> ofn37;
+    ofn37.emplace([p37]() mutable { p37.reset(); });
+    p37.reset();
+    (*ofn37)();
+    use_int(*it37); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p38 = std::make_shared<std::vector<int>>(1, 42);
+    auto it38 = p38->begin();
+    std::vector<std::function<void()>> vfn38;
+    vfn38.emplace_back([p38]() mutable { p38.reset(); });
+    p38.reset();
+    vfn38[0]();
+    use_int(*it38); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 14. Named callable/wrapper passed by non-const T& / T*, or std::ref into std::function.
+    auto p39 = std::make_shared<std::vector<int>>(1, 42);
+    auto it39 = p39->begin();
+    auto keep39 = [p39]() mutable { p39.reset(); };
+    auto invoke_ref39 = [](auto& f) { f(); };
+    p39.reset();
+    invoke_ref39(keep39);
+    use_int(*it39); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p40 = std::make_shared<std::vector<int>>(1, 42);
+    auto it40 = p40->begin();
+    auto keep40 = [p40]() mutable { p40.reset(); };
+    std::function<void()> fn40 = std::ref(keep40);
+    p40.reset();
+    fn40();
+    use_int(*it40); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p41 = std::make_shared<std::vector<int>>(1, 42);
+    auto it41 = p41->begin();
+    auto keep41 = [p41]() mutable { p41.reset(); };
+    auto rw41 = std::ref(keep41);
+    p41.reset();
+    rw41();
+    use_int(*it41); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p42 = std::make_shared<std::vector<int>>(1, 42);
+    auto it42 = p42->begin();
+    R42Resettable r42{p42};
+    p42.reset();
+    r43_opaque_drop_ref(r42);
+    use_int(*it42); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p43 = std::make_shared<std::vector<int>>(1, 42);
+    auto it43 = p43->begin();
+    R42Resettable r43{p43};
+    p43.reset();
+    r43_opaque_drop_ptr(&r43);
+    use_int(*it43); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto p44 = std::make_shared<std::vector<int>>(1, 42);
+    auto it44 = p44->begin();
+    R42Resettable r44{p44};
+    p44.reset();
+    std::invoke(r43_opaque_drop_ref, r44);
+    use_int(*it44); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
 }
 
 }  // namespace lifetime_ext_tests

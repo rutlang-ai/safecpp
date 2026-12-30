@@ -6167,4 +6167,507 @@ void test_r19_recursive_mutex_unbalanced_loop_with_branch_and_after_bad(
     m.unlock();
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
+// =========================================================================
+// Round 20 regression tests:
+//   1. Lifetime-extended lock guard temporaries (const& / &&)
+//   2. Flow-sensitive aliasing of ordinary mutex addresses (&m, addressof, etc.)
+// =========================================================================
+
+void r20_reset_ptr_out(std::mutex** pp);
+void r20_reset_ptr_ref(std::mutex*& p);
+void r20_read_const_ref(std::mutex* const& p);
+
+struct R20MemberMutexHolder {
+    std::mutex m;
+    std::mutex other;
+
+    void member_ptr_rebind_ok() {
+        auto* p = &m;
+        p->lock();
+        p = &other;
+        m.unlock();
+    }
+
+    void member_ptr_leak_bad() {
+        auto* p = &m;
+        p->lock();
+        p = &other;
+        p->lock();
+        other.unlock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+void test_r20_lifetime_extended_guard_ok(std::mutex& m, std::mutex& other, bool cond) {
+    // Clean const& lifetime-extended lock_guard (no leak, no unnamed-guard warning).
+    {
+        const auto& g = std::lock_guard<std::mutex>(m);
+        (void)g;
+        do_work();
+    }
+
+    // Direct-list-initialized const& lifetime-extended lock_guard.
+    {
+        const std::lock_guard<std::mutex>& g{m};
+        (void)g;
+        do_work();
+    }
+
+    // Comma-expression lifetime-extended lock_guard.
+    {
+        const auto& g = (do_work(), std::lock_guard<std::mutex>(m));
+        (void)g;
+    }
+
+    // Lifetime-extended unique_lock unlocked explicitly, then raw lock/unlock.
+    {
+        auto&& g = std::unique_lock<std::mutex>(m);
+        g.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Non-lifetime-extended reference to an existing guard: no double unlock or leak.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto& ref = a;
+        (void)ref;
+        do_work();
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto& ref = a;
+        ref.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Reference to a lifetime-extended guard mutates that extended guard cleanly.
+    {
+        auto&& g = std::unique_lock<std::mutex>(m);
+        auto& ref = g;
+        ref.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Lifetime-extended adopt_lock guard unlocks previously locked mutex at scope exit.
+    {
+        m.lock();
+        const auto& g = std::lock_guard<std::mutex>(m, std::adopt_lock);
+        (void)g;
+    }
+
+    // Lifetime-extended defer_lock guard does not lock until g.lock().
+    {
+        auto&& g = std::unique_lock<std::mutex>(m, std::defer_lock);
+        m.lock();
+        m.unlock();
+        g.lock();
+    }
+
+    // Lifetime-extended try_to_lock guard with owns_lock() branch refinement.
+    {
+        auto&& g = std::unique_lock<std::mutex>(m, std::try_to_lock);
+        if (g.owns_lock()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+
+    // Lifetime-extended scoped_lock over two mutexes.
+    {
+        const auto& g = std::scoped_lock<std::mutex, std::mutex>(m, other);
+        (void)g;
+    }
+
+    // Lifetime-extended guard move-constructed from local unique_lock.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto&& g = std::unique_lock<std::mutex>(std::move(a));
+        (void)g;
+    }
+
+    // Move-assignment and swap on lifetime-extended unique_lock references.
+    {
+        auto&& g = std::unique_lock<std::mutex>(m);
+        g = std::unique_lock<std::mutex>(other);
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto&& g1 = std::unique_lock<std::mutex>(m);
+        auto&& g2 = std::unique_lock<std::mutex>(other);
+        std::swap(g1, g2);
+        g1.unlock();
+        other.lock();
+        other.unlock();
+    }
+
+    // static_cast<T&&> lifetime-extended unique_lock.
+    {
+        auto&& g =
+            static_cast<std::unique_lock<std::mutex>&&>(std::unique_lock<std::mutex>(m));
+        g.unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Conditional scope with lifetime-extended guard.
+    if (cond) {
+        const auto& g = std::lock_guard<std::mutex>(m);
+        (void)g;
+    }
+    m.lock();
+    m.unlock();
+}
+
+void test_r20_lifetime_extended_lock_guard_double_lock_bad(std::mutex& m) {
+    const auto& g = std::lock_guard<std::mutex>(m);
+    (void)g;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r20_lifetime_extended_unique_lock_double_lock_bad(std::mutex& m) {
+    auto&& g = std::unique_lock<std::mutex>(m);
+    (void)g;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r20_lifetime_extended_unique_lock_release_leak_bad(std::mutex& m) {
+    auto&& g = std::unique_lock<std::mutex>(m);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_lifetime_extended_ref_release_leak_bad(std::mutex& m) {
+    auto&& g = std::unique_lock<std::mutex>(m);
+    auto& ref = g;
+    (void)ref.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_existing_guard_ref_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto& ref = a;
+    (void)ref.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_lifetime_extended_try_to_lock_double_lock_bad(std::mutex& m) {
+    auto&& g = std::unique_lock<std::mutex>(m, std::try_to_lock);
+    if (g.owns_lock()) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+void test_r20_lifetime_extended_scoped_lock_double_lock_bad(std::mutex& m, std::mutex& other) {
+    const auto& g = std::scoped_lock<std::mutex, std::mutex>(m, other);
+    (void)g;
+    other.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    other.unlock();
+}
+
+void test_r20_lifetime_extended_list_init_double_lock_bad(std::mutex& m) {
+    const std::lock_guard<std::mutex>& g{m};
+    (void)g;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r20_lifetime_extended_moved_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto&& g = std::unique_lock<std::mutex>(std::move(a));
+    (void)g;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r20_ordinary_mutex_ptr_aliases_ok(std::mutex& m,
+                                            std::mutex& other,
+                                            std::recursive_mutex& rm,
+                                            std::recursive_mutex& rm2,
+                                            bool cond) {
+    // Reassign pointer after locking, then unlock original mutex directly.
+    {
+        auto* p = &m;
+        p->lock();
+        p = &other;
+        m.unlock();
+    }
+
+    // Reassign pointer before locking, then unlock new target directly.
+    {
+        std::mutex* p = &m;
+        p = &other;
+        p->lock();
+        other.unlock();
+    }
+
+    // Initialize to nullptr, then assign &m.
+    {
+        std::mutex* p = nullptr;
+        p = &m;
+        p->lock();
+        m.unlock();
+    }
+
+    // Copy tracked pointer before rebinding the original pointer.
+    {
+        std::mutex* p = &m;
+        auto* q = p;
+        q->lock();
+        p = &other;
+        m.unlock();
+    }
+
+    // std::addressof(m) initialization and reassignment.
+    {
+        auto* p = std::addressof(m);
+        p->lock();
+        p = std::addressof(other);
+        m.unlock();
+    }
+
+    // Reference bound to *p snapshots target before p is reassigned.
+    {
+        std::mutex* p = &m;
+        std::mutex& r = *p;
+        p = &other;
+        r.lock();
+        m.unlock();
+    }
+
+    // Direct reference to mutex plus pointer to reference.
+    {
+        std::mutex& r = m;
+        std::mutex* p = &r;
+        p->lock();
+        p = &other;
+        m.unlock();
+    }
+
+    // std::swap exchanges tracked pointer aliases accurately.
+    {
+        std::mutex* p = &m;
+        std::mutex* q = &other;
+        std::swap(p, q);
+        p->lock();
+        other.unlock();
+        q->lock();
+        m.unlock();
+    }
+
+    // std::exchange updates pointer and returns previous alias.
+    {
+        std::mutex* p = &m;
+        auto* old = std::exchange(p, &other);
+        old->lock();
+        m.unlock();
+        p->lock();
+        other.unlock();
+    }
+    {
+        std::mutex* p = &m;
+        std::exchange(p, &other)->lock();
+        p->lock();
+        m.unlock();
+        other.unlock();
+    }
+
+    // Reassignment through std::mutex*& alias updates p.
+    {
+        std::mutex* p = &m;
+        std::mutex*& rp = p;
+        rp = &other;
+        p->lock();
+        other.unlock();
+    }
+
+    // Passing by const reference does not invalidate alias.
+    {
+        std::mutex* p = &m;
+        r20_read_const_ref(p);
+        p->lock();
+        p = &other;
+        m.unlock();
+    }
+
+    // Matching target on both branches preserves alias across join.
+    {
+        std::mutex* p = nullptr;
+        if (cond) {
+            p = &m;
+        } else {
+            p = &m;
+        }
+        p->lock();
+        m.unlock();
+    }
+
+    // Ambiguous pointer across join can still be locked and unlocked via p itself.
+    {
+        std::mutex* p = &m;
+        if (cond) {
+            p = &other;
+        }
+        p->lock();
+        p->unlock();
+    }
+
+    // Unknown mutation via &p, non-const std::mutex*&, lambda [&p], or **pp erases alias
+    // so locking both *p and m does not produce a false double-lock.
+    {
+        std::mutex* p = &m;
+        r20_reset_ptr_out(&p);
+        p->lock();
+        m.lock();
+        m.unlock();
+        p->unlock();
+    }
+    {
+        std::mutex* p = &m;
+        r20_reset_ptr_ref(p);
+        p->lock();
+        m.lock();
+        m.unlock();
+        p->unlock();
+    }
+    {
+        std::mutex* p = &m;
+        auto lam = [&p, &other] { p = &other; };
+        lam();
+        p->lock();
+        m.lock();
+        m.unlock();
+        p->unlock();
+    }
+    {
+        std::mutex* p = &m;
+        std::mutex** pp = &p;
+        *pp = &other;
+        p->lock();
+        m.lock();
+        m.unlock();
+        p->unlock();
+    }
+
+    // Guard constructed from dereferenced tracked pointer before rebinding.
+    {
+        auto* p = &m;
+        const auto& g = std::lock_guard<std::mutex>(*p);
+        (void)g;
+        p = &other;
+        p->lock();
+        other.unlock();
+    }
+
+    // Recursive mutex pointer alias.
+    {
+        auto* p = &rm;
+        p->lock();
+        p->lock();
+        p = &rm2;
+        rm.unlock();
+        rm.unlock();
+    }
+}
+
+void test_r20_ptr_rebind_leak_first_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &m;
+    p->lock();
+    p = &other;
+    p->lock();
+    other.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_cond_join_mismatch_leak_bad(std::mutex& m, std::mutex& other, bool cond) {
+    std::mutex* p = &m;
+    if (cond) {
+        p = &other;
+    }
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_cond_join_rebind_unlock_leak_bad(std::mutex& m, std::mutex& other, bool cond) {
+    std::mutex* p = &m;
+    if (cond) {
+        p = &other;
+    }
+    p->lock();
+    p = &m;
+    p->unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_rebind_double_lock_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &other;
+    p = &m;
+    m.lock();
+    p->lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    p = &other;
+    m.unlock();
+}
+
+void test_r20_ptr_swap_mismatch_leak_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &m;
+    std::mutex* q = &other;
+    std::swap(p, q);
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_exchange_mismatch_leak_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &m;
+    (void)std::exchange(p, &other);
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_exchange_old_leak_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &m;
+    auto* old = std::exchange(p, &other);
+    old->lock();
+    other.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_nullptr_clears_alias_leak_bad(std::mutex& m) {
+    std::mutex* p = &m;
+    p = nullptr;
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_unknown_out_clears_alias_leak_bad(std::mutex& m) {
+    std::mutex* p = &m;
+    r20_reset_ptr_out(&p);
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_unknown_ref_clears_alias_leak_bad(std::mutex& m) {
+    std::mutex* p = &m;
+    r20_reset_ptr_ref(p);
+    p->lock();
+    m.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_ref_snapshot_mismatch_leak_bad(std::mutex& m, std::mutex& other) {
+    std::mutex* p = &m;
+    std::mutex& r = *p;
+    p = &other;
+    r.lock();
+    p->unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r20_ptr_guard_rebind_double_lock_bad(std::mutex& m, std::mutex& other) {
+    auto* p = &m;
+    const auto& g = std::lock_guard<std::mutex>(*p);
+    (void)g;
+    p = &other;
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
 #pragma clang diagnostic pop

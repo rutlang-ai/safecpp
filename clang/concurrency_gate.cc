@@ -177,6 +177,19 @@ bool is_std_mutex_record(const CXXRecordDecl* rd, bool& is_recursive) {
     return false;
 }
 
+bool is_std_mutex_type(QualType ty, bool& is_recursive) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_std_mutex_record(rd, is_recursive);
+}
+
+bool is_std_mutex_ptr_type(QualType ty, bool& is_recursive) {
+    if (ty.isNull()) return false;
+    ty = ty.getNonReferenceType();
+    if (!ty->isPointerType()) return false;
+    return is_std_mutex_type(ty->getPointeeType(), is_recursive);
+}
+
 bool is_std_atomic_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
     if (!is_in_std_namespace(rd->getDeclContext())) return false;
@@ -2871,6 +2884,7 @@ struct MutexCfgState {
     llvm::DenseMap<const VarDecl*, AdoptedGuard> adopted_guards;
     llvm::DenseMap<const CXXBindTemporaryExpr*, TempGuard> temp_guards;
     llvm::DenseMap<const VarDecl*, AdoptedMutex> ptr_aliases;
+    llvm::DenseSet<const VarDecl*> escaped_ptrs;
 
     static uint8_t missing_target_bit(const std::map<MutexKey, LockVal>& missing_locks,
                                       const std::map<MutexKey, LockVal>& present_locks,
@@ -3199,7 +3213,7 @@ struct MutexCfgState {
             field_bool_guards.erase(fd);
             changed = true;
         }
-        // Keep only released-mutex pointer aliases matching on both incoming paths.
+        // Keep only mutex pointer aliases matching on both incoming paths.
         llvm::SmallVector<const VarDecl*, 4> drop_ptrs;
         for (const auto& [vd, am] : ptr_aliases) {
             auto it = other.ptr_aliases.find(vd);
@@ -3211,9 +3225,84 @@ struct MutexCfgState {
             ptr_aliases.erase(vd);
             changed = true;
         }
+        for (const VarDecl* vd : other.escaped_ptrs) {
+            if (escaped_ptrs.insert(vd).second) {
+                changed = true;
+            }
+        }
         return changed;
     }
 };
+
+const VarDecl* resolve_local_mutex_ptr_var_decl(const VarDecl* vd, unsigned depth = 0) {
+    if (!vd || depth > 16) return nullptr;
+    bool is_rec = false;
+    if (!is_std_mutex_ptr_type(vd->getType(), is_rec)) return nullptr;
+    const VarDecl* canon = vd->getCanonicalDecl();
+    if (vd->getType()->isReferenceType() && !isa<ParmVarDecl>(vd)) {
+        if (const Expr* init = vd->getAnyInitializer()) {
+            const Expr* stripped = strip_wrappers(init);
+            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(stripped)) {
+                if (const auto* target = dyn_cast<VarDecl>(dre->getDecl())) {
+                    if (const VarDecl* resolved =
+                            resolve_local_mutex_ptr_var_decl(target, depth + 1)) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+    }
+    return canon;
+}
+
+const VarDecl* resolve_local_mutex_ptr_var(const Expr* e) {
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            return resolve_local_mutex_ptr_var_decl(vd);
+        }
+    }
+    return nullptr;
+}
+
+bool is_trackable_local_mutex_ptr(const VarDecl* vd) {
+    if (!vd || !vd->hasLocalStorage()) return false;
+    bool is_rec = false;
+    return is_std_mutex_ptr_type(vd->getType(), is_rec);
+}
+
+bool is_lifetime_extended_guard_ref(const VarDecl* vd) {
+    if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd) ||
+        !vd->getType()->isReferenceType()) {
+        return false;
+    }
+    const CXXRecordDecl* rd = vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
+    if (!is_std_lock_guard_record(rd)) return false;
+    const Expr* init = vd->getInit();
+    while (init) {
+        if (const auto* ewc = dyn_cast<ExprWithCleanups>(init)) {
+            init = ewc->getSubExpr();
+        } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
+            init = p->getSubExpr();
+        } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(init);
+                   ice && ice->getCastKind() == CK_NoOp) {
+            init = ice->getSubExpr();
+        } else if (const auto* ece = dyn_cast<ExplicitCastExpr>(init);
+                   ece && ece->getCastKind() == CK_NoOp) {
+            init = ece->getSubExpr();
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(init);
+                   bo && bo->getOpcode() == BO_Comma) {
+            init = bo->getRHS();
+        } else {
+            break;
+        }
+    }
+    const auto* mte = dyn_cast_or_null<MaterializeTemporaryExpr>(init);
+    if (!mte) return false;
+    const ValueDecl* ext = mte->getExtendingDecl();
+    return ext && ext->getCanonicalDecl() == vd->getCanonicalDecl();
+}
 
 bool is_unique_or_shared_lock_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
@@ -3239,7 +3328,8 @@ enum class GuardCtorKind {
 bool extract_mutex_ptr(
     const Expr* expr,
     const MutexCfgState& state,
-    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
     AdoptedMutex& out) {
     while (expr) {
         expr = strip_wrappers(expr);
@@ -3262,7 +3352,9 @@ bool extract_mutex_ptr(
         }
         if (const auto* call = dyn_cast<CallExpr>(expr)) {
             if (const FunctionDecl* fn = call->getDirectCallee();
-                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                fn && fn->getIdentifier() &&
+                (fn->getName() == "addressof" || fn->getName() == "move" ||
+                 fn->getName() == "forward") &&
                 is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
                 expr = call->getArg(0);
                 continue;
@@ -3271,18 +3363,63 @@ bool extract_mutex_ptr(
         break;
     }
     if (!expr) return false;
-    if (const auto* call = dyn_cast<CXXMemberCallExpr>(expr)) {
+    if (const auto* call = dyn_cast<CallExpr>(expr)) {
         if (auto it = expr_mutex_ptrs.find(call); it != expr_mutex_ptrs.end()) {
             out = it->second;
             return true;
         }
         return false;
     }
+    auto has_mutated_ptr_base = [&](const MutexKey& key) {
+        return key.base_var && key.base_var->getType()->isPointerType() && mutated_ptrs &&
+               mutated_ptrs->count(key.base_var);
+    };
     if (const auto* dre = dyn_cast<DeclRefExpr>(expr)) {
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-            if (auto it = state.ptr_aliases.find(vd->getCanonicalDecl());
-                it != state.ptr_aliases.end()) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var_decl(vd)) {
+                canon = ptr_vd;
+            }
+            if (auto it = state.ptr_aliases.find(canon); it != state.ptr_aliases.end()) {
                 out = it->second;
+                return true;
+            }
+            bool is_rec = false;
+            if (is_std_mutex_type(expr->getType(), is_rec)) {
+                MutexKey key = extract_mutex_key(expr, mutated_ptrs);
+                if (key.is_valid() && !has_mutated_ptr_base(key)) {
+                    out = AdoptedMutex{std::move(key), is_rec};
+                    return true;
+                }
+            } else if (is_std_mutex_ptr_type(expr->getType(), is_rec)) {
+                if (mutated_ptrs && mutated_ptrs->count(canon)) {
+                    return false;
+                }
+                if (vd->hasLocalStorage() && !isa<ParmVarDecl>(vd)) {
+                    if (const Expr* init = vd->getInit()) {
+                        const Expr* sinit = strip_wrappers(init);
+                        if (isa_and_nonnull<CXXNullPtrLiteralExpr>(sinit) ||
+                            isa_and_nonnull<IntegerLiteral>(sinit) ||
+                            isa_and_nonnull<GNUNullExpr>(sinit)) {
+                            return false;
+                        }
+                    }
+                }
+                MutexKey key = extract_mutex_key(expr, mutated_ptrs);
+                if (key.is_valid() && !has_mutated_ptr_base(key)) {
+                    out = AdoptedMutex{std::move(key), is_rec};
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (isa<MemberExpr>(expr)) {
+        bool is_rec = false;
+        if (is_std_mutex_type(expr->getType(), is_rec)) {
+            MutexKey key = extract_mutex_key(expr, mutated_ptrs);
+            if (key.is_valid() && !has_mutated_ptr_base(key)) {
+                out = AdoptedMutex{std::move(key), is_rec};
                 return true;
             }
         }
@@ -3293,7 +3430,7 @@ bool extract_mutex_ptr(
 GuardCtorKind classify_lock_guard_ctor(
     const CXXConstructExpr* ctor,
     const MutexCfgState& state,
-    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
     llvm::SmallVectorImpl<AdoptedMutex>& out) {
     if (!ctor) return GuardCtorKind::None;
@@ -3322,7 +3459,7 @@ GuardCtorKind classify_lock_guard_ctor(
         bool is_rec = false;
         if (is_std_mutex_record(ard, is_rec)) {
             AdoptedMutex resolved;
-            if (extract_mutex_ptr(a, state, expr_mutex_ptrs, resolved)) {
+            if (extract_mutex_ptr(a, state, expr_mutex_ptrs, mutated_ptrs, resolved)) {
                 resolved.is_recursive = resolved.is_recursive || is_rec;
                 out.push_back(std::move(resolved));
             } else {
@@ -3365,7 +3502,8 @@ const VarDecl* extract_guard_var(const Expr* e,
             const VarDecl* canon = vd->getCanonicalDecl();
             if (!isa<ParmVarDecl>(vd)) {
                 if (const Expr* init = vd->getAnyInitializer()) {
-                    const bool is_ref_alias = vd->getType()->isReferenceType();
+                    const bool is_ref_alias =
+                        vd->getType()->isReferenceType() && !is_lifetime_extended_guard_ref(vd);
                     const bool is_ptr_alias =
                         vd->getType()->isPointerType() &&
                         (vd->getType().isConstQualified() ||
@@ -3419,6 +3557,15 @@ const CXXConstructExpr* unwrap_lock_guard_init_ctor(
         if (!e) return nullptr;
         if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
             e = fce->getSubExpr();
+            continue;
+        }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(e);
+            ece && ece->getCastKind() == CK_NoOp) {
+            e = ece->getSubExpr();
+            continue;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+            e = bo->getRHS();
             continue;
         }
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
@@ -3602,6 +3749,20 @@ public:
                     mark_if_ptr_var(call->getArg(i));
                 }
             }
+        } else {
+            const FunctionProtoType* fpt = nullptr;
+            if (const Expr* ce = call->getCallee()) {
+                QualType cty = ce->getType().getNonReferenceType();
+                if (cty->isPointerType()) cty = cty->getPointeeType();
+                fpt = cty->getAs<FunctionProtoType>();
+            }
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                if (!fpt || i >= fpt->getNumParams() ||
+                    (fpt->getParamType(i)->isLValueReferenceType() &&
+                     !fpt->getParamType(i).getNonReferenceType().isConstQualified())) {
+                    mark_if_ptr_var(call->getArg(i));
+                }
+            }
         }
         return true;
     }
@@ -3609,9 +3770,18 @@ public:
     bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
         if (!ctor) return true;
         const CXXConstructorDecl* cd = ctor->getConstructor();
-        if (cd && is_exclusive_lock_guard_record(cd->getParent()) &&
-            !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
-            found = true;
+        if (cd) {
+            if (is_exclusive_lock_guard_record(cd->getParent()) &&
+                !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
+                found = true;
+            }
+            for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
+                QualType pty = cd->getParamDecl(i)->getType();
+                if (pty->isLValueReferenceType() &&
+                    !pty.getNonReferenceType().isConstQualified()) {
+                    mark_if_ptr_var(ctor->getArg(i));
+                }
+            }
         }
         return true;
     }
@@ -3638,7 +3808,7 @@ public:
 bool is_mutex_member_call(
     const CXXMemberCallExpr* call,
     const MutexCfgState& state,
-    const llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
     const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
     llvm::StringRef& method_name,
     MutexKey& key,
@@ -3653,7 +3823,8 @@ bool is_mutex_member_call(
         return false;
     }
     AdoptedMutex resolved;
-    if (extract_mutex_ptr(call->getImplicitObjectArgument(), state, expr_mutex_ptrs, resolved)) {
+    if (extract_mutex_ptr(call->getImplicitObjectArgument(), state, expr_mutex_ptrs, mutated_ptrs,
+                          resolved)) {
         key = std::move(resolved.key);
         is_recursive = is_recursive || resolved.is_recursive;
         method_name = name;
@@ -5259,8 +5430,56 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     static bool is_local_auto_guard(const VarDecl* vd) {
-        return vd && vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
-               !vd->getType()->isReferenceType();
+        if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd)) return false;
+        if (!vd->getType()->isReferenceType()) return true;
+        return is_lifetime_extended_guard_ref(vd);
+    }
+
+    static void invalidate_escaped_ptrs(MutexCfgState& state) {
+        for (const VarDecl* vd : state.escaped_ptrs) {
+            state.ptr_aliases.erase(vd);
+        }
+    }
+
+    static void invalidate_call_mutated_ptrs(const CallExpr* call, MutexCfgState& state) {
+        if (!call) return;
+        invalidate_escaped_ptrs(state);
+        if (const FunctionDecl* callee = call->getDirectCallee()) {
+            const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned param_idx = i - arg_offset;
+                if (param_idx >= callee->getNumParams()) break;
+                const QualType pty = callee->getParamDecl(param_idx)->getType();
+                if (pty->isLValueReferenceType() &&
+                    !pty.getNonReferenceType().isConstQualified()) {
+                    if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(call->getArg(i))) {
+                        state.ptr_aliases.erase(ptr_vd);
+                        state.escaped_ptrs.insert(ptr_vd);
+                    }
+                }
+            }
+        } else {
+            const FunctionProtoType* fpt = nullptr;
+            if (const Expr* callee_expr = call->getCallee()) {
+                QualType cty = callee_expr->getType().getNonReferenceType();
+                if (cty->isPointerType()) cty = cty->getPointeeType();
+                fpt = cty->getAs<FunctionProtoType>();
+            }
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                bool may_mutate = true;
+                if (fpt && i < fpt->getNumParams()) {
+                    const QualType pty = fpt->getParamType(i);
+                    may_mutate = pty->isLValueReferenceType() &&
+                                 !pty.getNonReferenceType().isConstQualified();
+                }
+                if (may_mutate) {
+                    if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(call->getArg(i))) {
+                        state.ptr_aliases.erase(ptr_vd);
+                        state.escaped_ptrs.insert(ptr_vd);
+                    }
+                }
+            }
+        }
     }
 
     static void swap_guard_vars_in_try_guards(
@@ -5443,7 +5662,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const Stmt* s,
         MutexCfgState& state,
         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
-        llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+        llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
         const llvm::DenseSet<const CXXConstructExpr*>& var_init_ctors,
         const llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*>&
             ctor_to_temp_bte,
@@ -5616,6 +5835,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             for (const Expr* init : le->capture_inits()) {
                 if (init) eval_child(init);
             }
+            for (const LambdaCapture& cap : le->captures()) {
+                if (cap.getCaptureKind() == LCK_ByRef && cap.capturesVariable()) {
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var_decl(vd)) {
+                            state.escaped_ptrs.insert(ptr_vd);
+                        }
+                    }
+                }
+            }
             return;
         }
         if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
@@ -5628,28 +5856,57 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle DeclStmt for `bool ok = m.try_lock();`, released mutex pointers, and RAII guards.
+        // Handle DeclStmt for `bool ok = m.try_lock();`, mutex pointers/refs, and RAII guards.
         if (const auto* ds = dyn_cast<DeclStmt>(s)) {
             for (const Decl* d : ds->decls()) {
                 const auto* vd = dyn_cast<VarDecl>(d);
                 if (!vd) continue;
-                const Expr* init = vd->getInit();
-                if (!init) continue;
-                eval_child(init);
                 const VarDecl* canon = vd->getCanonicalDecl();
+                state.escaped_ptrs.erase(canon);
+                const Expr* init = vd->getInit();
+                if (!init) {
+                    state.bool_guards.erase(canon);
+                    state.ptr_aliases.erase(canon);
+                    continue;
+                }
+                eval_child(init);
                 TryLockGuard guard;
                 if (extract_try_lock_guard(init, state, expr_guards, guard)) {
                     state.bool_guards[canon] = std::move(guard);
                 } else {
                     state.bool_guards.erase(canon);
                 }
+                bool is_rec_var = false;
+                const bool is_mutex_ptr_var =
+                    vd->hasLocalStorage() && vd->getType()->isPointerType() &&
+                    is_std_mutex_ptr_type(vd->getType(), is_rec_var);
+                const bool is_mutex_ref_var =
+                    vd->hasLocalStorage() && vd->getType()->isReferenceType() &&
+                    is_std_mutex_type(vd->getType(), is_rec_var);
+                const bool is_ptr_ref_var =
+                    vd->hasLocalStorage() && vd->getType()->isReferenceType() &&
+                    is_std_mutex_ptr_type(vd->getType(), is_rec_var);
+                const bool is_temp_mutex_ptr_ref_var =
+                    is_ptr_ref_var &&
+                    (vd->getType().getNonReferenceType().isConstQualified() ||
+                     vd->getType()->isRValueReferenceType()) &&
+                    resolve_local_mutex_ptr_var_decl(vd) == canon;
+                if (is_ptr_ref_var && vd->getType()->isLValueReferenceType() &&
+                    !vd->getType().getNonReferenceType().isConstQualified() &&
+                    resolve_local_mutex_ptr_var_decl(vd) == canon) {
+                    if (const auto* co =
+                            dyn_cast_or_null<ConditionalOperator>(strip_wrappers(init))) {
+                        if (const VarDecl* tv = resolve_local_mutex_ptr_var(co->getTrueExpr())) {
+                            state.escaped_ptrs.insert(tv);
+                        }
+                        if (const VarDecl* fv = resolve_local_mutex_ptr_var(co->getFalseExpr())) {
+                            state.escaped_ptrs.insert(fv);
+                        }
+                    }
+                }
                 AdoptedMutex ptr_target;
-                const bool is_mutex_ptr_or_ref =
-                    vd->getType()->isPointerType() ||
-                    (vd->getType()->isReferenceType() &&
-                     !vd->getType().getNonReferenceType()->isPointerType());
-                if (is_mutex_ptr_or_ref &&
-                    extract_mutex_ptr(init, state, expr_mutex_ptrs, ptr_target)) {
+                if ((is_mutex_ptr_var || is_mutex_ref_var || is_temp_mutex_ptr_ref_var) &&
+                    extract_mutex_ptr(init, state, expr_mutex_ptrs, &mutated_ptrs, ptr_target)) {
                     state.ptr_aliases[canon] = std::move(ptr_target);
                 } else {
                     state.ptr_aliases.erase(canon);
@@ -5705,7 +5962,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle assignment `ok = m.try_lock();` or `p = g.release();` or `ok = ...;`
+        // Handle assignment `ok = m.try_lock();` or `p = &m;` or `p = g.release();` or `ok = ...;`
         if (const auto* bo = dyn_cast<BinaryOperator>(s);
             bo && bo->getOpcode() == BO_Assign) {
             eval_child(bo->getRHS());
@@ -5720,13 +5977,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else {
                         state.bool_guards.erase(canon);
                     }
-                    AdoptedMutex ptr_target;
-                    if (vd->getType()->isPointerType() &&
-                        extract_mutex_ptr(bo->getRHS(), state, expr_mutex_ptrs, ptr_target)) {
-                        state.ptr_aliases[canon] = std::move(ptr_target);
-                    } else {
-                        state.ptr_aliases.erase(canon);
-                    }
                 }
             } else if (const auto* me = dyn_cast_or_null<MemberExpr>(lhs_stripped);
                        me && isa_and_nonnull<CXXThisExpr>(strip_wrappers(me->getBase()))) {
@@ -5738,6 +5988,62 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else {
                         state.field_bool_guards.erase(canon);
                     }
+                }
+            }
+            if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(bo->getLHS())) {
+                if (is_trackable_local_mutex_ptr(ptr_vd)) {
+                    AdoptedMutex ptr_target;
+                    if (extract_mutex_ptr(bo->getRHS(), state, expr_mutex_ptrs, &mutated_ptrs,
+                                          ptr_target)) {
+                        state.ptr_aliases[ptr_vd] = std::move(ptr_target);
+                    } else {
+                        state.ptr_aliases.erase(ptr_vd);
+                    }
+                }
+            } else {
+                bool is_rec = false;
+                if (is_std_mutex_ptr_type(bo->getLHS()->getType(), is_rec)) {
+                    invalidate_escaped_ptrs(state);
+                    if (const auto* co = dyn_cast_or_null<ConditionalOperator>(lhs_stripped)) {
+                        if (const VarDecl* tv = resolve_local_mutex_ptr_var(co->getTrueExpr())) {
+                            state.ptr_aliases.erase(tv);
+                        }
+                        if (const VarDecl* fv = resolve_local_mutex_ptr_var(co->getFalseExpr())) {
+                            state.ptr_aliases.erase(fv);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->isCompoundAssignmentOp()) {
+            eval_child(bo->getRHS());
+            eval_child(bo->getLHS());
+            if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(bo->getLHS())) {
+                state.ptr_aliases.erase(ptr_vd);
+            } else {
+                bool is_rec = false;
+                if (is_std_mutex_ptr_type(bo->getLHS()->getType(), is_rec)) {
+                    invalidate_escaped_ptrs(state);
+                }
+            }
+            return;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            eval_child(uo->getSubExpr());
+            if (uo->isIncrementDecrementOp()) {
+                if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(uo->getSubExpr())) {
+                    state.ptr_aliases.erase(ptr_vd);
+                } else {
+                    bool is_rec = false;
+                    if (is_std_mutex_ptr_type(uo->getSubExpr()->getType(), is_rec)) {
+                        invalidate_escaped_ptrs(state);
+                    }
+                }
+            } else if (uo->getOpcode() == UO_AddrOf) {
+                if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(uo->getSubExpr())) {
+                    state.ptr_aliases.erase(ptr_vd);
+                    state.escaped_ptrs.insert(ptr_vd);
                 }
             }
             return;
@@ -5818,6 +6124,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             for (const Expr* a : ctor->arguments()) {
                 eval_child(a);
+            }
+            if (const CXXConstructorDecl* cd = ctor->getConstructor()) {
+                const bool is_guard_or_tag =
+                    is_std_lock_guard_record(cd->getParent()) ||
+                    is_std_record_named(cd->getParent(), "adopt_lock_t") ||
+                    is_std_record_named(cd->getParent(), "defer_lock_t") ||
+                    is_std_record_named(cd->getParent(), "try_to_lock_t");
+                if (!is_guard_or_tag) {
+                    invalidate_escaped_ptrs(state);
+                    for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
+                        const QualType pty = cd->getParamDecl(i)->getType();
+                        if (pty->isLValueReferenceType() &&
+                            !pty.getNonReferenceType().isConstQualified()) {
+                            if (const VarDecl* ptr_vd =
+                                    resolve_local_mutex_ptr_var(ctor->getArg(i))) {
+                                state.ptr_aliases.erase(ptr_vd);
+                                state.escaped_ptrs.insert(ptr_vd);
+                            }
+                        }
+                    }
+                }
             }
             if (var_init_ctors.count(ctor)) return;
             const CXXBindTemporaryExpr* temp_bte = ctor_to_temp_bte.lookup(ctor);
@@ -6151,25 +6478,99 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 }
+                return;
             }
+            invalidate_call_mutated_ptrs(mce, state);
             return;
         }
 
-        // Handle free `std::swap(a, b)` / ADL `swap(a, b)` on tracked unique_lock / shared_lock.
+        // Handle free `std::swap`, `std::exchange`, `std::addressof`, and unknown pointer
+        // mutations across function/operator calls.
         if (const auto* call = dyn_cast<CallExpr>(s)) {
             eval_child(call->getCallee());
             for (const Expr* a : call->arguments()) {
                 eval_child(a);
             }
             const FunctionDecl* callee = call->getDirectCallee();
-            if (callee && callee->getIdentifier() && callee->getName() == "swap" &&
-                is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() == 2 &&
-                is_unique_or_shared_lock_type(call->getArg(0)->getType()) &&
-                is_unique_or_shared_lock_type(call->getArg(1)->getType())) {
-                const VarDecl* lhs = extract_guard_var(call->getArg(0), &mutated_ptrs);
-                const VarDecl* rhs = extract_guard_var(call->getArg(1), &mutated_ptrs);
-                swap_guard_vars(state, expr_guards, lhs, rhs);
+            if (callee && callee->getIdentifier() &&
+                is_in_std_namespace(callee->getDeclContext())) {
+                const llvm::StringRef fname = callee->getName();
+                if (fname == "swap" && call->getNumArgs() == 2) {
+                    if (is_unique_or_shared_lock_type(call->getArg(0)->getType()) &&
+                        is_unique_or_shared_lock_type(call->getArg(1)->getType())) {
+                        const VarDecl* lhs = extract_guard_var(call->getArg(0), &mutated_ptrs);
+                        const VarDecl* rhs = extract_guard_var(call->getArg(1), &mutated_ptrs);
+                        swap_guard_vars(state, expr_guards, lhs, rhs);
+                        return;
+                    }
+                    bool rec0 = false;
+                    bool rec1 = false;
+                    if (is_std_mutex_ptr_type(call->getArg(0)->getType(), rec0) &&
+                        is_std_mutex_ptr_type(call->getArg(1)->getType(), rec1)) {
+                        const VarDecl* v0 = resolve_local_mutex_ptr_var(call->getArg(0));
+                        const VarDecl* v1 = resolve_local_mutex_ptr_var(call->getArg(1));
+                        if (v0 && v1 && v0 == v1) return;
+                        AdoptedMutex target0;
+                        AdoptedMutex target1;
+                        const bool has0 = extract_mutex_ptr(call->getArg(0), state,
+                                                            expr_mutex_ptrs, &mutated_ptrs,
+                                                            target0);
+                        const bool has1 = extract_mutex_ptr(call->getArg(1), state,
+                                                            expr_mutex_ptrs, &mutated_ptrs,
+                                                            target1);
+                        if (!v0 || !v1) {
+                            invalidate_escaped_ptrs(state);
+                        }
+                        if (v0 && is_trackable_local_mutex_ptr(v0)) {
+                            if (has1) {
+                                state.ptr_aliases[v0] = std::move(target1);
+                            } else {
+                                state.ptr_aliases.erase(v0);
+                            }
+                        }
+                        if (v1 && is_trackable_local_mutex_ptr(v1)) {
+                            if (has0) {
+                                state.ptr_aliases[v1] = std::move(target0);
+                            } else {
+                                state.ptr_aliases.erase(v1);
+                            }
+                        }
+                        return;
+                    }
+                } else if (fname == "exchange" && call->getNumArgs() == 2) {
+                    bool rec0 = false;
+                    if (is_std_mutex_ptr_type(call->getArg(0)->getType(), rec0)) {
+                        AdoptedMutex old_target;
+                        if (extract_mutex_ptr(call->getArg(0), state, expr_mutex_ptrs,
+                                              &mutated_ptrs, old_target)) {
+                            expr_mutex_ptrs[call] = std::move(old_target);
+                        }
+                        AdoptedMutex new_target;
+                        const bool has_new = extract_mutex_ptr(
+                            call->getArg(1), state, expr_mutex_ptrs, &mutated_ptrs, new_target);
+                        const VarDecl* v0 = resolve_local_mutex_ptr_var(call->getArg(0));
+                        if (!v0) {
+                            invalidate_escaped_ptrs(state);
+                        } else if (is_trackable_local_mutex_ptr(v0)) {
+                            if (has_new) {
+                                state.ptr_aliases[v0] = std::move(new_target);
+                            } else {
+                                state.ptr_aliases.erase(v0);
+                            }
+                        }
+                        return;
+                    }
+                } else if ((fname == "move" || fname == "forward") && call->getNumArgs() == 1) {
+                    return;
+                } else if (fname == "addressof" && call->getNumArgs() == 1) {
+                    if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(call->getArg(0))) {
+                        state.ptr_aliases.erase(ptr_vd);
+                        state.escaped_ptrs.insert(ptr_vd);
+                    }
+                    return;
+                }
             }
+            invalidate_call_mutated_ptrs(call, state);
             return;
         }
 
@@ -6266,7 +6667,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const CFGElement& elem,
         MutexCfgState& cur,
         llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard>& expr_guards,
-        llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+        llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
         const llvm::DenseSet<const CXXConstructExpr*>& var_init_ctors,
         const llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*>&
             ctor_to_temp_bte,
@@ -6400,7 +6801,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     cfg_stmts.insert(st);
                     if (const auto* ds = dyn_cast<DeclStmt>(st)) {
                         for (const Decl* d : ds->decls()) {
-                            if (const auto* vd = dyn_cast<VarDecl>(d); vd && vd->getInit()) {
+                            if (const auto* vd = dyn_cast<VarDecl>(d);
+                                vd && vd->getInit() && is_local_auto_guard(vd)) {
                                 unwrap_lock_guard_init_ctor(vd->getInit(), &var_init_ctors);
                             }
                         }
@@ -6582,6 +6984,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         std::vector<MutexCfgState> in_states(num_blocks);
         const unsigned entry_bid = cfg->getEntry().getBlockID();
         in_states[entry_bid].initialized = true;
+        for (const ParmVarDecl* param : fn->parameters()) {
+            if (!param) continue;
+            bool is_rec = false;
+            if (param->getType()->isLValueReferenceType() &&
+                !param->getType().getNonReferenceType().isConstQualified() &&
+                is_std_mutex_ptr_type(param->getType(), is_rec)) {
+                in_states[entry_bid].escaped_ptrs.insert(param->getCanonicalDecl());
+            }
+        }
 
         llvm::BitVector in_worklist(num_blocks, false);
         std::deque<const CFGBlock*> worklist;
@@ -6600,7 +7011,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             MutexCfgState cur = in_states[bid];
             llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
-            llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex> expr_mutex_ptrs;
+            llvm::DenseMap<const CallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 eval_mutex_cfg_elem(elem, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
                                     ctor_to_temp_bte, bte_to_ewc, ewc_related_stmts, mutated_ptrs,
@@ -6650,7 +7061,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             MutexCfgState cur = in_states[b->getBlockID()];
             llvm::DenseMap<const CXXMemberCallExpr*, TryLockGuard> expr_guards;
-            llvm::DenseMap<const CXXMemberCallExpr*, AdoptedMutex> expr_mutex_ptrs;
+            llvm::DenseMap<const CallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 eval_mutex_cfg_elem(elem, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
                                     ctor_to_temp_bte, bte_to_ewc, ewc_related_stmts, mutated_ptrs,

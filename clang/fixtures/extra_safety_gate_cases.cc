@@ -15662,6 +15662,410 @@ int good_r41_optional_error_code_and_condition_pure(std::error_code ec,
     return *g_r41_opt;
 }
 
+// ============================================================================
+// Round 42: unordered bucket iterators & associative container observer purity
+// ============================================================================
+
+std::optional<int> g_r42_opt;
+
+struct R42MutCopyHash {
+    R42MutCopyHash() = default;
+    R42MutCopyHash(const R42MutCopyHash&) { g_r42_opt.reset(); }
+    R42MutCopyHash& operator=(const R42MutCopyHash&) = default;
+    std::size_t operator()(int x) const noexcept { return static_cast<std::size_t>(x); }
+};
+
+struct R42MutMoveHash {
+    R42MutMoveHash() = default;
+    R42MutMoveHash(const R42MutMoveHash&) = default;
+    R42MutMoveHash(R42MutMoveHash&&) { g_r42_opt.reset(); }
+    R42MutMoveHash& operator=(const R42MutMoveHash&) = default;
+    std::size_t operator()(int x) const noexcept { return static_cast<std::size_t>(x); }
+};
+
+struct R42MutDtorHash {
+    R42MutDtorHash() = default;
+    R42MutDtorHash(const R42MutDtorHash&) = default;
+    R42MutDtorHash& operator=(const R42MutDtorHash&) = default;
+    ~R42MutDtorHash() { g_r42_opt.reset(); }
+    std::size_t operator()(int x) const noexcept { return static_cast<std::size_t>(x); }
+};
+
+struct R42MutOpHash {
+    std::size_t operator()(int x) const noexcept {
+        g_r42_opt.reset();
+        return static_cast<std::size_t>(x);
+    }
+};
+
+struct R42TrivialHash {
+    std::size_t operator()(int x) const noexcept {
+        return static_cast<std::size_t>(x) * 2654435761u;
+    }
+};
+
+struct R42MutCopyEq {
+    R42MutCopyEq() = default;
+    R42MutCopyEq(const R42MutCopyEq&) { g_r42_opt.reset(); }
+    R42MutCopyEq& operator=(const R42MutCopyEq&) = default;
+    bool operator()(int a, int b) const noexcept { return a == b; }
+};
+
+struct R42TrivialEq {
+    bool operator()(int a, int b) const noexcept { return a == b; }
+};
+
+struct R42MutCopyCmp {
+    R42MutCopyCmp() = default;
+    R42MutCopyCmp(const R42MutCopyCmp&) { g_r42_opt.reset(); }
+    R42MutCopyCmp& operator=(const R42MutCopyCmp&) = default;
+    bool operator()(int a, int b) const noexcept { return a < b; }
+};
+
+struct R42TrivialCmp {
+    bool operator()(int a, int b) const noexcept { return a < b; }
+};
+
+template <class T>
+struct R42MutCopyAlloc {
+    using value_type = T;
+    R42MutCopyAlloc() = default;
+    R42MutCopyAlloc(const R42MutCopyAlloc&) { g_r42_opt.reset(); }
+    R42MutCopyAlloc& operator=(const R42MutCopyAlloc&) = default;
+    template <class U>
+    R42MutCopyAlloc(const R42MutCopyAlloc<U>&) {
+        g_r42_opt.reset();
+    }
+    T* allocate(std::size_t n) { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, std::size_t n) { std::allocator<T>{}.deallocate(p, n); }
+    template <class U>
+    bool operator==(const R42MutCopyAlloc<U>&) const noexcept {
+        return true;
+    }
+};
+
+struct R42SneakyKey {
+    int v;
+    R42SneakyKey(int x) : v(x) { g_r42_opt.reset(); }
+    bool operator<(const R42SneakyKey& o) const { return v < o.v; }
+    bool operator==(const R42SneakyKey& o) const { return v == o.v; }
+};
+
+struct R42BadSpecKey {
+    int x;
+    bool operator==(const R42BadSpecKey&) const = default;
+};
+
+struct R42GoodSpecKey {
+    int x;
+    bool operator==(const R42GoodSpecKey&) const = default;
+};
+
+namespace std {
+template <>
+struct hash<R42BadSpecKey> {
+    hash() = default;
+    hash(const hash&) { g_r42_opt.reset(); }
+    hash& operator=(const hash&) = default;
+    std::size_t operator()(const R42BadSpecKey& k) const noexcept {
+        return static_cast<std::size_t>(k.x);
+    }
+};
+
+template <>
+struct hash<R42GoodSpecKey> {
+    std::size_t operator()(const R42GoodSpecKey& k) const noexcept {
+        return static_cast<std::size_t>(k.x);
+    }
+};
+}  // namespace std
+
+// Positive cases (must warn)
+
+int bad_r42_unordered_set_mut_copy_hash_begin_bucket(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.begin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_hash_cbegin_bucket(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.cbegin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_hash_end_bucket(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.end(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_hash_cend_bucket(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.cend(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_multiset_mut_copy_hash_begin_bucket(
+    const std::unordered_multiset<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.begin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_map_mut_copy_hash_cbegin_bucket(
+    const std::unordered_map<int, int, R42MutCopyHash>& m) {
+    g_r42_opt.emplace(1);
+    auto it = m.cbegin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_multimap_mut_copy_hash_end_bucket(
+    const std::unordered_multimap<int, int, R42MutCopyHash>& m) {
+    g_r42_opt.emplace(1);
+    auto it = m.end(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_move_hash_begin_bucket(
+    const std::unordered_set<int, R42MutMoveHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.begin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_dtor_hash_begin_bucket(
+    const std::unordered_set<int, R42MutDtorHash>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.begin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_hash_hash_function(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    auto h = s.hash_function();
+    (void)h;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_eq_key_eq(
+    const std::unordered_set<int, std::hash<int>, R42MutCopyEq>& s) {
+    g_r42_opt.emplace(1);
+    auto eq = s.key_eq();
+    (void)eq;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_op_hash_bucket(
+    const std::unordered_set<int, R42MutOpHash>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.bucket(1);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_op_hash_bucket_size(
+    const std::unordered_set<int, R42MutOpHash>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.bucket_size(0);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_hash_bucket_size(
+    const std::unordered_set<int, R42MutCopyHash>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.bucket_size(0);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_set_mut_copy_cmp_key_comp(const std::set<int, R42MutCopyCmp>& s) {
+    g_r42_opt.emplace(1);
+    auto cmp = s.key_comp();
+    (void)cmp;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_map_mut_copy_cmp_value_comp(const std::map<int, int, R42MutCopyCmp>& m) {
+    g_r42_opt.emplace(1);
+    auto cmp = m.value_comp();
+    (void)cmp;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mut_copy_alloc_get_allocator(
+    const std::unordered_set<int, std::hash<int>, std::equal_to<int>, R42MutCopyAlloc<int>>& s) {
+    g_r42_opt.emplace(1);
+    auto a = s.get_allocator();
+    (void)a;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_set_mismatched_std_less_find(const std::set<int, std::less<R42SneakyKey>>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.find(1);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_unordered_set_mismatched_std_equal_to_find(
+    const std::unordered_set<int, std::hash<int>, std::equal_to<R42SneakyKey>>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.find(1);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_user_std_hash_spec_mut_copy_begin_bucket(const std::unordered_set<R42BadSpecKey>& s) {
+    g_r42_opt.emplace(1);
+    auto it = s.begin(0);
+    (void)it;
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r42_user_std_hash_spec_bucket_size(const std::unordered_set<R42GoodSpecKey>& s) {
+    g_r42_opt.emplace(1);
+    (void)s.bucket_size(0);
+    return *g_r42_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases (must NOT warn)
+
+int good_r42_unordered_default_hash_observers(const std::unordered_set<int>& us,
+                                              const std::unordered_map<int, int>& um,
+                                              const std::unordered_multiset<int>& ums,
+                                              const std::unordered_multimap<int, int>& umm) {
+    g_r42_opt.emplace(42);
+    (void)us.begin();
+    (void)us.cbegin();
+    (void)us.end();
+    (void)us.cend();
+    (void)us.size();
+    (void)us.empty();
+    (void)us.bucket_count();
+    (void)us.max_bucket_count();
+    (void)us.load_factor();
+    (void)us.max_load_factor();
+    (void)us.bucket_size(0);
+    (void)us.bucket(1);
+    (void)us.hash_function();
+    (void)us.key_eq();
+    (void)us.get_allocator();
+    (void)(us.begin(0) == us.end(0));
+    (void)(us.cbegin(0) == us.cend(0));
+    {
+        auto it = us.begin(0);
+        auto it2 = it;
+        (void)(it == it2);
+    }
+    (void)(um.begin(0) == um.end(0));
+    (void)(um.cbegin(0) == um.cend(0));
+    (void)um.bucket_size(0);
+    (void)um.bucket(1);
+    (void)(ums.begin(0) == ums.end(0));
+    (void)(umm.cbegin(0) == umm.cend(0));
+    return *g_r42_opt;
+}
+
+int good_r42_unordered_trivial_custom_hash_bucket_iters(
+    const std::unordered_set<int, R42TrivialHash, R42TrivialEq>& us,
+    const std::unordered_map<int, int, R42TrivialHash, R42TrivialEq>& um) {
+    g_r42_opt.emplace(42);
+    (void)(us.begin(0) == us.end(0));
+    (void)(us.cbegin(0) == us.cend(0));
+    {
+        auto it = us.begin(0);
+        auto end = us.end(0);
+        (void)(it == end);
+    }
+    (void)(um.begin(0) == um.end(0));
+    (void)(um.cbegin(0) == um.cend(0));
+    (void)us.hash_function();
+    (void)us.key_eq();
+    (void)us.get_allocator();
+    (void)us.bucket_count();
+    (void)us.load_factor();
+    (void)us.max_load_factor();
+    return *g_r42_opt;
+}
+
+int good_r42_unordered_mut_copy_hash_zero_arg_observers(
+    const std::unordered_set<int, R42MutCopyHash>& us,
+    const std::unordered_map<int, int, R42MutCopyHash>& um) {
+    g_r42_opt.emplace(42);
+    (void)us.begin();
+    (void)us.cbegin();
+    (void)us.end();
+    (void)us.cend();
+    (void)us.size();
+    (void)us.empty();
+    (void)us.bucket_count();
+    (void)us.load_factor();
+    (void)us.max_load_factor();
+    (void)us.key_eq();
+    (void)us.get_allocator();
+    (void)um.begin();
+    (void)um.cbegin();
+    (void)um.end();
+    (void)um.cend();
+    (void)um.size();
+    (void)um.empty();
+    (void)um.bucket_count();
+    (void)um.load_factor();
+    return *g_r42_opt;
+}
+
+int good_r42_ordered_default_and_trivial_cmp_observers(
+    const std::set<int>& s,
+    const std::map<int, int>& m,
+    const std::set<int, R42TrivialCmp>& ts,
+    const std::map<int, int, R42TrivialCmp>& tm,
+    const std::set<int, std::less<>>& transparent_s) {
+    g_r42_opt.emplace(42);
+    (void)s.key_comp();
+    (void)s.value_comp();
+    (void)s.get_allocator();
+    (void)s.find(1);
+    (void)m.key_comp();
+    (void)m.value_comp();
+    (void)m.get_allocator();
+    (void)m.find(1);
+    (void)ts.key_comp();
+    (void)ts.value_comp();
+    (void)tm.key_comp();
+    (void)tm.value_comp();
+    (void)transparent_s.find(1);
+    return *g_r42_opt;
+}
+
+int good_r42_user_std_hash_spec_trivial_begin_bucket(
+    const std::unordered_set<R42GoodSpecKey>& s) {
+    g_r42_opt.emplace(42);
+    (void)(s.begin(0) == s.end(0));
+    (void)s.hash_function();
+    return *g_r42_opt;
+}
+
+int good_r42_vec_range_default_local_iter(const std::unordered_set<int>& s) {
+    auto b = s.begin(0);
+    auto e = s.end(0);
+    g_r42_opt.emplace(42);
+    std::vector<int> v(b, e);
+    (void)v;
+    return *g_r42_opt;
+}
+
+
 
 
 

@@ -4878,7 +4878,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!rd || !rd->getIdentifier() || depth > 4) return false;
         const llvm::StringRef name = rd->getName();
         if (is_in_gnu_cxx_namespace(rd)) {
-            return name == "__normal_iterator";
+            if (name != "__normal_iterator") return false;
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                       targs[0].getAsType().getNonReferenceType()->isPointerType();
+            }
+            return false;
         }
         if (is_in_std_subnamespace(rd, "__detail")) {
             return name == "_Node_iterator" || name == "_Node_const_iterator" ||
@@ -4896,7 +4902,15 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
             return false;
         }
-        return name == "__wrap_iter" || name == "_List_iterator" ||
+        if (name == "__wrap_iter") {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(rd)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                return targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type &&
+                       targs[0].getAsType().getNonReferenceType()->isPointerType();
+            }
+            return false;
+        }
+        return name == "_List_iterator" ||
                name == "_List_const_iterator" || name == "_Fwd_list_iterator" ||
                name == "_Fwd_list_const_iterator" || name == "_Deque_iterator" ||
                name == "_Rb_tree_iterator" || name == "_Rb_tree_const_iterator" ||
@@ -4931,13 +4945,104 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                is_std_char_traits_type(targs[1].getAsType(), char_ty);
     }
 
-    bool has_std_string_default_traits_and_allocator(const CXXRecordDecl* def) const {
-        if (!has_std_string_default_traits(def)) return false;
+    std::optional<QualType> get_std_container_allocator_type(const CXXRecordDecl* def,
+                                                             llvm::StringRef cls) const {
+        if (!def || !is_std_non_user_specialized(def)) return std::nullopt;
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
+        if (!spec) return std::nullopt;
+        unsigned alloc_idx = 0;
+        if (cls == "vector" || cls == "deque" || cls == "list" || cls == "forward_list") {
+            alloc_idx = 1;
+        } else if (cls == "basic_string" || cls == "set" || cls == "multiset") {
+            alloc_idx = 2;
+        } else if (cls == "map" || cls == "multimap" || cls == "unordered_set" ||
+                   cls == "unordered_multiset") {
+            alloc_idx = 3;
+        } else if (cls == "unordered_map" || cls == "unordered_multimap") {
+            alloc_idx = 4;
+        } else {
+            return std::nullopt;
+        }
+        const TemplateArgumentList& targs = spec->getTemplateArgs();
+        if (targs.size() <= alloc_idx || targs[alloc_idx].getKind() != TemplateArgument::Type) {
+            return std::nullopt;
+        }
+        return targs[alloc_idx].getAsType();
+    }
+
+    bool has_std_container_default_allocator(const CXXRecordDecl* def,
+                                             llvm::StringRef cls) const {
+        const auto alloc_ty = get_std_container_allocator_type(def, cls);
+        return alloc_ty && is_std_allocator_type(*alloc_ty);
+    }
+
+    bool record_has_non_builtin_ptr_typedef(const CXXRecordDecl* rec,
+                                            llvm::StringRef name,
+                                            unsigned depth = 0) const {
+        if (!rec || depth > 8) return true;
+        const CXXRecordDecl* def = rec->getDefinition();
+        if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
+        const IdentifierInfo& id = context.Idents.get(name);
+        for (const NamedDecl* nd : def->lookup(&id)) {
+            const NamedDecl* target = nd->getUnderlyingDecl();
+            if (const auto* tnd = dyn_cast<TypedefNameDecl>(target)) {
+                const QualType ut = tnd->getUnderlyingType().getCanonicalType();
+                return !ut->isPointerType();
+            }
+        }
+        for (const CXXBaseSpecifier& base : def->bases()) {
+            if (const CXXRecordDecl* base_rd = base.getType()->getAsCXXRecordDecl()) {
+                if (record_has_non_builtin_ptr_typedef(base_rd, name, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool has_std_container_builtin_pointer_type(const CXXRecordDecl* def,
+                                                llvm::StringRef cls) const {
+        const auto alloc_ty = get_std_container_allocator_type(def, cls);
+        if (!alloc_ty) return false;
+        if (is_std_allocator_type(*alloc_ty)) return true;
+        const CXXRecordDecl* alloc_rd = alloc_ty->getNonReferenceType()->getAsCXXRecordDecl();
+        if (!alloc_rd) return false;
+        if (record_has_non_builtin_ptr_typedef(alloc_rd, "pointer") ||
+            record_has_non_builtin_ptr_typedef(alloc_rd, "const_pointer") ||
+            record_has_non_builtin_ptr_typedef(alloc_rd, "void_pointer") ||
+            record_has_non_builtin_ptr_typedef(alloc_rd, "const_void_pointer")) {
+            return false;
+        }
+        if (record_has_non_builtin_ptr_typedef(def, "pointer") ||
+            record_has_non_builtin_ptr_typedef(def, "const_pointer")) {
+            return false;
+        }
+        return true;
+    }
+
+    bool has_std_adaptor_pure_container(const CXXRecordDecl* def) const {
+        if (!def || !is_std_non_user_specialized(def)) return false;
         const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
         if (!spec) return false;
         const TemplateArgumentList& targs = spec->getTemplateArgs();
-        return targs.size() >= 3 && targs[2].getKind() == TemplateArgument::Type &&
-               is_std_allocator_type(targs[2].getAsType());
+        if (targs.size() < 2 || targs[1].getKind() != TemplateArgument::Type) return false;
+        const CXXRecordDecl* cont_rd =
+            targs[1].getAsType().getNonReferenceType()->getAsCXXRecordDecl();
+        if (!cont_rd) return false;
+        const CXXRecordDecl* cont_def = cont_rd->getDefinition();
+        if (!cont_def) cont_def = cont_rd;
+        if (!cont_def->isInStdNamespace() || !cont_def->getIdentifier()) return false;
+        const llvm::StringRef cont_cls = cont_def->getName();
+        if (cont_cls != "deque" && cont_cls != "vector" && cont_cls != "list" &&
+            cont_cls != "basic_string") {
+            return false;
+        }
+        return has_std_container_builtin_pointer_type(cont_def, cont_cls);
+    }
+
+    bool has_std_string_default_traits_and_allocator(const CXXRecordDecl* def) const {
+        return has_std_string_default_traits(def) &&
+               has_std_container_default_allocator(def, "basic_string");
     }
 
     bool has_std_string_view_default_traits(const CXXRecordDecl* def) const {
@@ -5141,7 +5246,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             const CXXRecordDecl* cmp_rd =
                                 cmp_arg.getAsType().getNonReferenceType()->getAsCXXRecordDecl();
                             if (cmp_rd && cmp_rd->isInStdNamespace() && cmp_rd->getIdentifier() &&
-                                (cmp_rd->getName() == "less" || cmp_rd->getName() == "greater")) {
+                                (cmp_rd->getName() == "less" || cmp_rd->getName() == "greater") &&
+                                is_std_non_user_specialized(cmp_rd)) {
                                 for (unsigned i = 0; i < key_val_count; ++i) {
                                     if (targs[i].getKind() != TemplateArgument::Type ||
                                         type_comparison_may_have_side_effects(targs[i].getAsType(),
@@ -5397,8 +5503,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                  cls == "list" || cls == "forward_list" || cls == "span") &&
                 md->getIdentifier() && md->getNumParams() == 0) {
                 const llvm::StringRef name = md->getName();
-                return name == "data" || name == "begin" || name == "end" || name == "rbegin" ||
-                       name == "rend";
+                if (name == "data" || name == "begin" || name == "end" || name == "rbegin" ||
+                    name == "rend") {
+                    if (cls == "array" || cls == "span") {
+                        return is_std_non_user_specialized(def);
+                    }
+                    return has_std_container_builtin_pointer_type(def, cls);
+                }
             }
             return false;
         }
@@ -5433,6 +5544,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         if (cls == "basic_string" || cls == "basic_string_view") {
+            if (!is_std_non_user_specialized(def)) return false;
+            if (cls == "basic_string" && !has_std_container_builtin_pointer_type(def, cls)) {
+                return false;
+            }
             if (cls == "basic_string" && isa<CXXConversionDecl>(md) && md->getNumParams() == 0) {
                 if (const CXXRecordDecl* ret_rd =
                         md->getReturnType().getNonReferenceType()->getAsCXXRecordDecl();
@@ -5448,11 +5563,15 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return cls == "basic_string_view" ||
                        has_std_string_default_traits_and_allocator(def);
             }
+            if (name == "max_size") {
+                return cls == "basic_string_view" ||
+                       has_std_container_default_allocator(def, cls);
+            }
             if (name == "size" || name == "length" || name == "empty" || name == "capacity" ||
-                name == "max_size" || name == "data" || name == "c_str" || name == "front" ||
-                name == "back" || name == "at" || name == "begin" || name == "end" ||
-                name == "cbegin" || name == "cend" || name == "rbegin" || name == "rend" ||
-                name == "crbegin" || name == "crend") {
+                name == "data" || name == "c_str" || name == "front" || name == "back" ||
+                name == "at" || name == "begin" || name == "end" || name == "cbegin" ||
+                name == "cend" || name == "rbegin" || name == "rend" || name == "crbegin" ||
+                name == "crend") {
                 return true;
             }
             if (name == "find" || name == "rfind" || name == "find_first_of" ||
@@ -5466,10 +5585,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (cls == "vector" || cls == "array" || cls == "deque" || cls == "list" ||
             cls == "forward_list" || cls == "span") {
+            if (!is_std_non_user_specialized(def)) return false;
+            const bool has_allocator = (cls != "array" && cls != "span");
+            if (has_allocator && !has_std_container_builtin_pointer_type(def, cls)) {
+                return false;
+            }
             if (md->getOverloadedOperator() == OO_Subscript) return true;
             if (!md->getIdentifier()) return false;
             const llvm::StringRef name = md->getName();
-            return name == "size" || name == "empty" || name == "capacity" || name == "max_size" ||
+            if (name == "max_size") {
+                return !has_allocator || has_std_container_default_allocator(def, cls);
+            }
+            return name == "size" || name == "empty" || name == "capacity" ||
                    name == "data" || name == "front" || name == "back" || name == "at" ||
                    name == "begin" || name == "end" || name == "cbegin" || name == "cend" ||
                    name == "rbegin" || name == "rend" || name == "crbegin" || name == "crend" ||
@@ -5478,14 +5605,17 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         if (cls == "set" || cls == "multiset" || cls == "map" || cls == "multimap" ||
             cls == "unordered_set" || cls == "unordered_multiset" || cls == "unordered_map" ||
-            cls == "unordered_multimap" || cls == "stack" || cls == "queue" ||
-            cls == "priority_queue") {
+            cls == "unordered_multimap") {
             if (!md->getIdentifier()) return false;
+            if (!has_std_container_builtin_pointer_type(def, cls)) return false;
             const llvm::StringRef name = md->getName();
-            if (name == "size" || name == "empty" || name == "max_size" || name == "begin" ||
-                name == "end" || name == "cbegin" || name == "cend" || name == "rbegin" ||
-                name == "rend" || name == "crbegin" || name == "crend" ||
-                name == "bucket_count" || name == "load_factor" || name == "top") {
+            if (name == "max_size") {
+                return has_std_container_default_allocator(def, cls);
+            }
+            if (name == "size" || name == "empty" || name == "begin" || name == "end" ||
+                name == "cbegin" || name == "cend" || name == "rbegin" || name == "rend" ||
+                name == "crbegin" || name == "crend" || name == "bucket_count" ||
+                name == "load_factor") {
                 return true;
             }
             if ((cls == "set" || cls == "multiset" || cls == "map" || cls == "multimap") &&
@@ -5501,6 +5631,15 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 return has_std_unordered_assoc_pure_ops(def, cls, args);
             }
             return false;
+        }
+
+        if (cls == "stack" || cls == "queue" || cls == "priority_queue") {
+            if (!md->getIdentifier()) return false;
+            if (!has_std_adaptor_pure_container(def)) return false;
+            const llvm::StringRef name = md->getName();
+            return name == "size" || name == "empty" ||
+                   ((cls == "stack" || cls == "priority_queue") && name == "top") ||
+                   (cls == "queue" && (name == "front" || name == "back"));
         }
 
         if (cls == "bitset") {

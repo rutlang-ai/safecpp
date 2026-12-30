@@ -12,13 +12,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <expected>
+#include <forward_list>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <new>
 #include <optional>
+#include <queue>
 #include <set>
+#include <stack>
 #include <string>
 #include <string_view>
 #include <strings.h>
@@ -8935,4 +8940,248 @@ int good_r22_std_string_and_sv_ops_stay_pure(
     (void)u16_copy;
     (void)u32_copy;
     return *g_r22_opt;
+}
+
+// Round 23: custom allocator max_size() and container adaptor observer side effects
+static std::optional<int> g_r23_opt;
+
+template <typename T>
+struct R23MutatingMaxSizeAlloc {
+    using value_type = T;
+    R23MutatingMaxSizeAlloc() = default;
+    template <typename U>
+    R23MutatingMaxSizeAlloc(const R23MutatingMaxSizeAlloc<U>&) noexcept {}
+    T* allocate(std::size_t n) { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    std::size_t max_size() const noexcept {
+        g_r23_opt.reset();
+        return 1024;
+    }
+    bool operator==(const R23MutatingMaxSizeAlloc&) const noexcept { return true; }
+};
+
+struct R23MutatingSeq {
+    using value_type = int;
+    using reference = int&;
+    using const_reference = const int&;
+    using size_type = std::size_t;
+    int v = 0;
+    bool empty() const {
+        g_r23_opt.reset();
+        return false;
+    }
+    std::size_t size() const {
+        g_r23_opt.reset();
+        return 1;
+    }
+    const int& back() const {
+        g_r23_opt.reset();
+        return v;
+    }
+    const int& front() const {
+        g_r23_opt.reset();
+        return v;
+    }
+};
+
+using R23MutVec = std::vector<int, R23MutatingMaxSizeAlloc<int>>;
+using R23MutDeque = std::deque<int, R23MutatingMaxSizeAlloc<int>>;
+using R23MutList = std::list<int, R23MutatingMaxSizeAlloc<int>>;
+using R23MutFwdList = std::forward_list<int, R23MutatingMaxSizeAlloc<int>>;
+using R23MutStr = std::basic_string<char, std::char_traits<char>, R23MutatingMaxSizeAlloc<char>>;
+using R23MutSet = std::set<int, std::less<int>, R23MutatingMaxSizeAlloc<int>>;
+using R23MutMap = std::map<int, int, std::less<int>,
+                           R23MutatingMaxSizeAlloc<std::pair<const int, int>>>;
+using R23MutUSet = std::unordered_set<int, std::hash<int>, std::equal_to<int>,
+                                      R23MutatingMaxSizeAlloc<int>>;
+using R23MutUMap = std::unordered_map<int, int, std::hash<int>, std::equal_to<int>,
+                                      R23MutatingMaxSizeAlloc<std::pair<const int, int>>>;
+
+// Positive cases: custom allocator max_size() and custom adaptor container observers must invalidate
+int bad_r23_vector_custom_alloc_max_size(const R23MutVec& v) {
+    g_r23_opt.emplace(1);
+    (void)v.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_deque_custom_alloc_max_size(const R23MutDeque& d) {
+    g_r23_opt.emplace(1);
+    (void)d.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_list_custom_alloc_max_size(const R23MutList& l) {
+    g_r23_opt.emplace(1);
+    (void)l.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_forward_list_custom_alloc_max_size(const R23MutFwdList& fl) {
+    g_r23_opt.emplace(1);
+    (void)fl.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_basic_string_custom_alloc_max_size(const R23MutStr& s) {
+    g_r23_opt.emplace(1);
+    (void)s.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_set_custom_alloc_max_size(const R23MutSet& s) {
+    g_r23_opt.emplace(1);
+    (void)s.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_map_custom_alloc_max_size(const R23MutMap& m) {
+    g_r23_opt.emplace(1);
+    (void)m.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_unordered_set_custom_alloc_max_size(const R23MutUSet& us) {
+    g_r23_opt.emplace(1);
+    (void)us.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_unordered_map_custom_alloc_max_size(const R23MutUMap& um) {
+    g_r23_opt.emplace(1);
+    (void)um.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_stack_custom_container_empty(const std::stack<int, R23MutatingSeq>& st) {
+    g_r23_opt.emplace(1);
+    (void)st.empty();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_stack_custom_container_top(const std::stack<int, R23MutatingSeq>& st) {
+    g_r23_opt.emplace(1);
+    (void)st.top();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_queue_custom_container_size(const std::queue<int, R23MutatingSeq>& q) {
+    g_r23_opt.emplace(1);
+    (void)q.size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_priority_queue_custom_container_top(
+    const std::priority_queue<int, R23MutatingSeq>& pq) {
+    g_r23_opt.emplace(1);
+    (void)pq.top();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r23_vector_bool_custom_alloc_max_size(
+    const std::vector<bool, R23MutatingMaxSizeAlloc<bool>>& vb) {
+    g_r23_opt.emplace(1);
+    (void)vb.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+struct R23UserElem {
+    int x = 0;
+};
+
+namespace std {
+template <>
+struct allocator<R23UserElem> {
+    using value_type = R23UserElem;
+    allocator() noexcept = default;
+    R23UserElem* allocate(std::size_t n) { return static_cast<R23UserElem*>(::operator new(n * sizeof(R23UserElem))); }
+    void deallocate(R23UserElem* p, std::size_t) noexcept { ::operator delete(p); }
+    std::size_t max_size() const noexcept {
+        g_r23_opt.reset();
+        return 16;
+    }
+    bool operator==(const allocator&) const noexcept { return true; }
+};
+}  // namespace std
+
+int bad_r23_vector_user_specialized_std_allocator_max_size(const std::vector<R23UserElem>& v) {
+    g_r23_opt.emplace(1);
+    (void)v.max_size();
+    return *g_r23_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative cases: default std::allocator max_size(), allocator-independent observers on
+// raw-pointer custom allocators, and standard container adaptors stay pure
+int good_r23_default_allocator_max_size_stays_pure(
+    const std::vector<int>& v,
+    const std::vector<bool>& vb,
+    const std::deque<int>& d,
+    const std::list<int>& l,
+    const std::forward_list<int>& fl,
+    const std::array<int, 4>& a,
+    const std::string& s,
+    std::string_view sv,
+    const std::set<int>& st,
+    const std::map<int, int>& m,
+    const std::unordered_set<int>& us,
+    const std::unordered_map<int, int>& um) {
+    g_r23_opt.emplace(42);
+    (void)v.max_size();
+    (void)vb.max_size();
+    (void)d.max_size();
+    (void)l.max_size();
+    (void)fl.max_size();
+    (void)a.max_size();
+    (void)s.max_size();
+    (void)sv.max_size();
+    (void)st.max_size();
+    (void)m.max_size();
+    (void)us.max_size();
+    (void)um.max_size();
+    return *g_r23_opt;
+}
+
+int good_r23_custom_raw_alloc_allocator_independent_observers_stay_pure(
+    const R23MutVec& v,
+    const R23MutStr& s,
+    const R23MutSet& st,
+    const R23MutUMap& um) {
+    g_r23_opt.emplace(42);
+    (void)v.empty();
+    (void)v.size();
+    (void)v.capacity();
+    (void)v.data();
+    (void)v.front();
+    (void)v.back();
+    (void)v.begin();
+    (void)v.end();
+    (void)s.empty();
+    (void)s.size();
+    (void)s.capacity();
+    (void)s.data();
+    (void)s.c_str();
+    (void)st.empty();
+    (void)st.size();
+    (void)um.empty();
+    (void)um.size();
+    (void)um.bucket_count();
+    (void)um.load_factor();
+    return *g_r23_opt;
+}
+
+int good_r23_std_adaptors_stay_pure(
+    const std::stack<int>& st,
+    const std::queue<int>& q,
+    const std::priority_queue<int>& pq) {
+    g_r23_opt.emplace(42);
+    (void)st.empty();
+    (void)st.size();
+    (void)st.top();
+    (void)q.empty();
+    (void)q.size();
+    (void)q.front();
+    (void)q.back();
+    (void)pq.empty();
+    (void)pq.size();
+    (void)pq.top();
+    return *g_r23_opt;
 }

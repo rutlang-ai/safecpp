@@ -1920,8 +1920,9 @@ void test_r10_sig_bad() {
         self.assertIn('non-Sync type shared across thread boundary', out_r10_st)
         out_r10_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
                                    r10_src, '--', '-DTEST_BAD_R10_SIG_FPTR')
-        self.assertIn('concurrency=8', out_r10_sig)
+        self.assertIn('concurrency=9', out_r10_sig)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r10_sig)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r10_sig)
 
         # 13) Real libstdc++ containers (<vector>/<deque>/<list>/<forward_list>/<set>/
         #     <unordered_set>/<map>/<unordered_map>/<array>/<stack>/<queue>/<memory>/
@@ -3109,6 +3110,195 @@ void test_r32_real_already_owned_double_bad(std::mutex& a, std::mutex& b) {
         self.assertIn('concurrency=7', out_r32_bad)
         self.assertIn('double lock of non-recursive mutex on same path', out_r32_bad)
         self.assertIn('mutex locked without matching unlock on exit path', out_r32_bad)
+
+        # Round 33: real libstdc++ tests for deferred-guard closure acquisitions
+        # and constant member-function pointers on mutexes and guards.
+        r33_src = self.root / 'r33_closure_pmf.cc'
+        r33_src.write_text(r'''
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <shared_mutex>
+
+void r33_work();
+
+void test_r33_real_ok(std::mutex& m1, std::mutex& m2, std::shared_mutex& sm,
+                      std::timed_mutex& tm, std::recursive_mutex& rm,
+                      bool cond, void (std::mutex::*param_op)()) {
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task.operator()();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        std::invoke(task);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            g.lock();
+            g.unlock();
+        };
+        task();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            return g.try_lock();
+        };
+        if (task()) {
+            r33_work();
+        } else {
+            m1.lock();
+            m1.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::timed_mutex>(tm, std::defer_lock)]() mutable {
+            return g.try_lock_for(std::chrono::milliseconds(1));
+        };
+        if (std::invoke(task)) {
+            r33_work();
+        } else {
+            tm.lock();
+            tm.unlock();
+        }
+    }
+    {
+        auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+            return g.try_lock();
+        };
+        if (task()) {
+            r33_work();
+        } else {
+            sm.lock();
+            sm.unlock();
+        }
+    }
+    {
+        auto ensure_locked = [g = std::unique_lock<std::mutex>(m1, std::defer_lock)]() mutable {
+            if (!g.owns_lock()) g.lock();
+        };
+        ensure_locked();
+        ensure_locked();
+    }
+    {
+        rm.lock();
+        auto task = [g = std::unique_lock<std::recursive_mutex>(rm, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task();
+        rm.unlock();
+    }
+    {
+        constexpr auto acquire = &std::mutex::lock;
+        constexpr auto release = &std::mutex::unlock;
+        (m1.*acquire)();
+        m2.lock();
+        m2.unlock();
+        ((&m1)->*release)();
+    }
+    {
+        constexpr auto acquire = &std::shared_mutex::lock_shared;
+        constexpr auto release = &std::shared_mutex::unlock_shared;
+        (sm.*acquire)();
+        (sm.*release)();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        constexpr auto gunlock = &std::unique_lock<std::mutex>::unlock;
+        (g.*gunlock)();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        constexpr auto acquire = &std::mutex::lock;
+        constexpr auto release = &std::mutex::unlock;
+        std::invoke(acquire, m1);
+        std::invoke(release, std::ref(m1));
+    }
+    {
+        auto mut_fn = &std::mutex::lock;
+        if (cond) mut_fn = &std::mutex::unlock;
+        if (cond) (m1.*mut_fn)();
+    }
+    if (cond) {
+        (m1.*param_op)();
+    }
+}
+
+#ifdef TEST_BAD_R33_CLOSURE_AND_PMF
+void test_r33_real_closure_deferred_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task();
+    m.lock();
+    m.unlock();
+}
+
+void test_r33_real_closure_deferred_twice_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    std::invoke(task);
+    task.operator()();
+}
+
+void test_r33_real_closure_deferred_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+        (void)g.release();
+    };
+    task();
+}
+
+void test_r33_real_closure_shared_double_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task();
+    sm.lock();
+    sm.unlock();
+}
+
+void test_r33_real_pmf_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    (m.*acquire)();
+}
+
+void test_r33_real_pmf_ptr_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    ((&m)->*acquire)();
+}
+
+void test_r33_real_pmf_shared_leak_bad(std::shared_mutex& sm) {
+    constexpr auto acquire = &std::shared_mutex::lock_shared;
+    (sm.*acquire)();
+}
+
+void test_r33_real_pmf_invoke_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    std::invoke(acquire, m);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r33_src)
+        out_r33_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r33_src, '--', '-DTEST_BAD_R33_CLOSURE_AND_PMF')
+        self.assertIn('concurrency=8', out_r33_bad)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r33_bad)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r33_bad)
 
 
 if __name__ == '__main__':

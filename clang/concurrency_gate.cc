@@ -3035,6 +3035,154 @@ llvm::SmallVector<const FunctionDecl*, 2> resolve_constant_callees(const ASTCont
     return extract_handler_functions(ctx, call->getCallee());
 }
 
+const CXXMethodDecl* resolve_definite_const_method_impl(
+    const ASTContext& ctx,
+    const Expr* e,
+    llvm::SmallPtrSetImpl<const VarDecl*>& visited,
+    unsigned depth) {
+    if (!e || depth > 16) return nullptr;
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e) return nullptr;
+        if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+            continue;
+        }
+        if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = snttp->getReplacement();
+            continue;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref ||
+                uo->getOpcode() == UO_Plus) {
+                e = uo->getSubExpr();
+                continue;
+            }
+        }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+            e = ece->getSubExpr();
+            continue;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_PtrMemD ||
+                bo->getOpcode() == BO_PtrMemI) {
+                e = bo->getRHS();
+                continue;
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(e); ile && ile->getNumInits() == 1) {
+            e = ile->getInit(0);
+            continue;
+        }
+        break;
+    }
+    if (!e) return nullptr;
+
+    auto canonical_method = [](const ValueDecl* d) -> const CXXMethodDecl* {
+        const auto* md = dyn_cast_or_null<CXXMethodDecl>(d);
+        if (!md) return nullptr;
+        if (const FunctionDecl* def = md->getDefinition()) {
+            return cast<CXXMethodDecl>(def);
+        }
+        return cast<CXXMethodDecl>(md->getCanonicalDecl());
+    };
+
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        const Expr* cond = co->getCond();
+        bool cond_val = false;
+        if (cond && !cond->isTypeDependent() && !cond->isValueDependent() &&
+            !cond->HasSideEffects(ctx) && cond->EvaluateAsBooleanCondition(cond_val, ctx)) {
+            return resolve_definite_const_method_impl(
+                ctx, cond_val ? co->getTrueExpr() : co->getFalseExpr(), visited, depth + 1);
+        }
+        const CXXMethodDecl* t_md =
+            resolve_definite_const_method_impl(ctx, co->getTrueExpr(), visited, depth + 1);
+        const CXXMethodDecl* f_md =
+            resolve_definite_const_method_impl(ctx, co->getFalseExpr(), visited, depth + 1);
+        return (t_md && f_md && t_md->getCanonicalDecl() == f_md->getCanonicalDecl()) ? t_md
+                                                                                      : nullptr;
+    }
+
+    auto follow_const_var = [&](const VarDecl* vd) -> const CXXMethodDecl* {
+        if (!vd || isa<ParmVarDecl>(vd)) return nullptr;
+        const QualType vty = vd->getType();
+        if (vty.isVolatileQualified()) return nullptr;
+        const bool is_const_var = vd->isConstexpr() || vty.isConstQualified();
+        const bool is_const_ref =
+            vty->isReferenceType() && !vty.getNonReferenceType().isVolatileQualified() &&
+            vty.getNonReferenceType().isConstQualified();
+        if (!is_const_var && !is_const_ref) return nullptr;
+        const Expr* init = vd->getAnyInitializer();
+        if (!init) return nullptr;
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (!visited.insert(canon).second) return nullptr;
+        const CXXMethodDecl* res =
+            resolve_definite_const_method_impl(ctx, init, visited, depth + 1);
+        visited.erase(canon);
+        return res;
+    };
+
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const CXXMethodDecl* md = canonical_method(dre->getDecl())) {
+            return md;
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            if (const CXXMethodDecl* md = follow_const_var(vd)) {
+                return md;
+            }
+        }
+    } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
+            if (const CXXMethodDecl* md = follow_const_var(vd)) {
+                return md;
+            }
+        }
+    }
+
+    if (!e->isTypeDependent() && !e->isValueDependent()) {
+        Expr::EvalResult eval;
+        if (e->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects &&
+            eval.Val.isMemberPointer()) {
+            return canonical_method(eval.Val.getMemberPointerDecl());
+        }
+    }
+    return nullptr;
+}
+
+const CXXMethodDecl* resolve_definite_const_method(const ASTContext& ctx, const Expr* e) {
+    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+    return resolve_definite_const_method_impl(ctx, e, visited, /*depth=*/0);
+}
+
+const Expr* get_member_call_receiver(const CXXMemberCallExpr* call) {
+    if (!call) return nullptr;
+    if (const Expr* obj = call->getImplicitObjectArgument()) return obj;
+    const Expr* ce = strip_wrappers(call->getCallee());
+    if (const auto* bo = dyn_cast_or_null<BinaryOperator>(ce);
+        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+        return bo->getLHS();
+    }
+    return nullptr;
+}
+
+const CXXMethodDecl* resolve_definite_member_call_method(const ASTContext& ctx,
+                                                         const CXXMemberCallExpr* call) {
+    if (!call) return nullptr;
+    if (const CXXMethodDecl* direct = call->getMethodDecl()) return direct;
+    return resolve_definite_const_method(ctx, call->getCallee());
+}
+
+bool is_std_mutex_acquire_method_name(llvm::StringRef name) {
+    return name == "lock" || name == "try_lock" || name == "try_lock_for" ||
+           name == "try_lock_until" || name == "lock_shared" || name == "try_lock_shared" ||
+           name == "try_lock_shared_for" || name == "try_lock_shared_until";
+}
+
+bool is_std_mutex_op_method_name(llvm::StringRef name) {
+    return is_std_mutex_acquire_method_name(name) || name == "unlock" ||
+           name == "unlock_shared";
+}
+
 bool is_sigaction_handler_field(const FieldDecl* field) {
     if (!field || !field->getIdentifier()) return false;
     const llvm::StringRef name = field->getName();
@@ -5201,6 +5349,20 @@ public:
                 }
                 return true;
             }
+            if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 2) {
+                if (const CXXMethodDecl* md = resolve_definite_const_method(ctx, call->getArg(0));
+                    md && md->getIdentifier()) {
+                    bool is_rec = false;
+                    const llvm::StringRef mname = md->getName();
+                    if (is_std_mutex_record(md->getParent(), is_rec) &&
+                        is_std_mutex_op_method_name(mname)) {
+                        if (is_std_mutex_acquire_method_name(mname)) {
+                            found = true;
+                        }
+                        return true;
+                    }
+                }
+            }
         }
         if (callee) {
             const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
@@ -5251,12 +5413,9 @@ public:
     }
 
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* call) {
-        const CXXMethodDecl* md = call->getMethodDecl();
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, call);
         if (!md || !md->getIdentifier()) return true;
-        const llvm::StringRef name = md->getName();
-        if (name != "lock" && name != "try_lock" && name != "try_lock_for" &&
-            name != "try_lock_until" && name != "lock_shared" && name != "try_lock_shared" &&
-            name != "try_lock_shared_for" && name != "try_lock_shared_until") {
+        if (!is_std_mutex_acquire_method_name(md->getName())) {
             return true;
         }
         bool is_rec = false;
@@ -5270,6 +5429,33 @@ public:
     const llvm::DenseSet<const VarDecl*>& get_mutated_ptrs() const { return mutated_ptrs; }
 };
 
+bool resolve_mutex_method_on_receiver(
+    const ASTContext& ctx,
+    const CXXMethodDecl* md,
+    const Expr* receiver,
+    const MutexCfgState& state,
+    const llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
+    llvm::StringRef& method_name,
+    MutexKey& key,
+    bool& is_recursive) {
+    if (!md || !md->getIdentifier() || !receiver) return false;
+    if (!is_std_mutex_record(md->getParent(), is_recursive)) return false;
+    const llvm::StringRef name = md->getName();
+    if (!is_std_mutex_op_method_name(name)) return false;
+    AdoptedMutex resolved;
+    if (extract_mutex_ptr(ctx, receiver, state, expr_mutex_ptrs, mutated_ptrs, resolved)) {
+        key = std::move(resolved.key);
+        is_recursive = is_recursive || resolved.is_recursive;
+        method_name = name;
+        return true;
+    }
+    key = extract_mutex_key(ctx, receiver, mutated_ptrs);
+    if (!key.is_valid()) return false;
+    method_name = name;
+    return true;
+}
+
 bool is_mutex_member_call(
     const ASTContext& ctx,
     const CXXMemberCallExpr* call,
@@ -5280,28 +5466,10 @@ bool is_mutex_member_call(
     MutexKey& key,
     bool& is_recursive) {
     if (!call) return false;
-    const CXXMethodDecl* md = call->getMethodDecl();
-    if (!md || !md->getIdentifier()) return false;
-    if (!is_std_mutex_record(md->getParent(), is_recursive)) return false;
-    const llvm::StringRef name = md->getName();
-    if (name != "lock" && name != "unlock" && name != "try_lock" &&
-        name != "try_lock_for" && name != "try_lock_until" && name != "lock_shared" &&
-        name != "unlock_shared" && name != "try_lock_shared" &&
-        name != "try_lock_shared_for" && name != "try_lock_shared_until") {
-        return false;
-    }
-    AdoptedMutex resolved;
-    if (extract_mutex_ptr(ctx, call->getImplicitObjectArgument(), state, expr_mutex_ptrs,
-                          mutated_ptrs, resolved)) {
-        key = std::move(resolved.key);
-        is_recursive = is_recursive || resolved.is_recursive;
-        method_name = name;
-        return true;
-    }
-    key = extract_mutex_key(ctx, call->getImplicitObjectArgument(), mutated_ptrs);
-    if (!key.is_valid()) return false;
-    method_name = name;
-    return true;
+    const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, call);
+    const Expr* receiver = get_member_call_receiver(call);
+    return resolve_mutex_method_on_receiver(ctx, md, receiver, state, expr_mutex_ptrs,
+                                            mutated_ptrs, method_name, key, is_recursive);
 }
 
 bool extract_signed_int_constant(const Expr* e, int64_t& val) {
@@ -5673,17 +5841,31 @@ struct LambdaCallOpSummary {
     static constexpr uint8_t MayOwn = 1u << 0;
     static constexpr uint8_t MayUnlocked = 1u << 1;
     static constexpr uint8_t MayReleased = 1u << 2;
+    static constexpr uint8_t MayDisassoc = 1u << 3;
 
-    llvm::DenseMap<const FieldDecl*, uint8_t> field_exit_bits;
+    struct EntryEffect {
+        uint8_t exit_bits = 0;
+        uint8_t exit_on_true = 0;
+        uint8_t exit_on_false = 0;
+        bool may_blocking_lock = false;
+        bool internal_double_lock = false;
+    };
+
+    struct FieldEffect {
+        EntryEffect from_owns;
+        EntryEffect from_not_owns;
+    };
+
+    llvm::DenseMap<const FieldDecl*, FieldEffect> field_effects;
     llvm::SmallVector<const FieldDecl*, 4> lock_capture_fields;
     bool exit_reachable = false;
+    bool has_bool_return = false;
 };
 
 // Path-sensitive per-capture summary of how a mutable lambda's call operator
-// affects its captured mutex guards. Each captured field starts in `MayOwn` at
-// call-operator entry; a field is treated as unconditionally unlocked only when
-// every reachable path to CFG exit ends in `MayUnlocked` (with neither `MayOwn`
-// nor `MayReleased` set).
+// affects its captured mutex guards for both incoming ownership states
+// (`from_owns` when the captured guard owns its mutex on entry, and
+// `from_not_owns` when the captured guard starts deferred or unlocked).
 LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                                                          const CXXMethodDecl* call_op) {
     LambdaCallOpSummary summary;
@@ -5694,6 +5876,8 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     if (!def || !def->hasBody()) return summary;
     Stmt* body = def->getBody();
     if (!body) return summary;
+    const bool returns_bool =
+        call_op->getReturnType().getNonReferenceType()->isBooleanType();
 
     llvm::DenseMap<const ValueDecl*, FieldDecl*> raw_captures;
     FieldDecl* this_field = nullptr;
@@ -5718,20 +5902,23 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     if (all_fields.empty()) return summary;
 
     // Pre-scan the call operator body (skipping nested lambda bodies and
-    // unevaluated operands) to detect mutated local pointers, any guard op, and
-    // any `.release()` calls.
+    // unevaluated operands) to detect mutated local pointers, escaped local
+    // bool/int vars, any guard op, and any `.release()` calls.
     struct PreScan : public RecursiveASTVisitor<PreScan> {
         const ASTContext& ctx;
         const llvm::DenseMap<const Decl*, const FieldDecl*>& var_to_field;
+        bool returns_bool;
         llvm::DenseSet<const VarDecl*> mutated_ptrs;
+        llvm::DenseSet<const VarDecl*> escaped_bool_vars;
         llvm::DenseSet<const FieldDecl*> addr_taken_fields;
         bool has_guard_op = false;
         bool has_any_release = false;
         bool has_non_capture_release = false;
 
         PreScan(const ASTContext& c,
-                const llvm::DenseMap<const Decl*, const FieldDecl*>& v2f)
-            : ctx(c), var_to_field(v2f) {}
+                const llvm::DenseMap<const Decl*, const FieldDecl*>& v2f,
+                bool ret_bool)
+            : ctx(c), var_to_field(v2f), returns_bool(ret_bool) {}
 
         void record_addr_taken(const Expr* e, unsigned depth = 0) {
             if (!e || depth > 8) return;
@@ -5741,10 +5928,13 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 if (auto it = var_to_field.find(dre->getDecl()->getCanonicalDecl());
                     it != var_to_field.end()) {
                     addr_taken_fields.insert(it->second);
-                } else if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-                           vd && !isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() &&
-                           vd->hasInit()) {
-                    record_addr_taken(vd->getInit(), depth + 1);
+                } else if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                    if (!isa<ParmVarDecl>(vd) && vd->getType()->isReferenceType() &&
+                        vd->hasInit()) {
+                        record_addr_taken(vd->getInit(), depth + 1);
+                    } else if (vd->hasLocalStorage()) {
+                        escaped_bool_vars.insert(vd->getCanonicalDecl());
+                    }
                 }
             } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
                 record_addr_taken(me->getBase(), depth + 1);
@@ -5758,6 +5948,37 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
                     vd && vd->getType()->isPointerType()) {
                     mutated_ptrs.insert(vd->getCanonicalDecl());
+                }
+            }
+        }
+
+        void inspect_lock_method(const CXXMethodDecl* md, const Expr* recv) {
+            if (!md || !is_unique_or_shared_lock_record(md->getParent())) return;
+            const auto* conv = dyn_cast<CXXConversionDecl>(md);
+            const bool is_bool_conv =
+                conv && conv->getConversionType().getCanonicalType()->isBooleanType();
+            if (is_bool_conv) {
+                if (returns_bool) has_guard_op = true;
+                return;
+            }
+            if (!md->getIdentifier()) return;
+            const llvm::StringRef name = md->getName();
+            if (name == "owns_lock") {
+                if (returns_bool) has_guard_op = true;
+                return;
+            }
+            if (!md->isConst()) {
+                if (name == "unlock" || name == "release" || name == "swap" || name == "lock" ||
+                    name == "try_lock" || name == "try_lock_for" || name == "try_lock_until") {
+                    has_guard_op = true;
+                }
+                if (name == "release") {
+                    has_any_release = true;
+                    const Expr* obj = strip_wrappers(recv);
+                    const auto* dre = dyn_cast_or_null<DeclRefExpr>(obj);
+                    if (!dre || !var_to_field.count(dre->getDecl()->getCanonicalDecl())) {
+                        has_non_capture_release = true;
+                    }
                 }
             }
         }
@@ -5802,6 +6023,14 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             return RecursiveASTVisitor<PreScan>::TraverseIfStmt(s);
         }
 
+        bool VisitVarDecl(const VarDecl* vd) {
+            if (!vd || !vd->hasInit()) return true;
+            if (vd->getType()->isLValueReferenceType() &&
+                !vd->getType().getNonReferenceType().isConstQualified()) {
+                record_addr_taken(vd->getInit());
+            }
+            return true;
+        }
         bool VisitBinaryOperator(const BinaryOperator* bo) {
             if (bo && bo->isAssignmentOp()) mark_ptr(bo->getLHS());
             return true;
@@ -5816,23 +6045,8 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
             return true;
         }
         bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* mce) {
-            const CXXMethodDecl* md = mce->getMethodDecl();
-            if (!md || !is_unique_or_shared_lock_record(md->getParent())) return true;
-            if (!md->isConst() && md->getIdentifier()) {
-                const llvm::StringRef name = md->getName();
-                if (name == "unlock" || name == "release" || name == "swap" || name == "lock" ||
-                    name == "try_lock" || name == "try_lock_for" || name == "try_lock_until") {
-                    has_guard_op = true;
-                }
-                if (name == "release") {
-                    has_any_release = true;
-                    const Expr* obj = strip_wrappers(mce->getImplicitObjectArgument());
-                    const auto* dre = dyn_cast_or_null<DeclRefExpr>(obj);
-                    if (!dre || !var_to_field.count(dre->getDecl()->getCanonicalDecl())) {
-                        has_non_capture_release = true;
-                    }
-                }
-            }
+            const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+            inspect_lock_method(md, get_member_call_receiver(mce));
             return true;
         }
         bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* op) {
@@ -5861,6 +6075,13 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                     has_guard_op = true;
                     return true;
                 }
+                if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 2) {
+                    if (const CXXMethodDecl* md =
+                            resolve_definite_const_method(ctx, call->getArg(0))) {
+                        inspect_lock_method(md, call->getArg(1));
+                    }
+                    return true;
+                }
                 if (name == "addressof" && call->getNumArgs() == 1) {
                     record_addr_taken(call->getArg(0));
                     return true;
@@ -5875,22 +6096,27 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 const unsigned pidx = i - arg_offset;
                 if (pidx >= callee->getNumParams()) break;
                 const QualType pty = callee->getParamDecl(pidx)->getType();
-                if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified() &&
-                    is_unique_or_shared_lock_type(pty)) {
-                    has_guard_op = true;
-                    break;
+                if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                    if (is_unique_or_shared_lock_type(pty)) {
+                        has_guard_op = true;
+                    } else if (pty->isLValueReferenceType()) {
+                        record_addr_taken(call->getArg(i));
+                    }
                 }
             }
             return true;
         }
     };
 
-    PreScan pre(ctx, var_to_field);
+    PreScan pre(ctx, var_to_field, returns_bool);
     pre.TraverseStmt(body);
     if (!pre.has_guard_op) {
         summary.exit_reachable = true;
         for (const FieldDecl* fd : all_fields) {
-            summary.field_exit_bits[fd] = LambdaCallOpSummary::MayOwn;
+            LambdaCallOpSummary::FieldEffect fe;
+            fe.from_owns.exit_bits = LambdaCallOpSummary::MayOwn;
+            fe.from_not_owns.exit_bits = LambdaCallOpSummary::MayUnlocked;
+            summary.field_effects[fd] = fe;
         }
         return summary;
     }
@@ -5901,19 +6127,22 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         while (e) {
             e = strip_wrappers(e);
             if (!e) return nullptr;
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (const FunctionDecl* fn = call->getDirectCallee();
+                    fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                    call->getNumArgs() == 1) {
+                    const llvm::StringRef fname = fn->getName();
+                    if (fname == "ref" || fname == "addressof" ||
+                        (unwrap_move && (fname == "move" || fname == "forward"))) {
+                        e = call->getArg(0);
+                        continue;
+                    }
+                }
+            }
             if (unwrap_move) {
                 if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
                     e = fce->getSubExpr();
                     continue;
-                }
-                if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (const FunctionDecl* fn = call->getDirectCallee();
-                        fn && fn->getIdentifier() &&
-                        (fn->getName() == "move" || fn->getName() == "forward") &&
-                        is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-                        e = call->getArg(0);
-                        continue;
-                    }
                 }
             }
             break;
@@ -6025,13 +6254,16 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     const std::unique_ptr<CFG> cfg = CFG::buildCFG(def, body, &ctx, opts);
     if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) {
         summary.exit_reachable = true;
-        const uint8_t fallback_bits =
+        const uint8_t owns_fallback =
             pre.has_any_release
                 ? static_cast<uint8_t>(LambdaCallOpSummary::MayOwn |
                                        LambdaCallOpSummary::MayReleased)
                 : LambdaCallOpSummary::MayOwn;
         for (const FieldDecl* fd : all_fields) {
-            summary.field_exit_bits[fd] = fallback_bits;
+            LambdaCallOpSummary::FieldEffect fe;
+            fe.from_owns.exit_bits = owns_fallback;
+            fe.from_not_owns.exit_bits = LambdaCallOpSummary::MayUnlocked;
+            summary.field_effects[fd] = fe;
         }
         return summary;
     }
@@ -6077,314 +6309,769 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
     using FieldVec = llvm::SmallVector<uint8_t, 4>;
     const unsigned n_fields = static_cast<unsigned>(all_fields.size());
 
-    auto transition_unlock = [&](FieldVec& st, const FieldDecl* fd, bool may_also_release) {
-        if (!fd || !lock_fields.count(fd)) return;
-        const unsigned idx = field_to_idx.lookup(fd);
-        if (st[idx] & LambdaCallOpSummary::MayOwn) {
-            st[idx] &= static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn);
-            st[idx] |= LambdaCallOpSummary::MayUnlocked;
-            if (may_also_release) {
-                st[idx] |= LambdaCallOpSummary::MayReleased;
-            }
+    struct LambdaBoolGuard {
+        llvm::SmallVector<unsigned, 2> field_indices;
+        bool true_means_owns = true;
+        bool is_int_result = false;
+
+        bool operator==(const LambdaBoolGuard& o) const {
+            return field_indices == o.field_indices &&
+                   true_means_owns == o.true_means_owns &&
+                   is_int_result == o.is_int_result;
         }
-    };
-    auto transition_release = [&](FieldVec& st, const FieldDecl* fd, bool is_submember) {
-        if (!fd) return;
-        const unsigned idx = field_to_idx.lookup(fd);
-        if (lock_fields.count(fd) && !is_submember) {
-            if (st[idx] & LambdaCallOpSummary::MayOwn) {
-                st[idx] = static_cast<uint8_t>((st[idx] & ~LambdaCallOpSummary::MayOwn) |
-                                               LambdaCallOpSummary::MayReleased);
-            }
-        } else {
-            st[idx] |= LambdaCallOpSummary::MayReleased;
-        }
-    };
-    auto transition_lock = [&](FieldVec& st, const FieldDecl* fd, bool is_try) {
-        if (!fd || !lock_fields.count(fd)) return;
-        const unsigned idx = field_to_idx.lookup(fd);
-        if (st[idx] & LambdaCallOpSummary::MayUnlocked) {
-            if (!is_try) {
-                st[idx] &= static_cast<uint8_t>(~LambdaCallOpSummary::MayUnlocked);
-            }
-            st[idx] |= LambdaCallOpSummary::MayOwn;
-        }
+        bool operator!=(const LambdaBoolGuard& o) const { return !(*this == o); }
     };
 
-    auto eval_stmt = [&](auto& self, const Stmt* s, FieldVec& st, bool is_top,
-                         unsigned default_depth) -> void {
-        if (!s || default_depth > 8) return;
-        if (unevaluated_stmts.count(s)) return;
-        if (!is_top && cfg_stmts.count(s)) return;
-        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) || isa<RequiresExpr>(s)) {
-            return;
-        }
-        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
-            if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
-            self(self, te->getExprOperand(), st, false, default_depth);
-            return;
-        }
-        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
-            self(self, dae->getExpr(), st, false, default_depth + 1);
-            return;
-        }
-        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
-            self(self, die->getExpr(), st, false, default_depth + 1);
-            return;
-        }
-        if (const auto* le = dyn_cast<LambdaExpr>(s)) {
-            for (const Expr* init : le->capture_inits()) {
-                if (init) self(self, init, st, false, default_depth);
-            }
-            return;
-        }
-        if (const auto* bo = dyn_cast<BinaryOperator>(s);
-            bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
-            if (cfg_stmts.count(s)) return;
-            self(self, bo->getLHS(), st, false, default_depth);
-            FieldVec rhs_st = st;
-            self(self, bo->getRHS(), rhs_st, false, default_depth);
-            for (unsigned i = 0; i < n_fields; ++i) st[i] |= rhs_st[i];
-            return;
-        }
-        if (const auto* co = dyn_cast<ConditionalOperator>(s)) {
-            if (cfg_stmts.count(s)) return;
-            self(self, co->getCond(), st, false, default_depth);
-            FieldVec t_st = st;
-            FieldVec f_st = st;
-            self(self, co->getTrueExpr(), t_st, false, default_depth);
-            self(self, co->getFalseExpr(), f_st, false, default_depth);
-            for (unsigned i = 0; i < n_fields; ++i) st[i] = t_st[i] | f_st[i];
-            return;
-        }
-        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(s)) {
-            if (cfg_stmts.count(s)) return;
-            self(self, bco->getCommon(), st, false, default_depth);
-            FieldVec f_st = st;
-            self(self, bco->getFalseExpr(), f_st, false, default_depth);
-            for (unsigned i = 0; i < n_fields; ++i) st[i] |= f_st[i];
-            return;
-        }
+    struct LambdaBlockState {
+        FieldVec fields;
+        llvm::DenseMap<const VarDecl*, LambdaBoolGuard> bool_guards;
+    };
 
-        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
-            self(self, mce->getImplicitObjectArgument(), st, false, default_depth);
-            for (const Expr* a : mce->arguments()) {
-                self(self, a, st, false, default_depth);
+    auto invalidate_field_guards =
+        [](LambdaBlockState& st,
+           llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+           unsigned idx) {
+            auto has_idx = [idx](const LambdaBoolGuard& g) {
+                return std::find(g.field_indices.begin(), g.field_indices.end(), idx) !=
+                       g.field_indices.end();
+            };
+            llvm::SmallVector<const VarDecl*, 4> drop_vars;
+            for (const auto& [vd, g] : st.bool_guards) {
+                if (has_idx(g)) drop_vars.push_back(vd);
             }
-            const CXXMethodDecl* md = mce->getMethodDecl();
-            if (md && is_unique_or_shared_lock_record(md->getParent()) && !md->isConst() &&
-                md->getIdentifier()) {
-                const llvm::StringRef name = md->getName();
-                bool sub = false;
-                const FieldDecl* fd = resolve_capture_field(
-                    resolve_capture_field, mce->getImplicitObjectArgument(), false, sub, 0);
-                if (name == "unlock") {
-                    if (!sub) transition_unlock(st, fd, /*may_also_release=*/false);
-                } else if (name == "release") {
-                    if (fd) {
-                        transition_release(st, fd, sub);
-                    } else {
-                        for (const FieldDecl* afd : pre.addr_taken_fields) {
-                            transition_release(st, afd, /*is_submember=*/true);
-                        }
+            for (const VarDecl* vd : drop_vars) st.bool_guards.erase(vd);
+            llvm::SmallVector<const Expr*, 4> drop_exprs;
+            for (const auto& [ce, g] : expr_guards) {
+                if (has_idx(g)) drop_exprs.push_back(ce);
+            }
+            for (const Expr* ce : drop_exprs) expr_guards.erase(ce);
+        };
+
+    auto extract_lambda_bool_guard =
+        [&](auto& self, const Expr* cond, const LambdaBlockState& st,
+            const llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+            LambdaBoolGuard& out, bool allow_int_result) -> bool {
+        cond = strip_wrappers(cond);
+        if (!cond) return false;
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(cond)) {
+            return self(self, die->getExpr(), st, expr_guards, out, allow_int_result);
+        }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(cond)) {
+            if (ece->getType()->isBooleanType()) {
+                return self(self, ece->getSubExpr(), st, expr_guards, out, false);
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(cond);
+            uo && uo->getOpcode() == UO_LNot) {
+            if (self(self, uo->getSubExpr(), st, expr_guards, out, false)) {
+                out.true_means_owns = !out.true_means_owns;
+                return true;
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cond);
+            bo && (bo->getOpcode() == BO_EQ || bo->getOpcode() == BO_NE ||
+                   bo->getOpcode() == BO_LT || bo->getOpcode() == BO_LE ||
+                   bo->getOpcode() == BO_GT || bo->getOpcode() == BO_GE)) {
+            const Expr* lhs = strip_wrappers(bo->getLHS());
+            const Expr* rhs = strip_wrappers(bo->getRHS());
+            if (bo->getOpcode() == BO_EQ || bo->getOpcode() == BO_NE) {
+                const CXXBoolLiteralExpr* bl = dyn_cast_or_null<CXXBoolLiteralExpr>(rhs);
+                const Expr* sub = lhs;
+                if (!bl) {
+                    bl = dyn_cast_or_null<CXXBoolLiteralExpr>(lhs);
+                    sub = rhs;
+                }
+                if (bl && self(self, sub, st, expr_guards, out, false)) {
+                    const bool invert =
+                        (bo->getOpcode() == BO_EQ) ? !bl->getValue() : bl->getValue();
+                    if (invert) out.true_means_owns = !out.true_means_owns;
+                    return true;
+                }
+            }
+            int64_t k = 0;
+            const Expr* sub = nullptr;
+            BinaryOperatorKind op = bo->getOpcode();
+            if (extract_signed_int_constant(rhs, k)) {
+                sub = lhs;
+            } else if (extract_signed_int_constant(lhs, k)) {
+                sub = rhs;
+                if (op == BO_LT) op = BO_GT;
+                else if (op == BO_LE) op = BO_GE;
+                else if (op == BO_GT) op = BO_LT;
+                else if (op == BO_GE) op = BO_LE;
+            }
+            if (sub && self(self, sub, st, expr_guards, out, true) && out.is_int_result) {
+                if ((op == BO_EQ && k == -1) || (op == BO_LT && k == 0) ||
+                    (op == BO_LE && k == -1)) {
+                    out.is_int_result = false;
+                    out.true_means_owns = true;
+                    return true;
+                }
+                if ((op == BO_NE && k == -1) || (op == BO_GE && k == 0) ||
+                    (op == BO_GT && k == -1)) {
+                    out.is_int_result = false;
+                    out.true_means_owns = false;
+                    return true;
+                }
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(cond)) {
+            auto it = expr_guards.find(call);
+            if (it != expr_guards.end() && (allow_int_result || !it->second.is_int_result)) {
+                out = it->second;
+                return true;
+            }
+            return false;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cond)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                auto it = st.bool_guards.find(vd->getCanonicalDecl());
+                if (it != st.bool_guards.end() &&
+                    (allow_int_result || !it->second.is_int_result)) {
+                    out = it->second;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    struct PassResult {
+        bool exit_reachable = false;
+        FieldVec exit_bits;
+        FieldVec exit_on_true;
+        FieldVec exit_on_false;
+        llvm::SmallVector<bool, 4> may_blocking_lock;
+        llvm::SmallVector<bool, 4> internal_double_lock;
+    };
+
+    auto run_pass = [&](uint8_t init_lock_bits) -> PassResult {
+        PassResult res;
+        res.exit_bits.assign(n_fields, 0);
+        res.exit_on_true.assign(n_fields, 0);
+        res.exit_on_false.assign(n_fields, 0);
+        res.may_blocking_lock.assign(n_fields, false);
+        res.internal_double_lock.assign(n_fields, false);
+
+        auto transition_unlock = [&](LambdaBlockState& st,
+                                     llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+                                     const FieldDecl* fd, bool may_also_release) {
+            if (!fd || !lock_fields.count(fd)) return;
+            const unsigned idx = field_to_idx.lookup(fd);
+            invalidate_field_guards(st, expr_guards, idx);
+            if (st.fields[idx] & LambdaCallOpSummary::MayOwn) {
+                st.fields[idx] &= static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn);
+                st.fields[idx] |= LambdaCallOpSummary::MayUnlocked;
+                if (may_also_release) {
+                    st.fields[idx] |= LambdaCallOpSummary::MayReleased;
+                }
+            }
+        };
+        auto transition_release = [&](LambdaBlockState& st,
+                                      llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+                                      const FieldDecl* fd, bool is_submember) {
+            if (!fd) return;
+            const unsigned idx = field_to_idx.lookup(fd);
+            invalidate_field_guards(st, expr_guards, idx);
+            if (lock_fields.count(fd) && !is_submember) {
+                uint8_t next = st.fields[idx];
+                if (next & LambdaCallOpSummary::MayOwn) {
+                    next = static_cast<uint8_t>((next & ~LambdaCallOpSummary::MayOwn) |
+                                                LambdaCallOpSummary::MayReleased);
+                }
+                if (next & LambdaCallOpSummary::MayUnlocked) {
+                    next = static_cast<uint8_t>((next & ~LambdaCallOpSummary::MayUnlocked) |
+                                                LambdaCallOpSummary::MayDisassoc);
+                }
+                st.fields[idx] = next;
+            } else {
+                st.fields[idx] |= LambdaCallOpSummary::MayReleased;
+            }
+        };
+        auto transition_lock = [&](LambdaBlockState& st,
+                                   llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+                                   const FieldDecl* fd, bool is_try, bool record_diag) {
+            if (!fd || !lock_fields.count(fd)) return;
+            const unsigned idx = field_to_idx.lookup(fd);
+            invalidate_field_guards(st, expr_guards, idx);
+            if (!is_try && record_diag) {
+                if (st.fields[idx] & LambdaCallOpSummary::MayOwn) {
+                    res.internal_double_lock[idx] = true;
+                }
+                if (st.fields[idx] & LambdaCallOpSummary::MayUnlocked) {
+                    res.may_blocking_lock[idx] = true;
+                }
+            }
+            if (st.fields[idx] & LambdaCallOpSummary::MayUnlocked) {
+                if (!is_try) {
+                    st.fields[idx] &= static_cast<uint8_t>(~LambdaCallOpSummary::MayUnlocked);
+                }
+                st.fields[idx] |= LambdaCallOpSummary::MayOwn;
+            }
+        };
+
+        auto apply_lock_method_call = [&](const CallExpr* call_node,
+                                          const CXXMethodDecl* md,
+                                          const Expr* recv,
+                                          const Expr* swap_arg,
+                                          LambdaBlockState& st,
+                                          llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+                                          bool record_diag) -> bool {
+            if (!md || !is_unique_or_shared_lock_record(md->getParent())) return false;
+            const auto* conv = dyn_cast<CXXConversionDecl>(md);
+            const bool is_bool_conv =
+                conv && conv->getConversionType().getCanonicalType()->isBooleanType();
+            const llvm::StringRef name =
+                (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
+            bool sub = false;
+            const FieldDecl* fd =
+                resolve_capture_field(resolve_capture_field, recv, false, sub, 0);
+            if (is_bool_conv || name == "owns_lock") {
+                if (fd && !sub && lock_fields.count(fd) &&
+                    call_node->getType()->isBooleanType()) {
+                    expr_guards[call_node] =
+                        LambdaBoolGuard{{field_to_idx.lookup(fd)}, /*true_means_owns=*/true,
+                                        /*is_int_result=*/false};
+                }
+                return true;
+            }
+            if (md->isConst() || name.empty()) return true;
+            if (name == "unlock") {
+                if (!sub) transition_unlock(st, expr_guards, fd, /*may_also_release=*/false);
+            } else if (name == "release") {
+                if (fd) {
+                    transition_release(st, expr_guards, fd, sub);
+                } else {
+                    for (const FieldDecl* afd : pre.addr_taken_fields) {
+                        transition_release(st, expr_guards, afd, /*is_submember=*/true);
                     }
-                } else if (name == "lock") {
-                    if (!sub) transition_lock(st, fd, /*is_try=*/false);
-                } else if (name == "try_lock" || name == "try_lock_for" ||
-                           name == "try_lock_until") {
-                    if (!sub) transition_lock(st, fd, /*is_try=*/true);
-                } else if (name == "swap" && mce->getNumArgs() == 1) {
-                    bool sub2 = false;
-                    const FieldDecl* fd2 = resolve_capture_field(
-                        resolve_capture_field, mce->getArg(0), false, sub2, 0);
-                    if (!(fd && fd2)) {
-                        if (!sub) transition_unlock(st, fd, pre.has_non_capture_release);
-                        if (!sub2) transition_unlock(st, fd2, pre.has_non_capture_release);
+                }
+            } else if (name == "lock") {
+                if (!sub) transition_lock(st, expr_guards, fd, /*is_try=*/false, record_diag);
+            } else if (name == "try_lock" || name == "try_lock_for" ||
+                       name == "try_lock_until") {
+                if (!sub && fd && lock_fields.count(fd)) {
+                    transition_lock(st, expr_guards, fd, /*is_try=*/true, record_diag);
+                    if (call_node->getType()->isBooleanType()) {
+                        expr_guards[call_node] =
+                            LambdaBoolGuard{{field_to_idx.lookup(fd)}, /*true_means_owns=*/true,
+                                            /*is_int_result=*/false};
+                    }
+                }
+            } else if (name == "swap" && swap_arg) {
+                bool sub2 = false;
+                const FieldDecl* fd2 =
+                    resolve_capture_field(resolve_capture_field, swap_arg, false, sub2, 0);
+                if (!(fd && fd2)) {
+                    if (!sub) transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
+                    if (!sub2) transition_unlock(st, expr_guards, fd2, pre.has_non_capture_release);
+                }
+            }
+            return true;
+        };
+
+        auto eval_stmt = [&](auto& self, const Stmt* s, LambdaBlockState& st,
+                             llvm::DenseMap<const Expr*, LambdaBoolGuard>& expr_guards,
+                             bool is_top, bool record_diag, unsigned default_depth) -> void {
+            if (!s || default_depth > 8) return;
+            if (unevaluated_stmts.count(s)) return;
+            if (!is_top && cfg_stmts.count(s)) return;
+            if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+                isa<RequiresExpr>(s)) {
+                return;
+            }
+            if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+                if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
+                self(self, te->getExprOperand(), st, expr_guards, false, record_diag,
+                     default_depth);
+                return;
+            }
+            if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+                self(self, dae->getExpr(), st, expr_guards, false, record_diag, default_depth + 1);
+                return;
+            }
+            if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+                self(self, die->getExpr(), st, expr_guards, false, record_diag, default_depth + 1);
+                return;
+            }
+            if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+                for (const Expr* init : le->capture_inits()) {
+                    if (init) self(self, init, st, expr_guards, false, record_diag, default_depth);
+                }
+                return;
+            }
+            if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                for (const Decl* d : ds->decls()) {
+                    const auto* vd = dyn_cast<VarDecl>(d);
+                    if (!vd || !vd->hasInit()) continue;
+                    self(self, vd->getInit(), st, expr_guards, false, record_diag, default_depth);
+                    const VarDecl* canon = vd->getCanonicalDecl();
+                    if (!vd->getType()->isReferenceType() && !pre.escaped_bool_vars.count(canon) &&
+                        (vd->getType()->isBooleanType() || vd->getType()->isIntegerType())) {
+                        LambdaBoolGuard g;
+                        if (extract_lambda_bool_guard(extract_lambda_bool_guard, vd->getInit(), st,
+                                                      expr_guards, g,
+                                                      !vd->getType()->isBooleanType())) {
+                            st.bool_guards[canon] = std::move(g);
+                        } else {
+                            st.bool_guards.erase(canon);
+                        }
                     }
                 }
                 return;
             }
-            // Fall through for non-lock member calls that may take a lock capture by non-const ref.
-            if (md) {
-                const unsigned arg_offset = call_expr_param_arg_offset(mce, md);
-                for (unsigned i = arg_offset; i < mce->getNumArgs(); ++i) {
+            if (const auto* bo = dyn_cast<BinaryOperator>(s);
+                bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
+                if (cfg_stmts.count(s)) return;
+                self(self, bo->getLHS(), st, expr_guards, false, record_diag, default_depth);
+                LambdaBlockState rhs_st = st;
+                auto rhs_expr = expr_guards;
+                self(self, bo->getRHS(), rhs_st, rhs_expr, false, record_diag, default_depth);
+                for (unsigned i = 0; i < n_fields; ++i) st.fields[i] |= rhs_st.fields[i];
+                llvm::SmallVector<const VarDecl*, 4> drop_vars;
+                for (const auto& [vd, g] : st.bool_guards) {
+                    auto it = rhs_st.bool_guards.find(vd);
+                    if (it == rhs_st.bool_guards.end() || it->second != g) drop_vars.push_back(vd);
+                }
+                for (const VarDecl* vd : drop_vars) st.bool_guards.erase(vd);
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->isAssignmentOp()) {
+                self(self, bo->getRHS(), st, expr_guards, false, record_diag, default_depth);
+                self(self, bo->getLHS(), st, expr_guards, false, record_diag, default_depth);
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(bo->getLHS()))) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                        const VarDecl* canon = vd->getCanonicalDecl();
+                        if (bo->getOpcode() == BO_Assign && !vd->getType()->isReferenceType() &&
+                            !pre.escaped_bool_vars.count(canon) &&
+                            (vd->getType()->isBooleanType() || vd->getType()->isIntegerType())) {
+                            LambdaBoolGuard g;
+                            if (extract_lambda_bool_guard(extract_lambda_bool_guard, bo->getRHS(),
+                                                          st, expr_guards, g,
+                                                          !vd->getType()->isBooleanType())) {
+                                st.bool_guards[canon] = std::move(g);
+                            } else {
+                                st.bool_guards.erase(canon);
+                            }
+                        } else {
+                            st.bool_guards.erase(canon);
+                        }
+                    }
+                }
+                return;
+            }
+            if (const auto* co = dyn_cast<ConditionalOperator>(s)) {
+                if (cfg_stmts.count(s)) return;
+                self(self, co->getCond(), st, expr_guards, false, record_diag, default_depth);
+                LambdaBlockState t_st = st;
+                LambdaBlockState f_st = st;
+                auto t_expr = expr_guards;
+                auto f_expr = expr_guards;
+                self(self, co->getTrueExpr(), t_st, t_expr, false, record_diag, default_depth);
+                self(self, co->getFalseExpr(), f_st, f_expr, false, record_diag, default_depth);
+                for (unsigned i = 0; i < n_fields; ++i) {
+                    st.fields[i] = t_st.fields[i] | f_st.fields[i];
+                }
+                st.bool_guards.clear();
+                for (const auto& [vd, g] : t_st.bool_guards) {
+                    auto it = f_st.bool_guards.find(vd);
+                    if (it != f_st.bool_guards.end() && it->second == g) {
+                        st.bool_guards[vd] = g;
+                    }
+                }
+                return;
+            }
+            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(s)) {
+                if (cfg_stmts.count(s)) return;
+                self(self, bco->getCommon(), st, expr_guards, false, record_diag, default_depth);
+                LambdaBlockState f_st = st;
+                auto f_expr = expr_guards;
+                self(self, bco->getFalseExpr(), f_st, f_expr, false, record_diag, default_depth);
+                for (unsigned i = 0; i < n_fields; ++i) st.fields[i] |= f_st.fields[i];
+                llvm::SmallVector<const VarDecl*, 4> drop_vars;
+                for (const auto& [vd, g] : st.bool_guards) {
+                    auto it = f_st.bool_guards.find(vd);
+                    if (it == f_st.bool_guards.end() || it->second != g) drop_vars.push_back(vd);
+                }
+                for (const VarDecl* vd : drop_vars) st.bool_guards.erase(vd);
+                return;
+            }
+
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
+                const Expr* recv = get_member_call_receiver(mce);
+                self(self, recv, st, expr_guards, false, record_diag, default_depth);
+                if (!mce->getMethodDecl()) {
+                    if (const auto* bo =
+                            dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
+                        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                        self(self, bo->getRHS(), st, expr_guards, false, record_diag,
+                             default_depth);
+                    }
+                }
+                for (const Expr* a : mce->arguments()) {
+                    self(self, a, st, expr_guards, false, record_diag, default_depth);
+                }
+                const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+                const Expr* swap_arg = mce->getNumArgs() == 1 ? mce->getArg(0) : nullptr;
+                if (apply_lock_method_call(mce, md, recv, swap_arg, st, expr_guards, record_diag)) {
+                    return;
+                }
+                if (md) {
+                    const unsigned arg_offset = call_expr_param_arg_offset(mce, md);
+                    for (unsigned i = arg_offset; i < mce->getNumArgs(); ++i) {
+                        const unsigned pidx = i - arg_offset;
+                        if (pidx >= md->getNumParams()) break;
+                        const QualType pty = md->getParamDecl(pidx)->getType();
+                        if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified() &&
+                            is_unique_or_shared_lock_type(pty)) {
+                            bool sub = false;
+                            const FieldDecl* fd = resolve_capture_field(
+                                resolve_capture_field, mce->getArg(i), true, sub, 0);
+                            if (!sub) {
+                                transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
+                op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+                is_unique_or_shared_lock_type(op->getArg(0)->getType())) {
+                self(self, op->getArg(1), st, expr_guards, false, record_diag, default_depth);
+                self(self, op->getArg(0), st, expr_guards, false, record_diag, default_depth);
+                bool sub_lhs = false;
+                bool sub_rhs = false;
+                const FieldDecl* fd_lhs = resolve_capture_field(resolve_capture_field,
+                                                                op->getArg(0), false, sub_lhs, 0);
+                const FieldDecl* fd_rhs = resolve_capture_field(resolve_capture_field,
+                                                                op->getArg(1), true, sub_rhs, 0);
+                if (fd_lhs && !sub_lhs && fd_lhs != fd_rhs) {
+                    transition_unlock(st, expr_guards, fd_lhs, /*may_also_release=*/false);
+                }
+                if (!fd_lhs && fd_rhs && !sub_rhs) {
+                    transition_unlock(st, expr_guards, fd_rhs, pre.has_non_capture_release);
+                }
+                return;
+            }
+
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+                for (const Expr* a : ctor->arguments()) {
+                    self(self, a, st, expr_guards, false, record_diag, default_depth);
+                }
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && cd->isMoveConstructor() &&
+                    is_unique_or_shared_lock_record(cd->getParent()) && ctor->getNumArgs() == 1) {
+                    bool sub = false;
+                    const FieldDecl* fd = resolve_capture_field(resolve_capture_field,
+                                                                ctor->getArg(0), true, sub, 0);
+                    if (!sub) {
+                        transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
+                    }
+                }
+                return;
+            }
+
+            if (const auto* call = dyn_cast<CallExpr>(s)) {
+                self(self, call->getCallee(), st, expr_guards, false, record_diag, default_depth);
+                for (const Expr* a : call->arguments()) {
+                    self(self, a, st, expr_guards, false, record_diag, default_depth);
+                }
+                const FunctionDecl* callee = call->getDirectCallee();
+                if (!callee) return;
+                if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext())) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "move" || name == "forward" || name == "as_const" ||
+                        name == "addressof" || name == "ref" || name == "cref") {
+                        return;
+                    }
+                    if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 2) {
+                        if (const CXXMethodDecl* md =
+                                resolve_definite_const_method(ctx, call->getArg(0))) {
+                            const Expr* swap_arg =
+                                call->getNumArgs() >= 3 ? call->getArg(2) : nullptr;
+                            if (apply_lock_method_call(call, md, call->getArg(1), swap_arg, st,
+                                                       expr_guards, record_diag)) {
+                                return;
+                            }
+                        }
+                    }
+                    if (name == "swap" && call->getNumArgs() == 2 &&
+                        is_unique_or_shared_lock_type(call->getArg(0)->getType())) {
+                        bool sub1 = false;
+                        bool sub2 = false;
+                        const FieldDecl* fd1 = resolve_capture_field(
+                            resolve_capture_field, call->getArg(0), false, sub1, 0);
+                        const FieldDecl* fd2 = resolve_capture_field(
+                            resolve_capture_field, call->getArg(1), false, sub2, 0);
+                        if (!(fd1 && fd2)) {
+                            if (!sub1) {
+                                transition_unlock(st, expr_guards, fd1,
+                                                  pre.has_non_capture_release);
+                            }
+                            if (!sub2) {
+                                transition_unlock(st, expr_guards, fd2,
+                                                  pre.has_non_capture_release);
+                            }
+                        }
+                        return;
+                    }
+                    if (name == "lock" || name == "try_lock") {
+                        const bool is_try = (name == "try_lock");
+                        llvm::SmallVector<unsigned, 2> try_indices;
+                        bool all_lock_captures = is_try && call->getNumArgs() >= 2;
+                        for (const Expr* a : call->arguments()) {
+                            bool sub = false;
+                            const FieldDecl* fd =
+                                resolve_capture_field(resolve_capture_field, a, false, sub, 0);
+                            if (!sub && fd && lock_fields.count(fd)) {
+                                transition_lock(st, expr_guards, fd, is_try, record_diag);
+                                const unsigned idx = field_to_idx.lookup(fd);
+                                if (std::find(try_indices.begin(), try_indices.end(), idx) ==
+                                    try_indices.end()) {
+                                    try_indices.push_back(idx);
+                                } else {
+                                    all_lock_captures = false;
+                                }
+                            } else {
+                                all_lock_captures = false;
+                            }
+                        }
+                        if (all_lock_captures && !try_indices.empty()) {
+                            expr_guards[call] = LambdaBoolGuard{std::move(try_indices),
+                                                                /*true_means_owns=*/true,
+                                                                /*is_int_result=*/true};
+                        }
+                        return;
+                    }
+                }
+                const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+                for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
-                    if (pidx >= md->getNumParams()) break;
-                    const QualType pty = md->getParamDecl(pidx)->getType();
+                    if (pidx >= callee->getNumParams()) break;
+                    const QualType pty = callee->getParamDecl(pidx)->getType();
                     if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified() &&
                         is_unique_or_shared_lock_type(pty)) {
                         bool sub = false;
                         const FieldDecl* fd = resolve_capture_field(
-                            resolve_capture_field, mce->getArg(i), true, sub, 0);
-                        if (!sub) transition_unlock(st, fd, pre.has_non_capture_release);
+                            resolve_capture_field, call->getArg(i), true, sub, 0);
+                        if (!sub) {
+                            transition_unlock(st, expr_guards, fd, pre.has_non_capture_release);
+                        }
                     }
                 }
+                return;
             }
-            return;
-        }
 
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_unique_or_shared_lock_type(op->getArg(0)->getType())) {
-            self(self, op->getArg(1), st, false, default_depth);
-            self(self, op->getArg(0), st, false, default_depth);
-            bool sub_lhs = false;
-            bool sub_rhs = false;
-            const FieldDecl* fd_lhs = resolve_capture_field(resolve_capture_field, op->getArg(0),
-                                                            false, sub_lhs, 0);
-            const FieldDecl* fd_rhs = resolve_capture_field(resolve_capture_field, op->getArg(1),
-                                                            true, sub_rhs, 0);
-            if (fd_lhs && !sub_lhs && fd_lhs != fd_rhs) {
-                transition_unlock(st, fd_lhs, /*may_also_release=*/false);
+            for (const Stmt* ch : s->children()) {
+                if (ch) self(self, ch, st, expr_guards, false, record_diag, default_depth);
             }
-            if (!fd_lhs && fd_rhs && !sub_rhs) {
-                transition_unlock(st, fd_rhs, pre.has_non_capture_release);
-            }
-            return;
-        }
+        };
 
-        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
-            for (const Expr* a : ctor->arguments()) {
-                self(self, a, st, false, default_depth);
-            }
-            const CXXConstructorDecl* cd = ctor->getConstructor();
-            if (cd && cd->isMoveConstructor() &&
-                is_unique_or_shared_lock_record(cd->getParent()) && ctor->getNumArgs() == 1) {
-                bool sub = false;
-                const FieldDecl* fd = resolve_capture_field(resolve_capture_field, ctor->getArg(0),
-                                                            true, sub, 0);
-                if (!sub) transition_unlock(st, fd, pre.has_non_capture_release);
-            }
-            return;
+        std::vector<LambdaBlockState> in_states(num_blocks);
+        for (auto& bs : in_states) bs.fields.assign(n_fields, 0);
+        llvm::BitVector in_init(num_blocks, false);
+        const unsigned entry_id = cfg->getEntry().getBlockID();
+        for (unsigned i = 0; i < n_fields; ++i) {
+            in_states[entry_id].fields[i] =
+                lock_fields.count(all_fields[i]) ? init_lock_bits : LambdaCallOpSummary::MayOwn;
         }
+        in_init.set(entry_id);
 
-        if (const auto* call = dyn_cast<CallExpr>(s)) {
-            self(self, call->getCallee(), st, false, default_depth);
-            for (const Expr* a : call->arguments()) {
-                self(self, a, st, false, default_depth);
-            }
-            const FunctionDecl* callee = call->getDirectCallee();
-            if (!callee) return;
-            if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext())) {
-                const llvm::StringRef name = callee->getName();
-                if (name == "move" || name == "forward" || name == "as_const" ||
-                    name == "addressof" || name == "ref" || name == "cref") {
-                    return;
+        std::deque<const CFGBlock*> worklist;
+        llvm::BitVector in_queue(num_blocks, false);
+        worklist.push_back(&cfg->getEntry());
+        in_queue.set(entry_id);
+
+        unsigned steps = 0;
+        const unsigned max_steps = std::max(num_blocks * 16u, 512u);
+        while (!worklist.empty() && steps < max_steps) {
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_queue.reset(bid);
+            ++steps;
+
+            LambdaBlockState st = in_states[bid];
+            llvm::DenseMap<const Expr*, LambdaBoolGuard> expr_guards;
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    eval_stmt(eval_stmt, cs->getStmt(), st, expr_guards, true,
+                              /*record_diag=*/false, 0);
                 }
-                if (name == "swap" && call->getNumArgs() == 2 &&
-                    is_unique_or_shared_lock_type(call->getArg(0)->getType())) {
-                    bool sub1 = false;
-                    bool sub2 = false;
-                    const FieldDecl* fd1 = resolve_capture_field(
-                        resolve_capture_field, call->getArg(0), false, sub1, 0);
-                    const FieldDecl* fd2 = resolve_capture_field(
-                        resolve_capture_field, call->getArg(1), false, sub2, 0);
-                    if (!(fd1 && fd2)) {
-                        if (!sub1) transition_unlock(st, fd1, pre.has_non_capture_release);
-                        if (!sub2) transition_unlock(st, fd2, pre.has_non_capture_release);
+            }
+
+            const Stmt* term = b->getTerminatorStmt();
+            const auto* consteval_if = dyn_cast_or_null<IfStmt>(term);
+            const bool skip_consteval = consteval_if && consteval_if->isConsteval();
+            const unsigned active_idx =
+                (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
+
+            LambdaBoolGuard branch_guard;
+            bool has_branch_guard = false;
+            if (term && (isa<IfStmt>(term) || isa<WhileStmt>(term) || isa<ForStmt>(term) ||
+                         isa<DoStmt>(term) || isa<ConditionalOperator>(term) ||
+                         (isa<BinaryOperator>(term) &&
+                          cast<BinaryOperator>(term)->isLogicalOp()))) {
+                if (const Expr* cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition())) {
+                    has_branch_guard = extract_lambda_bool_guard(
+                        extract_lambda_bool_guard, cond, st, expr_guards, branch_guard, false);
+                }
+            }
+
+            unsigned succ_idx = 0;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                const unsigned cur_succ_idx = succ_idx++;
+                if (skip_consteval && cur_succ_idx != active_idx) continue;
+                const CFGBlock* sb = succ.getReachableBlock();
+                if (!sb) continue;
+                const unsigned sbid = sb->getBlockID();
+                if (!reachable.test(sbid)) continue;
+
+                LambdaBlockState edge_st = st;
+                if (has_branch_guard && cur_succ_idx <= 1) {
+                    const bool branch_is_true = (cur_succ_idx == 0);
+                    const bool owns_on_branch =
+                        (branch_is_true == branch_guard.true_means_owns);
+                    bool infeasible = false;
+                    for (unsigned fidx : branch_guard.field_indices) {
+                        edge_st.fields[fidx] &=
+                            owns_on_branch ? LambdaCallOpSummary::MayOwn
+                                           : static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn);
+                        if (edge_st.fields[fidx] == 0) {
+                            infeasible = true;
+                            break;
+                        }
                     }
-                    return;
+                    if (infeasible) continue;
                 }
-                if (name == "lock" || name == "try_lock") {
-                    const bool is_try = (name == "try_lock");
-                    for (const Expr* a : call->arguments()) {
-                        bool sub = false;
-                        const FieldDecl* fd =
-                            resolve_capture_field(resolve_capture_field, a, false, sub, 0);
-                        if (!sub) transition_lock(st, fd, is_try);
+
+                bool changed = false;
+                if (!in_init.test(sbid)) {
+                    in_states[sbid] = std::move(edge_st);
+                    in_init.set(sbid);
+                    changed = true;
+                } else {
+                    for (unsigned i = 0; i < n_fields; ++i) {
+                        const uint8_t merged = in_states[sbid].fields[i] | edge_st.fields[i];
+                        if (merged != in_states[sbid].fields[i]) {
+                            in_states[sbid].fields[i] = merged;
+                            changed = true;
+                        }
                     }
-                    return;
-                }
-            }
-            const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
-            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
-                const unsigned pidx = i - arg_offset;
-                if (pidx >= callee->getNumParams()) break;
-                const QualType pty = callee->getParamDecl(pidx)->getType();
-                if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified() &&
-                    is_unique_or_shared_lock_type(pty)) {
-                    bool sub = false;
-                    const FieldDecl* fd = resolve_capture_field(
-                        resolve_capture_field, call->getArg(i), true, sub, 0);
-                    if (!sub) transition_unlock(st, fd, pre.has_non_capture_release);
-                }
-            }
-            return;
-        }
-
-        for (const Stmt* ch : s->children()) {
-            if (ch) self(self, ch, st, false, default_depth);
-        }
-    };
-
-    std::vector<FieldVec> in_states(num_blocks, FieldVec(n_fields, 0));
-    llvm::BitVector in_init(num_blocks, false);
-    const unsigned entry_id = cfg->getEntry().getBlockID();
-    in_states[entry_id].assign(n_fields, LambdaCallOpSummary::MayOwn);
-    in_init.set(entry_id);
-
-    std::deque<const CFGBlock*> worklist;
-    llvm::BitVector in_queue(num_blocks, false);
-    worklist.push_back(&cfg->getEntry());
-    in_queue.set(entry_id);
-
-    unsigned steps = 0;
-    const unsigned max_steps = std::max(num_blocks * 16u, 512u);
-    while (!worklist.empty() && steps < max_steps) {
-        const CFGBlock* b = worklist.front();
-        worklist.pop_front();
-        const unsigned bid = b->getBlockID();
-        in_queue.reset(bid);
-        ++steps;
-
-        FieldVec st = in_states[bid];
-        for (const CFGElement& elem : *b) {
-            if (const auto cs = elem.getAs<CFGStmt>()) {
-                eval_stmt(eval_stmt, cs->getStmt(), st, true, 0);
-            }
-        }
-
-        const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
-        const bool skip_consteval = consteval_if && consteval_if->isConsteval();
-        const unsigned active_idx =
-            (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
-        unsigned succ_idx = 0;
-        for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
-            if (skip_consteval && succ_idx != active_idx) {
-                ++succ_idx;
-                continue;
-            }
-            const CFGBlock* sb = succ.getReachableBlock();
-            ++succ_idx;
-            if (!sb) continue;
-            const unsigned sbid = sb->getBlockID();
-            if (!reachable.test(sbid)) continue;
-            bool changed = false;
-            if (!in_init.test(sbid)) {
-                in_states[sbid] = st;
-                in_init.set(sbid);
-                changed = true;
-            } else {
-                for (unsigned i = 0; i < n_fields; ++i) {
-                    const uint8_t merged = in_states[sbid][i] | st[i];
-                    if (merged != in_states[sbid][i]) {
-                        in_states[sbid][i] = merged;
+                    llvm::SmallVector<const VarDecl*, 4> drop_vars;
+                    for (const auto& [vd, g] : in_states[sbid].bool_guards) {
+                        auto it = edge_st.bool_guards.find(vd);
+                        if (it == edge_st.bool_guards.end() || it->second != g) {
+                            drop_vars.push_back(vd);
+                        }
+                    }
+                    for (const VarDecl* vd : drop_vars) {
+                        in_states[sbid].bool_guards.erase(vd);
                         changed = true;
                     }
                 }
-            }
-            if (changed && !in_queue.test(sbid)) {
-                worklist.push_back(sb);
-                in_queue.set(sbid);
+                if (changed && !in_queue.test(sbid)) {
+                    worklist.push_back(sb);
+                    in_queue.set(sbid);
+                }
             }
         }
-    }
 
-    const unsigned exit_id = cfg->getExit().getBlockID();
-    if (in_init.test(exit_id)) {
+        // Post-convergence pass to collect exact lock-call flags and boolean
+        // return-value correlations without fixpoint-iteration artifacts.
+        for (const CFGBlock* b : *cfg) {
+            if (!b) continue;
+            const unsigned bid = b->getBlockID();
+            if (!reachable.test(bid) || !in_init.test(bid)) continue;
+            LambdaBlockState st = in_states[bid];
+            llvm::DenseMap<const Expr*, LambdaBoolGuard> expr_guards;
+            for (const CFGElement& elem : *b) {
+                const auto cs = elem.getAs<CFGStmt>();
+                if (!cs) continue;
+                const Stmt* stmt = cs->getStmt();
+                eval_stmt(eval_stmt, stmt, st, expr_guards, true, /*record_diag=*/true, 0);
+                if (returns_bool) {
+                    if (const auto* ret = dyn_cast<ReturnStmt>(stmt)) {
+                        const Expr* rv = ret->getRetValue();
+                        bool const_val = false;
+                        LambdaBoolGuard ret_guard;
+                        if (rv && !rv->isTypeDependent() && !rv->isValueDependent() &&
+                            !rv->HasSideEffects(ctx) &&
+                            rv->EvaluateAsBooleanCondition(const_val, ctx)) {
+                            FieldVec& dst = const_val ? res.exit_on_true : res.exit_on_false;
+                            for (unsigned i = 0; i < n_fields; ++i) dst[i] |= st.fields[i];
+                        } else if (rv && extract_lambda_bool_guard(
+                                             extract_lambda_bool_guard, rv, st, expr_guards,
+                                             ret_guard, false)) {
+                            FieldVec t_fields = st.fields;
+                            FieldVec f_fields = st.fields;
+                            bool t_ok = true;
+                            bool f_ok = true;
+                            for (unsigned fidx : ret_guard.field_indices) {
+                                t_fields[fidx] &=
+                                    ret_guard.true_means_owns
+                                        ? LambdaCallOpSummary::MayOwn
+                                        : static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn);
+                                f_fields[fidx] &=
+                                    ret_guard.true_means_owns
+                                        ? static_cast<uint8_t>(~LambdaCallOpSummary::MayOwn)
+                                        : LambdaCallOpSummary::MayOwn;
+                                if (t_fields[fidx] == 0) t_ok = false;
+                                if (f_fields[fidx] == 0) f_ok = false;
+                            }
+                            if (t_ok) {
+                                for (unsigned i = 0; i < n_fields; ++i) {
+                                    res.exit_on_true[i] |= t_fields[i];
+                                }
+                            }
+                            if (f_ok) {
+                                for (unsigned i = 0; i < n_fields; ++i) {
+                                    res.exit_on_false[i] |= f_fields[i];
+                                }
+                            }
+                        } else {
+                            for (unsigned i = 0; i < n_fields; ++i) {
+                                res.exit_on_true[i] |= st.fields[i];
+                                res.exit_on_false[i] |= st.fields[i];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const unsigned exit_id = cfg->getExit().getBlockID();
+        if (in_init.test(exit_id)) {
+            res.exit_reachable = true;
+            res.exit_bits = in_states[exit_id].fields;
+        }
+        return res;
+    };
+
+    const PassResult owns_res = run_pass(LambdaCallOpSummary::MayOwn);
+    const PassResult not_owns_res = run_pass(LambdaCallOpSummary::MayUnlocked);
+
+    if (owns_res.exit_reachable || not_owns_res.exit_reachable) {
         summary.exit_reachable = true;
+        summary.has_bool_return = returns_bool;
         for (unsigned i = 0; i < n_fields; ++i) {
-            summary.field_exit_bits[all_fields[i]] = in_states[exit_id][i];
+            LambdaCallOpSummary::FieldEffect fe;
+            fe.from_owns.exit_bits = owns_res.exit_bits[i];
+            fe.from_owns.exit_on_true = owns_res.exit_on_true[i];
+            fe.from_owns.exit_on_false = owns_res.exit_on_false[i];
+            fe.from_owns.may_blocking_lock = owns_res.may_blocking_lock[i];
+            fe.from_owns.internal_double_lock = owns_res.internal_double_lock[i];
+
+            fe.from_not_owns.exit_bits = not_owns_res.exit_bits[i];
+            fe.from_not_owns.exit_on_true = not_owns_res.exit_on_true[i];
+            fe.from_not_owns.exit_on_false = not_owns_res.exit_on_false[i];
+            fe.from_not_owns.may_blocking_lock = not_owns_res.may_blocking_lock[i];
+            fe.from_not_owns.internal_double_lock = not_owns_res.internal_double_lock[i];
+
+            summary.field_effects[all_fields[i]] = fe;
         }
     }
     return summary;
@@ -8433,9 +9120,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     void apply_lambda_call_op_summary(
         const CXXMethodDecl* md,
         const Expr* receiver,
+        const CallExpr* call_expr,
         MutexCfgState& state,
         llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
-        const llvm::DenseSet<const VarDecl*>& mutated_ptrs) {
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        bool diagnose,
+        SourceLocation diag_loc,
+        SourceRange diag_range) {
         if (!md || md->isConst() || !md->getParent() || !md->getParent()->isLambda()) return;
         if (md->getOverloadedOperator() != OO_Call) return;
         if (!receiver) return;
@@ -8461,86 +9152,326 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             break;
         }
         const LambdaCallOpSummary& summary = get_lambda_call_op_summary(md);
-        if (!summary.exit_reachable || summary.field_exit_bits.empty()) return;
+        if (!summary.exit_reachable || summary.field_effects.empty()) return;
 
-        auto aggregate_lock_exit_bits = [&]() -> std::optional<uint8_t> {
+        auto aggregate_lock_field_effect = [&]() -> std::optional<LambdaCallOpSummary::FieldEffect> {
             if (summary.lock_capture_fields.empty()) return std::nullopt;
-            uint8_t exit_bits = 0;
+            LambdaCallOpSummary::FieldEffect agg;
             for (const FieldDecl* lf : summary.lock_capture_fields) {
-                auto fit = summary.field_exit_bits.find(lf);
-                exit_bits |= (fit != summary.field_exit_bits.end())
-                                 ? fit->second
-                                 : LambdaCallOpSummary::MayOwn;
+                auto fit = summary.field_effects.find(lf);
+                if (fit != summary.field_effects.end()) {
+                    const auto& fe = fit->second;
+                    agg.from_owns.exit_bits |= fe.from_owns.exit_bits;
+                    agg.from_owns.exit_on_true |= fe.from_owns.exit_on_true;
+                    agg.from_owns.exit_on_false |= fe.from_owns.exit_on_false;
+                    agg.from_owns.may_blocking_lock |= fe.from_owns.may_blocking_lock;
+                    agg.from_owns.internal_double_lock |= fe.from_owns.internal_double_lock;
+
+                    agg.from_not_owns.exit_bits |= fe.from_not_owns.exit_bits;
+                    agg.from_not_owns.exit_on_true |= fe.from_not_owns.exit_on_true;
+                    agg.from_not_owns.exit_on_false |= fe.from_not_owns.exit_on_false;
+                    agg.from_not_owns.may_blocking_lock |= fe.from_not_owns.may_blocking_lock;
+                    agg.from_not_owns.internal_double_lock |=
+                        fe.from_not_owns.internal_double_lock;
+                } else {
+                    agg.from_owns.exit_bits |= LambdaCallOpSummary::MayOwn;
+                    agg.from_not_owns.exit_bits |= LambdaCallOpSummary::MayUnlocked;
+                }
             }
-            return exit_bits;
+            return agg;
         };
 
+        const bool can_emit_try_guard =
+            call_expr && call_expr->getType()->isBooleanType() && summary.has_bool_return;
+        TryLockGuard pending_try_guard;
+        pending_try_guard.true_means_locked = true;
+        pending_try_guard.is_int_result = false;
+
         auto apply_to_adopted_guard = [&](AdoptedGuard& guard,
+                                          const VarDecl* guard_owner_var,
                                           const GuardSubobjectPath& filter_owner_path,
                                           bool use_aggregate_bits) {
-            AdoptedGuard to_unlock;
+            llvm::DenseMap<const FieldDecl*, unsigned> cap_field_counts;
+            if (!use_aggregate_bits) {
+                for (const auto& [key, target] : guard.targets) {
+                    if (!filter_owner_path.empty() &&
+                        !target.owner_path.starts_with(filter_owner_path)) {
+                        continue;
+                    }
+                    if (target.owner_path.steps.size() == filter_owner_path.steps.size() + 1 &&
+                        target.owner_path.steps.back().field) {
+                        ++cap_field_counts[target.owner_path.steps.back().field];
+                    }
+                }
+            }
+
+            const bool allow_try_entries =
+                can_emit_try_guard &&
+                (!use_aggregate_bits || summary.lock_capture_fields.size() == 1);
+
             for (auto tit = guard.targets.begin(); tit != guard.targets.end();) {
+                const MutexKey key = tit->first;
                 AdoptedTarget& target = tit->second;
                 if (!filter_owner_path.empty() &&
                     !target.owner_path.starts_with(filter_owner_path)) {
                     ++tit;
                     continue;
                 }
-                if (!(target.bits & AdoptedGuard::Owns)) {
-                    ++tit;
-                    continue;
-                }
+
                 const FieldDecl* cap_field = nullptr;
                 if (!use_aggregate_bits &&
                     target.owner_path.steps.size() == filter_owner_path.steps.size() + 1) {
                     cap_field = target.owner_path.steps.back().field;
                 }
-                uint8_t exit_bits = LambdaCallOpSummary::MayOwn;
+                LambdaCallOpSummary::FieldEffect fe;
                 if (cap_field) {
-                    auto fit = summary.field_exit_bits.find(cap_field);
-                    if (fit == summary.field_exit_bits.end()) {
+                    auto fit = summary.field_effects.find(cap_field);
+                    if (fit == summary.field_effects.end()) {
                         ++tit;
                         continue;
                     }
-                    exit_bits = fit->second;
-                } else if (std::optional<uint8_t> agg = aggregate_lock_exit_bits()) {
-                    exit_bits = *agg;
+                    fe = fit->second;
+                } else if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
+                               aggregate_lock_field_effect()) {
+                    fe = *agg;
                 } else {
                     ++tit;
                     continue;
                 }
 
-                const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
-                const bool may_unlocked = (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
-                const bool may_released = (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
-
-                if (!may_own && !may_released && may_unlocked) {
-                    to_unlock.targets.emplace(tit->first, target);
-                    tit = guard.targets.erase(tit);
-                } else if (!may_own && may_released) {
-                    tit = guard.targets.erase(tit);
-                } else if (may_own && may_released) {
-                    target.bits = static_cast<uint8_t>(
-                        (target.bits & ~AdoptedGuard::UnlockedByGuard) |
-                        AdoptedGuard::Released);
-                    target.has_branch_vals = false;
+                const bool is_multi_target =
+                    cap_field ? (cap_field_counts.lookup(cap_field) > 1)
+                              : (guard.targets.size() > 1);
+                const bool in_may_own = (target.bits & AdoptedGuard::Owns) != 0;
+                const bool in_may_not_own = (target.bits & ~AdoptedGuard::Owns) != 0;
+                const bool in_may_released = (target.bits & AdoptedGuard::Released) != 0;
+                if (!in_may_own && !in_may_not_own) {
                     ++tit;
+                    continue;
+                }
+
+                const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
+
+                LockVal prev_when_owns = prev;
+                LockVal prev_when_not_owns = prev;
+                LockVal eff_not_owns = eff;
+                if (target.has_branch_vals) {
+                    prev_when_owns = target.on_owns;
+                    prev_when_not_owns = target.on_not_owns;
+                    eff_not_owns = target.on_not_owns;
+                } else if (in_may_own && in_may_not_own && !in_may_released &&
+                           !target.is_recursive) {
+                    const uint64_t own_bit =
+                        target.is_shared ? LockVal::BitShared : LockVal::Bit1;
+                    if ((prev.bits & own_bit) != 0) {
+                        prev_when_owns = LockVal::locked(false, target.is_shared);
+                    }
+                    prev_when_not_owns = LockVal::unlocked(false);
+                    eff_not_owns = LockVal::unlocked(false);
+                }
+
+                if (diagnose && !target.is_recursive) {
+                    const bool dl_from_owns = in_may_own && fe.from_owns.internal_double_lock;
+                    const bool dl_from_not_owns =
+                        in_may_not_own &&
+                        (fe.from_not_owns.internal_double_lock ||
+                         (fe.from_not_owns.may_blocking_lock && eff_not_owns.may_be_locked()));
+                    if (dl_from_owns || dl_from_not_owns) {
+                        report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                    }
+                }
+
+                LockVal unlocked_from_owns = prev_when_owns;
+                for (uint8_t i = 0; i < target.own_count; ++i) {
+                    unlocked_from_owns = unlocked_from_owns.on_unlock(target.is_shared);
+                }
+
+                struct Outcome {
+                    bool reachable = false;
+                    LockVal lock;
+                    uint8_t guard_bits = 0;
+                    bool detached_only = false;
+                    bool acquired_any = false;
+                    bool unlocked_any = false;
+                    bool released_any = false;
+                    bool has_owns_lock = false;
+                    LockVal owns_lock;
+                    bool has_not_owns_lock = false;
+                    LockVal not_owns_lock;
+                };
+
+                auto add_lock = [](LockVal& dst, bool& has, const LockVal& v) {
+                    if (!has) {
+                        dst = v;
+                        has = true;
+                    } else {
+                        dst.join_from(v);
+                    }
+                };
+
+                auto compute_outcome = [&](uint8_t o_bits, uint8_t no_bits) -> Outcome {
+                    Outcome out;
+                    const uint8_t eff_o = in_may_own ? o_bits : 0;
+                    const uint8_t eff_no = in_may_not_own ? no_bits : 0;
+                    if (eff_o & LambdaCallOpSummary::MayOwn) {
+                        add_lock(out.lock, out.reachable, prev_when_owns);
+                        add_lock(out.owns_lock, out.has_owns_lock, prev_when_owns);
+                        out.guard_bits |= AdoptedGuard::Owns;
+                    }
+                    if (eff_o & LambdaCallOpSummary::MayUnlocked) {
+                        add_lock(out.lock, out.reachable, unlocked_from_owns);
+                        add_lock(out.not_owns_lock, out.has_not_owns_lock, unlocked_from_owns);
+                        out.guard_bits |=
+                            in_may_released ? AdoptedGuard::Released
+                                            : AdoptedGuard::UnlockedByGuard;
+                        out.unlocked_any = true;
+                    }
+                    if (eff_o & LambdaCallOpSummary::MayReleased) {
+                        add_lock(out.lock, out.reachable, prev_when_owns);
+                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_owns);
+                        out.guard_bits |= AdoptedGuard::Released;
+                        out.released_any = true;
+                    }
+
+                    if (eff_no & LambdaCallOpSummary::MayOwn) {
+                        const LockVal acq =
+                            is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
+                                            : prev_when_not_owns.on_lock(target.is_shared);
+                        add_lock(out.lock, out.reachable, acq);
+                        add_lock(out.owns_lock, out.has_owns_lock, acq);
+                        out.guard_bits |=
+                            is_multi_target
+                                ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                       AdoptedGuard::UnlockedByGuard)
+                                : AdoptedGuard::Owns;
+                        out.acquired_any = true;
+                    }
+                    if (eff_no & LambdaCallOpSummary::MayUnlocked) {
+                        add_lock(out.lock, out.reachable, prev_when_not_owns);
+                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
+                        const uint8_t not_own_bit =
+                            (in_may_released ||
+                             (!target.is_recursive && prev_when_not_owns.may_be_locked()))
+                                ? AdoptedGuard::Released
+                                : AdoptedGuard::UnlockedByGuard;
+                        out.guard_bits |= not_own_bit;
+                    }
+                    if (eff_no & LambdaCallOpSummary::MayReleased) {
+                        const LockVal acq =
+                            is_multi_target ? prev_when_not_owns.on_try_lock(target.is_shared)
+                                            : prev_when_not_owns.on_lock(target.is_shared);
+                        add_lock(out.lock, out.reachable, acq);
+                        add_lock(out.not_owns_lock, out.has_not_owns_lock, acq);
+                        out.guard_bits |= AdoptedGuard::Released;
+                        out.acquired_any = true;
+                        out.released_any = true;
+                    }
+                    if (eff_no & LambdaCallOpSummary::MayDisassoc) {
+                        add_lock(out.lock, out.reachable, prev_when_not_owns);
+                        add_lock(out.not_owns_lock, out.has_not_owns_lock, prev_when_not_owns);
+                        out.guard_bits |=
+                            in_may_released ? AdoptedGuard::Released
+                                            : AdoptedGuard::UnlockedByGuard;
+                    }
+                    const bool any_attached =
+                        ((eff_o | eff_no) &
+                         (LambdaCallOpSummary::MayOwn | LambdaCallOpSummary::MayUnlocked)) != 0;
+                    if (out.reachable && !any_attached) {
+                        out.detached_only = true;
+                        out.guard_bits = 0;
+                    }
+                    return out;
+                };
+
+                const Outcome overall =
+                    compute_outcome(fe.from_owns.exit_bits, fe.from_not_owns.exit_bits);
+                if (!overall.reachable) {
+                    ++tit;
+                    continue;
+                }
+
+                const bool state_changed = (overall.lock != prev) || overall.acquired_any ||
+                                           overall.unlocked_any || overall.detached_only ||
+                                           overall.guard_bits != target.bits;
+                if (state_changed) {
+                    if (guard_owner_var) {
+                        invalidate_temp_moved_from(state, guard_owner_var);
+                    }
+                    if (overall.acquired_any) {
+                        mark_unlocked_guards_released(state, key);
+                    }
+                    if (overall.lock != prev || overall.acquired_any || overall.unlocked_any) {
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = overall.lock;
+                    }
+                    if (!target.wrapped_guards.empty()) {
+                        if (overall.acquired_any && (overall.guard_bits & AdoptedGuard::Owns)) {
+                            if ((overall.guard_bits & ~AdoptedGuard::Owns) != 0) {
+                                mark_wrapped_guards_try_acquired(
+                                    state, key, target.wrapped_guards, target.is_recursive,
+                                    target.is_shared, prev_when_not_owns,
+                                    /*allow_branch_vals=*/!is_multi_target);
+                            } else {
+                                mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
+                                                             is_multi_target);
+                            }
+                        } else if (overall.unlocked_any) {
+                            mark_wrapped_guards_unlocked(
+                                state, key, target.wrapped_guards,
+                                overall.released_any || in_may_released);
+                        }
+                    }
+                }
+
+                if (allow_try_entries && !is_multi_target) {
+                    const Outcome on_true = compute_outcome(fe.from_owns.exit_on_true,
+                                                            fe.from_not_owns.exit_on_true);
+                    const Outcome on_false = compute_outcome(fe.from_owns.exit_on_false,
+                                                             fe.from_not_owns.exit_on_false);
+                    if (on_true.reachable && on_false.reachable &&
+                        (on_true.lock != on_false.lock ||
+                         on_true.guard_bits != on_false.guard_bits)) {
+                        pending_try_guard.entries.push_back(TryLockEntry{
+                            key, target.is_recursive, on_true.lock, on_false.lock,
+                            guard_owner_var,
+                            guard_owner_var ? target.owner_path : GuardSubobjectPath{},
+                            on_true.guard_bits, on_false.guard_bits});
+                    }
+                }
+
+                if (overall.detached_only) {
+                    if (guard_owner_var) {
+                        detach_guard_slot_from_try_guards(state, expr_guards, guard_owner_var,
+                                                          target.owner_path);
+                    }
+                    tit = guard.targets.erase(tit);
                 } else {
+                    target.bits = overall.guard_bits;
+                    if (!is_multi_target && (overall.guard_bits & AdoptedGuard::Owns) &&
+                        (overall.guard_bits & ~AdoptedGuard::Owns) && overall.has_owns_lock &&
+                        overall.has_not_owns_lock) {
+                        target.has_branch_vals = true;
+                        target.on_owns = overall.owns_lock;
+                        target.on_not_owns = overall.not_owns_lock;
+                    } else {
+                        target.has_branch_vals = false;
+                    }
                     ++tit;
                 }
-            }
-            if (!to_unlock.targets.empty()) {
-                apply_guard_unlock(state, expr_guards, to_unlock);
             }
         };
 
         if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
             if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, GuardSubobjectPath{},
+                apply_to_adopted_guard(it->second, vd, GuardSubobjectPath{},
                                        /*use_aggregate_bits=*/false);
                 if (it->second.targets.empty()) {
                     state.adopted_guards.erase(it);
                 }
+            }
+            if (!pending_try_guard.entries.empty()) {
+                expr_guards[call_expr] = std::move(pending_try_guard);
             }
             return;
         }
@@ -8548,22 +9479,35 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             mref.is_exact()) {
             if (auto it = state.adopted_guards.find(mref.owner_var);
                 it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, mref.path, /*use_aggregate_bits=*/false);
+                apply_to_adopted_guard(it->second, mref.owner_var, mref.path,
+                                       /*use_aggregate_bits=*/false);
                 if (it->second.targets.empty()) {
                     state.adopted_guards.erase(it);
                 }
+            }
+            if (!pending_try_guard.entries.empty()) {
+                expr_guards[call_expr] = std::move(pending_try_guard);
             }
             return;
         }
         if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
             if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
-                apply_to_adopted_guard(it->second.adopted_guard, GuardSubobjectPath{},
+                apply_to_adopted_guard(it->second.adopted_guard, nullptr, GuardSubobjectPath{},
                                        /*use_aggregate_bits=*/true);
-                if (std::optional<uint8_t> agg = aggregate_lock_exit_bits()) {
-                    const uint8_t exit_bits = *agg;
+                if (std::optional<LambdaCallOpSummary::FieldEffect> agg =
+                        aggregate_lock_field_effect()) {
+                    const uint8_t exit_bits = agg->from_owns.exit_bits;
                     const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
                     const bool may_unlocked = (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
                     const bool may_released = (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
+                    if (diagnose && agg->from_owns.internal_double_lock) {
+                        for (const auto& [key, target] : it->second.acquired_guard.targets) {
+                            if ((target.bits & AdoptedGuard::Owns) && !target.is_recursive) {
+                                report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                                break;
+                            }
+                        }
+                    }
                     if (may_released) {
                         for (const auto& [key, target] : it->second.acquired_guard.targets) {
                             if (!(target.bits & AdoptedGuard::Owns)) continue;
@@ -8590,6 +9534,460 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (it->second.adopted_guard.targets.empty() &&
                     it->second.acquired_guard.targets.empty()) {
                     state.temp_guards.erase(it);
+                }
+            }
+            if (!pending_try_guard.entries.empty()) {
+                expr_guards[call_expr] = std::move(pending_try_guard);
+            }
+        }
+    }
+
+    void apply_mutex_member_op(
+        const CallExpr* call,
+        llvm::StringRef mname,
+        MutexKey key,
+        bool is_rec,
+        MutexCfgState& state,
+        llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
+        bool diagnose,
+        SourceLocation diag_loc,
+        SourceRange diag_range) {
+        const LockVal prev = get_lock_val(state, key, is_rec);
+        if (mname == "lock" || mname == "lock_shared") {
+            const bool is_shared = (mname == "lock_shared");
+            const LockVal eff = get_effective_lock_val(state, key, is_rec);
+            if (diagnose && !is_rec && eff.may_be_locked()) {
+                report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+            }
+            mark_unlocked_guards_released(state, key);
+            invalidate_guards_for_mutex(state, expr_guards, key);
+            state.locks[key] = prev.on_lock(is_shared);
+        } else if (mname == "unlock" || mname == "unlock_shared") {
+            const bool is_shared = (mname == "unlock_shared");
+            invalidate_guards_for_mutex(state, expr_guards, key);
+            const LockVal next = prev.on_unlock(is_shared);
+            state.locks[key] = next;
+            if (!next.may_be_locked()) {
+                for (auto& [vd, g] : state.adopted_guards) {
+                    if (auto tit = g.targets.find(key); tit != g.targets.end()) {
+                        if ((tit->second.bits & AdoptedGuard::Owns) == 0 &&
+                            (tit->second.bits & AdoptedGuard::Released) != 0) {
+                            tit->second.bits = AdoptedGuard::UnlockedByGuard;
+                        }
+                    }
+                }
+            }
+        } else if (mname == "try_lock" || mname == "try_lock_for" || mname == "try_lock_until" ||
+                   mname == "try_lock_shared" || mname == "try_lock_shared_for" ||
+                   mname == "try_lock_shared_until") {
+            const bool is_shared =
+                (mname == "try_lock_shared" || mname == "try_lock_shared_for" ||
+                 mname == "try_lock_shared_until");
+            const LockVal on_success = prev.on_lock(is_shared);
+            const LockVal on_failure = prev;
+            mark_unlocked_guards_released(state, key);
+            invalidate_guards_for_mutex(state, expr_guards, key);
+            state.locks[key] = prev.on_try_lock(is_shared);
+            if (call && call->getType()->isBooleanType()) {
+                expr_guards[call] = TryLockGuard::make_single(
+                    std::move(key), is_rec, /*true_means_locked=*/true, on_success, on_failure);
+            }
+        }
+    }
+
+    void apply_guard_member_op(
+        const CallExpr* call,
+        const CXXMethodDecl* md,
+        const Expr* receiver,
+        const Expr* swap_arg,
+        MutexCfgState& state,
+        llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
+        llvm::DenseMap<const CallExpr*, AdoptedMutex>& expr_mutex_ptrs,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        bool diagnose,
+        SourceLocation diag_loc,
+        SourceRange diag_range) {
+        if (!call || !md || !receiver) return;
+        const auto* conv = dyn_cast<CXXConversionDecl>(md);
+        const bool is_bool_conv =
+            conv && conv->getConversionType().getCanonicalType()->isBooleanType();
+        const llvm::StringRef gname =
+            (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
+
+        if (gname == "swap" && swap_arg) {
+            const VarDecl* lhs = extract_guard_var(receiver, &mutated_ptrs);
+            const MemberGuardRef lhs_mref =
+                lhs ? MemberGuardRef{} : extract_member_guard(context, receiver, &mutated_ptrs);
+            const VarDecl* rhs = extract_guard_var(swap_arg, &mutated_ptrs);
+            const MemberGuardRef rhs_mref =
+                rhs ? MemberGuardRef{} : extract_member_guard(context, swap_arg, &mutated_ptrs);
+            swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
+            return;
+        }
+
+        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
+            auto it = state.adopted_guards.find(vd);
+            if (it != state.adopted_guards.end()) {
+                if (is_bool_conv || gname == "owns_lock") {
+                    if (it->second.targets.size() == 1 && call->getType()->isBooleanType()) {
+                        const auto& [key, target] = *it->second.targets.begin();
+                        const uint8_t bits = target.bits;
+                        const bool may_own = (bits & AdoptedGuard::Owns) != 0;
+                        const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
+                        if (may_own && may_not_own) {
+                            const LockVal cur = get_lock_val(state, key, target.is_recursive);
+                            LockVal on_success = cur;
+                            LockVal on_failure = cur;
+                            if (target.has_branch_vals) {
+                                on_success = target.on_owns;
+                                on_failure = target.on_not_owns;
+                            } else if (!target.is_recursive &&
+                                       bits == (AdoptedGuard::Owns |
+                                                AdoptedGuard::UnlockedByGuard)) {
+                                on_success = LockVal::locked(false, target.is_shared);
+                                on_failure = LockVal::unlocked(false);
+                            } else if (!target.is_recursive &&
+                                       (cur.bits & (target.is_shared ? LockVal::BitShared
+                                                                     : LockVal::Bit1)) != 0) {
+                                on_success.bits =
+                                    target.is_shared ? LockVal::BitShared : LockVal::Bit1;
+                            } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
+                                on_success.bits = cur.bits & LockVal::BitLockedMask;
+                            }
+                            const uint8_t not_own_bits =
+                                static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
+                            expr_guards[call] = TryLockGuard::make_single(
+                                key, target.is_recursive, /*true_means_locked=*/true, on_success,
+                                on_failure, vd, AdoptedGuard::Owns, not_own_bits);
+                        }
+                    }
+                } else if (gname == "mutex") {
+                    if (it->second.targets.size() == 1) {
+                        const auto& [key, target] = *it->second.targets.begin();
+                        if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
+                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                        }
+                    }
+                } else if (gname == "unlock") {
+                    invalidate_temp_moved_from(state, vd);
+                    apply_guard_unlock(state, expr_guards, it->second);
+                    for (auto& [key, target] : it->second.targets) {
+                        target.bits = (target.bits & AdoptedGuard::Released)
+                                          ? AdoptedGuard::Released
+                                          : AdoptedGuard::UnlockedByGuard;
+                        target.has_branch_vals = false;
+                    }
+                } else if (gname == "release") {
+                    invalidate_temp_moved_from(state, vd);
+                    if (it->second.targets.size() == 1) {
+                        const auto& [key, target] = *it->second.targets.begin();
+                        if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
+                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                        }
+                    }
+                    detach_guard_var_from_try_guards(state, expr_guards, vd);
+                    state.adopted_guards.erase(it);
+                } else if (gname == "lock") {
+                    invalidate_temp_moved_from(state, vd);
+                    const bool multi = it->second.targets.size() > 1;
+                    for (auto& [key, target] : it->second.targets) {
+                        const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                        const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
+                        if (diagnose && !target.is_recursive && eff.may_be_locked()) {
+                            report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                        }
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                 : prev.on_lock(target.is_shared);
+                        target.bits = multi
+                                          ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                                 AdoptedGuard::UnlockedByGuard)
+                                          : AdoptedGuard::Owns;
+                        target.has_branch_vals = false;
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_acquired(state, key, target.wrapped_guards, multi);
+                        }
+                    }
+                } else if (gname == "try_lock" || gname == "try_lock_for" ||
+                           gname == "try_lock_until") {
+                    invalidate_temp_moved_from(state, vd);
+                    if (it->second.targets.size() == 1) {
+                        auto& [key, target] = *it->second.targets.begin();
+                        const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                        const LockVal on_success = prev.on_lock(target.is_shared);
+                        const LockVal on_failure = prev;
+                        const bool already_released =
+                            (target.bits & AdoptedGuard::Released) != 0 ||
+                            (!target.is_recursive && prev.may_be_locked());
+                        const uint8_t not_own_bits = already_released
+                                                         ? AdoptedGuard::Released
+                                                         : AdoptedGuard::UnlockedByGuard;
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = prev.on_try_lock(target.is_shared);
+                        if (call->getType()->isBooleanType()) {
+                            expr_guards[call] = TryLockGuard::make_single(
+                                key, target.is_recursive, /*true_means_locked=*/true, on_success,
+                                on_failure, vd, AdoptedGuard::Owns, not_own_bits);
+                        }
+                        target.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                        target.has_branch_vals = true;
+                        target.on_owns = on_success;
+                        target.on_not_owns = on_failure;
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_try_acquired(state, key, target.wrapped_guards,
+                                                             target.is_recursive, target.is_shared,
+                                                             prev, /*allow_branch_vals=*/true);
+                        }
+                    } else {
+                        for (auto& [key, target] : it->second.targets) {
+                            const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                            const bool already_released =
+                                (target.bits & AdoptedGuard::Released) != 0 ||
+                                (!target.is_recursive && prev.may_be_locked());
+                            const uint8_t not_own_bits = already_released
+                                                             ? AdoptedGuard::Released
+                                                             : AdoptedGuard::UnlockedByGuard;
+                            mark_unlocked_guards_released(state, key);
+                            invalidate_guards_for_mutex(state, expr_guards, key);
+                            state.locks[key] = prev.on_try_lock(target.is_shared);
+                            target.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                            target.has_branch_vals = false;
+                            if (!target.wrapped_guards.empty()) {
+                                mark_wrapped_guards_try_acquired(state, key, target.wrapped_guards,
+                                                                 target.is_recursive,
+                                                                 target.is_shared, prev,
+                                                                 /*allow_branch_vals=*/false);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (const MemberGuardRef mref =
+                       extract_member_guard(context, receiver, &mutated_ptrs);
+                   mref.is_exact()) {
+            auto it = state.adopted_guards.find(mref.owner_var);
+            if (it != state.adopted_guards.end()) {
+                if (is_bool_conv || gname == "owns_lock") {
+                    const MutexKey* found_key = nullptr;
+                    const AdoptedTarget* found_target = nullptr;
+                    unsigned matched_count = 0;
+                    for (const auto& [key, target] : it->second.targets) {
+                        if (target.owner_path != mref.path) continue;
+                        found_key = &key;
+                        found_target = &target;
+                        ++matched_count;
+                    }
+                    if (matched_count == 1 && call->getType()->isBooleanType()) {
+                        const uint8_t bits = found_target->bits;
+                        const bool may_own = (bits & AdoptedGuard::Owns) != 0;
+                        const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
+                        if (may_own && may_not_own) {
+                            const LockVal cur =
+                                get_lock_val(state, *found_key, found_target->is_recursive);
+                            LockVal on_success = cur;
+                            LockVal on_failure = cur;
+                            if (found_target->has_branch_vals) {
+                                on_success = found_target->on_owns;
+                                on_failure = found_target->on_not_owns;
+                            } else if (!found_target->is_recursive &&
+                                       bits == (AdoptedGuard::Owns |
+                                                AdoptedGuard::UnlockedByGuard)) {
+                                on_success = LockVal::locked(false, found_target->is_shared);
+                                on_failure = LockVal::unlocked(false);
+                            } else if (!found_target->is_recursive &&
+                                       (cur.bits & (found_target->is_shared ? LockVal::BitShared
+                                                                            : LockVal::Bit1)) !=
+                                           0) {
+                                on_success.bits = found_target->is_shared ? LockVal::BitShared
+                                                                          : LockVal::Bit1;
+                            } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
+                                on_success.bits = cur.bits & LockVal::BitLockedMask;
+                            }
+                            const uint8_t not_own_bits =
+                                static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
+                            expr_guards[call] = TryLockGuard::make_single(
+                                *found_key, found_target->is_recursive, /*true_means_locked=*/true,
+                                on_success, on_failure, mref.owner_var, AdoptedGuard::Owns,
+                                not_own_bits, mref.path);
+                        }
+                    }
+                } else if (gname == "unlock") {
+                    AdoptedGuard matched;
+                    for (auto& [key, target] : it->second.targets) {
+                        if (target.owner_path != mref.path) continue;
+                        matched.targets.emplace(key, target);
+                    }
+                    if (!matched.targets.empty()) {
+                        apply_guard_unlock(state, expr_guards, matched);
+                        for (auto& [key, target] : it->second.targets) {
+                            if (target.owner_path != mref.path) continue;
+                            target.bits = (target.bits & AdoptedGuard::Released)
+                                              ? AdoptedGuard::Released
+                                              : AdoptedGuard::UnlockedByGuard;
+                            target.has_branch_vals = false;
+                        }
+                    }
+                } else if (gname == "release") {
+                    AdoptedGuard removed = extract_targets_for_path(it->second, mref.path);
+                    if (removed.targets.size() == 1) {
+                        const auto& [key, target] = *removed.targets.begin();
+                        if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
+                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                        }
+                    }
+                    detach_guard_slot_from_try_guards(state, expr_guards, mref.owner_var,
+                                                      mref.path);
+                    if (it->second.targets.empty()) {
+                        state.adopted_guards.erase(it);
+                    }
+                } else if (gname == "lock") {
+                    unsigned matched_count = 0;
+                    for (const auto& [key, target] : it->second.targets) {
+                        if (target.owner_path == mref.path) ++matched_count;
+                    }
+                    const bool multi = matched_count > 1;
+                    for (auto& [key, target] : it->second.targets) {
+                        if (target.owner_path != mref.path) continue;
+                        const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                        const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
+                        if (diagnose && !target.is_recursive && eff.may_be_locked()) {
+                            report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                        }
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                 : prev.on_lock(target.is_shared);
+                        target.bits = multi
+                                          ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                                 AdoptedGuard::UnlockedByGuard)
+                                          : AdoptedGuard::Owns;
+                        target.has_branch_vals = false;
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_acquired(state, key, target.wrapped_guards, multi);
+                        }
+                    }
+                } else if (gname == "try_lock" || gname == "try_lock_for" ||
+                           gname == "try_lock_until") {
+                    unsigned matched_count = 0;
+                    for (const auto& [key, target] : it->second.targets) {
+                        if (target.owner_path == mref.path) ++matched_count;
+                    }
+                    const bool single = (matched_count == 1);
+                    for (auto& [key, target] : it->second.targets) {
+                        if (target.owner_path != mref.path) continue;
+                        const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                        const LockVal on_success = prev.on_lock(target.is_shared);
+                        const LockVal on_failure = prev;
+                        const bool already_released =
+                            (target.bits & AdoptedGuard::Released) != 0 ||
+                            (!target.is_recursive && prev.may_be_locked());
+                        const uint8_t not_own_bits = already_released
+                                                         ? AdoptedGuard::Released
+                                                         : AdoptedGuard::UnlockedByGuard;
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = prev.on_try_lock(target.is_shared);
+                        if (single && call->getType()->isBooleanType()) {
+                            expr_guards[call] = TryLockGuard::make_single(
+                                key, target.is_recursive, /*true_means_locked=*/true, on_success,
+                                on_failure, mref.owner_var, AdoptedGuard::Owns, not_own_bits,
+                                mref.path);
+                        }
+                        target.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                        if (single) {
+                            target.has_branch_vals = true;
+                            target.on_owns = on_success;
+                            target.on_not_owns = on_failure;
+                        } else {
+                            target.has_branch_vals = false;
+                        }
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_try_acquired(state, key, target.wrapped_guards,
+                                                             target.is_recursive, target.is_shared,
+                                                             prev, /*allow_branch_vals=*/single);
+                        }
+                    }
+                } else if (gname == "mutex") {
+                    const MutexKey* found_key = nullptr;
+                    const AdoptedTarget* found_target = nullptr;
+                    unsigned matched_count = 0;
+                    for (const auto& [key, target] : it->second.targets) {
+                        if (target.owner_path != mref.path) continue;
+                        found_key = &key;
+                        found_target = &target;
+                        ++matched_count;
+                    }
+                    if (matched_count == 1 && !found_target->may_be_disassociated &&
+                        found_target->wrapped_guards.empty()) {
+                        expr_mutex_ptrs[call] =
+                            AdoptedMutex{*found_key, found_target->is_recursive};
+                    }
+                }
+            }
+        } else if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(receiver)) {
+            auto it = state.temp_guards.find(bte);
+            if (it != state.temp_guards.end()) {
+                const AdoptedGuard& active_g = !it->second.adopted_guard.targets.empty()
+                                                   ? it->second.adopted_guard
+                                                   : it->second.acquired_guard;
+                if (gname == "mutex") {
+                    if (active_g.targets.size() == 1) {
+                        const auto& [key, target] = *active_g.targets.begin();
+                        if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
+                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                        }
+                    }
+                } else if (gname == "unlock") {
+                    if (!it->second.adopted_guard.targets.empty()) {
+                        apply_guard_unlock(state, expr_guards, it->second.adopted_guard);
+                    }
+                    state.temp_guards.erase(it);
+                } else if (gname == "release") {
+                    if (active_g.targets.size() == 1) {
+                        const auto& [key, target] = *active_g.targets.begin();
+                        if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
+                            expr_mutex_ptrs[call] = AdoptedMutex{key, target.is_recursive};
+                        }
+                    }
+                    for (const auto& [key, target] : it->second.acquired_guard.targets) {
+                        if (!(target.bits & AdoptedGuard::Owns)) continue;
+                        LockVal lv = get_lock_val(state, key, target.is_recursive);
+                        for (uint8_t i = 0; i < target.own_count; ++i) {
+                            lv = lv.on_lock(target.is_shared);
+                        }
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = lv;
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_acquired(
+                                state, key, target.wrapped_guards,
+                                (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
+                        }
+                    }
+                    state.temp_guards.erase(it);
+                } else if (gname == "lock" && !it->second.adopted_guard.targets.empty()) {
+                    const bool multi = it->second.adopted_guard.targets.size() > 1;
+                    for (auto& [key, target] : it->second.adopted_guard.targets) {
+                        const LockVal prev = get_lock_val(state, key, target.is_recursive);
+                        const LockVal eff = get_effective_lock_val(state, key, target.is_recursive);
+                        if (diagnose && !target.is_recursive && eff.may_be_locked()) {
+                            report(diag_loc, diag_range, DiagKind::DoubleLock, kDiagDoubleLock);
+                        }
+                        mark_unlocked_guards_released(state, key);
+                        invalidate_guards_for_mutex(state, expr_guards, key);
+                        state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                 : prev.on_lock(target.is_shared);
+                        target.bits = multi
+                                          ? static_cast<uint8_t>(AdoptedGuard::Owns |
+                                                                 AdoptedGuard::UnlockedByGuard)
+                                          : AdoptedGuard::Owns;
+                        target.has_branch_vals = false;
+                        if (!target.wrapped_guards.empty()) {
+                            mark_wrapped_guards_acquired(state, key, target.wrapped_guards, multi);
+                        }
+                    }
                 }
             }
         }
@@ -9955,6 +11353,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     AdoptedGuard g = make_deferred_guard(state, targets);
                     for (auto& [k, t] : g.targets) t.owner_path = owner.path;
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
+                } else if (temp_bte) {
+                    merge_adopted_guard_into(state.temp_guards[temp_bte].adopted_guard,
+                                             make_deferred_guard(state, targets));
                 }
             } else if (kind == GuardCtorKind::Acquire) {
                 if (owner.var) {
@@ -10096,58 +11497,33 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // Handle `m.lock()` / `m.unlock()` / `m.try_lock*()` / shared equivalents and tracked guard methods.
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
-            eval_child(mce->getImplicitObjectArgument());
+            const Expr* recv = get_member_call_receiver(mce);
+            eval_child(recv);
+            if (!mce->getMethodDecl()) {
+                if (const auto* bo =
+                        dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
+                    bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                    eval_child(bo->getRHS());
+                }
+            }
             for (const Expr* a : mce->arguments()) {
                 eval_child(a);
             }
+            const SourceLocation call_loc =
+                override_loc.isValid() ? override_loc : mce->getExprLoc();
+            const SourceRange call_range =
+                override_loc.isValid() ? override_range : mce->getSourceRange();
             llvm::StringRef mname;
             MutexKey key;
             bool is_rec = false;
             if (is_mutex_member_call(context, mce, state, expr_mutex_ptrs, &mutated_ptrs, mname,
                                      key, is_rec)) {
-                const LockVal prev = get_lock_val(state, key, is_rec);
-                if (mname == "lock" || mname == "lock_shared") {
-                    const bool is_shared = (mname == "lock_shared");
-                    const LockVal eff = get_effective_lock_val(state, key, is_rec);
-                    if (diagnose && !is_rec && eff.may_be_locked()) {
-                        report_double_lock(mce->getExprLoc(), mce->getSourceRange());
-                    }
-                    mark_unlocked_guards_released(state, key);
-                    invalidate_guards_for_mutex(state, expr_guards, key);
-                    state.locks[key] = prev.on_lock(is_shared);
-                } else if (mname == "unlock" || mname == "unlock_shared") {
-                    const bool is_shared = (mname == "unlock_shared");
-                    invalidate_guards_for_mutex(state, expr_guards, key);
-                    const LockVal next = prev.on_unlock(is_shared);
-                    state.locks[key] = next;
-                    if (!next.may_be_locked()) {
-                        for (auto& [vd, g] : state.adopted_guards) {
-                            if (auto tit = g.targets.find(key); tit != g.targets.end()) {
-                                if ((tit->second.bits & AdoptedGuard::Owns) == 0 &&
-                                    (tit->second.bits & AdoptedGuard::Released) != 0) {
-                                    tit->second.bits = AdoptedGuard::UnlockedByGuard;
-                                }
-                            }
-                        }
-                    }
-                } else if (mname == "try_lock" || mname == "try_lock_for" ||
-                           mname == "try_lock_until" || mname == "try_lock_shared" ||
-                           mname == "try_lock_shared_for" || mname == "try_lock_shared_until") {
-                    const bool is_shared =
-                        (mname == "try_lock_shared" || mname == "try_lock_shared_for" ||
-                         mname == "try_lock_shared_until");
-                    const LockVal on_success = prev.on_lock(is_shared);
-                    const LockVal on_failure = prev;
-                    mark_unlocked_guards_released(state, key);
-                    invalidate_guards_for_mutex(state, expr_guards, key);
-                    state.locks[key] = prev.on_try_lock(is_shared);
-                    expr_guards[mce] = TryLockGuard::make_single(
-                        std::move(key), is_rec, /*true_means_locked=*/true, on_success, on_failure);
-                }
+                apply_mutex_member_op(mce, mname, std::move(key), is_rec, state, expr_guards,
+                                      diagnose, call_loc, call_range);
                 return;
             }
 
-            const CXXMethodDecl* md = mce->getMethodDecl();
+            const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
             if (md && is_std_array_record(md->getParent())) {
                 if ((md->getOverloadedOperator() == OO_Subscript ||
                      (md->getIdentifier() &&
@@ -10157,423 +11533,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             if (md && is_unique_or_shared_lock_record(md->getParent())) {
-                const auto* conv = dyn_cast<CXXConversionDecl>(md);
-                const bool is_bool_conv =
-                    conv && conv->getConversionType().getCanonicalType()->isBooleanType();
-                const llvm::StringRef gname =
-                    (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
-
-                if (gname == "swap" && mce->getNumArgs() == 1) {
-                    const VarDecl* lhs =
-                        extract_guard_var(mce->getImplicitObjectArgument(), &mutated_ptrs);
-                    const MemberGuardRef lhs_mref =
-                        lhs ? MemberGuardRef{}
-                            : extract_member_guard(context, mce->getImplicitObjectArgument(),
-                                                   &mutated_ptrs);
-                    const VarDecl* rhs = extract_guard_var(mce->getArg(0), &mutated_ptrs);
-                    const MemberGuardRef rhs_mref =
-                        rhs ? MemberGuardRef{}
-                            : extract_member_guard(context, mce->getArg(0), &mutated_ptrs);
-                    swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
-                    return;
-                }
-
-                if (const VarDecl* vd =
-                        extract_guard_var(mce->getImplicitObjectArgument(), &mutated_ptrs)) {
-                    auto it = state.adopted_guards.find(vd);
-                    if (it != state.adopted_guards.end()) {
-                        if (is_bool_conv || gname == "owns_lock") {
-                            if (it->second.targets.size() == 1) {
-                                const auto& [key, target] = *it->second.targets.begin();
-                                const uint8_t bits = target.bits;
-                                const bool may_own = (bits & AdoptedGuard::Owns) != 0;
-                                const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
-                                if (may_own && may_not_own) {
-                                    const LockVal cur =
-                                        get_lock_val(state, key, target.is_recursive);
-                                    LockVal on_success = cur;
-                                    LockVal on_failure = cur;
-                                    if (target.has_branch_vals) {
-                                        on_success = target.on_owns;
-                                        on_failure = target.on_not_owns;
-                                    } else if (!target.is_recursive &&
-                                               bits == (AdoptedGuard::Owns |
-                                                        AdoptedGuard::UnlockedByGuard)) {
-                                        on_success = LockVal::locked(false, target.is_shared);
-                                        on_failure = LockVal::unlocked(false);
-                                    } else if (!target.is_recursive &&
-                                               (cur.bits & (target.is_shared
-                                                                ? LockVal::BitShared
-                                                                : LockVal::Bit1)) != 0) {
-                                        on_success.bits =
-                                            target.is_shared ? LockVal::BitShared : LockVal::Bit1;
-                                    } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
-                                        on_success.bits = cur.bits & LockVal::BitLockedMask;
-                                    }
-                                    const uint8_t not_own_bits =
-                                        static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
-                                    expr_guards[mce] = TryLockGuard::make_single(
-                                        key, target.is_recursive, /*true_means_locked=*/true,
-                                        on_success, on_failure, vd, AdoptedGuard::Owns,
-                                        not_own_bits);
-                                }
-                            }
-                        } else if (gname == "mutex") {
-                            if (it->second.targets.size() == 1) {
-                                const auto& [key, target] = *it->second.targets.begin();
-                                if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
-                                }
-                            }
-                        } else if (gname == "unlock") {
-                            invalidate_temp_moved_from(state, vd);
-                            apply_guard_unlock(state, expr_guards, it->second);
-                            for (auto& [key, target] : it->second.targets) {
-                                target.bits = (target.bits & AdoptedGuard::Released)
-                                                  ? AdoptedGuard::Released
-                                                  : AdoptedGuard::UnlockedByGuard;
-                                target.has_branch_vals = false;
-                            }
-                        } else if (gname == "release") {
-                            invalidate_temp_moved_from(state, vd);
-                            if (it->second.targets.size() == 1) {
-                                const auto& [key, target] = *it->second.targets.begin();
-                                if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
-                                }
-                            }
-                            detach_guard_var_from_try_guards(state, expr_guards, vd);
-                            state.adopted_guards.erase(it);
-                        } else if (gname == "lock") {
-                            invalidate_temp_moved_from(state, vd);
-                            const bool multi = it->second.targets.size() > 1;
-                            for (auto& [key, target] : it->second.targets) {
-                                const LockVal prev =
-                                    get_lock_val(state, key, target.is_recursive);
-                                const LockVal eff =
-                                    get_effective_lock_val(state, key, target.is_recursive);
-                                if (diagnose && !target.is_recursive && eff.may_be_locked()) {
-                                    report_double_lock(mce->getExprLoc(), mce->getSourceRange());
-                                }
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
-                                                         : prev.on_lock(target.is_shared);
-                                target.bits = multi
-                                                  ? static_cast<uint8_t>(
-                                                        AdoptedGuard::Owns |
-                                                        AdoptedGuard::UnlockedByGuard)
-                                                  : AdoptedGuard::Owns;
-                                target.has_branch_vals = false;
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
-                                                                 multi);
-                                }
-                            }
-                        } else if (gname == "try_lock" || gname == "try_lock_for" ||
-                                   gname == "try_lock_until") {
-                            invalidate_temp_moved_from(state, vd);
-                            if (it->second.targets.size() == 1) {
-                                auto& [key, target] = *it->second.targets.begin();
-                                const LockVal prev =
-                                    get_lock_val(state, key, target.is_recursive);
-                                const LockVal on_success = prev.on_lock(target.is_shared);
-                                const LockVal on_failure = prev;
-                                const bool already_released =
-                                    (target.bits & AdoptedGuard::Released) != 0 ||
-                                    (!target.is_recursive && prev.may_be_locked());
-                                const uint8_t not_own_bits = already_released
-                                                                 ? AdoptedGuard::Released
-                                                                 : AdoptedGuard::UnlockedByGuard;
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = prev.on_try_lock(target.is_shared);
-                                expr_guards[mce] = TryLockGuard::make_single(
-                                    key, target.is_recursive, /*true_means_locked=*/true,
-                                    on_success, on_failure, vd, AdoptedGuard::Owns, not_own_bits);
-                                target.bits =
-                                    static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
-                                target.has_branch_vals = true;
-                                target.on_owns = on_success;
-                                target.on_not_owns = on_failure;
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_try_acquired(
-                                        state, key, target.wrapped_guards, target.is_recursive,
-                                        target.is_shared, prev, /*allow_branch_vals=*/true);
-                                }
-                            } else {
-                                for (auto& [key, target] : it->second.targets) {
-                                    const LockVal prev =
-                                        get_lock_val(state, key, target.is_recursive);
-                                    const bool already_released =
-                                        (target.bits & AdoptedGuard::Released) != 0 ||
-                                        (!target.is_recursive && prev.may_be_locked());
-                                    const uint8_t not_own_bits =
-                                        already_released ? AdoptedGuard::Released
-                                                         : AdoptedGuard::UnlockedByGuard;
-                                    mark_unlocked_guards_released(state, key);
-                                    invalidate_guards_for_mutex(state, expr_guards, key);
-                                    state.locks[key] = prev.on_try_lock(target.is_shared);
-                                    target.bits =
-                                        static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
-                                    target.has_branch_vals = false;
-                                    if (!target.wrapped_guards.empty()) {
-                                        mark_wrapped_guards_try_acquired(
-                                            state, key, target.wrapped_guards, target.is_recursive,
-                                            target.is_shared, prev, /*allow_branch_vals=*/false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if (const MemberGuardRef mref = extract_member_guard(
-                               context, mce->getImplicitObjectArgument(), &mutated_ptrs);
-                           mref.is_exact()) {
-                    auto it = state.adopted_guards.find(mref.owner_var);
-                    if (it != state.adopted_guards.end()) {
-                        if (is_bool_conv || gname == "owns_lock") {
-                            const MutexKey* found_key = nullptr;
-                            const AdoptedTarget* found_target = nullptr;
-                            unsigned matched_count = 0;
-                            for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_path != mref.path) continue;
-                                found_key = &key;
-                                found_target = &target;
-                                ++matched_count;
-                            }
-                            if (matched_count == 1) {
-                                const uint8_t bits = found_target->bits;
-                                const bool may_own = (bits & AdoptedGuard::Owns) != 0;
-                                const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
-                                if (may_own && may_not_own) {
-                                    const LockVal cur = get_lock_val(
-                                        state, *found_key, found_target->is_recursive);
-                                    LockVal on_success = cur;
-                                    LockVal on_failure = cur;
-                                    if (found_target->has_branch_vals) {
-                                        on_success = found_target->on_owns;
-                                        on_failure = found_target->on_not_owns;
-                                    } else if (!found_target->is_recursive &&
-                                               bits == (AdoptedGuard::Owns |
-                                                        AdoptedGuard::UnlockedByGuard)) {
-                                        on_success =
-                                            LockVal::locked(false, found_target->is_shared);
-                                        on_failure = LockVal::unlocked(false);
-                                    } else if (!found_target->is_recursive &&
-                                               (cur.bits & (found_target->is_shared
-                                                                ? LockVal::BitShared
-                                                                : LockVal::Bit1)) != 0) {
-                                        on_success.bits = found_target->is_shared
-                                                              ? LockVal::BitShared
-                                                              : LockVal::Bit1;
-                                    } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
-                                        on_success.bits = cur.bits & LockVal::BitLockedMask;
-                                    }
-                                    const uint8_t not_own_bits =
-                                        static_cast<uint8_t>(bits & ~AdoptedGuard::Owns);
-                                    expr_guards[mce] = TryLockGuard::make_single(
-                                        *found_key, found_target->is_recursive,
-                                        /*true_means_locked=*/true, on_success, on_failure,
-                                        mref.owner_var, AdoptedGuard::Owns, not_own_bits,
-                                        mref.path);
-                                }
-                            }
-                        } else if (gname == "unlock") {
-                            AdoptedGuard matched;
-                            for (auto& [key, target] : it->second.targets) {
-                                if (target.owner_path != mref.path) continue;
-                                matched.targets.emplace(key, target);
-                            }
-                            if (!matched.targets.empty()) {
-                                apply_guard_unlock(state, expr_guards, matched);
-                                for (auto& [key, target] : it->second.targets) {
-                                    if (target.owner_path != mref.path) continue;
-                                    target.bits = (target.bits & AdoptedGuard::Released)
-                                                      ? AdoptedGuard::Released
-                                                      : AdoptedGuard::UnlockedByGuard;
-                                    target.has_branch_vals = false;
-                                }
-                            }
-                        } else if (gname == "release") {
-                            AdoptedGuard removed =
-                                extract_targets_for_path(it->second, mref.path);
-                            if (removed.targets.size() == 1) {
-                                const auto& [key, target] = *removed.targets.begin();
-                                if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
-                                }
-                            }
-                            detach_guard_slot_from_try_guards(state, expr_guards, mref.owner_var,
-                                                              mref.path);
-                            if (it->second.targets.empty()) {
-                                state.adopted_guards.erase(it);
-                            }
-                        } else if (gname == "lock") {
-                            unsigned matched_count = 0;
-                            for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_path == mref.path) ++matched_count;
-                            }
-                            const bool multi = matched_count > 1;
-                            for (auto& [key, target] : it->second.targets) {
-                                if (target.owner_path != mref.path) continue;
-                                const LockVal prev =
-                                    get_lock_val(state, key, target.is_recursive);
-                                const LockVal eff =
-                                    get_effective_lock_val(state, key, target.is_recursive);
-                                if (diagnose && !target.is_recursive && eff.may_be_locked()) {
-                                    report_double_lock(mce->getExprLoc(), mce->getSourceRange());
-                                }
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
-                                                         : prev.on_lock(target.is_shared);
-                                target.bits = multi
-                                                  ? static_cast<uint8_t>(
-                                                        AdoptedGuard::Owns |
-                                                        AdoptedGuard::UnlockedByGuard)
-                                                  : AdoptedGuard::Owns;
-                                target.has_branch_vals = false;
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
-                                                                 multi);
-                                }
-                            }
-                        } else if (gname == "try_lock" || gname == "try_lock_for" ||
-                                   gname == "try_lock_until") {
-                            unsigned matched_count = 0;
-                            for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_path == mref.path) ++matched_count;
-                            }
-                            const bool single = (matched_count == 1);
-                            for (auto& [key, target] : it->second.targets) {
-                                if (target.owner_path != mref.path) continue;
-                                const LockVal prev =
-                                    get_lock_val(state, key, target.is_recursive);
-                                const LockVal on_success = prev.on_lock(target.is_shared);
-                                const LockVal on_failure = prev;
-                                const bool already_released =
-                                    (target.bits & AdoptedGuard::Released) != 0 ||
-                                    (!target.is_recursive && prev.may_be_locked());
-                                const uint8_t not_own_bits = already_released
-                                                                 ? AdoptedGuard::Released
-                                                                 : AdoptedGuard::UnlockedByGuard;
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = prev.on_try_lock(target.is_shared);
-                                if (single) {
-                                    expr_guards[mce] = TryLockGuard::make_single(
-                                        key, target.is_recursive, /*true_means_locked=*/true,
-                                        on_success, on_failure, mref.owner_var,
-                                        AdoptedGuard::Owns, not_own_bits, mref.path);
-                                }
-                                target.bits =
-                                    static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
-                                if (single) {
-                                    target.has_branch_vals = true;
-                                    target.on_owns = on_success;
-                                    target.on_not_owns = on_failure;
-                                } else {
-                                    target.has_branch_vals = false;
-                                }
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_try_acquired(
-                                        state, key, target.wrapped_guards, target.is_recursive,
-                                        target.is_shared, prev, /*allow_branch_vals=*/single);
-                                }
-                            }
-                        } else if (gname == "mutex") {
-                            const MutexKey* found_key = nullptr;
-                            const AdoptedTarget* found_target = nullptr;
-                            unsigned matched_count = 0;
-                            for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_path != mref.path) continue;
-                                found_key = &key;
-                                found_target = &target;
-                                ++matched_count;
-                            }
-                            if (matched_count == 1 && !found_target->may_be_disassociated &&
-                                found_target->wrapped_guards.empty()) {
-                                expr_mutex_ptrs[mce] =
-                                    AdoptedMutex{*found_key, found_target->is_recursive};
-                            }
-                        }
-                    }
-                } else if (const CXXBindTemporaryExpr* bte =
-                               extract_temp_guard_bte(mce->getImplicitObjectArgument())) {
-                    auto it = state.temp_guards.find(bte);
-                    if (it != state.temp_guards.end()) {
-                        const AdoptedGuard& active_g =
-                            !it->second.adopted_guard.targets.empty()
-                                ? it->second.adopted_guard
-                                : it->second.acquired_guard;
-                        if (gname == "mutex") {
-                            if (active_g.targets.size() == 1) {
-                                const auto& [key, target] = *active_g.targets.begin();
-                                if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
-                                }
-                            }
-                        } else if (gname == "unlock") {
-                            if (!it->second.adopted_guard.targets.empty()) {
-                                apply_guard_unlock(state, expr_guards, it->second.adopted_guard);
-                            }
-                            state.temp_guards.erase(it);
-                        } else if (gname == "release") {
-                            if (active_g.targets.size() == 1) {
-                                const auto& [key, target] = *active_g.targets.begin();
-                                if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
-                                    expr_mutex_ptrs[mce] = AdoptedMutex{key, target.is_recursive};
-                                }
-                            }
-                            for (const auto& [key, target] : it->second.acquired_guard.targets) {
-                                if (!(target.bits & AdoptedGuard::Owns)) continue;
-                                LockVal lv = get_lock_val(state, key, target.is_recursive);
-                                for (uint8_t i = 0; i < target.own_count; ++i) {
-                                    lv = lv.on_lock(target.is_shared);
-                                }
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = lv;
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_acquired(
-                                        state, key, target.wrapped_guards,
-                                        (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
-                                }
-                            }
-                            state.temp_guards.erase(it);
-                        } else if (gname == "lock" && !it->second.adopted_guard.targets.empty()) {
-                            const bool multi = it->second.adopted_guard.targets.size() > 1;
-                            for (auto& [key, target] : it->second.adopted_guard.targets) {
-                                const LockVal prev =
-                                    get_lock_val(state, key, target.is_recursive);
-                                const LockVal eff =
-                                    get_effective_lock_val(state, key, target.is_recursive);
-                                if (diagnose && !target.is_recursive && eff.may_be_locked()) {
-                                    report_double_lock(mce->getExprLoc(), mce->getSourceRange());
-                                }
-                                mark_unlocked_guards_released(state, key);
-                                invalidate_guards_for_mutex(state, expr_guards, key);
-                                state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
-                                                         : prev.on_lock(target.is_shared);
-                                target.bits = multi
-                                                  ? static_cast<uint8_t>(
-                                                        AdoptedGuard::Owns |
-                                                        AdoptedGuard::UnlockedByGuard)
-                                                  : AdoptedGuard::Owns;
-                                target.has_branch_vals = false;
-                                if (!target.wrapped_guards.empty()) {
-                                    mark_wrapped_guards_acquired(state, key, target.wrapped_guards,
-                                                                 multi);
-                                }
-                            }
-                        }
-                    }
-                }
+                const Expr* swap_arg = mce->getNumArgs() == 1 ? mce->getArg(0) : nullptr;
+                apply_guard_member_op(mce, md, recv, swap_arg, state, expr_guards, expr_mutex_ptrs,
+                                      mutated_ptrs, diagnose, call_loc, call_range);
                 return;
             }
             if (md) {
-                apply_lambda_call_op_summary(md, mce->getImplicitObjectArgument(), state,
-                                             expr_guards, mutated_ptrs);
+                apply_lambda_call_op_summary(md, recv, mce, state, expr_guards, mutated_ptrs,
+                                             diagnose, call_loc, call_range);
                 apply_rvalue_ref_guard_args(mce, md, /*start_arg_idx=*/0, state, expr_guards,
                                             mutated_ptrs);
             }
@@ -11005,6 +11972,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     return;
                 } else if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 1) {
+                    const SourceLocation call_loc =
+                        override_loc.isValid() ? override_loc : call->getExprLoc();
+                    const SourceRange call_range =
+                        override_loc.isValid() ? override_range : call->getSourceRange();
                     auto unwrap_invoke_recv = [](const Expr* arg) -> const Expr* {
                         while (arg) {
                             arg = strip_wrappers(arg);
@@ -11025,41 +11996,63 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         return arg;
                     };
-                    const CXXMethodDecl* invoked_md = nullptr;
-                    const Expr* invoked_recv = nullptr;
-                    unsigned consumed_args = 0;
-                    const Expr* a0 = strip_wrappers(call->getArg(0));
-                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(a0);
-                        uo && uo->getOpcode() == UO_AddrOf && call->getNumArgs() >= 2) {
-                        if (const auto* dre =
-                                dyn_cast_or_null<DeclRefExpr>(strip_wrappers(uo->getSubExpr()))) {
-                            if (const auto* md = dyn_cast<CXXMethodDecl>(dre->getDecl());
-                                md && md->getParent() && md->getParent()->isLambda() &&
-                                md->getOverloadedOperator() == OO_Call) {
-                                invoked_md = md;
-                                invoked_recv = unwrap_invoke_recv(call->getArg(1));
-                                consumed_args = 2;
+                    if (call->getNumArgs() >= 2) {
+                        if (const CXXMethodDecl* resolved_md =
+                                resolve_definite_const_method(context, call->getArg(0))) {
+                            const Expr* invoked_recv = unwrap_invoke_recv(call->getArg(1));
+                            llvm::StringRef mname;
+                            MutexKey key;
+                            bool is_rec = false;
+                            if (resolve_mutex_method_on_receiver(
+                                    context, resolved_md, invoked_recv, state, expr_mutex_ptrs,
+                                    &mutated_ptrs, mname, key, is_rec)) {
+                                apply_mutex_member_op(call, mname, std::move(key), is_rec, state,
+                                                      expr_guards, diagnose, call_loc, call_range);
+                                return;
+                            }
+                            if (is_unique_or_shared_lock_record(resolved_md->getParent())) {
+                                const Expr* swap_arg =
+                                    call->getNumArgs() >= 3 ? unwrap_invoke_recv(call->getArg(2))
+                                                            : nullptr;
+                                apply_guard_member_op(call, resolved_md, invoked_recv, swap_arg,
+                                                      state, expr_guards, expr_mutex_ptrs,
+                                                      mutated_ptrs, diagnose, call_loc, call_range);
+                                return;
+                            }
+                            if (resolved_md->getParent() && resolved_md->getParent()->isLambda() &&
+                                resolved_md->getOverloadedOperator() == OO_Call) {
+                                if (invoked_recv) {
+                                    apply_lambda_call_op_summary(
+                                        resolved_md, invoked_recv, call, state, expr_guards,
+                                        mutated_ptrs, diagnose, call_loc, call_range);
+                                }
+                                apply_rvalue_ref_guard_args(call, callee, /*start_arg_idx=*/2,
+                                                            state, expr_guards, mutated_ptrs);
+                                invalidate_call_mutated_ptrs(call, state);
+                                return;
                             }
                         }
                     }
-                    if (!invoked_md) {
-                        const Expr* recv = unwrap_invoke_recv(call->getArg(0));
-                        if (recv) {
-                            const QualType rty = recv->getType().getNonReferenceType();
-                            if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
-                                rd && rd->isLambda()) {
-                                consumed_args = 1;
-                                if (!rd->isGenericLambda()) {
-                                    invoked_md = rd->getLambdaCallOperator();
-                                    invoked_recv = recv;
-                                }
+                    const CXXMethodDecl* invoked_md = nullptr;
+                    const Expr* invoked_recv = nullptr;
+                    unsigned consumed_args = 0;
+                    const Expr* recv = unwrap_invoke_recv(call->getArg(0));
+                    if (recv) {
+                        const QualType rty = recv->getType().getNonReferenceType();
+                        if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
+                            rd && rd->isLambda()) {
+                            consumed_args = 1;
+                            if (!rd->isGenericLambda()) {
+                                invoked_md = rd->getLambdaCallOperator();
+                                invoked_recv = recv;
                             }
                         }
                     }
                     if (consumed_args > 0) {
                         if (invoked_md && invoked_recv) {
-                            apply_lambda_call_op_summary(invoked_md, invoked_recv, state,
-                                                         expr_guards, mutated_ptrs);
+                            apply_lambda_call_op_summary(invoked_md, invoked_recv, call, state,
+                                                         expr_guards, mutated_ptrs, diagnose,
+                                                         call_loc, call_range);
                         }
                         apply_rvalue_ref_guard_args(call, callee, consumed_args, state, expr_guards,
                                                     mutated_ptrs);
@@ -11071,8 +12064,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
                 op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
                 if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee)) {
-                    apply_lambda_call_op_summary(md, op->getArg(0), state, expr_guards,
-                                                 mutated_ptrs);
+                    const SourceLocation call_loc =
+                        override_loc.isValid() ? override_loc : op->getExprLoc();
+                    const SourceRange call_range =
+                        override_loc.isValid() ? override_range : op->getSourceRange();
+                    apply_lambda_call_op_summary(md, op->getArg(0), op, state, expr_guards,
+                                                 mutated_ptrs, diagnose, call_loc, call_range);
                 }
             }
             apply_rvalue_ref_guard_args(call, callee, /*start_arg_idx=*/0, state, expr_guards,
@@ -11235,20 +12232,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         tit->second.owner_path == entry.guard_path) {
                         const uint8_t new_bits = locked_on_branch ? entry.guard_bits_on_success
                                                                   : entry.guard_bits_on_failure;
-                        tit->second.bits = new_bits;
-                        tit->second.has_branch_vals = false;
-                        if (new_bits == AdoptedGuard::Owns) {
-                            tit->second.may_be_disassociated = false;
-                        }
-                        if (!tit->second.wrapped_guards.empty()) {
+                        if (new_bits == 0) {
+                            it->second.targets.erase(tit);
+                            if (it->second.targets.empty()) {
+                                edge_state.adopted_guards.erase(it);
+                            }
+                        } else {
+                            tit->second.bits = new_bits;
+                            tit->second.has_branch_vals = false;
                             if (new_bits == AdoptedGuard::Owns) {
-                                mark_wrapped_guards_acquired(edge_state, entry.key,
-                                                             tit->second.wrapped_guards,
-                                                             /*is_multi_target=*/false);
-                            } else if (new_bits == AdoptedGuard::UnlockedByGuard) {
-                                mark_wrapped_guards_unlocked(edge_state, entry.key,
-                                                             tit->second.wrapped_guards,
-                                                             /*may_be_released=*/false);
+                                tit->second.may_be_disassociated = false;
+                            }
+                            if (!tit->second.wrapped_guards.empty()) {
+                                if (new_bits == AdoptedGuard::Owns) {
+                                    mark_wrapped_guards_acquired(edge_state, entry.key,
+                                                                 tit->second.wrapped_guards,
+                                                                 /*is_multi_target=*/false);
+                                } else if (new_bits == AdoptedGuard::UnlockedByGuard) {
+                                    mark_wrapped_guards_unlocked(edge_state, entry.key,
+                                                                 tit->second.wrapped_guards,
+                                                                 /*may_be_released=*/false);
+                                }
                             }
                         }
                     }

@@ -4065,10 +4065,10 @@ SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_bad(int) {
     std::invoke(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     std::invoke(*local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     std::invoke(kR10UnsafeHelper); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-    std::invoke(kR10MutexLock, g_r10_mutex); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(kR10MutexLock, g_r10_mutex); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{double lock of non-recursive mutex on same path}}
     (void)std::invoke_r<int>(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     sig_r10_helper_calls_invoke(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-}
+} // expected-warning {{mutex locked without matching unlock on exit path}}
 
 SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_ok(int) {
     constexpr auto safe_fn = sig_r10_safe_puts;
@@ -11384,6 +11384,565 @@ void test_r32_try_lock_member_clean_ok(std::mutex& a,
             b.unlock();
         }
         (void)moved;
+    }
+}
+
+// ===========================================================================
+// Round 33 regressions:
+// 1. Closure acquisitions on initially deferred/unlocked captured guards.
+// 2. Constant member-function pointer resolution in mutex analysis.
+// ===========================================================================
+
+void test_r33_closure_deferred_lock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_lock_twice_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task();
+    task(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r33_closure_deferred_explicit_op_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task.operator()();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_invoke_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    std::invoke(task);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_invoke_pmf_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    constexpr auto call_op = &decltype(task)::operator();
+    std::invoke(call_op, task);
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_lock_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+        (void)g.release();
+    };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_deferred_trylock_release_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        if (g.try_lock()) {
+            (void)g.release();
+        }
+    };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_deferred_trylock_unchecked_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        (void)g.try_lock();
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_trylock_branch_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        return g.try_lock();
+    };
+    if (task()) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+void test_r33_closure_deferred_trylock_release_branch_leak_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        if (g.try_lock()) {
+            (void)g.release();
+            return true;
+        }
+        return false;
+    };
+    if (task()) {
+        do_work();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_deferred_shared_double_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    task();
+    sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    sm.unlock();
+}
+
+void test_r33_closure_deferred_shared_release_leak_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+        g.lock();
+        (void)g.release();
+    };
+    task();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_deferred_shared_wrong_unlock_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+        g.lock();
+        (void)g.release();
+    };
+    task();
+    sm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_toggle_relock_double_bad(std::mutex& m) {
+    auto toggle = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        if (g.owns_lock()) {
+            g.unlock();
+        } else {
+            g.lock();
+        }
+    };
+    toggle();
+    toggle();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_lock_unlock_while_locked_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+        g.unlock();
+    };
+    m.lock();
+    task(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_temp_deferred_release_leak_bad(std::mutex& m) {
+    [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+        (void)g.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_closure_moved_deferred_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> local_g(m, std::defer_lock);
+    auto task = [g = std::move(local_g)]() mutable {
+        g.lock();
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+template <typename F>
+struct R33Holder {
+    F fn;
+};
+
+void test_r33_closure_member_deferred_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        g.lock();
+    };
+    R33Holder<decltype(task)> h{std::move(task)};
+    h.fn();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_pmf_lock_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+        constexpr auto glock = &std::unique_lock<std::mutex>::lock;
+        (g.*glock)();
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_closure_deferred_ok(std::mutex& m, std::shared_mutex& sm,
+                                  std::recursive_mutex& rm, bool cond) {
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task.operator()();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        std::invoke(task);
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            g.lock();
+            g.unlock();
+        };
+        task();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            (void)g.release();
+        };
+        task();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            return g.try_lock();
+        };
+        if (task()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            bool ok = g.try_lock();
+            return ok;
+        };
+        if (task.operator()()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable -> bool {
+            if (g.try_lock()) return true;
+            return false;
+        };
+        if (std::invoke_r<bool>(task)) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            (void)g.try_lock();
+            return g.owns_lock();
+        };
+        if (task()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            return !g.try_lock();
+        };
+        if (!task()) {
+            do_work();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            if (g.try_lock()) {
+                (void)g.release();
+                return true;
+            }
+            return false;
+        };
+        if (task()) {
+            m.unlock();
+        } else {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        auto ensure_locked = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            if (!g.owns_lock()) {
+                g.lock();
+            }
+        };
+        if (cond) {
+            ensure_locked();
+        }
+        ensure_locked();
+    }
+    {
+        auto ensure_locked = [g = std::unique_lock<std::mutex>(m, std::try_to_lock)]() mutable {
+            if (!g.owns_lock()) {
+                g.lock();
+            }
+        };
+        ensure_locked();
+    }
+    {
+        auto toggle = [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            if (g.owns_lock()) {
+                g.unlock();
+            } else {
+                g.lock();
+            }
+        };
+        toggle();
+        toggle();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task();
+    }
+    {
+        auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+            g.lock();
+            g.unlock();
+        };
+        task();
+        sm.lock();
+        sm.unlock();
+    }
+    {
+        auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+            g.lock();
+            (void)g.release();
+        };
+        task();
+        sm.unlock_shared();
+    }
+    {
+        auto task = [g = std::shared_lock<std::shared_mutex>(sm, std::defer_lock)]() mutable {
+            return g.try_lock();
+        };
+        if (task()) {
+            do_work();
+        } else {
+            sm.lock();
+            sm.unlock();
+        }
+    }
+    {
+        rm.lock();
+        auto task = [g = std::unique_lock<std::recursive_mutex>(rm, std::defer_lock)]() mutable {
+            g.lock();
+        };
+        task();
+        rm.unlock();
+    }
+    {
+        [g = std::unique_lock<std::mutex>(m, std::defer_lock)]() mutable {
+            g.lock();
+        }();
+        m.lock();
+        m.unlock();
+    }
+}
+
+// --- Thread 2: Constant member-function pointers in mutex analysis ---
+
+void test_r33_pmf_mutex_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    (m.*acquire)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_ptr_mutex_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    ((&m)->*acquire)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_const_var_mutex_leak_bad(std::mutex& m) {
+    void (std::mutex::*const acquire)() = &std::mutex::lock;
+    (m.*acquire)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_mutex_double_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    constexpr auto release = &std::mutex::unlock;
+    (m.*acquire)();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+    (m.*release)();
+}
+
+void test_r33_pmf_wrong_receiver_leak_bad(std::mutex& m1, std::mutex& m2) {
+    constexpr auto acquire = &std::mutex::lock;
+    constexpr auto release = &std::mutex::unlock;
+    (m1.*acquire)();
+    (m2.*release)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_shared_leak_bad(std::shared_mutex& sm) {
+    constexpr auto acquire = &std::shared_mutex::lock_shared;
+    (sm.*acquire)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_shared_wrong_unlock_bad(std::shared_mutex& sm) {
+    constexpr auto acquire = &std::shared_mutex::lock_shared;
+    constexpr auto bad_release = &std::shared_mutex::unlock;
+    (sm.*acquire)();
+    (sm.*bad_release)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_guard_lock_double_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m, std::defer_lock);
+    constexpr auto glock = &std::unique_lock<std::mutex>::lock;
+    (g.*glock)();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r33_pmf_guard_release_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    constexpr auto grelease = &std::unique_lock<std::mutex>::release;
+    (void)(g.*grelease)();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r33_pmf_invoke_mutex_leak_bad(std::mutex& m) {
+    constexpr auto acquire = &std::mutex::lock;
+    std::invoke(acquire, m);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+std::mutex g_r33_sig_mtx;
+SAFECPP_SIGNAL_HANDLER void test_r33_signal_pmf_mutex_bad(int) {
+    constexpr auto acquire = &std::mutex::lock;
+    constexpr auto release = &std::mutex::unlock;
+    ((&g_r33_sig_mtx)->*acquire)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    ((&g_r33_sig_mtx)->*release)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    std::unique_lock<std::mutex> g(g_r33_sig_mtx, std::defer_lock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    constexpr auto glock = &std::unique_lock<std::mutex>::lock;
+    constexpr auto gunlock = &std::unique_lock<std::mutex>::unlock;
+    (g.*glock)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (g.*gunlock)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void test_r33_pmf_mutex_ok(std::mutex& m1, std::mutex& m2, std::shared_mutex& sm,
+                           bool cond, void (std::mutex::*param_op)()) {
+    {
+        constexpr auto acquire = &std::mutex::lock;
+        constexpr auto release = &std::mutex::unlock;
+        (m1.*acquire)();
+        m2.lock();
+        m2.unlock();
+        (m1.*release)();
+    }
+    {
+        constexpr auto acquire = &std::mutex::lock;
+        constexpr auto release = &std::mutex::unlock;
+        ((&m1)->*acquire)();
+        ((&m1)->*release)();
+    }
+    {
+        constexpr auto try_acq = &std::mutex::try_lock;
+        constexpr auto release = &std::mutex::unlock;
+        if ((m1.*try_acq)()) {
+            (m1.*release)();
+        }
+    }
+    {
+        constexpr auto acquire = &std::shared_mutex::lock_shared;
+        constexpr auto release = &std::shared_mutex::unlock_shared;
+        (sm.*acquire)();
+        (sm.*release)();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        constexpr auto gunlock = &std::unique_lock<std::mutex>::unlock;
+        (g.*gunlock)();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        constexpr auto gunlock = &std::unique_lock<std::mutex>::unlock;
+        ((&g)->*gunlock)();
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        constexpr auto grelease = &std::unique_lock<std::mutex>::release;
+        (g.*grelease)()->unlock();
+    }
+    {
+        std::unique_lock<std::mutex> g(m1, std::defer_lock);
+        constexpr auto gtry = &std::unique_lock<std::mutex>::try_lock;
+        if ((g.*gtry)()) {
+            do_work();
+        } else {
+            m1.lock();
+            m1.unlock();
+        }
+    }
+    {
+        constexpr auto acquire = &std::mutex::lock;
+        constexpr auto release = &std::mutex::unlock;
+        std::invoke(acquire, m1);
+        std::invoke(release, std::ref(m1));
+    }
+    {
+        std::unique_lock<std::mutex> g(m1);
+        constexpr auto gunlock = &std::unique_lock<std::mutex>::unlock;
+        std::invoke(gunlock, g);
+        m1.lock();
+        m1.unlock();
+    }
+    // Mutable / non-const / runtime-ambiguous member pointers must not cause false positives.
+    {
+        auto fn = &std::mutex::lock;
+        if (cond) {
+            fn = &std::mutex::unlock;
+        }
+        if (cond) {
+            (m1.*fn)();
+        }
+    }
+    {
+        const auto fn = cond ? &std::mutex::lock : &std::mutex::unlock;
+        (m1.*fn)();
+    }
+    {
+        const auto fn = cond ? &std::mutex::lock : param_op;
+        if (!cond) {
+            (m1.*fn)();
+        }
+    }
+    if (cond) {
+        (m1.*param_op)();
     }
 }
 

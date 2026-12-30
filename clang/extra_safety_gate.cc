@@ -2007,6 +2007,9 @@ class OutParamAnalyzer {
         // Pointer variables whose address was taken or that were bound to a non-const
         // reference/capture; a surviving alias may rebind them indirectly later.
         llvm::DenseSet<const VarDecl*> escaped_ptr_vars;
+        // Must-alias map for evaluated postfix ++/-- pointer expressions:
+        // UnaryOperator -> out_params index of the pointer's pre-mutation value.
+        llvm::DenseMap<const UnaryOperator*, unsigned> postfix_expr_aliases;
 
         bool join_from(const CfgState& other) {
             if (!other.visited) return false;
@@ -2039,6 +2042,17 @@ class OutParamAnalyzer {
             }
             for (const VarDecl* vd : drop_aliases) {
                 aliases.erase(vd);
+                changed = true;
+            }
+            llvm::SmallVector<const UnaryOperator*, 4> drop_postfix_aliases;
+            for (const auto& entry : postfix_expr_aliases) {
+                const auto oit = other.postfix_expr_aliases.find(entry.first);
+                if (oit == other.postfix_expr_aliases.end() || oit->second != entry.second) {
+                    drop_postfix_aliases.push_back(entry.first);
+                }
+            }
+            for (const UnaryOperator* uo : drop_postfix_aliases) {
+                postfix_expr_aliases.erase(uo);
                 changed = true;
             }
             return changed;
@@ -2147,8 +2161,14 @@ class OutParamAnalyzer {
                 }
             }
         }
-        if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_AddrOf) {
-            return match_out_param_lvalue(state, uo->getSubExpr(), depth + 1);
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                return match_out_param_lvalue(state, uo->getSubExpr(), depth + 1);
+            }
+            if (uo->isPostfix()) {
+                const auto it = state.postfix_expr_aliases.find(uo);
+                if (it != state.postfix_expr_aliases.end()) return it->second;
+            }
         }
         if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
             if (const auto* v = dyn_cast<VarDecl>(dre->getDecl())) {
@@ -2602,8 +2622,21 @@ class OutParamAnalyzer {
             eval_stmt(uo->getSubExpr(), state, emit_diag, cfg_stmts, unevaluated, false);
             if (state.terminated) return;
             if (uo->isIncrementDecrementOp()) {
+                const bool is_postfix_ptr =
+                    uo->isPostfix() && uo->getType().getCanonicalType()->isPointerType();
+                std::optional<unsigned> pre_alias;
+                if (is_postfix_ptr) {
+                    pre_alias = match_out_param_ptr(state, uo->getSubExpr());
+                }
                 mark_lvalue_written(state, uo->getSubExpr());
                 erase_ptr_alias(state, uo->getSubExpr());
+                if (is_postfix_ptr) {
+                    if (pre_alias) {
+                        state.postfix_expr_aliases[uo] = *pre_alias;
+                    } else {
+                        state.postfix_expr_aliases.erase(uo);
+                    }
+                }
             } else if (uo->getOpcode() == UO_AddrOf) {
                 escape_ptr_alias(state, uo->getSubExpr());
             }

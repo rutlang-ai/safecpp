@@ -10979,3 +10979,171 @@ int good_r29_optional_bitset_pure_forwarding_preserves_engaged() {
     (void)ob;
     return *g_r29_opt;
 }
+
+// ============================================================================
+// Round 30 regression tests: PRRT_kwDOWaTJHM7KU8SH
+// Preserve pre-mutation pointer alias for postfix ++/-- expressions in
+// OutParamAnalyzer while still invalidating the mutated pointer variable.
+// ============================================================================
+
+struct R30OutStruct {
+    int x;
+    void set(int v) { x = v; }
+};
+
+void r30_fill_ptr(int* p) { *p = 1; }
+void r30_fill_ptr_val(int* p, int v) { *p = v; }
+void r30_read_ptr(const int* p) { (void)*p; }
+
+// Clean cases (MUST NOT warn)
+
+void good_r30_out_param_postfix_inc_deref(SAFECPP_OUT_PARAM int* out) {
+    *out++ = 1;
+}
+
+void good_r30_out_param_postfix_dec_deref(SAFECPP_OUT_PARAM int* out) {
+    *out-- = 1;
+}
+
+void good_r30_out_param_postfix_inc_paren_deref(SAFECPP_OUT_PARAM int* out) {
+    *(out++) = 1;
+}
+
+void good_r30_out_param_postfix_inc_local_alias(SAFECPP_OUT_PARAM int* out) {
+    int* p = out;
+    *p++ = 1;
+}
+
+void good_r30_out_param_postfix_dec_local_alias(SAFECPP_OUT_PARAM int* out) {
+    int* p = out;
+    *p-- = 1;
+}
+
+void good_r30_out_param_postfix_inc_subscript_zero(SAFECPP_OUT_PARAM int* out) {
+    out++[0] = 1;
+}
+
+void good_r30_out_param_postfix_inc_memcpy(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memcpy(out++, src, sizeof(int));
+}
+
+void good_r30_out_param_postfix_inc_call_arg(SAFECPP_OUT_PARAM int* out) {
+    r30_fill_ptr(out++);
+}
+
+void good_r30_out_param_postfix_inc_call_arg_across_cfg_join(SAFECPP_OUT_PARAM int* out, bool c) {
+    r30_fill_ptr_val(out++, c ? 1 : 2);
+}
+
+void good_r30_out_param_postfix_inc_assign_branch_rhs(SAFECPP_OUT_PARAM int* out, bool c) {
+    *out++ = (c ? 1 : 2);
+}
+
+void good_r30_out_param_postfix_inc_arrow_member(SAFECPP_OUT_PARAM R30OutStruct* out) {
+    out++->x = 1;
+}
+
+void good_r30_out_param_postfix_inc_arrow_method(SAFECPP_OUT_PARAM R30OutStruct* out) {
+    out++->set(1);
+}
+
+void good_r30_out_param_postfix_inc_rebound_local(SAFECPP_OUT_PARAM int* out) {
+    int* q = out++;
+    *q = 1;
+}
+
+void good_r30_out_param_postfix_inc_ref_alias(SAFECPP_OUT_PARAM int* out) {
+    int& r = *out++;
+    r = 1;
+}
+
+bool good_r30_out_param_bool_postfix_inc(SAFECPP_OUT_PARAM int* out) {
+    *out++ = 1;
+    return true;
+}
+
+// Positive cases (MUST warn)
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_prefix_inc_deref(SAFECPP_OUT_PARAM int* out) {
+    *++out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_prefix_dec_deref(SAFECPP_OUT_PARAM int* out) {
+    *--out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_then_write_later(SAFECPP_OUT_PARAM int* out) {
+    out++;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_dec_then_write_later(SAFECPP_OUT_PARAM int* out) {
+    out--;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_local_alias_prefix_inc(SAFECPP_OUT_PARAM int* out) {
+    int* p = out;
+    *++p = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_local_alias_postfix_inc_then_write(SAFECPP_OUT_PARAM int* out) {
+    int* p = out;
+    p++;
+    *p = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_subscript_nonzero(SAFECPP_OUT_PARAM int* out) {
+    out++[1] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_prefix_inc_memcpy(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memcpy(++out, src, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_const_call_then_write(SAFECPP_OUT_PARAM int* out) {
+    r30_read_ptr(out++);
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_save_then_write_out(SAFECPP_OUT_PARAM int* out) {
+    int* q = out++;
+    (void)q;
+    *out = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_prefix_then_postfix_inc(SAFECPP_OUT_PARAM int* out) {
+    *(++out)++ = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_after_escape(SAFECPP_OUT_PARAM int* out) {
+    int** pp = &out;
+    (void)pp;
+    *out++ = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_rebound_in_rhs(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    *out++ = (out = &other, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r30_out_param_postfix_inc_in_conditional_loop(SAFECPP_OUT_PARAM int* out, int n) {
+    for (int i = 0; i < n; ++i) {
+        *out++ = i;
+    }
+}
+

@@ -454,6 +454,9 @@ struct CfgState {
     llvm::DenseMap<const Slot*, llvm::SmallVector<const Slot*, 2>> open_alias_deps;
     // Boolean guard variable tracking: e.g., bool ok = (fd >= 0); or bool ok = try_acquire(&h);
     llvm::DenseMap<const Slot*, GuardInfo> bool_guards;
+    // Tracked local slots (or aggregate prefixes) whose address was taken or to which a
+    // persistent non-const reference/capture was bound, preventing stale bool_guards entries.
+    llvm::DenseSet<const Slot*> aliased_bool_slots;
     // Lifecycle adoption from fdopen/fdopendir: wrapper -> adopted source fd info.
     // Pending until the wrapper is validated non-null, then retained until release or overwrite.
     llvm::DenseMap<const Slot*, AdoptedInfo> adopted_from;
@@ -785,11 +788,18 @@ struct CfgState {
             changed = true;
         }
 
+        // Union join for externally aliased boolean guard slots.
+        for (const Slot* as : other.aliased_bool_slots) {
+            if (aliased_bool_slots.insert(as).second) {
+                changed = true;
+            }
+        }
+
         // Intersection join for boolean guards.
         llvm::SmallVector<const Slot*, 4> drop_guards;
         for (const auto& [gs, gi] : bool_guards) {
             auto it = other.bool_guards.find(gs);
-            if (it == other.bool_guards.end() || it->second != gi) {
+            if (it == other.bool_guards.end() || it->second != gi || is_bool_slot_aliased(gs)) {
                 drop_guards.push_back(gs);
             }
         }
@@ -865,6 +875,31 @@ struct CfgState {
             if (gi.target == target) drop.push_back(gs);
         }
         for (const Slot* gs : drop) bool_guards.erase(gs);
+    }
+
+    void erase_bool_guards_under(const Slot* prefix) {
+        if (!prefix || bool_guards.empty()) return;
+        llvm::SmallVector<const Slot*, 4> drop;
+        for (const auto& [gs, _] : bool_guards) {
+            if (gs->has_prefix(prefix)) drop.push_back(gs);
+        }
+        for (const Slot* gs : drop) bool_guards.erase(gs);
+    }
+
+    bool is_bool_slot_aliased(const Slot* slot) const {
+        if (!slot || aliased_bool_slots.empty()) return false;
+        for (const Slot* as : aliased_bool_slots) {
+            if (slot->has_prefix(as)) return true;
+        }
+        return false;
+    }
+
+    void mark_bool_slot_aliased(const Slot* slot) {
+        if (!slot) return;
+        erase_bool_guards_under(slot);
+        if (!slot->is_synthetic()) {
+            aliased_bool_slots.insert(slot);
+        }
     }
 
     void invalidate_pending_rebinds_for(const Slot* slot) {
@@ -1327,6 +1362,36 @@ bool is_std_exchange(const CallExpr* call) {
     const FunctionDecl* fn = call->getDirectCallee();
     if (!fn || !fn->getIdentifier() || fn->getName() != "exchange") return false;
     return is_global_or_std_ns(fn);
+}
+
+bool is_std_addressof(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier()) return false;
+    const llvm::StringRef name = fn->getName();
+    if (name == "__builtin_addressof") return true;
+    return (name == "addressof" || name == "__addressof") && is_global_or_std_ns(fn);
+}
+
+bool call_may_persist_bool_alias(const CallExpr* call, const FunctionDecl* callee) {
+    if (!call) return false;
+    if (is_std_addressof(call)) return true;
+    if (callee && is_global_or_std_ns(callee) && callee->getIdentifier()) {
+        const llvm::StringRef name = callee->getName();
+        if (name == "ref" || name == "tie" || name == "forward_as_tuple") {
+            return true;
+        }
+    }
+    const QualType ret_ty = call->getType();
+    if (!ret_ty.isNull()) {
+        if (ret_ty->isReferenceType() && !ret_ty.getNonReferenceType().isConstQualified()) {
+            return true;
+        }
+        if (ret_ty->isPointerType() && !ret_ty->getPointeeType().isConstQualified()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool is_boolean_converting_cast(const CastExpr* cast_expr) {
@@ -7751,6 +7816,9 @@ private:
             state.pending_rebinds.erase(rb_it);
             state.pending_rebinds[ex_slot] = std::move(moved_rb);
         }
+        if (auto bg_it = state.bool_guards.find(src); bg_it != state.bool_guards.end()) {
+            state.bool_guards[ex_slot] = bg_it->second;
+        }
         if (track_alias) {
             if (src->has_param_root()) {
                 state.vars.try_emplace(src, ResourceValue::unowned());
@@ -9694,7 +9762,17 @@ private:
             state.invalidate_pending_rebinds_for(old_sub);
             state.break_aliases_for(old_sub);
             state.invalidate_guards_for(old_sub);
+            state.bool_guards.erase(old_sub);
             state.vars.erase(old_sub);
+        }
+        if (!state.bool_guards.empty()) {
+            llvm::SmallVector<const Slot*, 4> drop_bg;
+            for (const auto& [gs, _] : state.bool_guards) {
+                if (gs->has_prefix(dst) && gs != dst && (!keep_slots || !keep_slots->count(gs))) {
+                    drop_bg.push_back(gs);
+                }
+            }
+            for (const Slot* gs : drop_bg) state.bool_guards.erase(gs);
         }
     }
 
@@ -9907,6 +9985,149 @@ private:
         }
     }
 
+    bool is_bool_guard_trackable_slot(const Slot* dst, const FunctionDecl* fn) const {
+        if (!dst || dst->type.isNull() || !dst->type->isBooleanType()) return false;
+        if (dst->type.isVolatileQualified()) return false;
+        if (dst->var) {
+            if (!is_local_tracked_var(dst->var, fn)) return false;
+            if (dst->var->isInitCapture()) return false;
+            if (dst->var->getType().getNonReferenceType().isVolatileQualified()) return false;
+        }
+        for (const FieldStep& step : dst->path) {
+            if (!step.field) continue;
+            const QualType ft = step.field->getType();
+            if (ft->isReferenceType()) return false;
+            if (ft.isVolatileQualified()) return false;
+            if (step.field->isMutable()) return false;
+            if (const RecordDecl* parent = step.field->getParent(); parent && parent->isUnion()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void invalidate_bool_guards_in_lvalue(const Expr* expr,
+                                          const FunctionDecl* fn,
+                                          CfgState& state,
+                                          bool mark_aliased = false,
+                                          bool also_invalidate_targets = false,
+                                          unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        if (const Slot* slot = resolve_result_slot(expr, fn, &state, true);
+            slot && !slot->is_exchange_result()) {
+            if (mark_aliased) {
+                state.mark_bool_slot_aliased(slot);
+            } else {
+                state.erase_bool_guards_under(slot);
+            }
+            if (also_invalidate_targets) {
+                state.invalidate_guards_for(slot);
+            }
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
+                invalidate_bool_guards_in_lvalue(cast_expr->getSubExpr(), fn, state, mark_aliased,
+                                                 also_invalidate_targets, depth + 1);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr)) {
+            if (bin->getOpcode() == BO_Comma) {
+                invalidate_bool_guards_in_lvalue(bin->getRHS(), fn, state, mark_aliased,
+                                                 also_invalidate_targets, depth + 1);
+            } else if (bin->isAssignmentOp()) {
+                invalidate_bool_guards_in_lvalue(bin->getLHS(), fn, state, mark_aliased,
+                                                 also_invalidate_targets, depth + 1);
+            }
+            return;
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->isAssignmentOp() && op->getNumArgs() >= 1) {
+            invalidate_bool_guards_in_lvalue(op->getArg(0), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            return;
+        }
+        if (const auto* un = dyn_cast<UnaryOperator>(expr);
+            un && (un->getOpcode() == UO_PreInc || un->getOpcode() == UO_PreDec)) {
+            invalidate_bool_guards_in_lvalue(un->getSubExpr(), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            return;
+        }
+        if (const Expr* sel = resolve_const_conditional_branch(expr, context)) {
+            invalidate_bool_guards_in_lvalue(sel, fn, state, mark_aliased, also_invalidate_targets,
+                                             depth + 1);
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            invalidate_bool_guards_in_lvalue(cond->getTrueExpr(), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            invalidate_bool_guards_in_lvalue(cond->getFalseExpr(), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            return;
+        }
+        if (const auto* bcond = dyn_cast<BinaryConditionalOperator>(expr)) {
+            invalidate_bool_guards_in_lvalue(bcond->getCommon(), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            invalidate_bool_guards_in_lvalue(bcond->getFalseExpr(), fn, state, mark_aliased,
+                                             also_invalidate_targets, depth + 1);
+            return;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr); mem && !mem->isArrow()) {
+            if (isa<FieldDecl>(mem->getMemberDecl())) {
+                invalidate_bool_guards_in_lvalue(mem->getBase(), fn, state, mark_aliased,
+                                                 also_invalidate_targets, depth + 1);
+            }
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const LambdaCaptureSummary* sum = find_lambda_call_summary(call)) {
+                for (const Slot* s : sum->ref_returned_slots) {
+                    if (mark_aliased) {
+                        state.mark_bool_slot_aliased(s);
+                    } else {
+                        state.erase_bool_guards_under(s);
+                    }
+                    if (also_invalidate_targets) {
+                        state.invalidate_guards_for(s);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    void invalidate_non_const_ref_agg_fields(const AggregateInitInfo& agg,
+                                             const FunctionDecl* fn,
+                                             CfgState& state) const {
+        const RecordDecl* rd = !agg.type.isNull() ? agg.type->getAsRecordDecl() : nullptr;
+        if (!rd) return;
+        if (rd->isUnion()) {
+            if (const FieldDecl* ufield = resolve_union_init_field(rd, agg);
+                ufield && !agg.inits.empty() && ufield->getType()->isReferenceType() &&
+                !ufield->getType().getNonReferenceType().isConstQualified()) {
+                invalidate_bool_guards_in_lvalue(agg.inits[0], fn, state, /*mark_aliased=*/true);
+            }
+            return;
+        }
+        unsigned num_bases = 0;
+        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+            num_bases = cxx->getNumBases();
+        }
+        unsigned idx = num_bases;
+        for (const FieldDecl* field : rd->fields()) {
+            if (field->isUnnamedBitField()) continue;
+            if (idx >= agg.inits.size()) break;
+            if (field->getType()->isReferenceType() &&
+                !field->getType().getNonReferenceType().isConstQualified()) {
+                invalidate_bool_guards_in_lvalue(agg.inits[idx], fn, state, /*mark_aliased=*/true);
+            }
+            ++idx;
+        }
+    }
+
     void assign_to_slot(const Slot* dst,
                         const Expr* rhs,
                         SourceLocation assign_loc,
@@ -9919,7 +10140,8 @@ private:
         // Check boolean guard assignment: `bool ok = (fd >= 0);` or `bool ok = try_acquire(&h);`
         if (!dst->type.isNull() && dst->type->isBooleanType() && rhs) {
             GuardInfo gi;
-            if (extract_guard(rhs, fn, state, gi) && gi.target != dst) {
+            if (is_bool_guard_trackable_slot(dst, fn) && !state.is_bool_slot_aliased(dst) &&
+                extract_guard(rhs, fn, state, gi) && gi.target != dst) {
                 state.bool_guards[dst] = gi;
             } else {
                 state.bool_guards.erase(dst);
@@ -9931,6 +10153,9 @@ private:
             llvm::SmallVector<FieldStep, 4> prefix;
             llvm::SmallVector<SubSlotRhs, 4> new_subs;
             if (collect_aggregate_rhs(rhs, fn, state, prefix, new_subs)) {
+                if (resolve_result_slot(rhs, fn, &state) != dst) {
+                    state.erase_bool_guards_under(dst);
+                }
                 // Ensure the root slot exists for lifetime/exit bookkeeping if initializing.
                 if (is_init && dst->is_root()) {
                     state.vars.try_emplace(dst, ResourceValue::unowned());
@@ -10447,6 +10672,7 @@ private:
                     state.invalidate_pending_rebinds_for(t);
                     state.break_aliases_for(t);
                     state.invalidate_guards_for(t);
+                    state.erase_bool_guards_under(t);
                     state.vars[t] = ResourceValue::unowned();
                 }
             }
@@ -11173,6 +11399,7 @@ private:
 
         // Non-tracked target (e.g., `this->fd_`, global, `*ptr`, `arr[i]`, reference parameter).
         eval_lhs_subexprs(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
+        invalidate_bool_guards_in_lvalue(arg0, fn, state);
         if (is_escaping_lhs(arg0, fn, *current_slots, current_dmi_this_slot)) {
             escape_lambda_releases_in_expr(arg1, state);
             if (rhs_slot) {
@@ -11189,7 +11416,7 @@ private:
     // exact slot-subpath involution across vars, alias groups, open_alias_deps, bool_guards,
     // adopted_from, and pending_rebinds. RAII scope-guard references (`raii_guards`) remain
     // bound to their original variables and are intentionally not remapped.
-    void swap_tracked_slots(const Slot* a, const Slot* b, CfgState& state) {
+    void swap_tracked_slots(const Slot* a, const Slot* b, const FunctionDecl* fn, CfgState& state) {
         if (!a || !b || a == b) return;
         if (a->has_prefix(b) || b->has_prefix(a)) return;
 
@@ -11301,9 +11528,13 @@ private:
             llvm::DenseMap<const Slot*, GuardInfo> new_guards;
             new_guards.reserve(state.bool_guards.size());
             for (const auto& [gs, gi] : state.bool_guards) {
-                GuardInfo ngi = gi;
-                ngi.target = map_slot(gi.target);
-                new_guards[map_slot(gs)] = ngi;
+                const Slot* mapped_gs = map_slot(gs);
+                if (is_bool_guard_trackable_slot(mapped_gs, fn) &&
+                    !state.is_bool_slot_aliased(mapped_gs)) {
+                    GuardInfo ngi = gi;
+                    ngi.target = map_slot(gi.target);
+                    new_guards[mapped_gs] = ngi;
+                }
             }
             state.bool_guards = std::move(new_guards);
         }
@@ -11567,7 +11798,7 @@ private:
         eval_side(t1, s1);
 
         if (s0 && s1) {
-            swap_tracked_slots(s0, s1, state);
+            swap_tracked_slots(s0, s1, fn, state);
         } else if (s0) {
             const SourceLocation loc =
                 (t0 && t0->getBeginLoc().isValid()) ? t0->getBeginLoc() : call_loc;
@@ -11630,6 +11861,9 @@ private:
                         eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                                   false);
                     }
+                    if (!init->getType().isConstQualified()) {
+                        invalidate_bool_guards_in_lvalue(init, fn, state, /*mark_aliased=*/true);
+                    }
                     continue;
                 }
                 eval_release_arg(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
@@ -11663,12 +11897,16 @@ private:
                 const auto* vd = dyn_cast<VarDecl>(d);
                 if (!vd) continue;
                 if (!is_local_tracked_var(vd, fn)) {
+                    const Expr* init = vd->getInit();
                     if (is_local_ref_var(vd, fn)) {
-                        if (const Expr* init = vd->getInit();
-                            init && !resolve_direct_slot(init, fn)) {
+                        if (init && !resolve_direct_slot(init, fn)) {
                             eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls, false);
                         }
+                    }
+                    if (init && vd->getType()->isReferenceType() &&
+                        !vd->getType().getNonReferenceType().isConstQualified()) {
+                        invalidate_bool_guards_in_lvalue(init, fn, state, /*mark_aliased=*/true);
                     }
                     continue;
                 }
@@ -11741,6 +11979,7 @@ private:
                     // Evaluate LHS subexpressions (e.g., `arr[i]` or `*ptr`).
                     eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                       consumed_calls);
+                    invalidate_bool_guards_in_lvalue(lhs, fn, state);
                     if (is_escaping_lhs(lhs, fn, *current_slots, current_dmi_this_slot)) {
                         escape_lambda_releases_in_expr(rhs, state);
                         if (rhs_slot) {
@@ -11752,6 +11991,16 @@ private:
                         check_use_after_close(rhs_slot, rhs->getBeginLoc(), state, diagnose);
                     }
                 }
+                return;
+            }
+
+            if (bin->isCompoundAssignmentOp()) {
+                eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, false);
+                eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, false);
+                invalidate_bool_guards_in_lvalue(bin->getLHS(), fn, state, /*mark_aliased=*/false,
+                                                 /*also_invalidate_targets=*/true);
                 return;
             }
 
@@ -11846,12 +12095,17 @@ private:
                     if (assign_md->isMoveAssignmentOperator()) {
                         if (rhs_slot) {
                             escape_slot_if_open(rhs_slot, state);
+                            state.erase_bool_guards_under(rhs_slot);
                         } else {
                             escape_return_expr(rhs, fn, state, diagnose);
                         }
                     }
                 } else {
                     assign_to_slot(dst, rhs, op->getOperatorLoc(), fn, state, diagnose, false);
+                    if (is_user_copy_or_move_assign && assign_md->isMoveAssignmentOperator() &&
+                        rhs_slot) {
+                        state.erase_bool_guards_under(rhs_slot);
+                    }
                 }
                 if (const CXXRecordDecl* dst_rec =
                         !dst->type.isNull() ? dst->type->getAsCXXRecordDecl() : nullptr;
@@ -11864,6 +12118,7 @@ private:
             } else {
                 eval_lhs_subexprs(lhs, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
+                invalidate_bool_guards_in_lvalue(lhs, fn, state);
                 if (is_escaping_lhs(lhs, fn, *current_slots, current_dmi_this_slot)) {
                     escape_lambda_releases_in_expr(rhs, state);
                     if (rhs_slot) escape_slot(rhs_slot, rhs->getBeginLoc(), state, diagnose);
@@ -11887,6 +12142,14 @@ private:
                                   consumed_calls);
                 return;
             }
+            if (is_std_addressof(call)) {
+                const Expr* arg0 = call->getArg(0);
+                eval_release_arg(arg0, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
+                if (!arg0->getType().isConstQualified()) {
+                    invalidate_bool_guards_in_lvalue(arg0, fn, state, /*mark_aliased=*/true);
+                }
+                return;
+            }
             SwapCallInfo swap_info;
             if (classify_swap_call(call, swap_info)) {
                 eval_swap_call(call, swap_info, fn, state, diagnose, cfg_stmts, unevaluated,
@@ -11904,6 +12167,7 @@ private:
                 direct_lam_call_sum && isa<CXXOperatorCallExpr>(call);
 
             // Evaluate callee expression (for indirect calls / member receiver).
+            const bool persist_bool_alias = call_may_persist_bool_alias(call, callee);
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 eval_stmt(mcall->getImplicitObjectArgument(), fn, state, diagnose, cfg_stmts,
                           unevaluated, consumed_calls, false);
@@ -11913,10 +12177,23 @@ private:
                     }
                 } else {
                     escape_lambda_releases_in_expr(mcall->getImplicitObjectArgument(), state);
+                    if (const CXXMethodDecl* md = mcall->getMethodDecl();
+                        md && !md->isConst() && !md->isStatic()) {
+                        invalidate_bool_guards_in_lvalue(mcall->getImplicitObjectArgument(), fn,
+                                                         state, persist_bool_alias);
+                    }
                 }
             } else if (!callee) {
                 eval_stmt(call->getCallee(), fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
+            }
+            if (const auto* op_call = dyn_cast<CXXOperatorCallExpr>(call);
+                op_call && !is_direct_lam_opcall && op_call->getNumArgs() >= 1) {
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                    md && !md->isConst() && !md->isStatic()) {
+                    invalidate_bool_guards_in_lvalue(op_call->getArg(0), fn, state,
+                                                     persist_bool_alias);
+                }
             }
 
             // Invoking a lambda (including `cleanup()` / `[&fd]{ close(fd); }()`) or handing a
@@ -12216,6 +12493,7 @@ private:
                             state.invalidate_pending_rebinds_for(slot);
                             state.break_aliases_for(slot);
                             state.invalidate_guards_for(slot);
+                            state.erase_bool_guards_under(slot);
                             state.vars[slot] = ResourceValue::open(acq_ann);
                             handled_arg[a] = true;
                             continue;
@@ -12225,16 +12503,46 @@ private:
             }
 
             // Evaluate remaining regular arguments (checking for use-after-close!).
+            const FunctionProtoType* indirect_fpt = nullptr;
+            if (!callee) {
+                QualType cty = call->getCallee()->getType();
+                if (!cty.isNull()) {
+                    if (cty->isPointerType()) cty = cty->getPointeeType();
+                    indirect_fpt = cty->getAs<FunctionProtoType>();
+                }
+            }
             for (unsigned a = 0; a < call->getNumArgs(); ++a) {
                 if (handled_arg[a]) continue;
                 const Expr* arg = call->getArg(a);
+                QualType param_ty;
+                if (callee && a >= offset && (a - offset) < callee->getNumParams()) {
+                    param_ty = callee->getParamDecl(a - offset)->getType();
+                } else if (indirect_fpt && a < indirect_fpt->getNumParams()) {
+                    param_ty = indirect_fpt->getParamType(a);
+                }
                 // Passing `&v` / `&h.fd` to a non-const pointer param may be an unannotated
                 // out-param; do not report use-after-close on `&v`.
                 if (const auto* un = dyn_cast<UnaryOperator>(strip_wrappers(arg));
                     un && un->getOpcode() == UO_AddrOf) {
+                    const bool is_const_ptr_param = !param_ty.isNull() &&
+                                                    param_ty->isPointerType() &&
+                                                    param_ty->getPointeeType().isConstQualified();
+                    if (!is_const_ptr_param && !un->getSubExpr()->getType().isConstQualified()) {
+                        invalidate_bool_guards_in_lvalue(un->getSubExpr(), fn, state,
+                                                         persist_bool_alias);
+                    }
                     if (resolve_direct_slot(un->getSubExpr(), fn)) continue;
                 }
                 eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+                if (!param_ty.isNull()) {
+                    if (param_ty->isReferenceType() &&
+                        !param_ty.getNonReferenceType().isConstQualified()) {
+                        invalidate_bool_guards_in_lvalue(arg, fn, state, persist_bool_alias);
+                    }
+                } else if (!callee && !indirect_fpt && arg->isGLValue() &&
+                           !arg->getType().isConstQualified()) {
+                    invalidate_bool_guards_in_lvalue(arg, fn, state, persist_bool_alias);
+                }
                 if (const Slot* ex = resolve_result_slot(arg, fn, &state);
                     ex && ex->is_exchange_result()) {
                     check_use_after_close(ex, arg->getBeginLoc(), state, diagnose);
@@ -12327,6 +12635,13 @@ private:
                 } else {
                     eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false);
+                }
+                if (decl && !is_lambda_copy_or_move && !is_identity_copy_or_move &&
+                    i < decl->getNumParams()) {
+                    const QualType pty = decl->getParamDecl(i)->getType();
+                    if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                        invalidate_bool_guards_in_lvalue(arg, fn, state, /*mark_aliased=*/true);
+                    }
                 }
             }
             // Evaluate default member initializers (and their side effects / sibling-field
@@ -12598,6 +12913,7 @@ private:
                         consumed_fields = &it->second;
                     }
                 }
+                invalidate_non_const_ref_agg_fields(agg, fn, state);
                 const SourceLocation diag_loc =
                     agg.expr->getBeginLoc().isValid() ? agg.expr->getBeginLoc() : s->getBeginLoc();
                 finalize_init_obj(agg.expr, agg.type, obj_slot, diag_loc, consumed_fields, state,
@@ -12618,6 +12934,7 @@ private:
                 }
                 eval_stmt(init, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
             }
+            invalidate_non_const_ref_agg_fields(agg, fn, state);
             if (agg.array_filler && !agg.type.isNull() && agg.type->isArrayType()) {
                 eval_stmt(agg.array_filler, fn, state, diagnose, cfg_stmts, unevaluated,
                           consumed_calls, false);
@@ -12655,6 +12972,23 @@ private:
                     check_use_after_close(slot, un->getBeginLoc(), state, diagnose);
                     return;
                 }
+            }
+            if (un->isIncrementDecrementOp()) {
+                eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, false);
+                invalidate_bool_guards_in_lvalue(un->getSubExpr(), fn, state,
+                                                 /*mark_aliased=*/false,
+                                                 /*also_invalidate_targets=*/true);
+                return;
+            }
+            if (un->getOpcode() == UO_AddrOf) {
+                eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, false);
+                if (!un->getSubExpr()->getType().isConstQualified()) {
+                    invalidate_bool_guards_in_lvalue(un->getSubExpr(), fn, state,
+                                                     /*mark_aliased=*/true);
+                }
+                return;
             }
             eval_stmt(un->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, false);
@@ -12829,6 +13163,15 @@ private:
             state.invalidate_guards_for(slot);
             state.bool_guards.erase(slot);
             state.vars.erase(slot);
+        }
+        if (!state.aliased_bool_slots.empty()) {
+            llvm::SmallVector<const Slot*, 4> drop_aliased;
+            for (const Slot* as : state.aliased_bool_slots) {
+                if (as && as->var == vd) drop_aliased.push_back(as);
+            }
+            for (const Slot* as : drop_aliased) {
+                state.aliased_bool_slots.erase(as);
+            }
         }
     }
 

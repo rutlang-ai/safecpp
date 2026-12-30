@@ -13141,3 +13141,586 @@ void bad_r31_switch_bool_true_fallthrough_into_default_leak() {
 
 #pragma clang diagnostic pop
 }  // namespace
+
+// ============================================================================
+// Round 32: Saved validity guard (bool_guards) invalidation on mutation/escape
+// ============================================================================
+
+namespace std {
+template <typename T>
+constexpr T* addressof(T& x) noexcept {
+    return __builtin_addressof(x);
+}
+
+template <typename T>
+class reference_wrapper {
+    T* ptr_;
+
+public:
+    constexpr reference_wrapper(T& x) noexcept : ptr_(std::addressof(x)) {}
+    constexpr T& get() const noexcept { return *ptr_; }
+    constexpr operator T&() const noexcept { return *ptr_; }
+};
+
+template <typename T>
+constexpr reference_wrapper<T> ref(T& x) noexcept {
+    return reference_wrapper<T>(x);
+}
+
+template <typename T>
+constexpr reference_wrapper<const T> cref(const T& x) noexcept {
+    return reference_wrapper<const T>(x);
+}
+}  // namespace std
+
+namespace {
+
+bool g_ok_r32 = false;
+
+}  // namespace
+
+void mutate_bool_ref_r32(bool& b);
+void mutate_bool_ptr_r32(bool* b);
+void read_bool_val_r32(bool b);
+void read_bool_cref_r32(const bool& b);
+void read_bool_cptr_r32(const bool* b);
+
+struct GuardPairR32 {
+    int fd;
+    bool ok;
+    void reset();
+    bool is_ok() const;
+    GuardPairR32& operator++();
+};
+
+namespace {
+
+struct RefAggR32 {
+    bool& r;
+};
+
+struct ConstRefAggR32 {
+    const bool& r;
+};
+
+struct RefCtorR32 {
+    bool& r;
+    explicit RefCtorR32(bool& b) : r(b) {}
+};
+
+struct ConstRefCtorR32 {
+    const bool& r;
+    explicit ConstRefCtorR32(const bool& b) : r(b) {}
+};
+
+struct VolatileGuardPairR32 {
+    int fd;
+    volatile bool ok;
+};
+
+struct MutableGuardPairR32 {
+    int fd;
+    mutable bool ok;
+};
+
+union UnionGuardR32 {
+    bool ok;
+    int raw;
+};
+
+struct RefFieldGuardR32 {
+    int fd;
+    bool& ok;
+};
+
+// --- Negative tests: mutated or externally-mutable saved validity guards MUST NOT stay stale ---
+
+void bad_r32_compound_assign_and(bool enabled) {
+    int fd = open("a", 0);
+    bool ok = fd >= 0;
+    ok &= enabled;
+    if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_r32_compound_assign_ops(bool flag) {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        ok |= flag;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        ok ^= flag;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        ok += 1;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        ok -= 1;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        bool ok = (fd >= 0);
+        ok *= flag;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_compound_assign_in_cond_and_switch(bool enabled) {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        if (!(ok &= enabled)) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-bool"
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        switch (ok &= enabled) {
+        case false:
+            return;  // expected-warning {{resource handle leaked without release}}
+        default:
+            close(fd);
+            break;
+        }
+    }
+#pragma clang diagnostic pop
+}
+
+void bad_r32_member_compound_assign_and_overwrite(bool enabled) {
+    {
+        GuardPairR32 s{open("a", 0), false};
+        s.ok = (s.fd >= 0);
+        s.ok &= enabled;
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        GuardPairR32 s{open("b", 0), false};
+        s.ok = (s.fd >= 0);
+        s = GuardPairR32{s.fd, false};
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        GuardPairR32 s{open("c", 0), false};
+        s.ok = (s.fd >= 0);
+        s.reset();
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        GuardPairR32 s{open("d", 0), false};
+        s.ok = (s.fd >= 0);
+        ++s;
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+}
+
+void bad_r32_conditional_lvalue_mutation(bool cond, bool enabled) {
+    {
+        int fd1 = open("a", 0);
+        int fd2 = open("b", 0);
+        bool ok1 = (fd1 >= 0);
+        bool ok2 = (fd2 >= 0);
+        (cond ? ok1 : ok2) &= enabled;
+        if (!ok1) {
+            if (fd2 >= 0) close(fd2);
+            return;  // expected-warning {{resource handle leaked without release}}
+        }
+        close(fd1);
+        if (fd2 >= 0) close(fd2);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        bool other = true;
+        (cond ? ok : other) = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_inc_dec_target_invalidates_guard() {
+    int fd = open("a", 0);
+    bool ok = (fd >= 0);
+    ++fd;
+    if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+    close(fd);
+}
+
+void bad_r32_non_const_ref_binding(bool cond) {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        bool& r = ok;
+        r = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        bool& r = ok;
+        (void)r;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = false;
+        bool other = true;
+        bool& r = cond ? ok : other;
+        ok = (fd >= 0);
+        r = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        RefAggR32 agg{ok};
+        agg.r = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        bool ok = (fd >= 0);
+        RefCtorR32 box(ok);
+        box.r = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        bool ok = (fd >= 0);
+        auto rw = std::ref(ok);
+        rw.get() = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_address_of_and_addressof() {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        bool* p = &ok;
+        *p = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = false;
+        bool* p = &ok;
+        ok = (fd >= 0);
+        *p = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        bool* p = std::addressof(ok);
+        *p = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        bool* p = __builtin_addressof(ok);
+        *p = false;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_call_args_non_const_ref_and_ptr(void (*fp_ref)(bool&), void (*fp_ptr)(bool*)) {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        mutate_bool_ref_r32(ok);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        mutate_bool_ptr_r32(&ok);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        fp_ref(ok);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        fp_ptr(&ok);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_swap_and_exchange() {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        bool other = false;
+        std::swap(ok, other);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        bool other = false;
+        bool* p = &other;
+        std::swap(ok, other);
+        *p = false;
+        if (!other) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        (void)std::exchange(ok, false);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        bool prev = std::exchange(ok, false);
+        (void)prev;
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_lambda_by_ref_capture() {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        auto clear = [&ok] { ok = false; };
+        clear();
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = false;
+        auto clear = [&ok] { ok = false; };
+        ok = (fd >= 0);
+        clear();
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        auto clear = [&r = ok] { r = false; };
+        clear();
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        auto clear = [p = &ok] { *p = false; };
+        clear();
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+void bad_r32_nonlocal_volatile_union_ref_field_and_init_capture(bool enabled) {
+    {
+        int fd = open("a", 0);
+        g_ok_r32 = (fd >= 0);
+        if (!g_ok_r32) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        static bool ok = false;
+        ok = (fd >= 0);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        thread_local bool ok = false;
+        ok = (fd >= 0);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        volatile bool ok = (fd >= 0);
+        if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        VolatileGuardPairR32 s{open("e", 0), false};
+        s.ok = (s.fd >= 0);
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        MutableGuardPairR32 s{open("f", 0), false};
+        s.ok = (s.fd >= 0);
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        int fd = open("g", 0);
+        UnionGuardR32 u{};
+        u.ok = (fd >= 0);
+        u.raw = 0;
+        if (!u.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("h", 0);
+        bool ext = false;
+        RefFieldGuardR32 s{fd, ext};
+        s.ok = (s.fd >= 0);
+        ext = false;
+        if (!s.ok) return;  // expected-warning {{resource handle leaked without release}}
+        close(s.fd);
+    }
+    {
+        auto lam = [ok = false]() mutable {
+            int fd = open("i", 0);
+            ok = (fd >= 0);
+            if (!ok) return;  // expected-warning {{resource handle leaked without release}}
+            close(fd);
+        };
+        lam();
+    }
+    {
+        int fd = open("j", 0);
+        bool ok = (fd >= 0);
+        const bool& cr = ok;
+        ok &= enabled;
+        if (!cr) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+// --- Positive tests: normal unmutated saved validity guards MUST produce ZERO false positives ---
+
+void ok_r32_unmutated_saved_validity_guards(bool enabled, void (*fp_cref)(const bool&)) {
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = (fd >= 0);
+        ok = (fd >= 0);
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = (fd >= 0);
+        const bool& cr = ok;
+        if (!cr) return;
+        close(fd);
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = (fd >= 0);
+        read_bool_val_r32(ok);
+        read_bool_cref_r32(ok);
+        read_bool_cptr_r32(&ok);
+        fp_cref(ok);
+        auto cw = std::cref(ok);
+        ConstRefAggR32 agg{ok};
+        ConstRefCtorR32 box(ok);
+        (void)cw;
+        (void)agg;
+        (void)box;
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        bool ok = (fd >= 0);
+        bool other = false;
+        std::swap(ok, other);
+        if (!other) return;
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        bool ok = (fd >= 0);
+        bool prev = std::exchange(ok, false);
+        if (!prev) return;
+        close(fd);
+    }
+    {
+        int fd = open("g", 0);
+        bool ok = false;
+        mutate_bool_ref_r32(ok);
+        mutate_bool_ptr_r32(&ok);
+        ok &= enabled;
+        ok = (fd >= 0);
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("h", 0);
+        bool ok = (fd >= 0);
+        auto reader = [ok] { return ok; };
+        (void)reader();
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("i", 0);
+        const bool ok = (fd >= 0);
+        auto reader = [&ok] { return ok; };
+        (void)reader();
+        if (!ok) return;
+        close(fd);
+    }
+    {
+        GuardPairR32 s{open("j", 0), false};
+        s.ok = (s.fd >= 0);
+        (void)s.is_ok();
+        if (!s.ok) return;
+        close(s.fd);
+    }
+}
+
+}  // namespace

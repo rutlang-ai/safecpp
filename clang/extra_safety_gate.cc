@@ -1194,14 +1194,36 @@ struct OptCfgState {
         }
     }
 
-    void invalidate_untracked_bool_refs() {
+    void invalidate_untracked_bool_refs(const ValueDecl* exclude = nullptr) {
         llvm::SmallVector<const ValueDecl*, 4> stale;
         for (const auto& entry : bool_facts) {
-            if (is_untracked_ref_or_ptr_base(entry.first)) {
+            if (entry.first == exclude) continue;
+            if (is_untracked_ref_or_ptr_base(entry.first) ||
+                is_by_ref_capture_base(entry.first)) {
                 stale.push_back(entry.first);
             }
         }
         for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+    }
+
+    void invalidate_external_bools(const ValueDecl* exclude = nullptr) {
+        llvm::SmallVector<const ValueDecl*, 4> stale;
+        for (const auto& entry : bool_facts) {
+            if (entry.first == exclude) continue;
+            if (is_external_base(entry.first)) {
+                stale.push_back(entry.first);
+            }
+        }
+        for (const ValueDecl* bv : stale) bool_facts.erase(bv);
+    }
+
+    void invalidate_aliasing_bools_for_indirect_write(const ValueDecl* exclude = nullptr) {
+        for (const ValueDecl* bv : escaped_bools) {
+            if (bv != exclude) {
+                bool_facts.erase(bv);
+            }
+        }
+        invalidate_external_bools(exclude);
     }
 
     void set_place(const OptPlaceKey& raw_k, EngageState es, bool is_mutation = true) {
@@ -1370,10 +1392,8 @@ struct OptCfgState {
     void invalidate_globals() {
         llvm::SmallVector<OptPlaceKey, 8> to_invalidate;
         for (const auto& entry : places) {
-            if (const auto* vd = dyn_cast_or_null<VarDecl>(entry.first.base)) {
-                if (vd->hasGlobalStorage()) {
-                    to_invalidate.push_back(entry.first);
-                }
+            if (is_external_place(entry.first)) {
+                to_invalidate.push_back(entry.first);
             }
         }
         for (const OptPlaceKey& pk : to_invalidate) {
@@ -1381,44 +1401,53 @@ struct OptCfgState {
             if (is_untracked_ref_or_ptr_base(pk.base)) {
                 invalidate_escaped_places();
             }
-            if (escaped_places.count(pk)) {
-                invalidate_untracked_refs();
-            }
         }
-        llvm::SmallVector<const ValueDecl*, 4> ptr_globals;
-        llvm::SmallVector<const ValueDecl*, 4> ptr_field_globals;
+        llvm::SmallVector<const ValueDecl*, 4> ptr_bases;
+        llvm::SmallVector<OptPlaceKey, 4> ptr_field_bases;
         for (const auto& entry : ref_aliases) {
-            if (const auto* vd = dyn_cast_or_null<VarDecl>(entry.second.base)) {
-                if (!vd->hasGlobalStorage()) continue;
-                if (vd->getType().getNonReferenceType()->isPointerType()) {
-                    ptr_globals.push_back(vd);
-                } else if ((entry.second.field1 &&
-                            entry.second.field1->getType().getNonReferenceType()->isPointerType()) ||
-                           (entry.second.field2 &&
-                            entry.second.field2->getType().getNonReferenceType()->isPointerType())) {
-                    ptr_field_globals.push_back(vd);
-                }
+            const OptPlaceKey& target = entry.second;
+            if (!is_external_place(target)) continue;
+            const bool base_is_external_ptr =
+                target.base &&
+                target.base->getType().getNonReferenceType()->isPointerType() &&
+                (is_global_var(target.base) ||
+                 target.base->getType()->isReferenceType() ||
+                 is_by_ref_capture_base(target.base) ||
+                 escaped_places.count(OptPlaceKey{target.base, nullptr, nullptr}) != 0);
+            if (base_is_external_ptr) {
+                ptr_bases.push_back(target.base);
+                continue;
+            }
+            const bool field1_is_ext_ptr =
+                target.field1 &&
+                target.field1->getType().getNonReferenceType()->isPointerType() &&
+                is_external_base(target.base);
+            const bool field2_is_ext_ptr =
+                target.field2 &&
+                target.field2->getType().getNonReferenceType()->isPointerType() &&
+                (is_external_base(target.base) || is_indirect_field(target.field1));
+            if (field1_is_ext_ptr) {
+                ptr_field_bases.push_back(OptPlaceKey{target.base, nullptr, nullptr});
+            } else if (field2_is_ext_ptr) {
+                ptr_field_bases.push_back(
+                    OptPlaceKey{target.base,
+                                is_external_base(target.base) ? nullptr : target.field1, nullptr});
             }
         }
-        for (const ValueDecl* vd : ptr_globals) {
+        for (const ValueDecl* vd : ptr_bases) {
             detach_ref_aliases_to_base(vd);
         }
-        for (const ValueDecl* vd : ptr_field_globals) {
-            detach_ptr_field_ref_aliases(OptPlaceKey{vd, nullptr, nullptr});
+        for (const OptPlaceKey& pk : ptr_field_bases) {
+            detach_ptr_field_ref_aliases(pk);
         }
         llvm::SmallVector<const ValueDecl*, 4> stale_bools;
         for (const auto& entry : bool_facts) {
-            bool is_global = false;
-            if (const auto* bvd = dyn_cast_or_null<VarDecl>(entry.first)) {
-                if (bvd->hasGlobalStorage()) is_global = true;
+            if (is_external_base(entry.first) || is_external_place(entry.second.target)) {
+                stale_bools.push_back(entry.first);
             }
-            if (const auto* tvd = dyn_cast_or_null<VarDecl>(entry.second.target.base)) {
-                if (tvd->hasGlobalStorage()) is_global = true;
-            }
-            if (is_global) stale_bools.push_back(entry.first);
         }
         for (const ValueDecl* bv : stale_bools) bool_facts.erase(bv);
-        erase_expr_fact_places([](const OptPlaceKey& t) { return is_global_var(t.base); });
+        erase_expr_fact_places([&](const OptPlaceKey& t) { return is_external_place(t); });
         widen_glvalue_ternary_facts();
     }
 
@@ -4159,11 +4188,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (mark_escaped) {
                     st.escaped_bools.insert(target_vd);
                 } else {
-                    if (st.is_untracked_ref_or_ptr_base(target_vd)) {
-                        st.invalidate_escaped_bools();
-                    }
-                    if (st.escaped_bools.count(target_vd)) {
-                        st.invalidate_untracked_bool_refs();
+                    if (st.is_untracked_ref_or_ptr_base(target_vd) ||
+                        st.is_by_ref_capture_base(target_vd)) {
+                        st.invalidate_aliasing_bools_for_indirect_write(target_vd);
+                    } else if (OptCfgState::is_global_var(target_vd) ||
+                               st.escaped_bools.count(target_vd)) {
+                        st.invalidate_untracked_bool_refs(target_vd);
                     }
                 }
             }
@@ -4194,7 +4224,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return;
         }
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-            st.invalidate_escaped_bools();
+            if (mark_escaped) {
+                st.invalidate_escaped_bools();
+            } else {
+                st.invalidate_aliasing_bools_for_indirect_write();
+            }
             if (const Expr* ptr = strip_ptr_arith_base(ase->getBase())) {
                 if (const Expr* addr_target = unwrap_addr_of_expr(ptr)) {
                     invalidate_escaped_bools_in_expr(addr_target, st, mark_escaped, depth + 1);
@@ -4204,7 +4238,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
-                st.invalidate_escaped_bools();
+                if (mark_escaped) {
+                    st.invalidate_escaped_bools();
+                } else {
+                    st.invalidate_aliasing_bools_for_indirect_write();
+                }
                 if (const Expr* ptr = strip_ptr_arith_base(uo->getSubExpr())) {
                     if (const Expr* addr_target = unwrap_addr_of_expr(ptr)) {
                         invalidate_escaped_bools_in_expr(addr_target, st, mark_escaped, depth + 1);
@@ -4217,9 +4255,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
         if (const auto* me = dyn_cast<MemberExpr>(e)) {
             if (!mark_escaped) {
-                if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
-                    fd && fd->getType()->isReferenceType()) {
-                    st.invalidate_escaped_bools();
+                const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+                if ((fd && fd->getType()->isReferenceType()) || me->isArrow()) {
+                    st.invalidate_aliasing_bools_for_indirect_write();
+                } else {
+                    const auto pk = extract_opt_place(me, true, st);
+                    if (!pk || st.is_external_place(*pk)) {
+                        st.invalidate_untracked_bool_refs();
+                    }
                 }
             }
             return;
@@ -4231,7 +4274,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     }
 
     void invalidate_indirect_bool_write_target(const Expr* ptr_expr, OptCfgState& st) {
-        st.invalidate_escaped_bools();
+        st.invalidate_aliasing_bools_for_indirect_write();
         if (const Expr* base = strip_ptr_arith_base(ptr_expr)) {
             if (const Expr* addr_target = unwrap_addr_of_expr(base)) {
                 invalidate_escaped_bools_in_expr(addr_target, st);
@@ -6100,6 +6143,43 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return false;
     }
 
+    bool is_std_benign_scalar_container_mutator(const CXXRecordDecl* rd,
+                                                const CXXMethodDecl* md,
+                                                llvm::ArrayRef<const Expr*> args) const {
+        if (!rd || !md || !md->getIdentifier()) return false;
+        const CXXRecordDecl* def = rd->getDefinition();
+        if (!def) def = rd;
+        if (!def->isInStdNamespace() || !def->getIdentifier()) return false;
+        if (!is_std_non_user_specialized(def)) return false;
+        const llvm::StringRef cls = def->getName();
+        if (cls != "vector" && cls != "deque" && cls != "list" && cls != "forward_list" &&
+            cls != "basic_string") {
+            return false;
+        }
+        if (cls == "basic_string") {
+            if (!has_std_string_default_traits_and_allocator(def)) return false;
+        } else {
+            if (!has_std_container_default_allocator(def, cls)) return false;
+        }
+        const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def);
+        if (!spec) return false;
+        const TemplateArgumentList& targs = spec->getTemplateArgs();
+        if (targs.size() < 1 || targs[0].getKind() != TemplateArgument::Type) return false;
+        const QualType elem_ty = targs[0].getAsType().getNonReferenceType().getCanonicalType();
+        if (!is_trivial_non_ptr_scalar(elem_ty) || elem_ty->isBooleanType()) return false;
+
+        const llvm::StringRef name = md->getName();
+        if (name != "push_back" && name != "emplace_back" && name != "pop_back" &&
+            name != "clear" && name != "reserve" && name != "shrink_to_fit" && name != "resize") {
+            return false;
+        }
+        for (const Expr* arg : args) {
+            if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+            if (!is_trivial_non_ptr_scalar(arg->getType())) return false;
+        }
+        return true;
+    }
+
     static QualType get_optional_value_type(QualType opt_ty) {
         if (opt_ty.isNull()) return QualType();
         opt_ty = opt_ty.getNonReferenceType();
@@ -7146,17 +7226,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 st.invalidate_fields_of(nullptr);
             } else if (target->getType()->isBooleanType()) {
                 invalidate_escaped_bools_in_expr(target, st);
-                if (const auto* dre = dyn_cast<DeclRefExpr>(target)) {
-                    if (const ValueDecl* vd = canonical_value_decl(dre->getDecl())) {
-                        const OptPlaceKey resolved =
-                            st.resolve_place(OptPlaceKey{vd, nullptr, nullptr});
-                        const ValueDecl* target_vd =
-                            (resolved.field1 == nullptr && resolved.base) ? resolved.base : vd;
-                        if (st.is_untracked_ref_or_ptr_base(target_vd)) {
-                            st.invalidate_escaped_bools();
-                        }
-                    }
-                }
             } else if (is_optional_like_type(target->getType())) {
                 if (auto pk = extract_opt_place(target, true, st)) {
                     st.set_place(*pk, EngageState::MaybeEmpty);
@@ -7501,6 +7570,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 }
             }
             if (rd && md && is_std_pure_const_observer(rd, md, args)) {
+                return;
+            }
+            if (rd && md && is_std_benign_scalar_container_mutator(rd, md, args)) {
+                invalidate_receiver_object(mcall->getImplicitObjectArgument(), st);
                 return;
             }
             if (md) {
@@ -8091,6 +8164,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     } else {
                         invalidate_receiver_object(lhs, st);
                         st.invalidate_escaped_places();
+                        st.invalidate_untracked_refs();
                     }
                 } else if (lhs->getType()->isPointerType()) {
                     invalidate_pointer_rebind(lhs, st);
@@ -8106,6 +8180,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                 st.resolve_place(OptPlaceKey{vd, nullptr, nullptr});
                             const ValueDecl* target_vd =
                                 (resolved.field1 == nullptr && resolved.base) ? resolved.base : vd;
+                            if (st.is_untracked_ref_or_ptr_base(target_vd) ||
+                                st.is_by_ref_capture_base(target_vd)) {
+                                st.invalidate_aliasing_bools_for_indirect_write(target_vd);
+                            } else if (OptCfgState::is_global_var(target_vd) ||
+                                       st.escaped_bools.count(target_vd)) {
+                                st.invalidate_untracked_bool_refs(target_vd);
+                            }
                             if (bo->getOpcode() == BO_Assign) {
                                 if (auto pred = extract_opt_bool_predicate(rhs, st)) {
                                     st.bool_facts[target_vd] = *pred;
@@ -8115,12 +8196,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                             } else {
                                 st.bool_facts.erase(target_vd);
                             }
-                            if (st.is_untracked_ref_or_ptr_base(target_vd)) {
-                                st.invalidate_escaped_bools();
-                            }
-                            if (st.escaped_bools.count(target_vd)) {
-                                st.invalidate_untracked_bool_refs();
-                            }
                         }
                     } else if (const auto* uo = dyn_cast_or_null<UnaryOperator>(lhs_clean);
                                uo && uo->getOpcode() == UO_Deref) {
@@ -8128,13 +8203,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     } else if (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(lhs_clean)) {
                         invalidate_indirect_bool_write_target(ase->getBase(), st);
                     } else if (const auto* me = dyn_cast_or_null<MemberExpr>(lhs_clean)) {
-                        if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
-                            fd && fd->getType()->isReferenceType()) {
-                            st.invalidate_escaped_bools();
+                        const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+                        if ((fd && fd->getType()->isReferenceType()) || me->isArrow()) {
+                            st.invalidate_aliasing_bools_for_indirect_write();
+                        } else {
+                            const auto pk = extract_opt_place(me, true, st);
+                            if (!pk || st.is_external_place(*pk)) {
+                                st.invalidate_untracked_bool_refs();
+                            }
                         }
                     } else {
                         invalidate_escaped_bools_in_expr(lhs_clean ? lhs_clean : lhs, st);
-                        st.invalidate_escaped_bools();
+                        st.invalidate_aliasing_bools_for_indirect_write();
                     }
                 }
                 return;

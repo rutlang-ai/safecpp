@@ -2070,13 +2070,20 @@ int good_rechecked_after_std_function() {
     return 0;
 }
 
-int good_const_ref_param_across_std_function(const std::optional<int>& opt,
-                                             const std::function<int(int)>& transform) {
+int bad_const_ref_param_across_std_function(const std::optional<int>& opt,
+                                            const std::function<int(int)>& transform) {
     if (opt.has_value()) {
         int x = transform(*opt);
-        return x + *opt;
+        return x + *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
     }
     return 0;
+}
+
+int good_local_const_ref_across_std_function(const std::function<int(int)>& transform) {
+    std::optional<int> local = 1;
+    const std::optional<int>& opt = local;
+    int x = transform(*opt);
+    return x + *opt;
 }
 
 // Pointer increment/decrement & compound pointer arithmetic invalidation.
@@ -3101,10 +3108,10 @@ struct ConstMutatingOps {
 struct ConstReadOnlyHolder {
     std::optional<int> opt;
     void inspect() const;
-    int good_self_const_call() const {
+    int bad_self_const_call() const {
         if (opt.has_value()) {
             inspect();
-            return *opt;
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
         }
         return 0;
     }
@@ -4568,31 +4575,6 @@ struct ConstThisMutableCase : ConstThisMutableBase {
     }
 
     // Negative cases (must NOT warn)
-    int good_lambda_this_preserves_nonmutable_fields() const {
-        auto clear = [this] { mopt.reset(); };
-        if (opt.has_value() && inner.opt.has_value() && base_opt.has_value()) {
-            clear();
-            return *opt + *inner.opt + *base_opt;
-        }
-        return 0;
-    }
-
-    int good_lambda_star_this_copy_preserves_mutable_opt() const {
-        auto clear_copy = [*this] { mopt.reset(); };
-        mopt.emplace(1);
-        clear_copy();
-        return *mopt;
-    }
-
-    int good_retain_const_ref_preserves_nonmutable_field() const {
-        if (opt.has_value()) {
-            retain_const_mutable_ref(*this);
-            clear_retained_state();
-            return *opt;
-        }
-        return 0;
-    }
-
     int good_lambda_this_rechecked_mutable_opt() const {
         auto clear = [this] { mopt.reset(); };
         mopt.emplace(1);
@@ -4645,14 +4627,32 @@ int bad_const_member_receiver_retains_mutable_field() {
     return *c.mopt;  // expected-warning {{unchecked dereference of optional/expected value}}
 }
 
-// Negative case on external const object with non-mutable field (must NOT warn)
-int good_const_local_lambda_ref_preserves_nonmutable_field(const ConstThisMutableCase& c) {
-    auto clear = [&c] { c.mopt.reset(); };
-    if (c.opt.has_value()) {
-        clear();
-        return *c.opt;
-    }
-    return 0;
+// Negative cases on unescaped local objects with non-mutable / unescaped fields (must NOT warn)
+int good_const_local_lambda_ref_preserves_nonmutable_field() {
+    ConstThisMutableCase c{};
+    c.opt.emplace(1);
+    c.inner.opt.emplace(2);
+    c.base_opt.emplace(3);
+    const ConstThisMutableCase& cr = c;
+    auto clear = [&cr] { cr.mopt.reset(); };
+    clear();
+    return *c.opt + *c.inner.opt + *c.base_opt;
+}
+
+int good_local_copy_capture_preserves_mutable_opt() {
+    ConstThisMutableCase c{};
+    auto clear_copy = [c] { c.mopt.reset(); };
+    c.mopt.emplace(1);
+    clear_copy();
+    return *c.mopt;
+}
+
+int good_local_retain_const_ref_preserves_nonmutable_field() {
+    ConstThisMutableCase c{};
+    c.opt.emplace(1);
+    retain_const_mutable_ref(c);
+    clear_retained_state();
+    return *c.opt;
 }
 
 // Reference/pointer fields mutated through const this in lambdas
@@ -4676,11 +4676,13 @@ struct ConstThisRefPtrFields {
         return **opt_ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
     }
 
-    int good_const_lambda_preserves_const_ref_and_ptr_fields() const {
+    int bad_const_lambda_may_alias_const_ref_and_ptr_fields() const {
         auto clear = [this] { opt_ref.reset(); };
         if (copt_ref.has_value() && copt_ptr->has_value()) {
             clear();
-            return *copt_ref + **copt_ptr;
+            int a = *copt_ref;   // expected-warning {{unchecked dereference of optional/expected value}}
+            int b = **copt_ptr;  // expected-warning {{unchecked dereference of optional/expected value}}
+            return a + b;
         }
         return 0;
     }
@@ -6749,7 +6751,7 @@ int good_r17_ref_holder_copy_without_later_call(R17RefHolder h) {
     return *h.ref;
 }
 
-int good_r17_deep_nested_val_holder_by_value_capture(R17DeepValHolder d, std::optional<int>& a) {
+int good_r17_deep_nested_val_holder_by_value_capture(R17DeepValHolder d, std::optional<int> a) {
     auto fn = [d]() mutable { d.l1.l2.opt.reset(); };
     if (a.has_value()) {
         fn();
@@ -10326,4 +10328,393 @@ int good_r27_inherited_ctor_pure_rich_and_multilevel() {
     (void)d2;
     (void)d3;
     return *g_r27_opt;
+}
+
+// ---------------------------------------------------------------------------
+// 8ab. Round-28: externally aliased optionals across opaque calls and
+//      aliased boolean-reference predicate invalidation
+// ---------------------------------------------------------------------------
+
+static bool g_r28_flag = false;
+static bool g_r28_flag2 = false;
+void r28_clear_global();
+std::optional<int>& r28_get_opt_ref();
+std::optional<int>* r28_get_opt_ptr();
+
+struct R28MutatingDtor {
+    ~R28MutatingDtor() { r28_clear_global(); }
+};
+
+struct R28Holder {
+    std::optional<int> opt;
+    bool flag = false;
+
+    int bad_r28_this_opt_opaque_call() {
+        if (opt) {
+            r28_clear_global();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r28_const_this_opt_opaque_call() const {
+        if (opt) {
+            r28_clear_global();
+            return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+
+    int bad_r28_this_flag_write_invalidates_bool_ref(std::optional<int> o, bool& a) {
+        a = o.has_value();
+        flag = true;
+        if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        return 0;
+    }
+};
+
+struct R28BoolRefBox {
+    bool& flag;
+};
+
+// Positive cases for PRRT_kwDOWaTJHM7KT9w5 (MUST warn)
+
+int bad_r28_opt_ref_param_opaque_call(std::optional<int>& o) {
+    if (o) {
+        r28_clear_global();
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_const_opt_ref_param_opaque_call(const std::optional<int>& o) {
+    if (o) {
+        r28_clear_global();
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_opt_rref_param_opaque_call(std::optional<int>&& o) {
+    if (o) {
+        r28_clear_global();
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_opt_ptr_param_opaque_call(std::optional<int>* p) {
+    if (p && *p) {
+        r28_clear_global();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_const_opt_ptr_param_opaque_call(const std::optional<int>* p) {
+    if (p && *p) {
+        r28_clear_global();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_expected_ref_param_opaque_call(std::expected<int, int>& e) {
+    if (e.has_value()) {
+        r28_clear_global();
+        return *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_const_expected_ref_param_opaque_call(const std::expected<int, int>& e) {
+    if (e.has_value()) {
+        r28_clear_global();
+        return *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_holder_ref_param_opaque_call(R28Holder& h) {
+    if (h.opt) {
+        r28_clear_global();
+        return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_const_holder_ref_param_opaque_call(const R28Holder& h) {
+    if (h.opt) {
+        r28_clear_global();
+        return *h.opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_local_unknown_ref_opaque_call() {
+    std::optional<int>& r = r28_get_opt_ref();
+    if (r) {
+        r28_clear_global();
+        return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_local_unknown_ptr_opaque_call() {
+    std::optional<int>* p = r28_get_opt_ptr();
+    if (p && *p) {
+        r28_clear_global();
+        return **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_opt_ref_param_cached_bool_opaque_call(std::optional<int>& o) {
+    bool ok = o.has_value();
+    r28_clear_global();
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_const_opt_ref_param_cached_bool_opaque_call(const std::optional<int>& o) {
+    bool ok = o.has_value();
+    r28_clear_global();
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_opt_ref_param_mutating_dtor(std::optional<int>& o) {
+    if (o) {
+        {
+            R28MutatingDtor guard;
+            (void)guard;
+        }
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r28_lambda_by_ref_capture_opt_opaque_call(std::optional<int> o) {
+    auto lam = [&o]() -> int {
+        if (o) {
+            r28_clear_global();
+            return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    };
+    return lam();
+}
+
+// Negative cases for PRRT_kwDOWaTJHM7KT9w5 (MUST NOT warn)
+
+int good_r28_unescaped_local_opt_across_opaque_call() {
+    std::optional<int> local = 42;
+    if (local) {
+        r28_clear_global();
+        return *local;
+    }
+    return 0;
+}
+
+int good_r28_by_value_opt_param_across_opaque_call(std::optional<int> o) {
+    if (o) {
+        r28_clear_global();
+        return *o;
+    }
+    return 0;
+}
+
+int good_r28_local_ref_alias_to_unescaped_local_across_opaque_call() {
+    std::optional<int> local = 42;
+    std::optional<int>& r = local;
+    r28_clear_global();
+    return *r;
+}
+
+int good_r28_unescaped_local_holder_across_opaque_call() {
+    R28Holder h;
+    h.opt.emplace(7);
+    r28_clear_global();
+    return *h.opt;
+}
+
+int good_r28_opt_ref_param_across_pure_std_calls(std::optional<int>& o,
+                                                 const std::optional<int>& co,
+                                                 const std::string& s,
+                                                 std::vector<int>& v) {
+    if (o && co) {
+        (void)s.size();
+        (void)(s == "ok");
+        v.push_back(*o);
+        return *o + *co;
+    }
+    return 0;
+}
+
+int good_r28_opt_ref_param_rechecked_after_opaque_call(std::optional<int>& o) {
+    if (o) {
+        r28_clear_global();
+        if (o) {
+            return *o;
+        }
+    }
+    return 0;
+}
+
+// Positive cases for PRRT_kwDOWaTJHM7KT9xC (MUST warn)
+
+int bad_r28_bool_ref_params_alias_assign(std::optional<int> o, bool& a, bool& b) {
+    a = o.has_value();
+    b = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ref_params_alias_compound_assign(std::optional<int> o, bool& a, bool& b) {
+    a = o.has_value();
+    b |= true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ref_params_alias_other_opt_pred(std::optional<int> o1,
+                                                 std::optional<int> o2,
+                                                 bool& a,
+                                                 bool& b) {
+    a = o1.has_value();
+    b = o2.has_value();
+    if (a) return *o1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ptr_write_invalidates_bool_ref(std::optional<int> o, bool& a, bool* bp) {
+    a = o.has_value();
+    *bp = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ptr_subscript_invalidates_bool_ref(std::optional<int> o, bool& a, bool* bp) {
+    a = o.has_value();
+    bp[0] = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_const_bool_ref_aliased_by_bool_ref(std::optional<int> o, bool& a, bool& b) {
+    a = o.has_value();
+    const bool& ca = a;
+    b = true;
+    if (ca) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_opaque_call_mutates_bool_ref(std::optional<int> o, bool& a) {
+    a = o.has_value();
+    r28_clear_global();
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_global_bool_write_invalidates_bool_ref(std::optional<int> o, bool& a) {
+    a = o.has_value();
+    g_r28_flag = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ref_write_invalidates_global_bool(std::optional<int> o, bool& b) {
+    g_r28_flag = o.has_value();
+    b = true;
+    if (g_r28_flag) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_std_swap_bool_ref_invalidates_other_bool_ref(std::optional<int> o, bool& a, bool& b) {
+    bool t = true;
+    a = o.has_value();
+    std::swap(b, t);
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_holder_flag_write_invalidates_bool_ref(std::optional<int> o, bool& a, R28Holder& h) {
+    a = o.has_value();
+    h.flag = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_bool_ref_field_write_invalidates_bool_ref(std::optional<int> o,
+                                                      bool& a,
+                                                      R28BoolRefBox box) {
+    a = o.has_value();
+    box.flag = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_local_alias_to_bool_ref_write_invalidates_other(std::optional<int> o,
+                                                            bool& a,
+                                                            bool& b) {
+    a = o.has_value();
+    bool& rb = b;
+    rb = true;
+    if (a) return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    return 0;
+}
+
+int bad_r28_lambda_capture_bool_aliased_by_bool_ref(std::optional<int> o, bool& ext) {
+    bool cap = false;
+    auto lam = [&cap](std::optional<int> opt, bool& b) -> int {
+        cap = opt.has_value();
+        b = true;
+        if (cap) return *opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+        return 0;
+    };
+    return lam(o, ext);
+}
+
+// Negative cases for PRRT_kwDOWaTJHM7KT9xC (MUST NOT warn)
+
+int good_r28_unescaped_local_bool_survives_bool_ref_and_ptr_writes(std::optional<int> o,
+                                                                   bool& b,
+                                                                   bool* bp) {
+    bool ok = o.has_value();
+    b = true;
+    *bp = true;
+    g_r28_flag = true;
+    r28_clear_global();
+    if (ok) return *o;
+    return 0;
+}
+
+int good_r28_single_bool_ref_without_aliasing_write(std::optional<int> o, bool& a) {
+    a = o.has_value();
+    bool local = true;
+    local = false;
+    (void)local;
+    if (a) return *o;
+    return 0;
+}
+
+int good_r28_bool_ref_own_new_predicate_survives(std::optional<int> o1,
+                                                 std::optional<int> o2,
+                                                 bool& a,
+                                                 bool& b) {
+    a = o1.has_value();
+    b = o2.has_value();
+    if (b) return *o2;
+    return 0;
+}
+
+int good_r28_distinct_global_bools_preserve_predicate(std::optional<int> o) {
+    g_r28_flag = o.has_value();
+    g_r28_flag2 = true;
+    if (g_r28_flag) return *o;
+    return 0;
 }

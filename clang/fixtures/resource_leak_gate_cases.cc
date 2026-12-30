@@ -15251,4 +15251,647 @@ void good_r35_borrowed_param_mutation(int fd, char* p) {
     (void)p;
 }
 
+// ---------------------------------------------------------------------------
+// Round 36 regression tests:
+// Bit-field representable width and signedness checks across assignments,
+// aggregate/designated/parenthesized/constructor/DMI initializers, escapes,
+// returns, std::exchange, lambdas, and validity guards.
+// ---------------------------------------------------------------------------
+
+struct NarrowBfR36 {
+    int fd : 8;
+};
+
+struct NarrowBf31R36 {
+    int fd : 31;
+};
+
+struct NarrowBfU8R36 {
+    unsigned fd : 8;
+};
+
+struct NarrowBfU32R36 {
+    unsigned fd : 32;
+};
+
+struct NarrowBf64R36 {
+    long h : 32;
+};
+
+struct OverwideBfR36 {
+    int h : 64;  // expected-warning {{width of bit-field 'h' (64 bits) exceeds the width of its type}}
+};
+
+struct NarrowBfCtorR36 {
+    int fd : 8;
+    NarrowBfCtorR36(int f) : fd(f) {}
+};
+
+struct NarrowBfBodyCtorR36 {
+    int fd : 8;
+    NarrowBfBodyCtorR36(int f) { fd = f; }
+};
+
+volatile int g_side_effect_r36 = 0;
+void side_effect_r36() { g_side_effect_r36 = 1; }
+
+struct NarrowBfNonEmptyInitCtorR36 {
+    int fd : 8;
+    NarrowBfNonEmptyInitCtorR36(int f) : fd(f) { side_effect_r36(); }
+};
+
+struct NarrowBfDelegatingNonEmptyCtorR36 : NarrowBfNonEmptyInitCtorR36 {
+    NarrowBfDelegatingNonEmptyCtorR36(int f) : NarrowBfNonEmptyInitCtorR36(f) {
+        side_effect_r36();
+    }
+};
+
+struct FullBfNonEmptyInitCtorR36 {
+    int fd : 32;
+    FullBfNonEmptyInitCtorR36(int f) : fd(f) { side_effect_r36(); }
+};
+
+struct NarrowBfDmiR36 {
+    int fd : 8 = open("a", 0);
+};
+
+struct NarrowBfDmiCopyR36 {
+    int fd = open("a", 0);
+    int copy : 8 = fd;
+};
+
+struct NarrowBfRaiiR36 {
+    int fd : 8;
+    ~NarrowBfRaiiR36() { close(fd); }
+};
+
+struct PairNarrowBfR36 {
+    int a;
+    int b : 8;
+};
+
+struct FullBfR36 {
+    int fd : 32;
+};
+
+struct FullBfCtorR36 {
+    int fd : 32;
+    FullBfCtorR36(int f) : fd(f) {}
+};
+
+struct FullBfDmiR36 {
+    int fd : 32 = open("a", 0);
+};
+
+struct WideBfR36 {
+    long long fd : 40;
+};
+
+struct FullBf64R36 {
+    long h : 64;
+};
+
+struct FullBfU32R36 {
+    unsigned fd : 32;
+};
+
+template <int Bits>
+struct TplBfR36 {
+    int fd : Bits;
+};
+
+struct OuterNarrowBfR36 {
+    NarrowBfR36 inner;
+};
+
+struct DerivedNarrowBfR36 : NarrowBfR36 {
+    int tag;
+};
+
+union UnionNarrowBfR36 {
+    int fd : 8;
+};
+
+struct PaddedNarrowBfR36 {
+    int : 4;
+    int fd : 8;
+};
+
+struct NarrowEnumBfR36 {
+    EnumHandleR35 h : 8;
+};
+
+struct FullEnumBfR36 {
+    EnumHandleR35 h : 32;
+};
+
+NarrowBfR36 g_narrow_bf_r36{};
+FullBfR36 g_full_bf_r36{};
+
+void bad_r36_narrow_bitfield_leaks(NarrowBfR36* out_narrow) {
+    // Exact Codex reproducer.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Aggregate initialization.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{fd};
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Designated initialization.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{.fd = fd};
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Parenthesized aggregate initialization (C++20).
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h(fd);
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Aggregate assignment.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        h = NarrowBfR36{fd};
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Constructor member initializer.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfCtorR36 h(fd);
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Constructor body assignment.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfBodyCtorR36 h(fd);
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Direct acquisition into narrow bit-field (assignment, aggregate, designated, ctor, DMI).
+    {
+        NarrowBfR36 h{};
+        h.fd = open("a", 0);  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfR36 h{open("a", 0)};  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfR36 h{.fd = open("a", 0)};  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfCtorR36 h(open("a", 0));
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        NarrowBfDmiR36 h{};  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfDmiR36 h;  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfDmiCopyR36 d{};
+        if (d.fd < 0) return;
+        close(d.copy);
+    }  // expected-warning {{resource handle leaked without release}}
+    // std::exchange into narrow bit-field.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        h.fd = std::exchange(fd, -1);  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{std::exchange(fd, -1)};  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    // Unsigned narrow, sign-changing full-width unsigned, 31-bit signed, 32-bit for 64-bit handle.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfU8R36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfU32R36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBf31R36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        long h64 = acquire_h64_r34();
+        if (h64 < 0) return;
+        NarrowBf64R36 box{};
+        box.h = h64;
+        release_h64_r34(box.h);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        long h64 = acquire_h64_r34();
+        if (h64 < 0) return;
+        OverwideBfR36 box{};
+        box.h = h64;
+        release_h64_r34(box.h);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Unsigned 32-bit handle into signed 32-bit bit-field (sign-changing).
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        FullBfR36 h{};
+        h.fd = uh;
+        release_u32_r33(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Escaping global / pointer narrow bit-field.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        g_narrow_bf_r36.fd = fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        if (out_narrow) out_narrow->fd = fd;
+    }  // expected-warning {{resource handle leaked without release}}
+    // RAII aggregate with narrow bit-field.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfRaiiR36 r{fd};
+    }  // expected-warning {{resource handle leaked without release}}
+    // Lambda closing narrow bit-field copy.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto closer = [&fd] {
+            NarrowBfR36 h{};
+            h.fd = fd;
+            close(h.fd);
+        };
+        closer();
+    }  // expected-warning {{resource handle leaked without release}}
+    // Validity guard through narrow bit-field assignment.
+    {
+        int fd = open("a", 0);
+        NarrowBfR36 h{};
+        if ((h.fd = fd) < 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    // Cross-self-read aggregate reassignment into narrow bit-field (with surviving alias vs sole owner).
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        PairNarrowBfR36 p{fd, -1};
+        p = PairNarrowBfR36{-1, p.a};
+        close(p.b);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        PairNarrowBfR36 p{open("a", 0), -1};
+        if (p.a < 0) return;
+        p = PairNarrowBfR36{-1, p.a};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        close(p.b);
+    }
+    // Chained assignment through local and escaping narrow bit-fields.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        int fd2 = (h.fd = fd);
+        close(fd2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int fd2 = (g_narrow_bf_r36.fd = fd);
+        close(fd2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        NarrowBfR36 h{};
+        int fd2 = (h.fd = open("a", 0));  // expected-warning {{resource handle leaked without release}}
+        close(fd2);
+    }
+    // Direct acquire into non-empty ctor (body-assign, member-init, derived/delegating).
+    {
+        NarrowBfBodyCtorR36 h(open("a", 0));  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfNonEmptyInitCtorR36 h(open("a", 0));  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        NarrowBfDelegatingNonEmptyCtorR36 h(open("a", 0));  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfNonEmptyInitCtorR36 h(fd);
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    // Template, nested, derived, union, unnamed-padding, and enum narrow bit-fields.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        TplBfR36<8> h{};
+        h.fd = fd;
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        OuterNarrowBfR36 o{{fd}};
+        close(o.inner.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        DerivedNarrowBfR36 d{{fd}, 0};
+        close(d.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        UnionNarrowBfR36 u{fd};
+        close(u.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        PaddedNarrowBfR36 p{fd};
+        close(p.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        PaddedNarrowBfR36 p{open("a", 0)};  // expected-warning {{resource handle leaked without release}}
+        close(p.fd);
+    }
+    {
+        EnumHandleR35 eh = acquire_enum_r35();
+        NarrowEnumBfR36 box{};
+        box.h = eh;
+        release_enum_r35(box.h);
+    }  // expected-warning {{resource handle leaked without release}}
+    // std::exchange of aggregate containing narrow bit-field.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        (void)std::exchange(h, NarrowBfR36{fd});
+        close(h.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        NarrowBfR36 h{};
+        (void)std::exchange(h, NarrowBfR36{open("a", 0)});  // expected-warning {{resource handle leaked without release}}
+        close(h.fd);
+    }
+    // Wide bit-field copied into narrow bit-field still loses identity.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        WideBfR36 wide{fd};
+        NarrowBfR36 narrow{};
+        narrow.fd = wide.fd;
+        close(narrow.fd);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfR36 bad_r36_return_narrow_bf_agg() {
+    int fd = open("a", 0);
+    if (fd < 0) return NarrowBfR36{-1};
+    return NarrowBfR36{fd};  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfCtorR36 bad_r36_return_narrow_bf_ctor() {
+    int fd = open("a", 0);
+    if (fd < 0) return NarrowBfCtorR36(-1);
+    return NarrowBfCtorR36(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfNonEmptyInitCtorR36 bad_r36_return_narrow_bf_nonempty_init_ctor() {
+    int fd = open("a", 0);
+    if (fd < 0) return NarrowBfNonEmptyInitCtorR36(-1);
+    return NarrowBfNonEmptyInitCtorR36(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfBodyCtorR36 bad_r36_return_narrow_bf_body_ctor() {
+    int fd = open("a", 0);
+    if (fd < 0) return NarrowBfBodyCtorR36(-1);
+    return NarrowBfBodyCtorR36(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfDelegatingNonEmptyCtorR36 bad_r36_return_narrow_bf_delegating_ctor() {
+    int fd = open("a", 0);
+    if (fd < 0) return NarrowBfDelegatingNonEmptyCtorR36(-1);
+    return NarrowBfDelegatingNonEmptyCtorR36(fd);  // expected-warning {{resource handle leaked without release}}
+}
+
+NarrowBfNonEmptyInitCtorR36 bad_r36_return_cond_narrow_bf_nonempty_ctor(bool cond) {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return NarrowBfNonEmptyInitCtorR36(-1);
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return NarrowBfNonEmptyInitCtorR36(-1);
+    }
+    return NarrowBfNonEmptyInitCtorR36(cond ? fd1 : fd2);  // expected-warning 2 {{resource handle leaked without release}}
+}
+
+void good_r36_preserving_bitfields() {
+    // Full-width signed 32-bit bit-field preserves all int descriptors.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FullBfR36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FullBfR36 h{fd};
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FullBfR36 h{.fd = fd};
+        close(h.fd);
+    }
+    {
+        FullBfR36 h{};
+        h.fd = open("a", 0);
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        FullBfR36 h{open("a", 0)};
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FullBfR36 h{};
+        h.fd = std::exchange(fd, -1);
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FullBfCtorR36 h(fd);
+        close(h.fd);
+    }
+    {
+        FullBfDmiR36 h{};
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        g_full_bf_r36.fd = fd;
+    }
+    // Wider 40-bit signed bit-field preserves 32-bit int and unsigned int handles.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        WideBfR36 h{};
+        h.fd = fd;
+        close(h.fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        WideBfR36 h{fd};
+        close(h.fd);
+    }
+    {
+        WideBfR36 h{};
+        h.fd = open("a", 0);
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        WideBfR36 h{open("a", 0)};
+        if (h.fd < 0) return;
+        close(h.fd);
+    }
+    {
+        long wide = open("a", 0);
+        if (wide < 0) return;
+        WideBfR36 h{};
+        h.fd = std::exchange(wide, -1);
+        close(h.fd);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        WideBfR36 h{};
+        h.fd = uh;
+        release_u32_r33(h.fd);
+    }
+    // Full-width 64-bit signed and 32-bit unsigned bit-fields.
+    {
+        long h64 = acquire_h64_r34();
+        if (h64 < 0) return;
+        FullBf64R36 box{};
+        box.h = h64;
+        release_h64_r34(box.h);
+    }
+    {
+        unsigned int uh = acquire_u32_r33();
+        if (uh == 0) return;
+        FullBfU32R36 h{};
+        h.fd = uh;
+        release_u32_r33(h.fd);
+    }
+    // Narrow bit-field with surviving original handle properly closed stays warning-free.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{};
+        h.fd = fd;
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfR36 h{fd};
+        close(fd);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        NarrowBfCtorR36 h(fd);
+        close(fd);
+    }
+    // Template full-width, full-width enum, and wide->full bit-field round-trip stay warning-free.
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        TplBfR36<32> h{};
+        h.fd = fd;
+        close(h.fd);
+    }
+    {
+        EnumHandleR35 eh = acquire_enum_r35();
+        FullEnumBfR36 box{};
+        box.h = eh;
+        release_enum_r35(box.h);
+    }
+    {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        WideBfR36 wide{fd};
+        FullBfR36 full{};
+        full.fd = wide.fd;
+        close(full.fd);
+    }
+}
+
+FullBfR36 good_r36_return_full_bf_agg() {
+    int fd = open("a", 0);
+    if (fd < 0) return FullBfR36{-1};
+    return FullBfR36{fd};
+}
+
+FullBfNonEmptyInitCtorR36 good_r36_return_full_bf_nonempty_ctor() {
+    int fd = open("a", 0);
+    if (fd < 0) return FullBfNonEmptyInitCtorR36(-1);
+    return FullBfNonEmptyInitCtorR36(fd);
+}
+
+void good_r36_full_bf_nonempty_ctor_direct() {
+    FullBfNonEmptyInitCtorR36 h(open("a", 0));
+    if (h.fd < 0) return;
+    close(h.fd);
+}
+
 }  // namespace

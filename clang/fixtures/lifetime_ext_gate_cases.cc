@@ -128,6 +128,12 @@ void swap(T& a, T& b) noexcept {
     b = std::move(tmp);
 }
 
+template <typename ForwardIt1, typename ForwardIt2>
+constexpr void iter_swap(ForwardIt1 a, ForwardIt2 b) {
+    using std::swap;
+    swap(*a, *b);
+}
+
 template <typename T, typename U = T>
 constexpr T exchange(T& obj, U&& new_value) {
     T old_value = std::move(obj);
@@ -690,6 +696,47 @@ public:
     bitset& reset() noexcept { return *this; }
     bitset& flip() noexcept { return *this; }
 };
+
+template <typename T, size_t N>
+struct [[clang::annotate("safecpp.allow_view_field")]] array {
+    T elems_[N];
+
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    constexpr T* begin() noexcept { return elems_; }
+    constexpr const T* begin() const noexcept { return elems_; }
+    constexpr T* end() noexcept { return elems_ + N; }
+    constexpr const T* end() const noexcept { return elems_ + N; }
+    constexpr T* data() noexcept { return elems_; }
+    constexpr const T* data() const noexcept { return elems_; }
+    constexpr T& operator[](size_t i) noexcept { return elems_[i]; }
+    constexpr const T& operator[](size_t i) const noexcept { return elems_[i]; }
+    constexpr T& at(size_t i) { return elems_[i]; }
+    constexpr const T& at(size_t i) const { return elems_[i]; }
+    constexpr T& front() noexcept { return elems_[0]; }
+    constexpr const T& front() const noexcept { return elems_[0]; }
+    constexpr T& back() noexcept { return elems_[N - 1]; }
+    constexpr const T& back() const noexcept { return elems_[N - 1]; }
+    constexpr size_t size() const noexcept { return N; }
+    constexpr bool empty() const noexcept { return N == 0; }
+    constexpr void fill(const T& val) {
+        for (size_t i = 0; i < N; ++i) elems_[i] = val;
+    }
+    constexpr void swap(array& o) noexcept {
+        for (size_t i = 0; i < N; ++i) std::swap(elems_[i], o.elems_[i]);
+    }
+};
+
+template <size_t I, typename T, size_t N>
+constexpr T& get(array<T, N>& a) noexcept {
+    return a.elems_[I];
+}
+template <size_t I, typename T, size_t N>
+constexpr const T& get(const array<T, N>& a) noexcept {
+    return a.elems_[I];
+}
 
 class [[clang::annotate("safecpp.allow_view_field")]] string {
     char* buf_ = nullptr;
@@ -13090,6 +13137,432 @@ int bad_exchange_container_ptr_via_ref_alias() {
     auto* old = std::exchange(rp, &b);
     old->clear();
     return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// =========================================================================
+// Round-30 tests: std::iter_swap / std::ranges::iter_swap / ADL iter_swap
+//                 and std::array::fill descendant invalidation
+// =========================================================================
+
+// --- Positive (MUST warn): iter_swap ---
+
+std::function<int()> bad_std_iter_swap_callback_addr() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    std::iter_swap(&a, &b);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_iter_swap_callback_tracked_ptrs() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    auto* pa = &a;
+    auto* pb = &b;
+    std::iter_swap(pa, pb);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_iter_swap_callback_addressof_and_launder() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    std::iter_swap(std::addressof(a), std::launder(&b));
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_iter_swap_callback_conditional_ptr(bool cond) {
+    int x = 1;
+    std::function<int()> a, b, c;
+    a = [&x] { return x; };
+    std::iter_swap(&a, cond ? &b : &c);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_std_iter_swap_callback_self_swap() {
+    int x = 1;
+    std::function<int()> a;
+    a = [&x] { return x; };
+    std::iter_swap(&a, &a);
+    return a; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> g_round30_cb;
+
+void bad_std_iter_swap_callback_to_global() {
+    int x = 1;
+    std::function<int()> a;
+    a = [&x] { return x; };
+    std::iter_swap(&g_round30_cb, &a); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_iter_swap_callback_to_out_param_ptr(std::function<int()>* out_cb) {
+    int x = 1;
+    std::function<int()> a;
+    a = [&x] { return x; };
+    std::iter_swap(&a, out_cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_std_iter_swap_callback_to_vec_iter(std::vector<std::function<int()>>& cbs) {
+    int x = 1;
+    std::function<int()> a;
+    a = [&x] { return x; };
+    std::iter_swap(cbs.begin(), &a); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_ranges_iter_swap_callback_addr() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    std::ranges::iter_swap(&a, &b);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_ranges_iter_swap_callback_tracked_ptrs() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    auto* pa = &a;
+    auto* pb = &b;
+    std::ranges::iter_swap(pa, pb);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+namespace custom_iter_swap_ns {
+template <typename It1, typename It2>
+void iter_swap(It1 a, It2 b) {
+    std::swap(*a, *b);
+}
+}  // namespace custom_iter_swap_ns
+
+std::function<int()> bad_qualified_adl_iter_swap_callback() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    custom_iter_swap_ns::iter_swap(&a, &b);
+    return b; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_std_iter_swap_uam_transfers_moved_state() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::iter_swap(&p1, &p2);
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_ranges_iter_swap_uam_transfers_moved_state() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    auto* a = &p1;
+    auto* b = &p2;
+    std::ranges::iter_swap(a, b);
+    return *p2; // expected-warning {{use of object after std::move}}
+}
+
+int bad_std_iter_swap_alias_slot_ptrs(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::iter_swap(&it1, &it2);
+    a.clear();
+    return *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_std_iter_swap_container_ptrs() {
+    std::vector<int> a, b;
+    a.push_back(1);
+    b.push_back(2);
+    auto* p = &a;
+    auto* q = &b;
+    std::iter_swap(&p, &q);
+    auto it = p->begin();
+    b.clear();
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_std_iter_swap_pair_ptrs(std::vector<int>& a, std::vector<int>& b) {
+    std::pair<std::vector<int>::iterator, int> p1{a.begin(), 1};
+    std::pair<std::vector<int>::iterator, int> p2{b.begin(), 2};
+    std::iter_swap(&p1, &p2);
+    a.clear();
+    return *p2.first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_std_iter_swap_nested_vec_iter_invalidates_inner() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>{});
+    vv.push_back(std::vector<int>{});
+    vv[0].push_back(1);
+    auto it = vv[0].begin();
+    std::iter_swap(vv.begin(), vv.begin() + 1);
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_std_iter_swap_strings_invalidates_view() {
+    std::string a("hello");
+    std::string b("world");
+    std::string_view sv = a;
+    std::iter_swap(&a, &b);
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Negative (must NOT warn): iter_swap ---
+
+std::function<int()> ok_std_iter_swap_callback_cleared() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    b = [x] { return x; };
+    std::iter_swap(&a, &b);
+    return a;
+}
+
+std::function<int()> ok_ranges_iter_swap_callback_double_swap_tracked_ptrs() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    b = [x] { return x; };
+    auto* pa = &a;
+    auto* pb = &b;
+    std::ranges::iter_swap(pa, pb);
+    std::ranges::iter_swap(pa, pb);
+    return b;
+}
+
+std::function<int()> ok_qualified_adl_iter_swap_callback_safe() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    b = [x] { return x; };
+    custom_iter_swap_ns::iter_swap(&a, &b);
+    return a;
+}
+
+int ok_std_iter_swap_uam_restores_moved_from() {
+    std::unique_ptr<int> p1(new int(1));
+    std::unique_ptr<int> p2(new int(2));
+    auto taken = std::move(p1);
+    (void)taken;
+    std::iter_swap(&p1, &p2);
+    return *p1;
+}
+
+int ok_std_iter_swap_alias_slot_other_clear(std::vector<int>& a, std::vector<int>& b) {
+    auto it1 = a.begin();
+    auto it2 = b.begin();
+    std::iter_swap(&it1, &it2);
+    a.clear();
+    return *it1;
+}
+
+int ok_std_iter_swap_primitive_vec_elements_does_not_invalidate(std::vector<int>& v) {
+    auto it = v.begin();
+    std::iter_swap(v.begin(), v.begin() + 1);
+    return *it;
+}
+
+int ok_std_iter_swap_primitive_vec_element_ptrs_does_not_invalidate(std::vector<int>& v) {
+    auto it = v.begin();
+    std::iter_swap(&v[0], &v[1]);
+    return *it;
+}
+
+std::size_t ok_std_iter_swap_nested_vec_outer_iter_survives() {
+    std::vector<std::vector<int>> vv;
+    vv.push_back(std::vector<int>{});
+    vv.push_back(std::vector<int>{});
+    auto outer = vv.begin();
+    std::iter_swap(vv.begin(), vv.begin() + 1);
+    return outer->size();
+}
+
+// --- Positive (MUST warn): std::array::fill ---
+
+int bad_array_fill_vector_subscript_iter() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    auto it = a[0].begin();
+    a.fill(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_element_ref() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    int& r = a[0][0];
+    a.fill(std::vector<int>{});
+    return r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_span() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    std::span<int> sp(a[0]);
+    a.fill(std::vector<int>{});
+    return sp[0]; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_front_back_at() {
+    std::array<std::vector<int>, 2> a{};
+    a[0].push_back(1);
+    a[1].push_back(2);
+    auto it_f = a.front().begin();
+    auto it_b = a.back().begin();
+    auto it_a = a.at(0).begin();
+    a.fill(std::vector<int>{});
+    return *it_f + *it_b + *it_a; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_begin_arrow_and_data_arrow() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    auto it1 = a.begin()->begin();
+    auto it2 = a.data()->begin();
+    auto it3 = (*a.begin()).begin();
+    a.fill(std::vector<int>{});
+    return *it1 + *it2 + *it3; // expected-warning 3 {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_std_get() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    auto it = std::get<0>(a).begin();
+    a.fill(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_via_ptr_to_array() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    auto it = a[0].begin();
+    auto* pa = &a;
+    pa->fill(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_vector_via_ref_to_elem() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    std::vector<int>& r = a[0];
+    auto it = r.begin();
+    a.fill(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void bad_array_fill_string_view() {
+    std::array<std::string, 2> a{std::string("hi"), std::string("lo")};
+    std::string_view sv = a[0];
+    a.fill(std::string("reset"));
+    use_sv(sv); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_nested_array_of_vectors() {
+    std::array<std::array<std::vector<int>, 1>, 1> aa{};
+    aa[0][0].push_back(1);
+    auto it = aa[0][0].begin();
+    aa.fill(std::array<std::vector<int>, 1>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+struct Round30ArrayHolder {
+    std::vector<int> v;
+};
+
+int bad_array_fill_struct_with_vector() {
+    std::array<Round30ArrayHolder, 1> a{};
+    a[0].v.push_back(1);
+    auto it = a[0].v.begin();
+    a.fill(Round30ArrayHolder{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_array_fill_inside_outer_vector() {
+    std::vector<std::array<std::vector<int>, 1>> v;
+    v.push_back(std::array<std::vector<int>, 1>{});
+    v[0][0].push_back(1);
+    auto it = v[0][0].begin();
+    v[0].fill(std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Negative (must NOT warn): std::array::fill ---
+
+int ok_array_fill_primitives_keep_iter_ref_ptr_span() {
+    std::array<int, 3> a{1, 2, 3};
+    auto it = a.begin();
+    int& r = a[0];
+    int* p = a.data();
+    int* p2 = &a[1];
+    std::span<int> sp(a);
+    a.fill(42);
+    return *it + r + *p + *p2 + sp[2];
+}
+
+int ok_array_fill_nested_primitive_arrays_keep_inner_iter() {
+    std::array<std::array<int, 2>, 2> aa{{{1, 2}, {3, 4}}};
+    auto outer_it = aa.begin();
+    auto inner_it = aa[0].begin();
+    int& r = aa[0][1];
+    aa.fill(std::array<int, 2>{5, 6});
+    return (*outer_it)[0] + *inner_it + r;
+}
+
+std::size_t ok_array_fill_outer_iter_ref_ptr_on_vector_array() {
+    std::array<std::vector<int>, 1> a{};
+    a[0].push_back(1);
+    auto it = a.begin();
+    std::vector<int>& ref = a[0];
+    std::vector<int>* ptr = &a[0];
+    a.fill(std::vector<int>{});
+    return it->size() + ref.size() + ptr->size();
+}
+
+std::size_t ok_array_fill_nested_vector_array_intermediate_iter_survives() {
+    std::array<std::array<std::vector<int>, 1>, 1> aa{};
+    aa[0][0].push_back(1);
+    auto mid_it = aa[0].begin();
+    aa.fill(std::array<std::vector<int>, 1>{});
+    return mid_it->size();
+}
+
+int ok_array_fill_pointer_elements_do_not_invalidate_pointee() {
+    std::vector<int> v;
+    v.push_back(1);
+    std::array<std::vector<int>*, 1> a{&v};
+    auto it = a[0]->begin();
+    a.fill(nullptr);
+    return *it;
+}
+
+void ok_array_fill_string_view_elements_do_not_invalidate_string() {
+    std::string s("hello");
+    std::array<std::string_view, 2> a{std::string_view(s), std::string_view(s)};
+    auto it = a[0].begin();
+    a.fill(std::string_view{});
+    use_int(*it);
+}
+
+int ok_array_fill_unrelated_array() {
+    std::array<std::vector<int>, 1> a{};
+    std::array<std::vector<int>, 1> b{};
+    b[0].push_back(1);
+    auto it = b[0].begin();
+    a.fill(std::vector<int>{});
+    return *it;
+}
+
+int ok_array_fill_other_outer_vector_index() {
+    std::vector<std::array<std::vector<int>, 1>> v;
+    v.push_back(std::array<std::vector<int>, 1>{});
+    v.push_back(std::array<std::vector<int>, 1>{});
+    v[1][0].push_back(1);
+    auto it = v[1][0].begin();
+    v[0].fill(std::vector<int>{});
+    return *it;
 }
 
 }  // namespace lifetime_ext_tests

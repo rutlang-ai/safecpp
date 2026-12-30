@@ -885,6 +885,113 @@ void dangling_view() {
                 self.assertFalse(
                     any(r['ruleId'] == 'safecpp/clang' for r in results), results)
 
+    def test_lifetime_ext_stdlib_iter_swap_and_array_fill(self):
+        src = self.root / 'lifetime_ext_stdlib.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <functional>
+#include <iterator>
+#include <span>
+#include <vector>
+
+#ifdef TEST_STD_ITER_SWAP_BAD
+std::function<int()> bad_std_iter_swap() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    std::iter_swap(&a, &b);
+    return b;
+}
+#endif
+
+#ifdef TEST_RANGES_ITER_SWAP_BAD
+std::function<int()> bad_ranges_iter_swap() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    auto* pa = &a;
+    auto* pb = &b;
+    std::ranges::iter_swap(pa, pb);
+    return b;
+}
+#endif
+
+#ifdef TEST_ARRAY_FILL_BAD
+int bad_array_fill() {
+    std::array<std::vector<int>, 1> a{std::vector<int>{1}};
+    auto it = a[0].begin();
+    a.fill(std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_ARRAY_FILL_NESTED_BAD
+int bad_array_fill_nested() {
+    std::array<std::array<std::vector<int>, 1>, 1> aa{
+        std::array<std::vector<int>, 1>{std::vector<int>{1}}};
+    auto it = aa[0][0].begin();
+    aa.fill({});
+    return *it;
+}
+#endif
+
+std::function<int()> ok_iter_swap_safe() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    b = [x] { return x; };
+    std::iter_swap(&a, &b);
+    return a;
+}
+
+std::function<int()> ok_ranges_iter_swap_double() {
+    int x = 1;
+    std::function<int()> a, b;
+    a = [&x] { return x; };
+    b = [x] { return x; };
+    auto* pa = &a;
+    auto* pb = &b;
+    std::ranges::iter_swap(pa, pb);
+    std::ranges::iter_swap(pa, pb);
+    return b;
+}
+
+int ok_array_fill_primitives() {
+    std::array<int, 2> a{1, 2};
+    auto it = a.begin();
+    int& r = a[0];
+    int* p = a.data();
+    std::span<int> sp(a);
+    a.fill(42);
+    return *it + r + *p + sp[0];
+}
+
+std::size_t ok_array_fill_outer_iter_and_ref() {
+    std::array<std::vector<int>, 1> a{std::vector<int>{1}};
+    auto it = a.begin();
+    auto& r = a[0];
+    a.fill(std::vector<int>{2, 3});
+    return it->size() + r.size();
+}
+''')
+        # Negative cases pass cleanly with no false positives.
+        self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20')
+
+        for define, expected in [
+            ('-DTEST_STD_ITER_SWAP_BAD',
+             'escaping lambda captures local variable or this by reference'),
+            ('-DTEST_RANGES_ITER_SWAP_BAD',
+             'escaping lambda captures local variable or this by reference'),
+            ('-DTEST_ARRAY_FILL_BAD',
+             'use of iterator, pointer, or view invalidated by container mutation'),
+            ('-DTEST_ARRAY_FILL_NESTED_BAD',
+             'use of iterator, pointer, or view invalidated by container mutation'),
+        ]:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', define)
+                self.assertIn('lifetime-ext=1', out)
+                self.assertIn(expected, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

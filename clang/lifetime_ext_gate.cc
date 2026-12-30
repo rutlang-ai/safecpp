@@ -205,7 +205,8 @@ bool is_local_storage_container_key(const ContainerKey& ck) {
 enum class InvalidationKind : uint8_t {
     None = 0,
     IteratorsOnly = 1,
-    All = 2,
+    DescendantsOnly = 2,
+    All = 3,
 };
 
 const ValueDecl* canonical_value_decl(const ValueDecl* d) {
@@ -490,16 +491,38 @@ bool is_std_function_record(const CXXRecordDecl* rd) {
     return name == "function" || name == "move_only_function" || name == "copyable_function";
 }
 
+QualType extract_deref_element_type(QualType qt) {
+    if (qt.isNull()) return QualType();
+    const QualType canon = qt.getNonReferenceType().getCanonicalType();
+    if (const auto* pt = canon->getAs<PointerType>()) {
+        if (canon->isFunctionPointerType()) return QualType();
+        return pt->getPointeeType().getNonReferenceType().getCanonicalType();
+    }
+    const CXXRecordDecl* rd = canon->getAsCXXRecordDecl();
+    if (!rd || !rd->hasDefinition()) return QualType();
+    QualType result;
+    auto check_record = [&](const CXXRecordDecl* cur) -> bool {
+        for (const CXXMethodDecl* m : cur->methods()) {
+            if (m->getOverloadedOperator() == OO_Star && m->getNumParams() == 0) {
+                const QualType rt = m->getReturnType();
+                if (!rt.isNull()) {
+                    result = rt.getNonReferenceType().getCanonicalType();
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (check_record(rd)) return result;
+    rd->forallBases([&](const CXXRecordDecl* base) { return !check_record(base); });
+    return result;
+}
+
 bool is_std_function_expr(const Expr* e, bool is_arrow = false) {
     if (!e) return false;
-    QualType ty = e->getType().getNonReferenceType().getCanonicalType();
-    if (is_arrow) {
-        if (const auto* pt = ty->getAs<PointerType>()) {
-            ty = pt->getPointeeType().getCanonicalType();
-        } else {
-            return false;
-        }
-    }
+    QualType ty = is_arrow ? extract_deref_element_type(e->getType())
+                           : e->getType().getNonReferenceType().getCanonicalType();
+    if (ty.isNull()) return false;
     return is_std_function_record(ty->getAsCXXRecordDecl());
 }
 
@@ -824,6 +847,35 @@ std::optional<ContainerFamily> underlying_adapter_container_family(const CXXReco
     return ContainerFamily::Deque;
 }
 
+// For `std::array<T, N>::fill`, returns the inline array nesting depth (number of
+// subscript steps from the `std::array` to its innermost non-array element type `E`)
+// when `E` is a container/record type whose storage may be destroyed by assignment.
+// Returns 0 for non-`std::array::fill` calls or when `E` cannot own sub-container
+// storage (e.g. `std::array<int, N>`, `std::array<std::array<int, M>, N>`, or
+// `std::array<std::string_view, N>`).
+unsigned std_array_fill_descendant_depth(const CXXMethodDecl* md) {
+    if (!md || md->isConst() || !md->getIdentifier() || md->getName() != "fill") return 0;
+    const CXXRecordDecl* cur_rd = md->getParent();
+    unsigned depth = 0;
+    QualType elem_ty;
+    while (cur_rd && cur_rd->isInStdNamespace() && cur_rd->getIdentifier() &&
+           cur_rd->getName() == "array") {
+        const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(cur_rd);
+        if (!cts) return 0;
+        const TemplateArgumentList& targs = cts->getTemplateArgs();
+        if (targs.size() < 1 || targs[0].getKind() != TemplateArgument::Type) return 0;
+        elem_ty = targs[0].getAsType().getNonReferenceType().getCanonicalType();
+        ++depth;
+        while (const auto* cat = dyn_cast<ConstantArrayType>(elem_ty.getTypePtr())) {
+            elem_ty = cat->getElementType().getNonReferenceType().getCanonicalType();
+            ++depth;
+        }
+        cur_rd = elem_ty->getAsCXXRecordDecl();
+    }
+    if (depth == 0 || !is_container_record_type(elem_ty)) return 0;
+    return depth;
+}
+
 InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
     if (!md) return InvalidationKind::None;
     if (decl_has_annotation_any_redecl(md, "safecpp.invalidates")) {
@@ -842,6 +894,9 @@ InvalidationKind container_invalidation_kind(const CXXMethodDecl* md) {
     }
 
     if (!md->getIdentifier()) return InvalidationKind::None;
+    if (std_array_fill_descendant_depth(md) > 0) {
+        return InvalidationKind::DescendantsOnly;
+    }
     const llvm::StringRef name = md->getName();
 
     if (const std::optional<ContainerFamily> adapter_family =
@@ -1004,6 +1059,22 @@ bool is_container_alias_method(const CXXMethodDecl* md) {
 bool is_resetting_method_name(llvm::StringRef name) {
     return name == "clear" || name == "reset" || name == "assign" || name == "assign_range" ||
            name == "emplace";
+}
+
+bool is_iter_swap_arg_type(QualType qt) {
+    if (qt.isNull()) return false;
+    const QualType canon = qt.getNonReferenceType().getCanonicalType();
+    if (canon->isPointerType() && !canon->isFunctionPointerType()) return true;
+    return is_iterator_like_type(canon);
+}
+
+bool is_free_iter_swap_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 2) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier() || callee->getName() != "iter_swap") return false;
+    if (callee->isInStdNamespace() || is_in_std_ranges_namespace(callee)) return true;
+    return is_iter_swap_arg_type(call->getArg(0)->getType()) &&
+           is_iter_swap_arg_type(call->getArg(1)->getType());
 }
 
 bool is_noreturn_call(const CallExpr* call) {
@@ -1402,12 +1473,22 @@ struct AliasInfo {
     }
 
     bool depends_on(const ContainerKey& mutated,
-                    InvalidationKind kind = InvalidationKind::All) const {
+                    InvalidationKind kind = InvalidationKind::All,
+                    unsigned min_descendant_depth = 1) const {
         if (kind == InvalidationKind::None) return false;
         if (kind == InvalidationKind::IteratorsOnly) {
             if (!is_iterator) return false;
             for (const ContainerKey& existing : origins) {
                 if (mutated.may_match_exact(existing)) return true;
+            }
+            return false;
+        }
+        if (kind == InvalidationKind::DescendantsOnly) {
+            for (const ContainerKey& existing : origins) {
+                if (existing.steps.size() >= mutated.steps.size() + min_descendant_depth &&
+                    mutated.is_prefix_of(existing)) {
+                    return true;
+                }
             }
             return false;
         }
@@ -1622,22 +1703,23 @@ struct CfgState {
     }
 
     void invalidate_container(const ContainerKey& ck,
-                              InvalidationKind kind = InvalidationKind::All) {
+                              InvalidationKind kind = InvalidationKind::All,
+                              unsigned min_descendant_depth = 1) {
         if (kind == InvalidationKind::None) return;
         for (auto& entry : aliases) {
-            if (entry.second.depends_on(ck, kind)) {
+            if (entry.second.depends_on(ck, kind, min_descendant_depth)) {
                 entry.second.invalidated = true;
             }
         }
         for (auto& entry : tuple_elem_aliases) {
             for (TupleElementAlias& elem : entry.second) {
-                if (elem.info.depends_on(ck, kind)) {
+                if (elem.info.depends_on(ck, kind, min_descendant_depth)) {
                     elem.info.invalidated = true;
                 }
             }
         }
         for (auto& entry : exchange_aliases) {
-            if (entry.second.info.depends_on(ck, kind)) {
+            if (entry.second.info.depends_on(ck, kind, min_descendant_depth)) {
                 if (!entry.second.info.invalidated) {
                     entry.second.info.invalidated = true;
                     entry.second.arg0_already_warned = false;
@@ -1646,7 +1728,7 @@ struct CfgState {
         }
         for (auto& entry : exchange_tuple_elem_aliases) {
             for (TupleElementAlias& elem : entry.second) {
-                if (elem.info.depends_on(ck, kind)) {
+                if (elem.info.depends_on(ck, kind, min_descendant_depth)) {
                     elem.info.invalidated = true;
                 }
             }
@@ -1654,10 +1736,11 @@ struct CfgState {
     }
 
     void invalidate_containers(const ContainerKeyList& cks,
-                               InvalidationKind kind = InvalidationKind::All) {
+                               InvalidationKind kind = InvalidationKind::All,
+                               unsigned min_descendant_depth = 1) {
         if (kind == InvalidationKind::None) return;
         for (const ContainerKey& ck : cks) {
-            invalidate_container(ck, kind);
+            invalidate_container(ck, kind, min_descendant_depth);
         }
     }
 
@@ -2425,6 +2508,16 @@ private:
                                               out);
                         return;
                     }
+                    if (const auto* pt = elem_ty->getAs<PointerType>()) {
+                        const QualType pointee = pt->getPointeeType().getCanonicalType();
+                        if (is_container_record_type(pointee) && is_container_alias_method(md)) {
+                            ContainerKeyList base_keys;
+                            extract_subscript_base_keys(obj, st, base_keys);
+                            append_container_step(base_keys, ContainerStep::make_wildcard(false),
+                                                  out);
+                            return;
+                        }
+                    }
                 }
             }
             return;
@@ -2525,6 +2618,19 @@ private:
                         }
                     }
                     if (found) return;
+
+                    if (!std_get_element_is_reference(call->getArg(0), *idx)) {
+                        const QualType elem_ty =
+                            call->getType().getNonReferenceType().getCanonicalType();
+                        if (is_container_record_type(elem_ty) || elem_ty->isArrayType()) {
+                            ContainerKeyList base_keys;
+                            extract_container_keys(call->getArg(0), st, base_keys);
+                            append_container_step(
+                                base_keys,
+                                ContainerStep::make_index(static_cast<int64_t>(*idx), false), out);
+                            return;
+                        }
+                    }
                 }
             }
             return;
@@ -7629,11 +7735,13 @@ private:
     void transfer_swap_ref_lambdas(const Expr* e0,
                                    const Expr* e1,
                                    bool is_arrow_e0,
+                                   bool is_arrow_e1,
                                    CfgState& st,
                                    bool emit_diags) {
         const CallbackVarTargets t0 = is_arrow_e0 ? resolve_callback_ptr_targets(e0, st)
                                                   : resolve_callback_targets(e0, st);
-        const CallbackVarTargets t1 = resolve_callback_targets(e1, st);
+        const CallbackVarTargets t1 = is_arrow_e1 ? resolve_callback_ptr_targets(e1, st)
+                                                  : resolve_callback_targets(e1, st);
 
         auto has_in_set = [](const CallbackVarTargets& targets,
                              const llvm::DenseSet<const ValueDecl*>& set) {
@@ -7646,17 +7754,24 @@ private:
         const bool r0 = has_in_set(t0, st.ref_lambdas) ||
                         (!is_arrow_e0 && find_escaping_lambda(e0, st).has_value());
         const bool r1 = has_in_set(t1, st.ref_lambdas) ||
-                        find_escaping_lambda(e1, st).has_value();
+                        (!is_arrow_e1 && find_escaping_lambda(e1, st).has_value());
         const bool b0 = has_in_set(t0, st.local_borrows);
         const bool b1 = has_in_set(t1, st.local_borrows);
 
         const bool tracks0 = !t0.vars.empty() && !t0.may_be_unknown;
         const bool tracks1 = !t1.vars.empty() && !t1.may_be_unknown;
         const bool escapes0 = t0.may_escape || (!tracks0 && is_std_function_expr(e0, is_arrow_e0));
-        const bool escapes1 = t1.may_escape || (!tracks1 && is_std_function_expr(e1, false));
+        const bool escapes1 = t1.may_escape || (!tracks1 && is_std_function_expr(e1, is_arrow_e1));
 
         if (escapes0 && r1) {
-            check_escaping_lambda_expr(e1, st, emit_diags);
+            if (!is_arrow_e1) {
+                check_escaping_lambda_expr(e1, st, emit_diags);
+            } else if (emit_diags && e1) {
+                emit_diag(e1->getExprLoc(),
+                          DiagKind::EscapingLambda,
+                          "escaping lambda captures local variable or this by reference",
+                          e1->getSourceRange());
+            }
         }
         if (escapes1 && r0) {
             if (!is_arrow_e0) {
@@ -7974,7 +8089,7 @@ private:
         const TupleVarTargets t1 = resolve_tuple_var_targets(e1, st, false);
         transfer_swap_tuple_elem_aliases(t0, t1, st);
 
-        transfer_swap_ref_lambdas(e0, e1, false, st, emit_diags);
+        transfer_swap_ref_lambdas(e0, e1, false, false, st, emit_diags);
 
         for (auto& entry : saved_ptr_aliases) {
             st.ptr_aliases[entry.first] = std::move(entry.second);
@@ -7994,6 +8109,200 @@ private:
                 ContainerKeyList cks;
                 extract_container_keys(arg, st, cks);
                 st.invalidate_containers(cks);
+            }
+        }
+    }
+
+    SwapPtrSlot resolve_swap_ptr_slot_from_ptr(const Expr* ptr_expr, const CfgState& st) const {
+        SwapPtrSlot slot;
+        while (ptr_expr) {
+            ptr_expr = strip_transparent(ptr_expr);
+            if (!ptr_expr) return slot;
+            if (const auto* cast = dyn_cast<CastExpr>(ptr_expr)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        ptr_expr = cast->getSubExpr();
+                        continue;
+                    default:
+                        return slot;
+                }
+            }
+            break;
+        }
+        if (!ptr_expr) return slot;
+        const QualType ty = ptr_expr->getType().getNonReferenceType().getCanonicalType();
+        const auto* pt = ty->getAs<PointerType>();
+        if (!pt || ty->isFunctionPointerType()) return slot;
+        const QualType pointee = pt->getPointeeType().getNonReferenceType().getCanonicalType();
+        if (!pointee->isPointerType() || pointee->isFunctionPointerType()) return slot;
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(ptr_expr)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                return resolve_swap_ptr_slot(uo->getSubExpr(), st);
+            }
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(ptr_expr)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return resolve_swap_ptr_slot_from_ptr(bo->getRHS(), st);
+            }
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(ptr_expr)) {
+            SwapPtrSlot t = resolve_swap_ptr_slot_from_ptr(cond->getTrueExpr(), st);
+            SwapPtrSlot f = resolve_swap_ptr_slot_from_ptr(cond->getFalseExpr(), st);
+            for (const ValueDecl* v : t.vars) {
+                if (!llvm::is_contained(slot.vars, v)) slot.vars.push_back(v);
+            }
+            for (const ValueDecl* v : f.vars) {
+                if (!llvm::is_contained(slot.vars, v)) slot.vars.push_back(v);
+            }
+            slot.ptr_keys.join_from(t.ptr_keys);
+            slot.ptr_keys.join_from(f.ptr_keys);
+            slot.alias_ptrs.join_from(t.alias_ptrs);
+            slot.alias_ptrs.join_from(f.alias_ptrs);
+            if (!t.has_vars() || !f.has_vars()) {
+                slot.ptr_keys.may_be_unknown = true;
+                slot.alias_ptrs.may_be_unknown = true;
+            }
+            slot.is_must_alias = (t.is_must_alias && f.is_must_alias && slot.vars.size() == 1);
+            return slot;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(ptr_expr)) {
+            if (call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
+                    return resolve_swap_ptr_slot_from_ptr(call->getArg(0), st);
+                }
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_addressof =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addressof) {
+                        return resolve_swap_ptr_slot(call->getArg(0), st);
+                    }
+                }
+            }
+        }
+
+        const AliasVarTargets targets = resolve_alias_var_ptr_targets(ptr_expr, st);
+        if (targets.targets.empty()) return slot;
+        bool has_unknown = !targets.is_must_alias;
+        for (const AliasTarget& at : targets.targets) {
+            if (at.tuple_index || !at.var) {
+                has_unknown = true;
+                continue;
+            }
+            const QualType aty = at.var->getType().getNonReferenceType().getCanonicalType();
+            if (!aty.isNull() && aty->isPointerType() && !aty->isFunctionPointerType()) {
+                if (!llvm::is_contained(slot.vars, at.var)) slot.vars.push_back(at.var);
+            } else {
+                has_unknown = true;
+            }
+        }
+        slot.is_must_alias = (!has_unknown && slot.vars.size() == 1);
+        if (has_unknown) {
+            slot.ptr_keys.may_be_unknown = true;
+            slot.alias_ptrs.may_be_unknown = true;
+        }
+        for (const ValueDecl* cvd : slot.vars) {
+            const auto pit = st.ptr_aliases.find(cvd);
+            if (pit != st.ptr_aliases.end() && !pit->second.keys.empty()) {
+                slot.ptr_keys.join_from(pit->second);
+            } else {
+                slot.ptr_keys.may_be_unknown = true;
+            }
+            const auto ait = st.alias_ptrs.find(cvd);
+            if (ait != st.alias_ptrs.end() && !ait->second.targets.empty()) {
+                slot.alias_ptrs.join_from(ait->second);
+            } else {
+                slot.alias_ptrs.may_be_unknown = true;
+            }
+        }
+        return slot;
+    }
+
+    void transfer_iter_swap_effects(const Expr* p0,
+                                    const Expr* p1,
+                                    CfgState& st,
+                                    bool emit_diags) {
+        const MovableTargets a0 = resolve_movable_ptr_targets(p0, st);
+        const MovableTargets a1 = resolve_movable_ptr_targets(p1, st);
+        transfer_swap_move_states(a0, a1, st);
+
+        const SwapPtrSlot ptr_slot0 = resolve_swap_ptr_slot_from_ptr(p0, st);
+        const SwapPtrSlot ptr_slot1 = resolve_swap_ptr_slot_from_ptr(p1, st);
+
+        llvm::SmallVector<std::pair<const ValueDecl*, TrackedKeySet>, 4> saved_ptr_aliases;
+        llvm::SmallVector<std::pair<const ValueDecl*, AliasVarTargetSet>, 4> saved_alias_ptrs;
+        auto temporarily_clear_ptr_slot = [&](const SwapPtrSlot& slot) {
+            for (const ValueDecl* vd : slot.vars) {
+                if (auto pit = st.ptr_aliases.find(vd); pit != st.ptr_aliases.end()) {
+                    if (!slot.is_must_alias) {
+                        saved_ptr_aliases.emplace_back(vd, std::move(pit->second));
+                    }
+                    st.ptr_aliases.erase(pit);
+                }
+                if (auto ait = st.alias_ptrs.find(vd); ait != st.alias_ptrs.end()) {
+                    if (!slot.is_must_alias) {
+                        saved_alias_ptrs.emplace_back(vd, std::move(ait->second));
+                    }
+                    st.alias_ptrs.erase(ait);
+                }
+            }
+        };
+        temporarily_clear_ptr_slot(ptr_slot0);
+        temporarily_clear_ptr_slot(ptr_slot1);
+
+        const SwapAliasSlot slot0 = resolve_swap_alias_slot(p0, st, /*is_arrow=*/true);
+        const SwapAliasSlot slot1 = resolve_swap_alias_slot(p1, st, /*is_arrow=*/true);
+        transfer_swap_alias_slots(slot0, slot1, st);
+
+        const TupleVarTargets t0 = resolve_tuple_var_targets(p0, st, /*is_arrow=*/true);
+        const TupleVarTargets t1 = resolve_tuple_var_targets(p1, st, /*is_arrow=*/true);
+        transfer_swap_tuple_elem_aliases(t0, t1, st);
+
+        transfer_swap_ref_lambdas(p0, p1, /*is_arrow_e0=*/true, /*is_arrow_e1=*/true, st,
+                                  emit_diags);
+
+        for (auto& entry : saved_ptr_aliases) {
+            st.ptr_aliases[entry.first] = std::move(entry.second);
+        }
+        for (auto& entry : saved_alias_ptrs) {
+            st.alias_ptrs[entry.first] = std::move(entry.second);
+        }
+        transfer_swap_ptr_slots(ptr_slot0, ptr_slot1, st);
+
+        const Expr* args[2] = {p0, p1};
+        for (const Expr* arg : args) {
+            if (!arg) continue;
+            const QualType elem_ty = extract_deref_element_type(arg->getType());
+            if (elem_ty.isNull() ||
+                (!is_container_record_type(elem_ty) && !elem_ty->isArrayType())) {
+                continue;
+            }
+            const QualType arg_ty = arg->getType().getNonReferenceType().getCanonicalType();
+            if (arg_ty->isPointerType() && !arg_ty->isFunctionPointerType()) {
+                TrackedKeySet ptr_info;
+                extract_container_ptr_keys(arg, st, ptr_info);
+                if (!ptr_info.keys.empty()) {
+                    st.invalidate_containers(ptr_info.keys);
+                } else {
+                    ContainerKeyList cks;
+                    extract_container_keys(arg, st, cks);
+                    st.invalidate_containers(cks);
+                }
+            } else {
+                ContainerKeyList origins;
+                extract_alias_origins(arg, st, origins, false);
+                if (!origins.empty()) {
+                    ContainerKeyList elem_cks;
+                    append_container_step(origins, ContainerStep::make_wildcard(false), elem_cks);
+                    st.invalidate_containers(elem_cks);
+                }
             }
         }
     }
@@ -9371,13 +9680,17 @@ private:
             const bool is_ranges_swap =
                 ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "swap" &&
                 ranges_alg->num_args == 2;
+            const bool is_ranges_iter_swap =
+                ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "iter_swap" &&
+                ranges_alg->num_args == 2;
 
             const unsigned arg_offset =
                 (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
             const unsigned first_out_arg = md ? 1u : 0u;
 
             // Evaluate arguments (never treating a member operator's receiver as an out-param,
-            // and skipping UAM checks on `std::ranges::swap(a, b)` operands).
+            // and skipping UAM checks on `std::ranges::swap(a, b)` / `std::ranges::iter_swap(p, q)`
+            // operands).
             for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
                 const Expr* arg = ocall->getArg(i);
                 if (is_ranges_swap && i >= ranges_alg->first_arg &&
@@ -9385,6 +9698,13 @@ private:
                     check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
                                                        unevaluated_stmts, /*skip_uam=*/true,
                                                        /*skip_invalidated_alias=*/false);
+                    continue;
+                }
+                if (is_ranges_iter_swap && i >= ranges_alg->first_arg &&
+                    !resolve_movable_ptr_targets(arg, st).vars.empty()) {
+                    check_ptr_expr_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                         unevaluated_stmts, /*skip_uam=*/true,
+                                                         /*skip_invalidated_alias=*/false);
                     continue;
                 }
                 if (callee && i >= first_out_arg) {
@@ -9443,7 +9763,9 @@ private:
                         if (i >= first_out_arg) {
                             apply_out_param_effect(callee, pidx, ocall->getArg(i), st);
                         }
-                        invalidate_mut_ptr_ref_arg(param, ocall->getArg(i), st);
+                        if (!is_ranges_iter_swap) {
+                            invalidate_mut_ptr_ref_arg(param, ocall->getArg(i), st);
+                        }
                     }
                 }
             }
@@ -9452,6 +9774,10 @@ private:
                 transfer_free_swap_effects(ocall->getArg(ranges_alg->first_arg),
                                            ocall->getArg(ranges_alg->first_arg + 1),
                                            st, emit_diags, ranges_swap_ptr0, ranges_swap_ptr1);
+            } else if (is_ranges_iter_swap) {
+                transfer_iter_swap_effects(ocall->getArg(ranges_alg->first_arg),
+                                           ocall->getArg(ranges_alg->first_arg + 1),
+                                           st, emit_diags);
             }
 
             if (is_noreturn_call(ocall)) st.terminated = true;
@@ -9584,7 +9910,7 @@ private:
                     resolve_tuple_var_targets(mcall->getArg(0), st, false);
                 transfer_swap_tuple_elem_aliases(obj_tuple, arg_tuple, st);
 
-                transfer_swap_ref_lambdas(obj, mcall->getArg(0), is_arrow, st, emit_diags);
+                transfer_swap_ref_lambdas(obj, mcall->getArg(0), is_arrow, false, st, emit_diags);
             } else if (reset_vd) {
                 st.move_states[reset_vd] = MoveState::Valid;
             }
@@ -9596,10 +9922,14 @@ private:
             // origins into the destination container.
             if (md && obj) {
                 const InvalidationKind inv_kind = container_invalidation_kind(md);
+                const unsigned min_descendant_depth =
+                    (inv_kind == InvalidationKind::DescendantsOnly)
+                        ? std_array_fill_descendant_depth(md)
+                        : 1u;
                 ContainerKeyList obj_cks;
                 if (inv_kind != InvalidationKind::None) {
                     extract_container_keys(obj, st, obj_cks);
-                    st.invalidate_containers(obj_cks, inv_kind);
+                    st.invalidate_containers(obj_cks, inv_kind, min_descendant_depth);
                     if (md->getIdentifier() && md->getName() == "swap" &&
                         mcall->getNumArgs() == 1) {
                         ContainerKeyList arg_cks;
@@ -9672,6 +10002,7 @@ private:
                   !callee->getParamDecl(0)->getType().getNonReferenceType().isConstQualified() &&
                   callee->getParamDecl(1)->getType()->isLValueReferenceType() &&
                   !callee->getParamDecl(1)->getType().getNonReferenceType().isConstQualified()));
+            const bool is_free_iter_swap = is_free_iter_swap_call(call);
             const bool is_std_exchange =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 callee->getName() == "exchange" && call->getNumArgs() == 2;
@@ -9689,14 +10020,20 @@ private:
                                unevaluated_stmts, false);
 
             // Evaluate arguments, skipping UAM warning for explicit SAFECPP_OUT_PARAM args and
-            // free `swap(a, b)` operands, and skipping invalidated-alias checks when binding
-            // references to local alias slots in `std::tie` / `std::forward_as_tuple`.
+            // free `swap(a, b)` / `iter_swap(p, q)` operands, and skipping invalidated-alias checks
+            // when binding references to local alias slots in `std::tie` / `std::forward_as_tuple`.
             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                 const Expr* arg = call->getArg(i);
                 if (is_free_swap && !resolve_movable_targets(arg, st).vars.empty()) {
                     check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
                                                        unevaluated_stmts, /*skip_uam=*/true,
                                                        /*skip_invalidated_alias=*/false);
+                    continue;
+                }
+                if (is_free_iter_swap && !resolve_movable_ptr_targets(arg, st).vars.empty()) {
+                    check_ptr_expr_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
+                                                         unevaluated_stmts, /*skip_uam=*/true,
+                                                         /*skip_invalidated_alias=*/false);
                     continue;
                 }
                 if (is_ref_tuple_factory && arg && arg->isGLValue() &&
@@ -9849,7 +10186,7 @@ private:
                         consume_moved_expr(call->getArg(i), st);
                     }
                     apply_out_param_effect(callee, i, call->getArg(i), st);
-                    if (!is_ref_tuple_factory && !is_std_exchange) {
+                    if (!is_ref_tuple_factory && !is_std_exchange && !is_free_iter_swap) {
                         invalidate_mut_ptr_ref_arg(param, call->getArg(i), st);
                     }
                 }
@@ -9949,6 +10286,8 @@ private:
             if (is_free_swap) {
                 transfer_free_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags,
                                            free_swap_ptr0, free_swap_ptr1);
+            } else if (is_free_iter_swap) {
+                transfer_iter_swap_effects(call->getArg(0), call->getArg(1), st, emit_diags);
             }
 
             // C++20 `std::erase(c, val)` / `std::erase_if(c, pred)` mutate container `c`.
@@ -10413,12 +10752,17 @@ private:
                             const bool is_ranges_swap =
                                 ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "swap" &&
                                 ranges_alg->num_args == 2;
+                            const bool is_ranges_iter_swap =
+                                ranges_alg && ranges_alg->is_ranges &&
+                                ranges_alg->name == "iter_swap" && ranges_alg->num_args == 2;
                             const unsigned arg_offset =
                                 (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
                             const unsigned first_out_arg = md ? 1u : 0u;
                             for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
                                 if (is_ranges_swap && i >= ranges_alg->first_arg) {
                                     defer_comma_lvalue(ocall->getArg(i));
+                                } else if (is_ranges_iter_swap && i >= ranges_alg->first_arg) {
+                                    defer_comma_ptr(ocall->getArg(i));
                                 } else if (callee && i >= first_out_arg) {
                                     defer_comma_out_param(callee, i - arg_offset,
                                                           ocall->getArg(i));
@@ -10523,9 +10867,12 @@ private:
                                        ->getType()
                                        .getNonReferenceType()
                                        .isConstQualified()));
+                            const bool is_free_iter_swap = is_free_iter_swap_call(call);
                             for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                                 if (is_free_swap) {
                                     defer_comma_lvalue(call->getArg(i));
+                                } else if (is_free_iter_swap) {
+                                    defer_comma_ptr(call->getArg(i));
                                 } else {
                                     defer_comma_out_param(callee, i, call->getArg(i));
                                 }

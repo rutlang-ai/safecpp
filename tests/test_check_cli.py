@@ -2158,6 +2158,174 @@ void test_r11_stack_lam_bad() {
         self.assertIn('concurrency=1', out_r11_sl)
         self.assertIn('stack address or local reference passed across thread boundary', out_r11_sl)
 
+        # 14) Real <mutex>/<shared_mutex>/<chrono>/<csignal>/<pthread.h>:
+        #     round-28 regressions for nested standard guards wrapping tracked
+        #     unique_lock/shared_lock objects and shared try-lock/unlock plus
+        #     pthread_rwlock_* operations in signal handlers.
+        r28_src = self.root / 'round28_real.cc'
+        r28_src.write_text('''#include "safecpp/concurrency.h"
+#include <chrono>
+#include <csignal>
+#include <mutex>
+#include <pthread.h>
+#include <shared_mutex>
+
+std::shared_mutex g_r28_sm;
+std::shared_timed_mutex g_r28_stm;
+std::timed_mutex g_r28_tm;
+pthread_rwlock_t g_r28_rw = PTHREAD_RWLOCK_INITIALIZER;
+volatile std::sig_atomic_t g_r28_flag = 0;
+
+void test_r28_real_ok(std::mutex& m,
+                      std::mutex& m2,
+                      std::shared_mutex& sm,
+                      std::recursive_mutex& rm,
+                      bool cond) {
+    // Clean nested guards (scoped_lock, lock_guard, unique_lock, shared_lock).
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        {
+            std::scoped_lock guard(deferred);
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> ul(m, std::defer_lock);
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        {
+            std::scoped_lock guard(ul, sl);
+        }
+        m.lock();
+        m.unlock();
+        sm.lock();
+        sm.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> owned(m);
+        {
+            std::scoped_lock guard(std::adopt_lock, owned);
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        {
+            std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+            (void)outer.release();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::try_to_lock);
+        if (!outer.owns_lock()) {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer;
+        if (cond) {
+            outer = std::unique_lock<std::unique_lock<std::mutex>>(inner);
+        } else {
+            inner.lock();
+        }
+    }
+    {
+        std::unique_lock<std::recursive_mutex> u1(rm, std::defer_lock);
+        std::unique_lock<std::recursive_mutex> u2(rm, std::defer_lock);
+        {
+            std::scoped_lock guard(u1, u2);
+        }
+        rm.lock();
+        rm.unlock();
+    }
+    // Non-signal-handler shared try-lock & pthread_rwlock stay clean.
+    if (g_r28_sm.try_lock_shared()) {
+        g_r28_sm.unlock_shared();
+    }
+    if (g_r28_stm.try_lock_shared_for(std::chrono::milliseconds(1))) {
+        g_r28_stm.unlock_shared();
+    }
+    if (pthread_rwlock_tryrdlock(&g_r28_rw) == 0) {
+        (void)pthread_rwlock_unlock(&g_r28_rw);
+    }
+    (void)m2;
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r28_real_sig_ok(int) {
+    g_r28_flag = 1;
+}
+
+#ifdef TEST_BAD_R28_NESTED_GUARD
+void test_r28_real_nested_double_lock(std::mutex& m, std::shared_mutex& sm) {
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        std::scoped_lock guard(deferred);
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> owned(m);
+        std::scoped_lock guard(owned);
+    }
+    {
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        std::scoped_lock guard(sl);
+        sm.lock_shared();
+        sm.unlock_shared();
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        {
+            std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+            (void)outer.release();
+        }
+        m.lock();
+        m.unlock();
+    }
+}
+void test_r28_real_nested_leak(std::mutex& m) {
+    std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+    {
+        std::scoped_lock guard(deferred);
+    }
+    m.lock();
+}
+#endif
+
+#ifdef TEST_BAD_R28_SIGNAL_SHARED
+std::mutex g_r28_m1;
+std::mutex g_r28_m2;
+SAFECPP_SIGNAL_HANDLER void test_r28_real_sig_shared_bad(int) {
+    if (g_r28_sm.try_lock_shared())
+        g_r28_sm.unlock_shared();
+    if (g_r28_stm.try_lock_shared_for(std::chrono::milliseconds(1)))
+        g_r28_stm.unlock_shared();
+    if (g_r28_tm.try_lock_for(std::chrono::milliseconds(1)))
+        g_r28_tm.unlock();
+    if (pthread_rwlock_tryrdlock(&g_r28_rw) == 0)
+        (void)pthread_rwlock_unlock(&g_r28_rw);
+    if (std::try_lock(g_r28_m1, g_r28_m2) == -1) {
+        std::scoped_lock<std::mutex, std::mutex> adopted(std::adopt_lock, g_r28_m1, g_r28_m2);
+        (void)adopted;
+    }
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r28_src)
+        out_r28_ng = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                  r28_src, '--', '-DTEST_BAD_R28_NESTED_GUARD')
+        self.assertIn('concurrency=5', out_r28_ng)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r28_ng)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r28_ng)
+        out_r28_sig = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r28_src, '--', '-DTEST_BAD_R28_SIGNAL_SHARED')
+        self.assertIn('concurrency=10', out_r28_sig)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', out_r28_sig)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

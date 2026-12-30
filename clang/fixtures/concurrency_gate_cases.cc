@@ -537,6 +537,11 @@ struct unique_lock {
         owns = m->try_lock_for(d);
         return owns;
     }
+    template <typename TP>
+    bool try_lock_until(const TP& tp) {
+        owns = m->try_lock_until(tp);
+        return owns;
+    }
     void unlock() {
         m->unlock();
         owns = false;
@@ -577,6 +582,8 @@ struct scoped_lock {
 };
 template <typename... Mutexes>
 scoped_lock(Mutexes&...) -> scoped_lock<Mutexes...>;
+template <typename... Mutexes>
+scoped_lock(adopt_lock_t, Mutexes&...) -> scoped_lock<Mutexes...>;
 
 template <typename Mutex>
 struct shared_lock {
@@ -672,13 +679,50 @@ struct pthread_attr_t {
 struct pthread_mutex_t {
     int dummy;
 };
+struct pthread_rwlock_t {
+    int dummy;
+};
+struct pthread_rwlockattr_t {
+    int dummy;
+};
+struct pthread_cond_t {
+    int dummy;
+};
+struct pthread_spinlock_t {
+    int dummy;
+};
+struct pthread_barrier_t {
+    int dummy;
+};
+using pthread_once_t = int;
+struct timespec {
+    long tv_sec;
+    long tv_nsec;
+};
 
 int pthread_create(pthread_t* thread,
                    const pthread_attr_t* attr,
                    void* (*start_routine)(void*),
                    void* arg);
 int pthread_mutex_lock(pthread_mutex_t* mutex);
+int pthread_mutex_trylock(pthread_mutex_t* mutex);
 int pthread_mutex_unlock(pthread_mutex_t* mutex);
+int pthread_rwlock_init(pthread_rwlock_t* rwlock, const pthread_rwlockattr_t* attr);
+int pthread_rwlock_destroy(pthread_rwlock_t* rwlock);
+int pthread_rwlock_rdlock(pthread_rwlock_t* rwlock);
+int pthread_rwlock_tryrdlock(pthread_rwlock_t* rwlock);
+int pthread_rwlock_timedrdlock(pthread_rwlock_t* rwlock, const struct timespec* abstime);
+int pthread_rwlock_wrlock(pthread_rwlock_t* rwlock);
+int pthread_rwlock_trywrlock(pthread_rwlock_t* rwlock);
+int pthread_rwlock_timedwrlock(pthread_rwlock_t* rwlock, const struct timespec* abstime);
+int pthread_rwlock_unlock(pthread_rwlock_t* rwlock);
+int pthread_cond_signal(pthread_cond_t* cond);
+int pthread_cond_broadcast(pthread_cond_t* cond);
+int pthread_spin_lock(pthread_spinlock_t* lock);
+int pthread_spin_trylock(pthread_spinlock_t* lock);
+int pthread_spin_unlock(pthread_spinlock_t* lock);
+int pthread_barrier_wait(pthread_barrier_t* barrier);
+int pthread_once(pthread_once_t* once_control, void (*init_routine)(void));
 
 using sighandler_t = void (*)(int);
 sighandler_t signal(int signum, sighandler_t handler);
@@ -1418,7 +1462,7 @@ SAFECPP_SIGNAL_HANDLER void annotated_bad_handler(int) {
     int* q = new int(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     delete q; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     g_sig_mtx.lock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-    g_sig_mtx.unlock();
+    g_sig_mtx.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     pthread_mutex_lock(&g_pmtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     depth1_mid(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     depth1_safe_limit(); // depth 5 exceeds max depth 4: no warning
@@ -9195,6 +9239,470 @@ void test_r27_explicit_rvalue_ref_clean_ok() {
     t1.detach();
     std::thread t2(r27_thread_str_fn, std::move(local_str));
     t2.detach();
+}
+
+// ===========================================================================
+// Round 28 regressions:
+//   Thread 1: Resolve tracked unique_lock / shared_lock arguments wrapped by
+//             standard guards (scoped_lock, lock_guard, unique_lock) and keep
+//             inner/outer ownership synchronized across construction, lock,
+//             try_lock, unlock, release, and destruction.
+//   Thread 2: Recognize shared mutex try_lock_shared* / unlock_shared, guard
+//             member lock/try_lock/unlock, std::lock/try_lock, and pthread_*
+//             sync functions in signal handlers.
+// ===========================================================================
+
+// --- Thread 1 negative (must-diagnose) tests ---
+
+void test_r28_nested_guard_double_lock_bad(std::mutex& m,
+                                           std::mutex& m2,
+                                           std::shared_mutex& sm) {
+    // Exact Codex repro: deferred unique_lock wrapped by scoped_lock.
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        std::scoped_lock guard(deferred);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // Already-owning unique_lock wrapped by acquiring scoped_lock.
+    {
+        std::unique_lock<std::mutex> owned(m);
+        std::scoped_lock guard(owned); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+
+    // lock_guard wrapping deferred unique_lock.
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        std::lock_guard<std::unique_lock<std::mutex>> guard(deferred);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // unique_lock wrapping deferred unique_lock.
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // outer.release() leaves inner owning m -> subsequent m.lock() double-locks.
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        {
+            std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+            (void)outer.release();
+        }
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // Deferred outer calling outer.lock() acquires through inner.
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::defer_lock);
+        outer.lock();
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // try_to_lock outer: true branch of outer.owns_lock() / inner.owns_lock() holds m.
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::try_to_lock);
+        if (outer.owns_lock()) {
+            m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::try_to_lock);
+        if (inner.owns_lock()) {
+            m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+            m.unlock();
+        }
+    }
+
+    // Multi-arg scoped_lock: two deferred unique_locks on distinct mutexes.
+    {
+        std::unique_lock<std::mutex> u1(m, std::defer_lock);
+        std::unique_lock<std::mutex> u2(m2, std::defer_lock);
+        std::scoped_lock guard(u1, u2);
+        m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m2.unlock();
+    }
+
+    // Multi-arg scoped_lock: mixed unique_lock + raw mutex.
+    {
+        std::unique_lock<std::mutex> u1(m, std::defer_lock);
+        std::scoped_lock guard(u1, m2);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // Multi-arg scoped_lock: two guards wrapping the same mutex, or guard + same mutex.
+    {
+        std::unique_lock<std::mutex> u1(m, std::defer_lock);
+        std::unique_lock<std::mutex> u2(m, std::defer_lock);
+        std::scoped_lock guard(u1, u2); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+    {
+        std::unique_lock<std::mutex> u1(m, std::defer_lock);
+        std::scoped_lock guard(u1, m); // expected-warning {{double lock of non-recursive mutex on same path}}
+    }
+
+    // Deferred shared_lock wrapped by scoped_lock / mixed scoped_lock.
+    {
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        std::scoped_lock guard(sl);
+        sm.lock_shared(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        sm.unlock_shared();
+    }
+    {
+        std::unique_lock<std::mutex> ul(m, std::defer_lock);
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        std::scoped_lock guard(ul, sl);
+        sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        sm.unlock();
+    }
+
+    // adopt_lock scoped_lock wrapping owned unique_lock still holds lock inside scope.
+    {
+        std::unique_lock<std::mutex> owned(m);
+        std::scoped_lock guard(std::adopt_lock, owned);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // 3-level nested guard acquisition.
+    {
+        std::unique_lock<std::mutex> l1(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> l2(l1, std::defer_lock);
+        std::scoped_lock l3(l2);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+
+    // Member-field inner unique_lock wrapped by scoped_lock.
+    {
+        struct Holder {
+            std::unique_lock<std::mutex> ul;
+        };
+        Holder h{std::unique_lock<std::mutex>(m, std::defer_lock)};
+        std::scoped_lock guard(h.ul);
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+void test_r28_nested_guard_leak_after_scope_bad(std::mutex& m) {
+    // Once ~guard() runs, deferred no longer owns m, so a subsequent manual
+    // m.lock() without m.unlock() must be reported as a leak.
+    std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+    {
+        std::scoped_lock guard(deferred);
+    }
+    m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r28_nested_guard_both_released_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> inner(m, std::defer_lock);
+    {
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+        (void)outer.release();
+    }
+    (void)inner.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r28_nested_recursive_leak_after_scope_bad(std::recursive_mutex& rm) {
+    std::unique_lock<std::recursive_mutex> deferred(rm, std::defer_lock);
+    {
+        std::scoped_lock guard(deferred);
+    }
+    rm.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// --- Thread 1 positive (clean) tests ---
+
+void test_r28_nested_guard_clean_ok(std::mutex& m,
+                                    std::mutex& m2,
+                                    std::shared_mutex& sm,
+                                    std::recursive_mutex& rm,
+                                    bool cond) {
+    // Clean exit of scoped_lock unlocks m and clears deferred ownership.
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        {
+            std::scoped_lock guard(deferred);
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // Reacquiring deferred after enclosing scoped_lock exits is clean.
+    {
+        std::unique_lock<std::mutex> deferred(m, std::defer_lock);
+        {
+            std::scoped_lock guard(deferred);
+        }
+        deferred.lock();
+    }
+
+    // adopt_lock on owned unique_lock unlocks on guard exit and clears inner ownership.
+    {
+        std::unique_lock<std::mutex> owned(m);
+        {
+            std::scoped_lock guard(std::adopt_lock, owned);
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // Mixed exclusive unique_lock + shared_lock in scoped_lock (acquire & adopt).
+    {
+        std::unique_lock<std::mutex> ul(m, std::defer_lock);
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        {
+            std::scoped_lock guard(ul, sl);
+        }
+        m.lock();
+        m.unlock();
+        sm.lock();
+        sm.unlock();
+        sm.lock_shared();
+        sm.unlock_shared();
+    }
+    {
+        std::unique_lock<std::mutex> ul(m);
+        std::shared_lock<std::shared_mutex> sl(sm);
+        {
+            std::scoped_lock guard(std::adopt_lock, ul, sl);
+        }
+        m.lock();
+        m.unlock();
+        sm.lock();
+        sm.unlock();
+    }
+
+    // lock_guard wrapping shared_lock (acquire & adopt).
+    {
+        std::shared_lock<std::shared_mutex> sl(sm, std::defer_lock);
+        {
+            std::lock_guard<std::shared_lock<std::shared_mutex>> guard(sl);
+        }
+        sm.lock();
+        sm.unlock();
+    }
+    {
+        std::shared_lock<std::shared_mutex> sl(sm);
+        {
+            std::lock_guard<std::shared_lock<std::shared_mutex>> guard(sl, std::adopt_lock);
+        }
+        sm.lock();
+        sm.unlock();
+    }
+
+    // unique_lock wrapping unique_lock: defer, lock/unlock, release, try_to_lock, branches.
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        {
+            std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::defer_lock);
+            m.lock();
+            m.unlock();
+            outer.lock();
+            outer.unlock();
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        {
+            std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+            (void)outer.release();
+        }
+        // ~inner() unlocks m cleanly on exit.
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::try_to_lock);
+        if (!outer.owns_lock()) {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner, std::try_to_lock);
+        if (!inner.owns_lock()) {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer;
+        if (cond) {
+            outer = std::unique_lock<std::unique_lock<std::mutex>>(inner);
+        } else {
+            inner.lock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> ul(m, std::try_to_lock);
+        if (!ul.owns_lock()) {
+            std::scoped_lock guard(ul);
+        }
+    }
+
+    // Multi-target rebound inner guard wrapped by scoped_lock.
+    {
+        std::unique_lock<std::mutex> ul;
+        if (cond) {
+            ul = std::unique_lock<std::mutex>(m, std::defer_lock);
+        } else {
+            ul = std::unique_lock<std::mutex>(m2, std::defer_lock);
+        }
+        {
+            std::scoped_lock guard(ul);
+        }
+        m.lock();
+        m.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    // Recursive mutex double-wrap cleans up both acquisitions on guard exit.
+    {
+        std::unique_lock<std::recursive_mutex> u1(rm, std::defer_lock);
+        std::unique_lock<std::recursive_mutex> u2(rm, std::defer_lock);
+        {
+            std::scoped_lock guard(u1, u2);
+        }
+        rm.lock();
+        rm.unlock();
+    }
+
+    // 3-level nested guard cleans up all levels.
+    {
+        std::unique_lock<std::mutex> l1(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> l2(l1, std::defer_lock);
+        {
+            std::scoped_lock l3(l2);
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // Member-field inner guard cleans up cleanly.
+    {
+        struct Holder {
+            std::unique_lock<std::mutex> ul;
+        };
+        Holder h{std::unique_lock<std::mutex>(m, std::defer_lock)};
+        {
+            std::scoped_lock guard(h.ul);
+        }
+        m.lock();
+        m.unlock();
+    }
+}
+
+// --- Thread 2 negative (must-diagnose) tests ---
+
+std::shared_mutex g_r28_sm;
+std::shared_timed_mutex g_r28_stm;
+std::timed_mutex g_r28_tm;
+std::mutex g_r28_m2;
+std::unique_lock<std::timed_mutex> g_r28_ul(g_r28_tm, std::defer_lock);
+std::shared_lock<std::shared_timed_mutex> g_r28_sl(g_r28_stm, std::defer_lock);
+pthread_rwlock_t g_r28_rwlock{};
+pthread_mutex_t g_r28_pmtx{};
+pthread_cond_t g_r28_cond{};
+pthread_spinlock_t g_r28_spin{};
+pthread_barrier_t g_r28_barrier{};
+pthread_once_t g_r28_once = 0;
+void r28_once_init() {}
+
+SAFECPP_SIGNAL_HANDLER void test_r28_signal_shared_trylock_bad(int) {
+    // Exact Codex repro: shared try_lock_shared + unlock_shared.
+    if (g_r28_sm.try_lock_shared()) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_sm.unlock_shared(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Timed shared mutex & timed mutex try_lock / unlock variants.
+    if (g_r28_stm.try_lock_shared_for(1)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_stm.unlock_shared(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_stm.try_lock_shared_until(2)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_stm.unlock_shared(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_tm.try_lock_for(1)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_tm.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_tm.try_lock_until(2)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_tm.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // unique_lock / shared_lock member lock / try_lock / unlock calls.
+    if (g_r28_ul.try_lock()) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_ul.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_ul.try_lock_for(1)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_ul.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_ul.try_lock_until(2)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_ul.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_sl.try_lock()) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_sl.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_sl.try_lock_for(1)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_sl.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    if (g_r28_sl.try_lock_until(2)) // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        g_r28_sl.unlock(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::lock / std::try_lock free functions and adopt_lock scoped_lock.
+    if (std::try_lock(g_sig_mtx, g_r28_m2) == -1) { // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        std::scoped_lock<std::mutex, std::mutex> adopted(std::adopt_lock, g_sig_mtx, g_r28_m2); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        (void)adopted;
+    }
+
+    // POSIX pthread_rwlock_* and other pthread sync functions.
+    struct timespec ts{0, 0};
+    (void)pthread_rwlock_init(&g_r28_rwlock, nullptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_rdlock(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_tryrdlock(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_timedrdlock(&g_r28_rwlock, &ts); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_wrlock(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_trywrlock(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_timedwrlock(&g_r28_rwlock, &ts); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_unlock(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_rwlock_destroy(&g_r28_rwlock); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_mutex_trylock(&g_r28_pmtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_cond_signal(&g_r28_cond); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_cond_broadcast(&g_r28_cond); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_spin_lock(&g_r28_spin); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_spin_trylock(&g_r28_spin); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_spin_unlock(&g_r28_spin); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_barrier_wait(&g_r28_barrier); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)pthread_once(&g_r28_once, r28_once_init); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+// --- Thread 2 positive (clean) tests ---
+
+void test_r28_non_signal_shared_trylock_ok() {
+    if (g_r28_sm.try_lock_shared()) {
+        g_r28_sm.unlock_shared();
+    }
+    if (g_r28_stm.try_lock_shared_for(1)) {
+        g_r28_stm.unlock_shared();
+    }
+    if (pthread_rwlock_tryrdlock(&g_r28_rwlock) == 0) {
+        (void)pthread_rwlock_unlock(&g_r28_rwlock);
+    }
+}
+
+SAFECPP_SIGNAL_HANDLER void test_r28_signal_safe_ok(int) {
+    g_sig_flag = 1;
+    if constexpr (false) {
+        if (g_r28_sm.try_lock_shared()) {
+            g_r28_sm.unlock_shared();
+        }
+    }
 }
 
 #pragma clang diagnostic pop

@@ -7377,4 +7377,246 @@ void test_r22_std_try_lock_ok(std::mutex& a, std::mutex& b) {
     b.unlock();
 }
 
+// ===========================================================================
+// Round 23: Preserve MaterializeTemporaryExpr lifetimes for reference escapes
+// (Codex P2 PRRT_kwDOWaTJHM7KSPJR)
+// ===========================================================================
+
+namespace {
+
+static int r23_global_int = 7;
+const int& r23_global_temp_ref = 42;
+
+struct R23Obj {
+    int x = 1;
+};
+
+struct R23String {
+    const char* data = nullptr;
+    R23String() = default;
+    R23String(const char* s) : data(s) {}
+    ~R23String() {}
+    operator std::basic_string_view<char>() const { return {data, 0}; }
+};
+
+struct R23RefHolder {
+    const int& r;
+};
+
+struct R23CtorHolder {
+    const int& r;
+    explicit R23CtorHolder(const int& x) : r(x) {}
+};
+
+struct R23Plain {
+    int x;
+};
+
+struct R23ArrBox {
+    int a[2];
+};
+
+R23Obj r23_make_obj() { return R23Obj{9}; }
+
+SAFECPP_SPAWN_THREAD void r23_spawn_ref(const int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r23_spawn_val(int x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r23_spawn_rval(int&& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r23_spawn_long_ref(const long& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r23_spawn_ptr(const int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r23_spawn_cstr(const char* s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r23_spawn_char_ref(const char& c) { (void)c; }
+template <size_t N>
+SAFECPP_SPAWN_THREAD void r23_spawn_carr_ref(const char (&arr)[N]) {
+    (void)arr;
+}
+SAFECPP_SPAWN_THREAD void r23_spawn_obj_ref(const R23Obj& o) { (void)o; }
+SAFECPP_SPAWN_THREAD void r23_spawn_str_ref(const R23String& s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r23_spawn_str_val(R23String s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r23_spawn_bstr_ref(const std::basic_string<char>& s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r23_spawn_bstr_val(std::basic_string<char> s) { (void)s; }
+SAFECPP_SPAWN_THREAD void r23_spawn_sv(std::basic_string_view<char> sv) { (void)sv; }
+SAFECPP_SPAWN_THREAD void r23_spawn_holder(R23RefHolder h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r23_spawn_holder_ref(const R23RefHolder& h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r23_spawn_ctor_holder(R23CtorHolder h) { (void)h; }
+SAFECPP_SPAWN_THREAD void r23_spawn_plain(R23Plain p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r23_spawn_rw(std::reference_wrapper<const int> rw) { (void)rw; }
+SAFECPP_SPAWN_THREAD void r23_spawn_default_ref(const int& x = 42) { (void)x; }
+SAFECPP_SPAWN_THREAD void r23_spawn_default_global_ref(const int& x = r23_global_int) { (void)x; }
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r23_spawn_cref_tpl(const T& x) {
+    (void)x;
+}
+
+template <typename T>
+SAFECPP_SPAWN_THREAD void r23_spawn_fwd_tpl(T&& x) {
+    (void)x;
+}
+
+struct R23SpawnCtor {
+    SAFECPP_SPAWN_THREAD explicit R23SpawnCtor(const int& x) { (void)x; }
+};
+
+void r23_thread_int_fn(int x) { (void)x; }
+void r23_thread_cref_fn(std::reference_wrapper<const int> rw) { (void)rw; }
+
+void r23_stash_ptr(const int*& out, const int& val) { out = &val; }
+
+}  // namespace
+
+void test_r23_materialized_temporary_escape_bad() {
+    // Exact Codex repros: direct temporary and lifetime-extended local reference.
+    r23_spawn_ref(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const int& value = 42;
+    r23_spawn_ref(value); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Pointer / address-of / alias derived from lifetime-extended local reference.
+    const int* p = &value;
+    r23_spawn_ptr(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ptr(&value); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const int& alias = value;
+    r23_spawn_ref(alias); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::cref / std::reference_wrapper targeting lifetime-extended local reference.
+    r23_spawn_rw(std::cref(value)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto rw = std::cref(value);
+    r23_spawn_rw(rw); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Lambda capturing lifetime-extended local reference by reference.
+    custom_spawn([&value] { (void)value; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn([&] { (void)value; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    custom_spawn([&r = value] { (void)r; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Indirect taint via helper lambda or out-param storing address of temporary.
+    const int* p2 = nullptr;
+    auto set_p2 = [&] { p2 = &value; };
+    set_p2();
+    r23_spawn_ptr(p2); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    const int* p3 = nullptr;
+    r23_stash_ptr(p3, 42);
+    r23_spawn_ptr(p3); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Materialized objects, strings, members, rvalue-ref lifetime extension.
+    auto&& rr = r23_make_obj();
+    r23_spawn_obj_ref(rr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_obj_ref(r23_make_obj()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ref(r23_make_obj().x); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const int& member_ref = r23_make_obj().x;
+    r23_spawn_ref(member_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ptr(&member_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    r23_spawn_str_ref(R23String("hi")); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_str_ref("hi"); // expected-warning {{stack address or local reference passed across thread boundary}}
+    const R23String& str_ref = "hi";
+    r23_spawn_str_ref(str_ref); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_bstr_ref(std::basic_string<char>{}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_sv(R23String("hi")); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Struct / constructor holding a reference to a temporary.
+    r23_spawn_holder(R23RefHolder{42}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_holder_ref(R23RefHolder{r23_global_int}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R23RefHolder local_holder{42};
+    r23_spawn_holder(local_holder); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ref(local_holder.r); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ctor_holder(R23CtorHolder(42)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Temporary arrays and array members decaying / subscripting.
+    r23_spawn_ptr(R23ArrBox{1, 2}.a); // expected-warning {{stack address or local reference passed across thread boundary}}
+    using IntArr = int[2];
+    r23_spawn_ptr(IntArr{1, 2}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ref(IntArr{1, 2}[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Casts, std::move, implicit conversion temporary, default arg, ctor, template.
+    r23_spawn_ref(static_cast<const int&>(42)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_ref(std::move(42)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_long_ref(r23_global_int); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_default_ref(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r23_spawn_cref_tpl(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R23SpawnCtor sc1(42); // expected-warning {{stack address or local reference passed across thread boundary}}
+    R23SpawnCtor sc2(value); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)sc1;
+    (void)sc2;
+
+    // Detached std::thread with lifetime-extended local reference.
+    std::thread t1([&value] { (void)value; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    t1.detach();
+    std::thread t2(r23_thread_cref_fn, std::cref(value)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    t2.detach();
+
+    // Nested lambda referencing outer lifetime-extended local reference.
+    auto outer = [&value] {
+        r23_spawn_ref(value); // expected-warning {{stack address or local reference passed across thread boundary}}
+    };
+    outer();
+}
+
+void test_r23_materialized_temporary_escape_ok(const int& param_ref) {
+    // By-value parameters copy/move; no dangling reference to temporary.
+    r23_spawn_val(42);
+    const int& value = 42;
+    r23_spawn_val(value);
+    r23_spawn_str_val("hi");
+    r23_spawn_str_val(R23String("hi"));
+    const R23String& str_ref = "hi";
+    r23_spawn_str_val(str_ref);
+    r23_spawn_bstr_val(std::basic_string<char>{});
+    r23_spawn_plain(R23Plain{42});
+    r23_spawn_holder(R23RefHolder{r23_global_int});
+
+    // Forwarding / rvalue-reference parameters and std::thread value args.
+    r23_spawn_rval(42);
+    r23_spawn_fwd_tpl(42);
+    r23_spawn_fwd_tpl(R23String("hi"));
+    std::thread t(r23_thread_int_fn, 42);
+    t.detach();
+
+    // String literals have static storage duration.
+    r23_spawn_cstr("hi");
+    r23_spawn_carr_ref("hi");
+    r23_spawn_char_ref("hi"[0]);
+    std::basic_string_view<char> lit_sv{"hi", 2};
+    r23_spawn_sv(lit_sv);
+
+    // Static, thread_local, and global lifetime-extended temporaries.
+    static const int& s_ref = 42;
+    r23_spawn_ref(s_ref);
+    r23_spawn_ptr(&s_ref);
+    r23_spawn_rw(std::cref(s_ref));
+    const int& s_alias = s_ref;
+    r23_spawn_ref(s_alias);
+
+    thread_local const int& tl_ref = 42;
+    r23_spawn_ref(tl_ref);
+
+    r23_spawn_ref(r23_global_temp_ref);
+    r23_spawn_ptr(&r23_global_temp_ref);
+
+    static const R23String& s_str = "hi";
+    r23_spawn_str_ref(s_str);
+    r23_spawn_sv(s_str);
+
+    static const R23Obj& s_obj = r23_make_obj();
+    r23_spawn_obj_ref(s_obj);
+    r23_spawn_ref(s_obj.x);
+
+    static R23RefHolder s_holder{42};
+    r23_spawn_holder(s_holder);
+    r23_spawn_ref(s_holder.r);
+
+    // Lambda capturing lifetime-extended local reference BY VALUE is safe.
+    custom_spawn([value] { (void)value; });
+    custom_spawn([v = value] { (void)v; });
+
+    // Default ref pointing to global, and caller-supplied ref parameter.
+    r23_spawn_default_global_ref();
+    r23_spawn_ref(param_ref);
+
+    // Nested lambda referencing outer static lifetime-extended reference.
+    auto outer = [] {
+        r23_spawn_ref(s_ref);
+    };
+    outer();
+}
+
 #pragma clang diagnostic pop

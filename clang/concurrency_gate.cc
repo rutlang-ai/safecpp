@@ -219,14 +219,12 @@ bool is_adopt_or_defer_lock_tag(QualType ty, bool& is_adopt, bool& is_defer) {
     return is_lock_tag_type(ty, is_adopt, is_defer, is_try) && (is_adopt || is_defer);
 }
 
-const Expr* strip_wrappers(const Expr* e) {
+const Expr* strip_wrappers_keep_mte(const Expr* e) {
     while (e) {
         if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
             e = ewc->getSubExpr();
         } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
             e = bte->getSubExpr();
-        } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
-            e = mte->getSubExpr();
         } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
             e = p->getSubExpr();
         } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
@@ -238,7 +236,35 @@ const Expr* strip_wrappers(const Expr* e) {
     return e;
 }
 
+const Expr* strip_wrappers(const Expr* e) {
+    while (e) {
+        e = strip_wrappers_keep_mte(e);
+        if (const auto* mte = dyn_cast_or_null<MaterializeTemporaryExpr>(e)) {
+            e = mte->getSubExpr();
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
 // Strip wrappers plus explicit casts to void* / const void* (used for pthread_create).
+const Expr* strip_void_ptr_casts_keep_mte(const Expr* e) {
+    while (e) {
+        e = strip_wrappers_keep_mte(e);
+        if (!e) break;
+        if (const auto* ce = dyn_cast<ExplicitCastExpr>(e)) {
+            QualType dst = ce->getType().getCanonicalType();
+            if (dst->isVoidPointerType()) {
+                e = ce->getSubExpr();
+                continue;
+            }
+        }
+        break;
+    }
+    return e;
+}
+
 const Expr* strip_void_ptr_casts(const Expr* e) {
     while (e) {
         e = strip_wrappers(e);
@@ -253,6 +279,12 @@ const Expr* strip_void_ptr_casts(const Expr* e) {
         break;
     }
     return e;
+}
+
+bool is_local_materialized_temporary(const MaterializeTemporaryExpr* mte) {
+    if (!mte) return false;
+    const StorageDuration sd = mte->getStorageDuration();
+    return sd == SD_FullExpression || sd == SD_Automatic;
 }
 
 const CXXRecordDecl* get_member_call_receiver_record(const CXXMemberCallExpr* mce) {
@@ -1136,8 +1168,17 @@ bool expr_is_local_stack_lvalue(const Expr* e,
                                 unsigned depth = 0,
                                 const StackProvContext* prov = nullptr) {
     if (!e || depth > 8) return false;
-    e = strip_wrappers(e);
+    e = strip_wrappers_keep_mte(e);
     if (!e) return false;
+    if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+        return is_local_materialized_temporary(mte);
+    }
+    if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+        if (ece->isGLValue()) {
+            return expr_is_local_stack_lvalue(ece->getSubExpr(), depth + 1, prov);
+        }
+        return false;
+    }
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
         return expr_is_local_stack_lvalue(die->getExpr(), depth + 1, prov);
     }
@@ -1175,6 +1216,16 @@ bool expr_is_local_stack_lvalue(const Expr* e,
         }
         return false;
     }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() &&
+            (fn->getName() == "move" || fn->getName() == "forward" ||
+             fn->getName() == "as_const") &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            return expr_is_local_stack_lvalue(call->getArg(0), depth + 1, prov);
+        }
+        return false;
+    }
     if (const auto* me = dyn_cast<MemberExpr>(e)) {
         const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
         if (!fd) return false;
@@ -1200,7 +1251,7 @@ bool expr_is_local_stack_lvalue(const Expr* e,
         return expr_points_to_local_stack(me->getBase(), depth + 1, prov);
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-        const Expr* base = strip_wrappers(ase->getBase());
+        const Expr* base = strip_wrappers_keep_mte(ase->getBase());
         if (!base) return false;
         if (base->getType()->isArrayType()) {
             return expr_is_local_stack_lvalue(base, depth + 1, prov);
@@ -1232,8 +1283,14 @@ bool expr_points_to_local_stack(const Expr* e,
                                 unsigned depth,
                                 const StackProvContext* prov) {
     if (!e || depth > 8) return false;
-    e = strip_void_ptr_casts(e);
+    e = strip_void_ptr_casts_keep_mte(e);
     if (!e) return false;
+    if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+        if (mte->getType()->isArrayType()) {
+            return is_local_materialized_temporary(mte);
+        }
+        return expr_points_to_local_stack(mte->getSubExpr(), depth + 1, prov);
+    }
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
         return expr_points_to_local_stack(die->getExpr(), depth + 1, prov);
     }
@@ -1568,7 +1625,8 @@ AggTaintSet eval_agg_taint(const Expr* e,
         }
         if (is_tracked_view_type(ty)) {
             if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
-                const Expr* obj = strip_wrappers(mce->getImplicitObjectArgument());
+                const Expr* raw_obj = mce->getImplicitObjectArgument();
+                const Expr* obj = strip_wrappers(raw_obj);
                 if (obj) {
                     const QualType obj_ty = obj->getType().getNonReferenceType();
                     if (is_tracked_view_type(obj_ty)) {
@@ -1576,7 +1634,7 @@ AggTaintSet eval_agg_taint(const Expr* e,
                             result.insert(FieldPath{});
                         }
                     } else if (obj_ty->isRecordType() &&
-                               expr_is_local_stack_lvalue(obj, depth + 1, prov)) {
+                               expr_is_local_stack_lvalue(raw_obj, depth + 1, prov)) {
                         result.insert(FieldPath{});
                     }
                 }
@@ -1742,13 +1800,13 @@ AggTaintSet eval_agg_taint(const Expr* e,
                     break;
                 }
             } else if (is_view && aty->isRecordType()) {
-                if (expr_is_local_stack_lvalue(sa, depth + 1, prov)) {
+                if (expr_is_local_stack_lvalue(a, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
             } else if (has_ref_field && cd && i < cd->getNumParams() &&
                        cd->getParamDecl(i)->getType()->isLValueReferenceType()) {
-                if (expr_is_local_stack_lvalue(sa, depth + 1, prov)) {
+                if (expr_is_local_stack_lvalue(a, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
@@ -4626,7 +4684,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
-                              : (expr_is_local_stack_lvalue(stripped) ||
+                              : (expr_is_local_stack_lvalue(arg) ||
                                  expr_agg_carries_local_stack(stripped, context)))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
@@ -4679,7 +4737,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 (has_cfg_prov ? cfg_it->second.ptr_local
-                              : expr_points_to_local_stack(stripped))) {
+                              : expr_points_to_local_stack(arg))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
             return;
@@ -7991,8 +8049,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!stripped || stripped->isTypeDependent()) return;
 
         ArgStackProv& dst = cfg_arg_prov[arg];
-        dst.lval_local |= expr_is_local_stack_lvalue(stripped, 0, &prov_ctx);
-        dst.ptr_local |= expr_points_to_local_stack(stripped, 0, &prov_ctx);
+        dst.lval_local |= expr_is_local_stack_lvalue(arg, 0, &prov_ctx);
+        dst.ptr_local |= expr_points_to_local_stack(arg, 0, &prov_ctx);
         const Expr* ref_inner = nullptr;
         const Expr* rw_expr = is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
         dst.rw_local |= expr_ref_wrapper_targets_local_stack(rw_expr, 0, &prov_ctx);
@@ -8040,7 +8098,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (has_param && callee && param_idx < callee->getNumParams()) {
             const QualType pty = callee->getParamDecl(param_idx)->getType();
             if (pty->isReferenceType()) {
-                return expr_is_local_stack_lvalue(stripped, 0, &prov_ctx);
+                return expr_is_local_stack_lvalue(arg, 0, &prov_ctx);
             }
         }
         return false;
@@ -8755,7 +8813,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const bool is_tracked = is_tracked_slot_type(context, vd->getType());
                     if (cap.getCaptureKind() == LCK_ByRef && is_tracked) {
                         ref_tracked.push_back(canon);
-                    } else if (cap.getCaptureKind() == LCK_ByRef && is_local_stack_var(vd)) {
+                    } else if (cap.getCaptureKind() == LCK_ByRef &&
+                               (is_local_stack_var(vd) ||
+                                (vd->getType()->isReferenceType() &&
+                                 state.ref_prov.lookup(canon)))) {
                         has_other_local = true;
                     } else if (cap.getCaptureKind() == LCK_ByCopy &&
                                is_tracked_ptr_type(vd->getType()) &&

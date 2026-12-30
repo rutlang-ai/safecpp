@@ -160,14 +160,29 @@ public:
 // Check 2 Helpers: Object Slicing
 // ============================================================================
 
+bool is_std_slicing_passthrough_call(const CallExpr* call) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || isa<CXXMethodDecl>(fn) || !fn->getIdentifier() || !fn->isInStdNamespace()) {
+        return false;
+    }
+    const llvm::StringRef name = fn->getName();
+    if (name == "addressof") {
+        return fn->getReturnType()->isPointerType();
+    }
+    if (!fn->getReturnType()->isReferenceType()) return false;
+    return name == "move" || name == "forward" || name == "as_const" ||
+           name == "move_if_noexcept" || name == "forward_like";
+}
+
 bool has_derived_to_base_conversion(const Expr* expr, unsigned depth = 0) {
-    if (!expr || depth > 16) return false;
+    if (!expr || depth > 32) return false;
     if (const auto* cast = dyn_cast<CastExpr>(expr)) {
         const CastKind ck = cast->getCastKind();
         if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
             return true;
         }
-        if (ck == CK_NoOp) {
+        if (ck == CK_NoOp || ck == CK_LValueToRValue) {
             return has_derived_to_base_conversion(cast->getSubExpr(), depth + 1);
         }
         return false;
@@ -178,11 +193,64 @@ bool has_derived_to_base_conversion(const Expr* expr, unsigned depth = 0) {
     if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(expr)) {
         return has_derived_to_base_conversion(bte->getSubExpr(), depth + 1);
     }
-    if (const auto* cleanups = dyn_cast<ExprWithCleanups>(expr)) {
-        return has_derived_to_base_conversion(cleanups->getSubExpr(), depth + 1);
+    if (const auto* fe = dyn_cast<FullExpr>(expr)) {
+        return has_derived_to_base_conversion(fe->getSubExpr(), depth + 1);
     }
     if (const auto* paren = dyn_cast<ParenExpr>(expr)) {
         return has_derived_to_base_conversion(paren->getSubExpr(), depth + 1);
+    }
+    if (const auto* ove = dyn_cast<OpaqueValueExpr>(expr)) {
+        return has_derived_to_base_conversion(ove->getSourceExpr(), depth + 1);
+    }
+    if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+        return has_derived_to_base_conversion(dae->getExpr(), depth + 1);
+    }
+    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(expr)) {
+        return has_derived_to_base_conversion(die->getExpr(), depth + 1);
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(expr)) {
+        if (ile->isTransparent() && ile->getNumInits() == 1) {
+            return has_derived_to_base_conversion(ile->getInit(0), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr)) {
+        return has_derived_to_base_conversion(cond->getTrueExpr(), depth + 1) ||
+               has_derived_to_base_conversion(cond->getFalseExpr(), depth + 1);
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(expr)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return has_derived_to_base_conversion(bo->getRHS(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* choose = dyn_cast<ChooseExpr>(expr)) {
+        if (!choose->isConditionDependent()) {
+            return has_derived_to_base_conversion(choose->getChosenSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* gse = dyn_cast<GenericSelectionExpr>(expr)) {
+        if (!gse->isResultDependent()) {
+            return has_derived_to_base_conversion(gse->getResultExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(expr)) {
+        const UnaryOperatorKind op = uo->getOpcode();
+        if (op == UO_Deref || op == UO_AddrOf) {
+            return has_derived_to_base_conversion(uo->getSubExpr(), depth + 1);
+        }
+        return false;
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(expr)) {
+        return has_derived_to_base_conversion(ase->getBase(), depth + 1);
+    }
+    if (const auto* call = dyn_cast<CallExpr>(expr)) {
+        if (is_std_slicing_passthrough_call(call)) {
+            return has_derived_to_base_conversion(call->getArg(0), depth + 1);
+        }
+        return false;
     }
     return false;
 }
@@ -17156,17 +17224,65 @@ public:
         return true;
     }
 
-    // Check 2a: Object slicing via copy/move constructor.
-    bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
-        if (expr->getConstructionKind() != CXXConstructionKind::Complete) return true;
+    void check_slicing_construct(const CXXConstructExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return;
+        if (expr->getConstructionKind() != CXXConstructionKind::Complete) return;
 
         const CXXConstructorDecl* ctor = expr->getConstructor();
-        if (!ctor || !ctor->isCopyOrMoveConstructor()) return true;
-        if (expr->getNumArgs() < 1) return true;
+        if (!ctor || !ctor->isCopyOrMoveConstructor()) return;
+        if (expr->getNumArgs() < 1) return;
 
         if (has_derived_to_base_conversion(expr->getArg(0))) {
             report(expr->getExprLoc(), expr->getSourceRange(), kObjectSlicing, kWarnObjectSlicing);
+        }
+    }
+
+    void check_slicing_init_list_elem(const Expr* init, unsigned depth = 0) {
+        if (!init || depth > 16) return;
+        while (init) {
+            if (const auto* fe = dyn_cast<FullExpr>(init)) {
+                init = fe->getSubExpr();
+                continue;
+            }
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(init)) {
+                init = bte->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(init)) {
+                init = mte->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        if (!init) return;
+        if (const auto* ctor_expr = dyn_cast<CXXConstructExpr>(init)) {
+            check_slicing_construct(ctor_expr);
+            return;
+        }
+        if (const auto* nested_ile = dyn_cast<InitListExpr>(init)) {
+            const InitListExpr* sem =
+                nested_ile->isSemanticForm() ? nested_ile : nested_ile->getSemanticForm();
+            if (!sem) sem = nested_ile;
+            for (const Expr* elem : sem->inits()) {
+                check_slicing_init_list_elem(elem, depth + 1);
+            }
+        }
+    }
+
+    // Check 2a: Object slicing via copy/move constructor.
+    bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
+        check_slicing_construct(expr);
+        return true;
+    }
+
+    // Check 2a (aggregate/array init lists): RecursiveASTVisitor traverses only the syntactic
+    // InitListExpr form, whereas element copy/move CXXConstructExprs live in the semantic form.
+    bool VisitInitListExpr(const InitListExpr* expr) {
+        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        const InitListExpr* sem = expr->getSemanticForm();
+        if (!sem || sem == expr) return true;
+        for (const Expr* elem : sem->inits()) {
+            check_slicing_init_list_elem(elem);
         }
         return true;
     }

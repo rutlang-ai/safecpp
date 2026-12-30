@@ -22672,6 +22672,358 @@ void test_r59_subbyte_bitint_vector_padding(const PacketBI4Vec4& pkt, unsigned c
 
 }  // namespace r59_vector_padding_leaks
 
+namespace r60_slicing_conditionals {
+
+struct B {
+    int x = 0;
+    bool ok() const { return x != 0; }
+    explicit operator bool() const { return x != 0; }
+};
+
+struct D : B {
+    int y = 1;
+};
+
+struct GD : D {
+    int z = 2;
+};
+
+struct VB {
+    int x = 0;
+};
+
+struct VD : virtual VB {
+    int y = 1;
+};
+
+struct M1 {
+    int a = 0;
+};
+
+struct M2 {
+    int b = 0;
+};
+
+struct MD : M1, M2 {
+    int c = 1;
+};
+
+struct PtrWrapper {
+    B* ptr = nullptr;
+};
+
+struct BaseFieldHolder {
+    B m;
+};
+
+struct RefFieldHolder {
+    B& ref;
+};
+
+struct DerivedWithBaseField : B {
+    B own_base;
+    int y = 1;
+};
+
+void side_effect();
+void take_b_by_value(B b) { (void)b; }
+void take_b_by_ref(const B& b) { (void)b; }
+B make_base_from_ref(const B& b) { return b; }
+
+// Exact Codex reproducer & return-by-value conditional slicing regressions.
+B return_cond_base_derived(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : d;
+}
+
+B return_cond_derived_base(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? d : b;
+}
+
+B return_cond_nested(bool f1, bool f2, B& b1, B& b2, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return f1 ? b1 : (f2 ? b2 : d);
+}
+
+B return_cond_both_derived(bool flag, D& d1, D& d2) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? d1 : d2;
+}
+
+B return_cond_both_nested_slice(bool f1, bool f2, bool f3, B& b, D& d1, GD& d2) {
+    // Both arms slice; must emit a single diagnostic.
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return f1 ? (f2 ? b : d1) : (f3 ? b : d2);
+}
+
+B return_cond_move_arms(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? std::move(b) : std::move(d);
+}
+
+B return_cond_move_wrap(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return std::move(flag ? b : d);
+}
+
+B return_cond_as_const_wrap(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return std::as_const(flag ? b : d);
+}
+
+B return_cond_forward_wrap(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return std::forward<B&>(flag ? b : d);
+}
+
+B return_cond_move_if_noexcept_wrap(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return std::move_if_noexcept(flag ? b : d);
+}
+
+B return_cond_prval(bool flag) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? B{} : D{};
+}
+
+B return_cond_lval_prval(bool flag, B& b) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : D{};
+}
+
+B return_cond_prval_lval(bool flag, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? B{} : d;
+}
+
+B return_cond_throw_arm(bool flag, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? d : throw 1;
+}
+
+B return_cond_throw_nested_true(bool f1, bool f2, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return f1 ? (f2 ? b : d) : throw 1;
+}
+
+B return_cond_throw_nested_false(bool f1, bool f2, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return f1 ? throw 1 : (f2 ? b : d);
+}
+
+B return_bco_base_derived(B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return b ?: d;
+}
+
+B return_bco_derived_base(D& d, B& b) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return d ?: b;
+}
+
+B return_bco_nested_true(bool flag, B& b1, B& b2, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return (flag ? b1 : d) ?: b2;
+}
+
+B return_comma_derived(D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return (side_effect(), d);
+}
+
+B return_comma_cond(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return (side_effect(), flag ? b : d);
+}
+
+B return_cond_comma_arm(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : (side_effect(), d);
+}
+
+B return_choose_slice(bool flag, B& b1, B& b2, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return __builtin_choose_expr(0, b1, flag ? b2 : d);
+}
+
+B return_deref_ptr_cond(bool flag, B* bp, D* dp) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return *(flag ? bp : dp);
+}
+
+B return_subscr_ptr_cond(bool flag, B* bp, D* dp) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return (flag ? bp : dp)[0];
+}
+
+B return_addr_deref_cond(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return *(&(flag ? b : d));
+}
+
+B return_addressof_deref_cond(bool flag, B& b, D& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return *std::addressof(flag ? b : d);
+}
+
+VB return_virt_cond(bool flag, VB& b, VD& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : d;
+}
+
+M2 return_mi_cond(bool flag, M2& b, MD& d) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : d;
+}
+
+template <typename T>
+B return_cond_template_bad(bool flag, B& b, T& other) {
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    return flag ? b : other;
+}
+
+template <typename T>
+B return_cond_template_ok(bool flag, B& b, T& other) {
+    return flag ? b : other;
+}
+
+// Negative controls: reference returns must NOT warn.
+B& return_ref_cond(bool flag, B& b, D& d) {
+    return flag ? b : d;
+}
+
+const B& return_cref_cond(bool flag, B& b, D& d) {
+    return flag ? b : d;
+}
+
+B return_base_only_cond(bool flag, B& b1, B& b2) {
+    return flag ? b1 : b2;
+}
+
+void test_r60_slicing_contexts(bool flag,
+                               bool flag2,
+                               B& b1,
+                               B& b2,
+                               D& d1,
+                               D& d2,
+                               GD& gd,
+                               B* bp1,
+                               B* bp2,
+                               D* dp,
+                               DerivedWithBaseField& dwbf,
+                               std::vector<B>& vec) {
+    // Positive: initialization, assignment, parameter passing, array/aggregate/new/lambda/vector.
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B init_copy = flag ? b1 : d1;
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B init_direct(flag ? b1 : d1);
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B init_list{flag ? b1 : d1};
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B init_move_arms = flag ? std::move(b1) : std::move(d1);
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B init_move_wrap = std::move(flag ? b1 : d1);
+
+    B dst;
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    dst = flag ? b1 : d1;
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    dst = {flag ? b1 : d1};
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    dst.operator=(flag ? b1 : d1);
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    dst = flag ? std::move(b1) : std::move(d1);
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    dst = flag ? B{} : D{};
+
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    take_b_by_value(flag ? b1 : d1);
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B arr[] = {flag ? b1 : d1};
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    BaseFieldHolder holder{flag ? b1 : d1};
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    B* heap_b = new B(flag ? b1 : d1);
+    delete heap_b;
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    auto lam = [x = flag ? b1 : d1]() { (void)x; };
+    lam();
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    vec.push_back(flag ? B{} : D{});
+    // expected-warning@+1 {{object slicing drops derived subobject when copying or assigning by value}}
+    std::vector<B> vec_init = {flag ? b1 : d1};
+
+    (void)return_cond_template_bad(flag, b1, d1);
+    (void)return_cond_template_bad(flag, b1, gd);
+    (void)return_cond_template_ok(flag, b1, b2);
+
+    // Negative controls: reference bindings, base-only conditionals, derived-to-derived,
+    // non-value-producing DerivedToBase (condition / comma LHS / untaken choose arm / index),
+    // member/call results, and non-transparent aggregate init.
+    B& ref = flag ? b1 : d1;
+    const B& cref = flag ? b1 : d1;
+    RefFieldHolder ref_holder{flag ? b1 : d1};
+    take_b_by_ref(flag ? b1 : d1);
+    B ok_base_cond = flag ? b1 : b2;
+    B ok_base_move_arms = flag ? std::move(b1) : std::move(b2);
+    B ok_base_move_wrap = std::move(flag ? b1 : b2);
+    B ok_base_as_const = std::as_const(flag ? b1 : b2);
+    B ok_base_bco = b1 ?: b2;
+    B ok_base_throw = flag ? b1 : throw 1;
+    B ok_base_ptr = *(flag ? bp1 : bp2);
+    B ok_base_subscr = (flag ? bp1 : bp2)[0];
+    dst = flag ? b1 : b2;
+    dst = {flag ? b1 : b2};
+
+    D ok_der_cond = flag ? d1 : d2;
+    D ok_der_bco = d1 ?: d2;
+    D ok_downcast = static_cast<D&>(flag ? b1 : d1);
+
+    B ok_pred_only = d1.ok() ? b1 : b2;
+    B ok_comma_lhs = (take_b_by_ref(d1), b1);
+    B ok_choose_untaken = __builtin_choose_expr(1, b1, flag ? b2 : d1);
+    B ok_subscr_idx = bp1[d1.x];
+    B ok_member = flag ? b1 : dwbf.own_base;
+    B ok_call = flag ? b1 : make_base_from_ref(d1);
+    PtrWrapper pw{};
+    pw = {&d1};
+
+    (void)flag2;
+    (void)dp;
+    (void)init_copy;
+    (void)init_direct;
+    (void)init_list;
+    (void)init_move_arms;
+    (void)init_move_wrap;
+    (void)arr;
+    (void)holder;
+    (void)vec_init;
+    (void)ref;
+    (void)cref;
+    (void)ref_holder;
+    (void)ok_base_cond;
+    (void)ok_base_move_arms;
+    (void)ok_base_move_wrap;
+    (void)ok_base_as_const;
+    (void)ok_base_bco;
+    (void)ok_base_throw;
+    (void)ok_base_ptr;
+    (void)ok_base_subscr;
+    (void)ok_der_cond;
+    (void)ok_der_bco;
+    (void)ok_downcast;
+    (void)ok_pred_only;
+    (void)ok_comma_lhs;
+    (void)ok_choose_untaken;
+    (void)ok_subscr_idx;
+    (void)ok_member;
+    (void)ok_call;
+    (void)pw;
+}
+
+}  // namespace r60_slicing_conditionals
+
 
 
 

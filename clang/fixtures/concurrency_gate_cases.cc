@@ -32,6 +32,16 @@ constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
     return static_cast<typename remove_reference<T>::type&&>(t);
 }
 
+template <typename T>
+constexpr T&& forward(typename remove_reference<T>::type& t) noexcept {
+    return static_cast<T&&>(t);
+}
+
+template <typename T>
+constexpr T&& forward(typename remove_reference<T>::type&& t) noexcept {
+    return static_cast<T&&>(t);
+}
+
 template <typename T, typename U>
 inline constexpr bool is_same_v = false;
 template <typename T>
@@ -477,6 +487,29 @@ template <typename F, typename... Args>
 future<void> async(launch, F&&, Args&&...) {
     return {};
 }
+
+template <typename Sig>
+struct move_only_function;
+
+template <typename R, typename... Args>
+struct move_only_function<R(Args...)> {
+    move_only_function() noexcept = default;
+    move_only_function(decltype(nullptr)) noexcept {}
+    move_only_function(const move_only_function&) = delete;
+    move_only_function(move_only_function&&) noexcept = default;
+    move_only_function& operator=(move_only_function&&) noexcept = default;
+    move_only_function& operator=(decltype(nullptr)) noexcept { return *this; }
+    template <typename F>
+    move_only_function(F&&) {}
+    template <typename F>
+    move_only_function& operator=(F&&) {
+        return *this;
+    }
+    ~move_only_function() {}
+    R operator()(Args...) {
+        if constexpr (!is_same_v<R, void>) return R{};
+    }
+};
 
 enum class memory_order : int {
     relaxed = 0,
@@ -8510,7 +8543,8 @@ void r26_consume_val(F f) {
 
 template <typename F>
 void r26_consume_rval(F&& f) {
-    (void)f;
+    auto local = std::move(f);
+    (void)local;
 }
 
 void r26_unlock_helper(std::unique_lock<std::mutex>& lk) {
@@ -13425,6 +13459,432 @@ void test_r38_ref_wrapper_explicit_assign_bad() {
     auto rw = std::ref(g_val);
     rw.operator=(std::ref(local));
     std::thread([rw]() { (void)rw.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// =========================================================================
+// Round 39:
+// Preserve guard ownership when binding an rvalue reference / forwarding
+// reference unless the callee is proven to consume, transfer, or release it.
+// =========================================================================
+
+struct R39Holder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R39Holder2 {
+    std::unique_lock<std::mutex> g1;
+    std::unique_lock<std::mutex> g2;
+};
+
+void r39_ext_holder(R39Holder&& h);
+void r39_ext_lock(std::unique_lock<std::mutex>&& lk);
+
+namespace {
+
+template <class F>
+void r39_inspect(F&& f) {
+    (void)f;
+}
+
+template <class F>
+void r39_fwd_inspect(F&& f) {
+    r39_inspect(std::forward<F>(f));
+}
+
+void r39_inspect_holder_rref(R39Holder&& h) {
+    (void)h;
+}
+
+void r39_inspect_lock_rref(std::unique_lock<std::mutex>&& lk) {
+    (void)lk;
+}
+
+template <class F>
+void r39_maybe_consume(F&& f, bool cond) {
+    if (cond) {
+        auto local = std::move(f);
+        (void)local;
+    }
+}
+
+void r39_take_only_g1(R39Holder2&& h) {
+    auto lk = std::move(h.g1);
+    (void)lk;
+}
+
+template <class F>
+F r39_passthrough(F&& f) {
+    return std::move(f);
+}
+
+template <class F>
+F r39_passthrough_two_hop(F&& f) {
+    auto l1 = std::move(f);
+    auto l2 = std::move(l1);
+    return l2;
+}
+
+template <class F>
+void r39_take_val(F f) {
+    (void)f;
+}
+
+template <class F>
+void r39_consume(F&& f) {
+    auto local = std::move(f);
+    (void)local;
+}
+
+template <class F>
+void r39_consume_two_hop(F&& f) {
+    auto l1 = std::move(f);
+    auto l2 = std::move(l1);
+    (void)l2;
+}
+
+template <class F>
+void r39_fwd_take_val(F&& f) {
+    r39_take_val(std::forward<F>(f));
+}
+
+template <class F>
+void r39_fwd_consume(F&& f) {
+    r39_consume(std::forward<F>(f));
+}
+
+template <class F>
+void r39_consume_both(F&& f, bool cond) {
+    if (cond) {
+        auto local = std::move(f);
+        (void)local;
+    } else {
+        r39_take_val(std::move(f));
+    }
+}
+
+struct R39InspectorCtor {
+    template <class F>
+    explicit R39InspectorCtor(F&& f) {
+        (void)f;
+    }
+};
+
+template <class F>
+struct R39Box {
+    F fn;
+    explicit R39Box(F&& f) : fn(std::move(f)) {}
+};
+
+struct R39TransientCtor {
+    template <class F>
+    explicit R39TransientCtor(F&& f) {
+        auto local = std::move(f);
+        (void)local;
+    }
+};
+
+void r39_submit_mof(std::move_only_function<void()> fn) {
+    (void)fn;
+}
+
+}  // namespace
+
+// --- Positive (must warn on double-lock) ---
+
+// Exact Codex P2 reproducer: forwarding-reference inspect does not consume task.
+void test_r39_codex_repro_inspect_rref_double_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    r39_inspect(std::move(task));
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r39_explicit_rref_and_generic_lambda_inspect_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)] {};
+    auto inspect_lam = [](auto&& f) { (void)f; };
+    inspect_lam(std::move(task));
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r39_forward_and_cast_and_standalone_move_bad(std::mutex& m1,
+                                                       std::mutex& m2,
+                                                       std::mutex& m3) {
+    auto t1 = [g = std::unique_lock<std::mutex>(m1)] {};
+    r39_inspect(std::forward<decltype(t1)>(t1));
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    auto t2 = [g = std::unique_lock<std::mutex>(m2)] {};
+    r39_inspect(static_cast<decltype(t2)&&>(t2));
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    auto t3 = [g = std::unique_lock<std::mutex>(m3)] {};
+    (void)std::move(t3);
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+}
+
+void test_r39_fwd_inspect_and_maybe_consume_bad(std::mutex& m1, std::mutex& m2, bool cond) {
+    auto t1 = [g = std::unique_lock<std::mutex>(m1)] {};
+    r39_fwd_inspect(std::move(t1));
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    auto t2 = [g = std::unique_lock<std::mutex>(m2)] {};
+    r39_maybe_consume(std::move(t2), cond);
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r39_shared_lock_capture_inspect_bad(std::shared_mutex& sm) {
+    auto task = [g = std::shared_lock<std::shared_mutex>(sm)] {};
+    r39_inspect(std::move(task));
+    sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    sm.unlock();
+}
+
+void test_r39_holder_non_consuming_rref_and_ext_bad(std::mutex& m1,
+                                                    std::mutex& m2,
+                                                    std::mutex& m3,
+                                                    std::mutex& m4) {
+    R39Holder h1{std::unique_lock<std::mutex>(m1)};
+    r39_inspect_holder_rref(std::move(h1));
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    R39Holder h2{std::unique_lock<std::mutex>(m2)};
+    r39_ext_holder(std::move(h2));
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    R39Holder h3{std::unique_lock<std::mutex>(m3)};
+    r39_inspect_lock_rref(std::move(h3.g));
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+
+    std::unique_lock<std::mutex> lk(m4);
+    r39_ext_lock(std::move(lk));
+    m4.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m4.unlock();
+}
+
+void test_r39_partial_member_move_preserves_other_member_bad(std::mutex& m1, std::mutex& m2) {
+    R39Holder2 h{std::unique_lock<std::mutex>(m1), std::unique_lock<std::mutex>(m2)};
+    r39_take_only_g1(std::move(h));
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r39_ctors_passthrough_invoke_and_mof_alive_bad(std::mutex& m1,
+                                                         std::mutex& m2,
+                                                         std::mutex& m3,
+                                                         std::mutex& m4,
+                                                         std::mutex& m5,
+                                                         std::mutex& m6) {
+    auto t1 = [g = std::unique_lock<std::mutex>(m1)] {};
+    R39InspectorCtor ins(std::move(t1));
+    (void)ins;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    auto t2 = [g = std::unique_lock<std::mutex>(m2)] {};
+    R39Box<decltype(t2)> box(std::move(t2));
+    (void)box;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    auto t3 = [g = std::unique_lock<std::mutex>(m3)] {};
+    auto t3_out = r39_passthrough(std::move(t3));
+    (void)t3_out;
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+
+    auto t4 = [g = std::unique_lock<std::mutex>(m4)] {};
+    auto t4_out = r39_passthrough_two_hop(std::move(t4));
+    (void)t4_out;
+    m4.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m4.unlock();
+
+    auto t5 = [g = std::unique_lock<std::mutex>(m5)] {};
+    std::invoke(r39_inspect<decltype(t5)>, std::move(t5));
+    m5.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m5.unlock();
+
+    auto t6 = [g = std::unique_lock<std::mutex>(m6)] {};
+    std::move_only_function<void()> fn(std::move(t6));
+    (void)fn;
+    m6.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m6.unlock();
+}
+
+void test_r39_lambda_body_non_consuming_lock_rref_bad(std::mutex& m) {
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        r39_inspect_lock_rref(std::move(g));
+    };
+    task();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+// --- Negative (must remain warning-free) ---
+
+void test_r39_consuming_sinks_and_transfers_clean_ok(std::mutex& m, bool cond) {
+    // By-value sink genuinely moves task and destroys the parameter on return.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_take_val(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+
+    // Consuming rvalue-ref callee moves f into a clean local destroyed on return.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_consume(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_consume_two_hop(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+
+    // Forwarding wrappers to by-value and rvalue-ref consumers.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_fwd_take_val(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_fwd_consume(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_consume_both(std::move(task), cond);
+        m.lock();
+        m.unlock();
+    }
+
+    // Consuming generic lambda.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        auto consumer_lam = [](auto&& f) {
+            auto local = std::move(f);
+            (void)local;
+        };
+        consumer_lam(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+
+    // Transient-consuming ctor and inner-scoped member-storing box ctor.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        R39TransientCtor tc(std::move(task));
+        (void)tc;
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        {
+            R39Box<decltype(task)> box(std::move(task));
+            (void)box;
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // Genuine move transfer via std::thread, std::jthread, std::async, and local move-ctor.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        std::thread(std::move(task)).join();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        std::jthread jt(std::move(task));
+        (void)jt;
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        auto fut = std::async(std::launch::async, std::move(task));
+        fut.get();
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        {
+            auto task2 = std::move(task);
+            (void)task2;
+        }
+        m.lock();
+        m.unlock();
+    }
+
+    // std::move_only_function temporary sink, inner scope, and nullptr reset.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        r39_submit_mof(std::move(task));
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        {
+            std::move_only_function<void()> fn(std::move(task));
+            (void)fn;
+        }
+        m.lock();
+        m.unlock();
+    }
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        std::move_only_function<void()> fn(std::move(task));
+        fn = nullptr;
+        m.lock();
+        m.unlock();
+    }
+
+    // std::invoke forwarding to by-value sink.
+    {
+        auto task = [g = std::unique_lock<std::mutex>(m)] {};
+        std::invoke(r39_take_val<decltype(task)>, std::move(task));
+        m.lock();
+        m.unlock();
+    }
+
+    // Guard-owning aggregate, member guard, and unique_lock consumed by rvalue-ref callee.
+    {
+        R39Holder h{std::unique_lock<std::mutex>(m)};
+        r39_consume(std::move(h));
+        m.lock();
+        m.unlock();
+    }
+    {
+        R39Holder h{std::unique_lock<std::mutex>(m)};
+        r39_consume(std::move(h.g));
+        m.lock();
+        m.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> lk(m);
+        r39_consume(std::move(lk));
+        m.lock();
+        m.unlock();
+    }
 }
 
 #pragma clang diagnostic pop

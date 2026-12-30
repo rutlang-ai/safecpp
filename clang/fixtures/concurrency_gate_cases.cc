@@ -369,7 +369,70 @@ struct pair {
 };
 
 template <typename... Ts>
-struct tuple {};
+struct tuple {
+    tuple() = default;
+    template <typename... Us>
+    explicit tuple(Us&&...) noexcept {}
+};
+
+template <typename T>
+struct tuple_size;
+
+template <typename T, size_t N>
+struct tuple_size<array<T, N>> {
+    static constexpr size_t value = N;
+};
+template <typename T1, typename T2>
+struct tuple_size<pair<T1, T2>> {
+    static constexpr size_t value = 2;
+};
+template <typename... Ts>
+struct tuple_size<tuple<Ts...>> {
+    static constexpr size_t value = sizeof...(Ts);
+};
+
+template <size_t I, typename T>
+struct tuple_element;
+
+template <size_t I, typename T, size_t N>
+struct tuple_element<I, array<T, N>> {
+    using type = T;
+};
+template <typename T1, typename T2>
+struct tuple_element<0, pair<T1, T2>> {
+    using type = T1;
+};
+template <typename T1, typename T2>
+struct tuple_element<1, pair<T1, T2>> {
+    using type = T2;
+};
+template <typename T0, typename... Rest>
+struct tuple_element<0, tuple<T0, Rest...>> {
+    using type = T0;
+};
+template <size_t I, typename T0, typename... Rest>
+struct tuple_element<I, tuple<T0, Rest...>> : tuple_element<I - 1, tuple<Rest...>> {};
+
+template <size_t I, typename T1, typename T2>
+typename tuple_element<I, pair<T1, T2>>::type& get(pair<T1, T2>&) noexcept;
+template <size_t I, typename T1, typename T2>
+typename tuple_element<I, pair<T1, T2>>::type&& get(pair<T1, T2>&&) noexcept;
+
+template <size_t I, typename... Ts>
+typename tuple_element<I, tuple<Ts...>>::type& get(tuple<Ts...>&) noexcept;
+template <size_t I, typename... Ts>
+typename tuple_element<I, tuple<Ts...>>::type&& get(tuple<Ts...>&&) noexcept;
+
+template <typename T1, typename T2>
+pair<typename remove_reference<T1>::type, typename remove_reference<T2>::type> make_pair(
+    T1&&,
+    T2&&) noexcept;
+
+template <typename... Ts>
+tuple<Ts&...> tie(Ts&...) noexcept;
+
+template <typename... Ts>
+tuple<Ts&&...> forward_as_tuple(Ts&&...) noexcept;
 
 template <typename CharT, typename Traits = char_traits<CharT>, typename Alloc = allocator<CharT>>
 struct basic_string {
@@ -16607,6 +16670,555 @@ void test_r45_same_mutex_subobject_guards_ok(std::recursive_mutex& rm,
         };
         g[0].unlock();
         g[1].lock();
+    }
+}
+
+// ===========================================================================
+// Round 46 regressions:
+//   Resolve structured bindings (BindingDecl / DecompositionDecl / HoldingVar
+//   and tuple-like std::get<I> / std::tie / std::forward_as_tuple / std::pair
+//   / std::tuple / std::array) across mutex identity extraction, guard targets,
+//   mutated_ptrs tracking, std::thread / std::jthread keys, and stack
+//   provenance analysis.
+// ===========================================================================
+
+struct R46Pair {
+    std::mutex mutex;
+};
+
+struct R46TwoMutexes {
+    std::mutex m1;
+    std::mutex m2;
+};
+
+struct R46Inner {
+    std::mutex m;
+};
+
+struct R46Outer {
+    R46Inner inner;
+};
+
+struct R46ConstPair {
+    mutable std::mutex mutex;
+};
+
+struct R46PtrPair {
+    std::mutex* pm;
+};
+
+struct R46SharedPair {
+    std::shared_mutex sm;
+};
+
+struct R46RecPair {
+    std::recursive_mutex rm;
+};
+
+struct R46GuardPair {
+    std::unique_lock<std::mutex> g1;
+    std::unique_lock<std::mutex> g2;
+};
+
+struct R46ThreadWrap {
+    std::thread t;
+};
+
+struct R46JThreadWrap {
+    std::jthread t;
+};
+
+struct R46Holder {
+    int val;
+};
+
+static R46Holder g_r46_holder{1};
+static int g_r46_val = 2;
+
+void r46_spawn_ref(int& r) { (void)r; }
+void r46_spawn_ptr(int* p) { (void)p; }
+
+// Exact Codex P2 reproducer: struct-member structured binding mutex leak.
+void test_r46_struct_binding_leak_bad(R46Pair& p) {
+    auto& [m] = p;
+    m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_struct_binding_double_lock_bad(R46Pair& p) {
+    auto& [m] = p;
+    m.lock();
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r46_struct_binding_cross_double_lock_bad(R46Pair& p) {
+    auto& [m] = p;
+    m.lock();
+    p.mutex.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    p.mutex.unlock();
+}
+
+void test_r46_unique_lock_release_binding_bad(R46Pair& p) {
+    auto& [m] = p;
+    std::unique_lock<std::mutex> g(m);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_nested_binding_leak_bad(R46Outer& o) {
+    auto& [in] = o;
+    auto& [m] = in;
+    m.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_nested_binding_cross_double_bad(R46Outer& o) {
+    auto& [in] = o;
+    auto& [m] = in;
+    m.lock();
+    o.inner.m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    o.inner.m.unlock();
+}
+
+void test_r46_const_binding_leak_bad(const R46ConstPair& cp) {
+    const auto& [cm] = cp;
+    cm.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+struct R46ThisMember {
+    R46Pair pair;
+    void leak_bad() {
+        auto& [m] = pair;
+        m.lock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    void double_bad() {
+        auto& [m] = pair;
+        m.lock();
+        pair.mutex.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+    void clean_ok() {
+        auto& [m] = pair;
+        m.lock();
+        pair.mutex.unlock();
+    }
+};
+
+void test_r46_c_array_binding_leak_bad() {
+    std::mutex arr[2];
+    auto& [m0, m1] = arr;
+    m0.lock();
+    (void)m1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_c_array_binding_cross_double_bad() {
+    std::mutex arr[2];
+    auto& [m0, m1] = arr;
+    m0.lock();
+    arr[0].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    arr[0].unlock();
+    (void)m1;
+}
+
+void test_r46_std_array_binding_leak_bad(std::array<std::mutex, 2>& arr) {
+    auto& [m0, m1] = arr;
+    m0.lock();
+    (void)m1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_std_array_binding_cross_double_bad(std::array<std::mutex, 2>& arr) {
+    auto& [m0, m1] = arr;
+    m0.lock();
+    arr[0].lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    arr[0].unlock();
+    (void)m1;
+}
+
+void test_r46_tie_binding_leak_bad(R46TwoMutexes& tm) {
+    auto [m1, m2] = std::tie(tm.m1, tm.m2);
+    m1.lock();
+    (void)m2;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_tie_binding_cross_double_bad(R46TwoMutexes& tm) {
+    auto [m1, m2] = std::tie(tm.m1, tm.m2);
+    m1.lock();
+    tm.m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    tm.m1.unlock();
+    (void)m2;
+}
+
+void test_r46_forward_as_tuple_leak_bad(R46TwoMutexes& tm) {
+    auto [m1, m2] = std::forward_as_tuple(tm.m1, tm.m2);
+    m1.lock();
+    tm.m1.unlock();
+    m2.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_pair_binding_cross_double_bad(std::pair<std::mutex, std::mutex>& mp) {
+    auto& [m1, m2] = mp;
+    m1.lock();
+    mp.first.unlock();
+    m2.lock();
+    mp.second.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r46_tuple_binding_leak_bad(std::tuple<std::mutex, std::mutex>& tp) {
+    auto& [m1, m2] = tp;
+    m1.lock();
+    std::get<0>(tp).unlock();
+    m2.lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_ptr_member_val_leak_bad(R46PtrPair& pp) {
+    auto [pm] = pp;
+    pm->lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_ptr_member_ref_leak_bad(R46PtrPair& pp) {
+    auto& [pm] = pp;
+    pm->lock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_ptr_member_ref_cross_double_bad(R46PtrPair& pp) {
+    auto& [pm] = pp;
+    pm->lock();
+    pp.pm->lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    pp.pm->unlock();
+}
+
+void test_r46_ptr_member_guard_release_bad(R46PtrPair& pp) {
+    auto [pm] = pp;
+    std::unique_lock<std::mutex> g(*pm);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_rebind_leak_bad(std::mutex& m1, std::mutex& m2) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    p0->lock();
+    p0 = &m2;
+    p0->unlock();
+    (void)p1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_nullptr_bad(std::mutex& m1, std::mutex& m2) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    p0 = nullptr;
+    p0->lock();
+    m1.unlock();
+    (void)p1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_cond_bad(std::mutex& m1, std::mutex& m2, bool cond) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    if (cond) p0 = &m2;
+    p0->lock();
+    m1.unlock();
+    (void)p1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_swap_bad(std::mutex& m1, std::mutex& m2) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    std::swap(p0, p1);
+    p0->lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_exchange_bad(std::mutex& m1, std::mutex& m2) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    auto* old = std::exchange(p0, &m2);
+    old->lock();
+    m2.unlock();
+    (void)p1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_make_pair_ptr_lambda_ref_bad(std::mutex& m1, std::mutex& m2) {
+    auto [p0, p1] = std::make_pair(&m1, &m2);
+    auto fn = [&p0, &m2] { p0 = &m2; };
+    fn();
+    p0->lock();
+    m1.unlock();
+    (void)p1;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_tie_ptr_mutation_bad(std::mutex& m1, std::mutex& m2) {
+    std::mutex* p = &m1;
+    auto [rp] = std::tie(p);
+    rp = &m2;
+    p->lock();
+    m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_tie_guard_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    auto [g] = std::tie(lk);
+    (void)g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_lambda_tie_guard_release_bad(R46Pair& p) {
+    auto& [m] = p;
+    std::unique_lock<std::mutex> lk(m);
+    auto [g] = std::tie(lk);
+    [&g] { (void)g.release(); }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_guard_struct_binding_release_bad(std::mutex& m1, std::mutex& m2) {
+    R46GuardPair gp{std::unique_lock<std::mutex>(m1), std::unique_lock<std::mutex>(m2)};
+    auto& [g1, g2] = gp;
+    (void)g1.release();
+    (void)g2;
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_std_lock_binding_leak_bad(R46TwoMutexes& tm) {
+    auto& [m1, m2] = tm;
+    std::lock(m1, m2);
+    tm.m1.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_scoped_lock_binding_double_bad(R46TwoMutexes& tm) {
+    auto& [m1, m2] = tm;
+    m1.lock();
+    std::scoped_lock<std::mutex, std::mutex> sl(tm.m1, m2); // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)sl;
+    m1.unlock();
+}
+
+void test_r46_shared_binding_leak_bad(R46SharedPair& sp) {
+    auto& [sm] = sp;
+    sm.lock_shared();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_rec_binding_partial_leak_bad(R46RecPair& rp) {
+    auto& [rm] = rp;
+    rm.lock();
+    rp.rm.lock();
+    rm.unlock();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r46_thread_binding_detach_bad() {
+    int local = 42;
+    R46ThreadWrap w{std::thread([&local] { (void)local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto& [t] = w;
+    t.detach();
+}
+
+void test_r46_jthread_binding_detach_bad() {
+    int local = 42;
+    R46JThreadWrap w{std::jthread([&local] { (void)local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto& [t] = w;
+    t.detach();
+}
+
+void test_r46_std_array_thread_detach_bad() {
+    int local = 42;
+    std::array<std::thread, 2> ts;
+    ts[0] = std::thread([&local] { (void)local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto& [t0, t1] = ts;
+    t0.detach();
+    (void)t1;
+}
+
+void test_r46_stack_prov_binding_bad() {
+    R46Holder h{1};
+    auto& [v] = h;
+    std::thread([&v] { (void)v; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread(r46_spawn_ref, std::ref(v)).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto [v_copy] = h;
+    std::thread([&v_copy] { (void)v_copy; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int x = 0;
+    auto [rx] = std::tie(x);
+    std::thread([&rx] { (void)rx; }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto [px, py] = std::make_pair(&x, &h.val);
+    std::thread(r46_spawn_ptr, px).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)py;
+}
+
+void test_r46_structured_bindings_clean_ok(R46Pair& p,
+                                           R46Pair* p_ptr,
+                                           R46TwoMutexes& tm,
+                                           R46Outer& o,
+                                           R46PtrPair& pp,
+                                           R46SharedPair& sp,
+                                           R46RecPair& rp,
+                                           std::array<std::mutex, 2>& sarr,
+                                           std::mutex* (&ptrs)[2],
+                                           std::pair<std::mutex, std::mutex>& mp,
+                                           std::tuple<std::mutex, std::mutex>& tp,
+                                           R46Holder& param_holder) {
+    // Struct-member balanced cross unlock, unique_lock RAII, try_lock, std::invoke.
+    {
+        auto& [m] = p;
+        m.lock();
+        p.mutex.unlock();
+        std::unique_lock<std::mutex> g(m);
+        (void)g;
+    }
+    {
+        auto&& [m] = p;
+        if (m.try_lock()) {
+            p.mutex.unlock();
+        }
+        std::invoke(&std::mutex::lock, m);
+        std::invoke(&std::mutex::unlock, p.mutex);
+    }
+    {
+        auto& [m] = *p_ptr;
+        m.lock();
+        p_ptr->mutex.unlock();
+    }
+    // Nested struct binding balanced cross unlock.
+    {
+        auto& [in] = o;
+        auto& [m] = in;
+        m.lock();
+        o.inner.m.unlock();
+    }
+    // C-array distinct keys and cross unlock.
+    {
+        std::mutex arr[2];
+        auto& [m0, m1] = arr;
+        m0.lock();
+        m1.lock();
+        m1.unlock();
+        m0.unlock();
+        m0.lock();
+        arr[0].unlock();
+    }
+    // std::array distinct keys and cross unlock.
+    {
+        auto& [m0, m1] = sarr;
+        m0.lock();
+        m1.lock();
+        m1.unlock();
+        m0.unlock();
+        m0.lock();
+        sarr[0].unlock();
+    }
+    // std::tie / std::forward_as_tuple / std::pair / std::tuple balanced cross unlocks.
+    {
+        auto [m1, m2] = std::tie(tm.m1, tm.m2);
+        m1.lock();
+        m2.lock();
+        tm.m2.unlock();
+        tm.m1.unlock();
+    }
+    {
+        auto [m1, m2] = std::forward_as_tuple(tm.m1, tm.m2);
+        m1.lock();
+        tm.m1.unlock();
+        (void)m2;
+    }
+    {
+        auto& [m1, m2] = mp;
+        m1.lock();
+        m2.lock();
+        mp.second.unlock();
+        mp.first.unlock();
+    }
+    {
+        auto& [m1, m2] = tp;
+        m1.lock();
+        m2.lock();
+        std::get<1>(tp).unlock();
+        std::get<0>(tp).unlock();
+    }
+    // Pointer-member and tuple-pointer clean cases.
+    {
+        auto [pm] = pp;
+        pm->lock();
+        pm->unlock();
+    }
+    {
+        auto& [pm] = pp;
+        pm->lock();
+        pp.pm->unlock();
+        std::unique_lock<std::mutex> g(*pm);
+        (void)g.release();
+        pp.pm->unlock();
+    }
+    {
+        auto& [p0, p1] = ptrs;
+        p0->lock();
+        ptrs[0]->unlock();
+        (void)p1;
+    }
+    {
+        auto [p0, p1] = std::make_pair(&tm.m1, &tm.m2);
+        p0->lock();
+        p0 = &tm.m2;
+        p0->lock();
+        p0->unlock();
+        tm.m1.unlock();
+        (void)p1;
+    }
+    // std::lock, scoped_lock, shared_mutex, recursive_mutex, guard struct/tie bindings.
+    {
+        auto& [m1, m2] = tm;
+        std::lock(m1, m2);
+        tm.m1.unlock();
+        tm.m2.unlock();
+        std::scoped_lock<std::mutex, std::mutex> sl(m1, m2);
+        (void)sl;
+    }
+    {
+        auto& [sm] = sp;
+        sm.lock_shared();
+        sp.sm.unlock_shared();
+    }
+    {
+        auto& [rm] = rp;
+        rm.lock();
+        rp.rm.lock();
+        rm.unlock();
+        rp.rm.unlock();
+    }
+    {
+        R46GuardPair gp{std::unique_lock<std::mutex>(tm.m1), std::unique_lock<std::mutex>(tm.m2)};
+        auto& [g1, g2] = gp;
+        g1.unlock();
+        tm.m1.lock();
+        tm.m1.unlock();
+        (void)g2;
+    }
+    {
+        auto& [m] = p;
+        std::unique_lock<std::mutex> lk(m);
+        auto [g] = std::tie(lk);
+        [&g] { g.unlock(); }();
+        p.mutex.lock();
+        p.mutex.unlock();
+    }
+    // Joined thread, auto-joining jthread, and unrelated array thread detach stay clean.
+    {
+        int local = 42;
+        R46ThreadWrap w{std::thread([&local] { (void)local; })};
+        auto& [t] = w;
+        t.join();
+    }
+    {
+        int local = 42;
+        R46JThreadWrap w{std::jthread([&local] { (void)local; })};
+        auto& [t] = w;
+        (void)t;
+    }
+    {
+        int local = 42;
+        std::array<std::thread, 2> ts;
+        ts[0] = std::thread([&local] { (void)local; });
+        auto& [t0, t1] = ts;
+        t1.detach();
+        t0.join();
+    }
+    // Non-local / parameter / global structured bindings stay clean for stack provenance.
+    {
+        auto& [v] = param_holder;
+        std::thread([&v] { (void)v; }).detach();
+        auto& [gv] = g_r46_holder;
+        std::thread([&gv] { (void)gv; }).detach();
+        auto [rgv] = std::tie(g_r46_val);
+        std::thread([&rgv] { (void)rgv; }).detach();
+        auto [gp, gp2] = std::make_pair(&g_r46_val, &g_r46_holder.val);
+        std::thread(r46_spawn_ptr, gp).detach();
+        (void)gp2;
     }
 }
 

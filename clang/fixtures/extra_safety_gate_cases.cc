@@ -14084,7 +14084,7 @@ int bad_r37_subfield_probe_mutable(R37SubfieldProbe p) {
 int bad_r37_subfield_probe_non_const(R37SubfieldProbe p) {
     p.inner.emplace(1);
     if (p.has_value()) {
-        (void)p.value();
+        (void)p.value();  // expected-warning {{unchecked dereference of optional/expected value}}
         return *p.inner;  // expected-warning {{unchecked dereference of optional/expected value}}
     }
     return 0;
@@ -18116,6 +18116,269 @@ int good_r49_unsatisfied_constrained_template_swap_stays_clean() {
     std::swap(a, b);
     return *r49_using_template_swap::g;
 }
+
+// ============================================================================
+// Round 50: Reject engagement refinement after mutating const observers
+// (ConstMutable custom optional-like observers in direct & cached predicates)
+// ============================================================================
+
+struct R50MutHasValueProbe {
+    mutable int* p = nullptr;
+    bool has_value() const {
+        bool had = (p != nullptr);
+        p = nullptr;
+        return had;
+    }
+    explicit operator bool() const {
+        bool had = (p != nullptr);
+        p = nullptr;
+        return had;
+    }
+    bool operator!() const {
+        bool empty = (p == nullptr);
+        p = nullptr;
+        return empty;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R50MutBcoProbe {
+    mutable int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    operator bool() const {
+        bool had = (p != nullptr);
+        p = nullptr;
+        return had;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R50NestedMutableInner {
+    mutable int* p = nullptr;
+};
+
+struct R50NestedMutableProbe {
+    R50NestedMutableInner in;
+    bool has_value() const {
+        bool had = (in.p != nullptr);
+        in.p = nullptr;
+        return had;
+    }
+    int& operator*() const { return *in.p; }
+};
+
+struct R50ConstPtrToMutableProbe {
+    const R50NestedMutableInner* in = nullptr;
+    bool has_value() const {
+        bool had = (in != nullptr && in->p != nullptr);
+        if (in != nullptr) in->p = nullptr;
+        return had;
+    }
+    int& operator*() const { return *in->p; }
+};
+
+struct R50OpaqueMutableObserverProbe {
+    mutable int* p = nullptr;
+    bool has_value() const;
+    explicit operator bool() const;
+    bool operator!() const;
+    int& operator*() const { return *p; }
+};
+
+struct R50ConstCastHasValueProbe {
+    int* p = nullptr;
+    bool has_value() const {
+        bool had = (p != nullptr);
+        const_cast<R50ConstCastHasValueProbe*>(this)->p = nullptr;  // expected-warning {{const_cast removes cv-qualification and risks undefined behavior}}
+        return had;
+    }
+    int& operator*() const { return *p; }
+};
+
+struct R50WithMutablePayload {
+    int x = 0;
+    mutable int cache = 0;
+};
+
+struct R50ReadOnlyObserverWithMutableField {
+    mutable int* p = nullptr;
+    bool has_value() const { return p != nullptr; }
+    explicit operator bool() const { return p != nullptr; }
+    int& operator*() const { return *p; }
+};
+
+// Positive cases (MUST warn on unchecked dereference)
+
+int bad_r50_const_mutable_has_value_if(R50MutHasValueProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_mutable_operator_bool_if(R50MutHasValueProbe probe) {
+    if (probe) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_mutable_operator_not_if(R50MutHasValueProbe probe) {
+    if (!probe) {
+        return 0;
+    }
+    return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r50_const_mutable_cached_has_value(R50MutHasValueProbe probe) {
+    bool ok = probe.has_value();
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_mutable_cached_operator_bool(R50MutHasValueProbe probe) {
+    bool ok = static_cast<bool>(probe);
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_mutable_cached_operator_not(R50MutHasValueProbe probe) {
+    bool empty = !probe;
+    if (!empty) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_mutable_ternary(R50MutHasValueProbe probe) {
+    return probe.has_value() ? *probe : 0;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+bool bad_r50_const_mutable_logical_and(R50MutHasValueProbe probe) {
+    return probe.has_value() && *probe > 0;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r50_const_mutable_bco(R50MutBcoProbe probe, R50MutBcoProbe fallback) {
+    return *(probe ?: fallback);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r50_nested_mutable_has_value(R50NestedMutableProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_ptr_to_mutable_has_value(R50ConstPtrToMutableProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_opaque_mutable_has_value(R50OpaqueMutableObserverProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_opaque_mutable_operator_bool(R50OpaqueMutableObserverProbe probe) {
+    if (probe) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_opaque_mutable_operator_not(R50OpaqueMutableObserverProbe probe) {
+    if (!probe) {
+        return 0;
+    }
+    return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r50_opaque_mutable_cached_has_value(R50OpaqueMutableObserverProbe probe) {
+    bool ok = probe.has_value();
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r50_const_cast_has_value(R50ConstCastHasValueProbe probe) {
+    if (probe.has_value()) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+// Negative cases (MUST NOT warn)
+
+int good_r50_std_optional_with_mutable_payload(std::optional<R50WithMutablePayload> opt) {
+    int sum = 0;
+    if (opt.has_value()) {
+        sum += opt->x;
+    }
+    if (opt) {
+        sum += opt->x;
+    }
+    bool ok = opt.has_value();
+    if (ok) {
+        sum += opt->x;
+    }
+    return sum;
+}
+
+int good_r50_std_expected_with_mutable_payload(std::expected<R50WithMutablePayload, int> exp) {
+    int sum = 0;
+    if (exp.has_value()) {
+        sum += exp->x;
+    }
+    if (exp) {
+        sum += exp->x;
+    }
+    bool ok = exp.has_value();
+    if (ok) {
+        sum += exp->x;
+    }
+    return sum;
+}
+
+int good_r50_pure_custom_optional_stays_clean(TestOptional<int> opt) {
+    int sum = 0;
+    if (opt.has_value()) {
+        sum += *opt;
+    }
+    if (opt) {
+        sum += *opt;
+    }
+    bool ok = opt.has_value();
+    if (ok) {
+        sum += *opt;
+    }
+    return sum;
+}
+
+int good_r50_readonly_observer_with_mutable_field_stays_clean(
+    R50ReadOnlyObserverWithMutableField probe) {
+    int sum = 0;
+    if (probe.has_value()) {
+        sum += *probe;
+    }
+    if (probe) {
+        sum += *probe;
+    }
+    bool ok = probe.has_value();
+    if (ok) {
+        sum += *probe;
+    }
+    return sum;
+}
+
 
 
 

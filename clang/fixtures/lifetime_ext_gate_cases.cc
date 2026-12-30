@@ -19718,4 +19718,205 @@ void bad_r44_partial_destruction_and_shared_from_this(int runtime_k) {
     (void)b17;
 }
 
+// ============================================================================
+// Round 45: insert_or_assign invalidates overwritten mapped-container storage
+// ============================================================================
+
+struct R45NestedVec {
+    std::vector<int> v;
+};
+
+enum class R45Key { A = 0, B = 1 };
+
+void bad_r45_insert_or_assign_overwritten_mapped_storage(int runtime_k, int runtime_j) {
+    // 1. Exact Codex reproducer: std::map<int, std::vector<int>>.
+    std::map<int, std::vector<int>> m1;
+    m1[0] = std::vector<int>(1, 42);
+    auto it1 = m1[0].begin();
+    m1.insert_or_assign(0, std::vector<int>{});
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 2. std::unordered_map<int, std::vector<int>>: begin() and data().
+    std::unordered_map<int, std::vector<int>> um2;
+    um2[0] = std::vector<int>(1, 42);
+    auto it2 = um2[0].begin();
+    int* p2 = um2[0].data();
+    um2.insert_or_assign(0, std::vector<int>{});
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*p2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 3. Hint overload (3-arg) on std::map and std::unordered_map.
+    std::map<int, std::vector<int>> m3;
+    m3[0] = std::vector<int>(1, 42);
+    auto it3 = m3[0].begin();
+    (void)m3.insert_or_assign(m3.begin(), 0, std::vector<int>{});
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::unordered_map<int, std::vector<int>> um3;
+    um3[0] = std::vector<int>(1, 42);
+    int* p3 = um3[0].data();
+    (void)um3.insert_or_assign(um3.begin(), 0, std::vector<int>{});
+    use_int(*p3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 4. std::map<int, std::string> -> std::string_view.
+    std::map<int, std::string> m4;
+    m4[0] = std::string("hello");
+    std::string_view sv4 = m4[0];
+    m4.insert_or_assign(0, std::string("new"));
+    use_sv(sv4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 5. Nested struct member: m[0].v.begin().
+    std::map<int, R45NestedVec> m5;
+    auto it5 = m5[0].v.begin();
+    m5.insert_or_assign(0, R45NestedVec{});
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 6. m.at(0).begin() and m.find(0)->begin().
+    std::map<int, std::vector<int>> m6;
+    auto it6a = m6.at(0).begin();
+    auto it6b = m6.find(0)->begin();
+    m6.insert_or_assign(0, std::vector<int>{});
+    use_int(*it6a); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it6b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 7. Element ref, span, and iterator derived from local ref to m[0].
+    std::map<int, std::vector<int>> m7;
+    int& elem7 = m7[0][0];
+    std::span<int> sp7(m7[0]);
+    std::vector<int>& ref7 = m7[0];
+    auto it7 = ref7.begin();
+    m7.insert_or_assign(0, std::vector<int>{});
+    use_int(elem7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(sp7[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 8. Runtime key invalidates both constant-key and runtime-key mapped storage.
+    std::map<int, std::vector<int>> m8;
+    auto it8a = m8[0].begin();
+    auto it8b = m8[runtime_j].begin();
+    m8.insert_or_assign(runtime_k, std::vector<int>{});
+    use_int(*it8a); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    use_int(*it8b); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 9. String key and enum constant key.
+    std::map<std::string, std::vector<int>> m9;
+    auto it9 = m9[std::string("a")].begin();
+    m9.insert_or_assign(std::string("a"), std::vector<int>{});
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::map<R45Key, std::vector<int>> m10;
+    auto it10 = m10[R45Key::A].begin();
+    m10.insert_or_assign(R45Key::A, std::vector<int>{});
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 10. Nested std::array<std::vector<int>, 2> inner vector storage.
+    std::map<int, std::array<std::vector<int>, 2>> m11;
+    auto it11 = m11[0][0].begin();
+    m11.insert_or_assign(0, std::array<std::vector<int>, 2>{});
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // 11. std::flat_map<int, std::vector<int>> also invalidates nested storage.
+    std::flat_map<int, std::vector<int>> fm12;
+    auto it12 = fm12[0].begin();
+    fm12.insert_or_assign(0, std::vector<int>{});
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+void ok_r45_insert_or_assign_preserves_unaffected_aliases(int runtime_k) {
+    // 1. Distinct constant key on std::map and std::unordered_map.
+    std::map<int, std::vector<int>> m1;
+    m1[0] = std::vector<int>(1, 42);
+    auto it1a = m1[0].begin();
+    int* p1a = m1[0].data();
+    auto it1b = m1.at(0).begin();
+    auto it1c = m1.find(0)->begin();
+    m1.insert_or_assign(1, std::vector<int>{});
+    (void)m1.insert_or_assign(m1.begin(), 2, std::vector<int>{});
+    use_int(*it1a);
+    use_int(*p1a);
+    use_int(*it1b);
+    use_int(*it1c);
+
+    std::unordered_map<int, std::vector<int>> um2;
+    um2[0] = std::vector<int>(1, 42);
+    auto it2a = um2[0].begin();
+    int* p2a = um2[0].data();
+    um2.insert_or_assign(1, std::vector<int>{});
+    (void)um2.insert_or_assign(um2.begin(), 2, std::vector<int>{});
+    use_int(*it2a);
+    use_int(*p2a);
+
+    // 2. Distinct enum constant key and nested struct / string.
+    std::map<R45Key, std::vector<int>> m3;
+    auto it3 = m3[R45Key::A].begin();
+    m3.insert_or_assign(R45Key::B, std::vector<int>{});
+    use_int(*it3);
+
+    std::map<int, std::string> m4;
+    std::string_view sv4 = m4[0];
+    m4.insert_or_assign(1, std::string("other"));
+    use_sv(sv4);
+
+    std::map<int, R45NestedVec> m5;
+    auto it5 = m5[0].v.begin();
+    m5.insert_or_assign(1, R45NestedVec{});
+    use_int(*it5);
+
+    // 3. try_emplace does NOT overwrite an existing key.
+    std::map<int, std::vector<int>> m6;
+    auto it6 = m6[0].begin();
+    m6.try_emplace(0, std::vector<int>{});
+    use_int(*it6);
+
+    std::unordered_map<int, std::vector<int>> um6;
+    auto it6u = um6[0].begin();
+    int* p6u = um6[0].data();
+    um6.try_emplace(0, std::vector<int>{});
+    use_int(*it6u);
+    use_int(*p6u);
+
+    // 4. Reference/pointer to the mapped vector object itself and outer std::map iter survive.
+    std::map<int, std::vector<int>> m7;
+    auto outer_it7 = m7.begin();
+    std::vector<int>& ref7 = m7[0];
+    std::vector<int>* ptr7 = &m7[0];
+    m7.insert_or_assign(0, std::vector<int>(1, 1));
+    m7.insert_or_assign(runtime_k, std::vector<int>(1, 2));
+    use_int(static_cast<int>(ref7.size()));
+    use_int(static_cast<int>(ptr7->size()));
+    use_int(static_cast<int>(outer_it7->size()));
+
+    std::unordered_map<int, std::vector<int>> um7;
+    std::vector<int>& uref7 = um7[0];
+    std::vector<int>* uptr7 = &um7[0];
+    um7.insert_or_assign(0, std::vector<int>(1, 1));
+    use_int(static_cast<int>(uref7.size()));
+    use_int(static_cast<int>(uptr7->size()));
+
+    // 5. Non-owning mapped types and inline std::array buffers.
+    std::vector<int> ext_vec(1, 7);
+    std::map<int, std::vector<int>*> m8;
+    m8[0] = &ext_vec;
+    auto it8 = m8[0]->begin();
+    m8.insert_or_assign(0, nullptr);
+    use_int(*it8);
+
+    std::string ext_str("hello");
+    std::map<int, std::string_view> m9;
+    m9[0] = std::string_view(ext_str);
+    auto it9 = m9[0].begin();
+    m9.insert_or_assign(0, std::string_view{});
+    use_int(*it9);
+
+    std::map<int, std::array<int, 2>> m10;
+    int* p10 = m10[0].data();
+    m10.insert_or_assign(0, std::array<int, 2>{3, 4});
+    use_int(*p10);
+
+    std::map<int, std::array<std::vector<int>, 2>> m11;
+    auto mid_it11 = m11[0].begin();
+    m11.insert_or_assign(0, std::array<std::vector<int>, 2>{});
+    use_int(static_cast<int>(mid_it11->size()));
+}
+
 }  // namespace lifetime_ext_tests

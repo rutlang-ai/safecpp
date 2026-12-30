@@ -6853,6 +6853,47 @@ private:
         return name == "map" || name == "unordered_map" || name == "flat_map";
     }
 
+    // Returns the inline `std::array` / C-array nesting depth of a unique-key map's
+    // mapped type when overwriting an existing mapped value can destroy/reallocate
+    // owned container storage (`std::nullopt` for primitives, raw pointers, views,
+    // smart pointers handled separately, or inline arrays of primitives).
+    static std::optional<unsigned> map_mapped_value_invalidation_depth(
+        const CXXRecordDecl* recv_rd) {
+        if (!recv_rd) return std::nullopt;
+        const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(recv_rd);
+        if (!cts) return 0u;
+        const TemplateArgumentList& targs = cts->getTemplateArgs();
+        if (targs.size() < 2 || targs[1].getKind() != TemplateArgument::Type) return 0u;
+        QualType mapped_ty = targs[1].getAsType().getNonReferenceType().getCanonicalType();
+        if (mapped_ty.isNull()) return 0u;
+
+        unsigned depth = 0;
+        while (!mapped_ty.isNull()) {
+            if (const auto* cat = dyn_cast<ConstantArrayType>(mapped_ty.getTypePtr())) {
+                mapped_ty = cat->getElementType().getNonReferenceType().getCanonicalType();
+                ++depth;
+                continue;
+            }
+            const CXXRecordDecl* cur_rd = mapped_ty->getAsCXXRecordDecl();
+            if (cur_rd && cur_rd->isInStdNamespace() && cur_rd->getIdentifier() &&
+                cur_rd->getName() == "array") {
+                const auto* arr_cts = dyn_cast<ClassTemplateSpecializationDecl>(cur_rd);
+                if (!arr_cts) return std::nullopt;
+                const TemplateArgumentList& arr_targs = arr_cts->getTemplateArgs();
+                if (arr_targs.size() < 1 || arr_targs[0].getKind() != TemplateArgument::Type) {
+                    return std::nullopt;
+                }
+                mapped_ty = arr_targs[0].getAsType().getNonReferenceType().getCanonicalType();
+                ++depth;
+                continue;
+            }
+            break;
+        }
+        if (mapped_ty.isNull() || !is_container_record_type(mapped_ty)) return std::nullopt;
+        if (is_std_owning_smart_ptr_record(mapped_ty->getAsCXXRecordDecl())) return std::nullopt;
+        return depth;
+    }
+
     std::optional<ContainerStep> extract_map_method_key_step(const CXXMethodDecl* md,
                                                              const CXXRecordDecl* recv_rd,
                                                              const CXXMemberCallExpr* mcall) const {
@@ -9357,10 +9398,26 @@ private:
                     const bool is_iter_recv =
                         recv && (is_iterator_like_type(recv->getType()) ||
                                  expr_produces_iterator(recv, st));
-                    append_container_step(
-                        origins,
-                        ContainerStep::make_wildcard(elem_ty->isPointerType() || !is_iter_recv),
-                        out);
+                    const bool step_indirect = elem_ty->isPointerType() || !is_iter_recv;
+                    ContainerStep step = ContainerStep::make_wildcard(step_indirect);
+                    if (!step_indirect) {
+                        if (const auto* find_call =
+                                dyn_cast_or_null<CXXMemberCallExpr>(strip_place_casts(recv))) {
+                            const CXXMethodDecl* fmd = find_call->getMethodDecl();
+                            const Expr* fobj = find_call->getImplicitObjectArgument();
+                            const auto* fme = dyn_cast_or_null<MemberExpr>(
+                                strip_transparent(find_call->getCallee()));
+                            const CXXRecordDecl* frecv_rd =
+                                unwrapped_receiver_record(fobj, fme && fme->isArrow());
+                            if (fmd && fmd->getIdentifier() && fmd->getName() == "find" &&
+                                find_call->getNumArgs() == 1 &&
+                                is_unique_key_map_record(frecv_rd)) {
+                                step = extract_subscript_step(find_call->getArg(0),
+                                                              /*indirect=*/false);
+                            }
+                        }
+                    }
+                    append_container_step(origins, step, out);
                 }
                 return;
             }
@@ -21206,6 +21263,23 @@ private:
                             append_container_step(obj_cks, *map_key_step, target_cks);
                         } else {
                             target_cks = obj_cks;
+                        }
+                        if (const std::optional<unsigned> mapped_depth =
+                                map_mapped_value_invalidation_depth(recv_rd)) {
+                            ContainerKeyList elem_cks;
+                            if (map_key_step) {
+                                elem_cks = target_cks;
+                            } else {
+                                append_container_step(obj_cks, ContainerStep::make_wildcard(false),
+                                                      elem_cks);
+                            }
+                            if (*mapped_depth == 0) {
+                                st.invalidate_containers(elem_cks, InvalidationKind::All);
+                            } else {
+                                st.invalidate_containers(elem_cks,
+                                                         InvalidationKind::DescendantsOnly,
+                                                         *mapped_depth);
+                            }
                         }
                         downgrade_named_smart_ptr_owners(target_cks, /*recv_rd=*/nullptr,
                                                          /*invalidate_old=*/true,

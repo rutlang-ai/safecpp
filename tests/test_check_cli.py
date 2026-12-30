@@ -5935,6 +5935,346 @@ int ok_cases(std::map<int, std::shared_ptr<std::vector<int>>>& param_map) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_round45_insert_or_assign_nested_storage_real_stl(self):
+        src = self.root / 'r45_insert_or_assign_nested_storage.cc'
+        src.write_text(r'''
+#include <array>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+struct NestedVec {
+    std::vector<int> v{42};
+};
+
+enum class Key { A = 0, B = 1 };
+
+int bad_cases(int runtime_k, int runtime_j) {
+    int acc = 0;
+
+#ifdef TEST_MAP_VECTOR_BEGIN_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m[0].begin();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UMAP_VECTOR_BEGIN_BAD
+    {
+        std::unordered_map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m[0].begin();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UMAP_VECTOR_DATA_BAD
+    {
+        std::unordered_map<int, std::vector<int>> m;
+        m[0] = {42};
+        int* p = m[0].data();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_MAP_HINT_OVERLOAD_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m[0].begin();
+        m.insert_or_assign(m.begin(), 0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_UMAP_HINT_OVERLOAD_BAD
+    {
+        std::unordered_map<int, std::vector<int>> m;
+        m[0] = {42};
+        int* p = m[0].data();
+        m.insert_or_assign(m.begin(), 0, std::vector<int>{});
+        acc += *p;
+    }
+#endif
+
+#ifdef TEST_MAP_STRING_VIEW_BAD
+    {
+        std::map<int, std::string> m;
+        m[0] = "hello world longer than sso buffer";
+        std::string_view sv = m[0];
+        m.insert_or_assign(0, std::string("new"));
+        acc += static_cast<int>(sv.size());
+    }
+#endif
+
+#ifdef TEST_MAP_NESTED_STRUCT_BAD
+    {
+        std::map<int, NestedVec> m;
+        m[0] = NestedVec{{42}};
+        auto it = m[0].v.begin();
+        m.insert_or_assign(0, NestedVec{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_AT_BEGIN_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m.at(0).begin();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_FIND_SECOND_BEGIN_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m.find(0)->second.begin();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_STORED_FIND_ITER_SECOND_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto map_it = m.find(0);
+        auto it = map_it->second.begin();
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_ELEM_REF_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        int& r = m[0][0];
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += r;
+    }
+#endif
+
+#ifdef TEST_MAP_SPAN_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        std::span<int> sp(m[0]);
+        m.insert_or_assign(0, std::vector<int>{});
+        acc += sp[0];
+    }
+#endif
+
+#ifdef TEST_MAP_RUNTIME_KEY_CONST_ALIAS_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[0] = {42};
+        auto it = m[0].begin();
+        m.insert_or_assign(runtime_k, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_RUNTIME_KEY_RUNTIME_ALIAS_BAD
+    {
+        std::map<int, std::vector<int>> m;
+        m[runtime_j] = {42};
+        auto it = m[runtime_j].begin();
+        m.insert_or_assign(runtime_k, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_STRING_KEY_BAD
+    {
+        std::map<std::string, std::vector<int>> m;
+        m["a"] = {42};
+        auto it = m["a"].begin();
+        m.insert_or_assign("a", std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_ENUM_KEY_BAD
+    {
+        std::map<Key, std::vector<int>> m;
+        m[Key::A] = {42};
+        auto it = m[Key::A].begin();
+        m.insert_or_assign(Key::A, std::vector<int>{});
+        acc += *it;
+    }
+#endif
+
+#ifdef TEST_MAP_ARRAY_NESTED_VECTOR_BAD
+    {
+        std::map<int, std::array<std::vector<int>, 2>> m;
+        m[0][0] = {42};
+        auto it = m[0][0].begin();
+        m.insert_or_assign(0, std::array<std::vector<int>, 2>{});
+        acc += *it;
+    }
+#endif
+
+    return acc;
+}
+
+int ok_cases(int runtime_k) {
+    int acc = 0;
+
+    // 1. Distinct constant keys on std::map and std::unordered_map.
+    std::map<int, std::vector<int>> m1;
+    m1[0] = {42};
+    auto it1a = m1[0].begin();
+    int* p1a = m1[0].data();
+    auto it1b = m1.at(0).begin();
+    auto it1c = m1.find(0)->second.begin();
+    m1.insert_or_assign(1, std::vector<int>{});
+    m1.insert_or_assign(m1.begin(), 2, std::vector<int>{});
+    acc += *it1a + *p1a + *it1b + *it1c;
+
+    std::unordered_map<int, std::vector<int>> um2;
+    um2[0] = {42};
+    auto it2a = um2[0].begin();
+    int* p2a = um2[0].data();
+    auto it2b = um2.find(0)->second.begin();
+    um2.insert_or_assign(1, std::vector<int>{});
+    um2.insert_or_assign(um2.begin(), 2, std::vector<int>{});
+    acc += *it2a + *p2a + *it2b;
+
+    // 2. Distinct enum constant key, string, nested struct.
+    std::map<Key, std::vector<int>> m3;
+    m3[Key::A] = {42};
+    auto it3 = m3[Key::A].begin();
+    m3.insert_or_assign(Key::B, std::vector<int>{});
+    acc += *it3;
+
+    std::map<int, std::string> m4;
+    m4[0] = "hello";
+    std::string_view sv4 = m4[0];
+    m4.insert_or_assign(1, std::string("world"));
+    acc += static_cast<int>(sv4.size());
+
+    std::map<int, NestedVec> m5;
+    m5[0] = NestedVec{{42}};
+    auto it5 = m5[0].v.begin();
+    m5.insert_or_assign(1, NestedVec{});
+    acc += *it5;
+
+    // 3. try_emplace does not overwrite an existing key.
+    std::map<int, std::vector<int>> m6;
+    m6[0] = {42};
+    auto it6 = m6[0].begin();
+    m6.try_emplace(0, std::vector<int>{});
+    acc += *it6;
+
+    std::unordered_map<int, std::vector<int>> um6;
+    um6[0] = {42};
+    auto it6u = um6[0].begin();
+    int* p6u = um6[0].data();
+    um6.try_emplace(0, std::vector<int>{});
+    acc += *it6u + *p6u;
+
+    // 4. Reference/pointer to mapped vector object itself & outer std::map iterator survive.
+    std::map<int, std::vector<int>> m7;
+    m7[0] = {42};
+    auto outer_it7 = m7.begin();
+    std::vector<int>& ref7 = m7[0];
+    std::vector<int>* ptr7 = &m7[0];
+    m7.insert_or_assign(0, std::vector<int>{1});
+    m7.insert_or_assign(runtime_k, std::vector<int>{2});
+    acc += static_cast<int>(ref7.size() + ptr7->size() + outer_it7->second.size());
+
+    std::unordered_map<int, std::vector<int>> um7;
+    um7[0] = {42};
+    std::vector<int>& uref7 = um7[0];
+    std::vector<int>* uptr7 = &um7[0];
+    um7.insert_or_assign(0, std::vector<int>{1});
+    acc += static_cast<int>(uref7.size() + uptr7->size());
+
+    // 5. Non-owning mapped types & inline std::array buffers.
+    std::vector<int> ext_vec{7};
+    std::map<int, std::vector<int>*> m8;
+    m8[0] = &ext_vec;
+    auto it8 = m8[0]->begin();
+    m8.insert_or_assign(0, nullptr);
+    acc += *it8;
+
+    std::string ext_str = "hello";
+    std::map<int, std::string_view> m9;
+    m9[0] = ext_str;
+    auto it9 = m9[0].begin();
+    m9.insert_or_assign(0, std::string_view{});
+    acc += static_cast<int>(*it9);
+
+    std::map<int, std::array<int, 2>> m10;
+    m10[0] = {1, 2};
+    int* p10 = m10[0].data();
+    m10.insert_or_assign(0, std::array<int, 2>{3, 4});
+    acc += *p10;
+
+    std::map<int, std::array<std::vector<int>, 2>> m11;
+    m11[0][0] = {42};
+    auto mid_it11 = m11[0].begin();
+    m11.insert_or_assign(0, std::array<std::vector<int>, 2>{});
+    acc += static_cast<int>(mid_it11->size());
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <map>\n#include <unordered_map>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_MAP_VECTOR_BEGIN_BAD',
+            '-DTEST_UMAP_VECTOR_BEGIN_BAD',
+            '-DTEST_UMAP_VECTOR_DATA_BAD',
+            '-DTEST_MAP_HINT_OVERLOAD_BAD',
+            '-DTEST_UMAP_HINT_OVERLOAD_BAD',
+            '-DTEST_MAP_STRING_VIEW_BAD',
+            '-DTEST_MAP_NESTED_STRUCT_BAD',
+            '-DTEST_MAP_AT_BEGIN_BAD',
+            '-DTEST_MAP_FIND_SECOND_BEGIN_BAD',
+            '-DTEST_MAP_STORED_FIND_ITER_SECOND_BAD',
+            '-DTEST_MAP_ELEM_REF_BAD',
+            '-DTEST_MAP_SPAN_BAD',
+            '-DTEST_MAP_RUNTIME_KEY_CONST_ALIAS_BAD',
+            '-DTEST_MAP_RUNTIME_KEY_RUNTIME_ALIAS_BAD',
+            '-DTEST_MAP_STRING_KEY_BAD',
+            '-DTEST_MAP_ENUM_KEY_BAD',
+            '-DTEST_MAP_ARRAY_NESTED_VECTOR_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

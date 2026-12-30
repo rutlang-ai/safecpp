@@ -2103,9 +2103,17 @@ struct __iter_swap_fn {
     constexpr void operator()(I1&&, I2&&) const noexcept {}
 };
 
+struct __iter_move_fn {
+    template <typename I>
+    constexpr decltype(auto) operator()(I&& it) const noexcept {
+        return std::move(*std::forward<I>(it));
+    }
+};
+
 inline namespace _Cpo {
 inline constexpr __swap_fn swap{};
 inline constexpr __iter_swap_fn iter_swap{};
+inline constexpr __iter_move_fn iter_move{};
 }  // namespace _Cpo
 
 struct __swap_ranges_fn {
@@ -14966,6 +14974,413 @@ std::function<int()> ok_r33_opaque_fn_box_overwrite_clears() {
     R33OpaqueFnBox b(f);
     b.cb = [] { return 0; };
     return b.cb;
+}
+
+// =========================================================================
+// Round-34 tests: std::ranges::iter_move / free iter_move consuming moves,
+// container invalidation, and callback capture propagation
+// =========================================================================
+
+namespace r34_adl {
+template <typename T>
+constexpr T&& iter_move(T* p) noexcept {
+    return std::move(*p);
+}
+}  // namespace r34_adl
+
+struct R34Holder {
+    std::unique_ptr<int> p;
+    std::unique_ptr<int> q;
+};
+
+void r34_sink_by_val(std::unique_ptr<int> p) { (void)p; }
+void r34_sink_rref(std::unique_ptr<int>&& p) { auto taken = std::move(p); (void)taken; }
+void r34_observe_const_ref(const std::unique_ptr<int>& p) { (void)p; }
+
+// --- Positive (MUST warn): consuming moves via std::ranges::iter_move & free iter_move ---
+
+int bad_r34_iter_move_move_ctor() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(&p);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_move_assign() {
+    auto p = std::make_unique<int>(42);
+    std::unique_ptr<int> taken;
+    taken = std::ranges::iter_move(&p);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_by_val_arg() {
+    auto p = std::make_unique<int>(42);
+    r34_sink_by_val(std::ranges::iter_move(&p));
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_rref_arg() {
+    auto p = std::make_unique<int>(42);
+    r34_sink_rref(std::ranges::iter_move(&p));
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_copied_cpo() {
+    auto p = std::make_unique<int>(42);
+    auto im = std::ranges::iter_move;
+    auto taken = im(&p);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_explicit_operator_call() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move.operator()(&p);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_free_qualified() {
+    auto p = std::make_unique<int>(42);
+    auto taken = r34_adl::iter_move(&p);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_tracked_ptr() {
+    auto p = std::make_unique<int>(42);
+    auto* ptr = &p;
+    auto taken = std::ranges::iter_move(ptr);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_addressof() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(std::addressof(p));
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_launder() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(std::launder(&p));
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_to_address() {
+    auto p = std::make_unique<int>(42);
+    auto* ptr = &p;
+    auto taken = std::ranges::iter_move(std::to_address(ptr));
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_make_move_iterator() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(std::make_move_iterator(&p));
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_cond_ptr(bool cond) {
+    auto p1 = std::make_unique<int>(1);
+    auto p2 = std::make_unique<int>(2);
+    auto taken = std::ranges::iter_move(cond ? &p1 : &p2);
+    (void)taken;
+    return *p1; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_structured_binding_owning() {
+    auto [a, b] = std::pair<std::unique_ptr<int>, std::unique_ptr<int>>{
+        std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::ranges::iter_move(&b);
+    (void)a;
+    (void)taken;
+    return *b; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_structured_binding_ref() {
+    auto pr = std::pair<std::unique_ptr<int>, std::unique_ptr<int>>{
+        std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto& [a, b] = pr;
+    auto taken = std::ranges::iter_move(&b);
+    (void)a;
+    (void)taken;
+    return *pr.second; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_subobject_field() {
+    R34Holder h{std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::ranges::iter_move(&h.p);
+    (void)taken;
+    return *h.p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_std_array_begin() {
+    std::array<std::unique_ptr<int>, 2> arr{
+        std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::ranges::iter_move(arr.begin());
+    (void)taken;
+    return *arr[0]; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_c_array_decay() {
+    std::unique_ptr<int> arr[2] = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::ranges::iter_move(arr);
+    (void)taken;
+    return *arr[0]; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_deferred_rref_consumed() {
+    auto p = std::make_unique<int>(42);
+    auto&& r = std::ranges::iter_move(&p);
+    auto taken = std::move(r);
+    (void)taken;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r34_iter_move_already_moved_via_ptr() {
+    auto p = std::make_unique<int>(42);
+    auto* ptr = &p;
+    auto first = std::move(p);
+    auto second = std::ranges::iter_move(ptr); // expected-warning {{use of object after std::move}}
+    (void)first;
+    (void)second;
+    return 0;
+}
+
+int bad_r34_iter_move_exchange_arg() {
+    auto p = std::make_unique<int>(42);
+    auto q = std::make_unique<int>(7);
+    auto old = std::exchange(q, std::ranges::iter_move(&p));
+    (void)old;
+    (void)q;
+    return *p; // expected-warning {{use of object after std::move}}
+}
+
+// --- Positive (MUST warn): container invalidation via std::ranges::iter_move ---
+
+int bad_r34_iter_move_vector_invalidates_iter() {
+    std::vector<int> v;
+    auto it = v.begin();
+    auto v2 = std::ranges::iter_move(&v);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r34_iter_move_vector_via_ptr_invalidates_iter() {
+    std::vector<int> v;
+    auto it = v.begin();
+    auto* vp = &v;
+    auto v2 = std::ranges::iter_move(vp);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r34_iter_move_nested_vector_iter_invalidates_inner() {
+    std::vector<std::vector<int>> vv;
+    auto inner = vv[0].begin();
+    auto outer = vv.begin();
+    auto v2 = std::ranges::iter_move(outer);
+    (void)v2;
+    return *inner; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+std::size_t bad_r34_iter_move_string_elem_invalidates_sv() {
+    std::vector<std::string> vs;
+    std::string_view sv = vs[0];
+    auto s = std::ranges::iter_move(vs.begin());
+    (void)s;
+    return sv.size(); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r34_iter_move_deferred_vector_rref_invalidates_iter() {
+    std::vector<int> v;
+    auto it = v.begin();
+    auto&& rv = std::ranges::iter_move(&v);
+    auto v2 = std::move(rv);
+    (void)v2;
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r34_iter_move_std_array_vector_begin_invalidates_elem0() {
+    std::array<std::vector<int>, 2> arr;
+    auto it0 = arr[0].begin();
+    auto v2 = std::ranges::iter_move(arr.begin());
+    (void)v2;
+    return *it0; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+// --- Positive (MUST warn): callback capture propagation through std::ranges::iter_move ---
+
+auto bad_r34_iter_move_lambda_capture_return() {
+    int x = 1;
+    auto f1 = [&x] { return x; };
+    auto f2 = std::ranges::iter_move(&f1);
+    return f2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r34_iter_move_lambda_via_ptr_return() {
+    int x = 1;
+    auto f1 = [&x] { return x; };
+    auto* pf = &f1;
+    auto f2 = std::ranges::iter_move(pf);
+    return f2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r34_iter_move_std_function_assign_return() {
+    int x = 1;
+    std::function<int()> f1;
+    f1 = [&x] { return x; };
+    std::function<int()> f2;
+    f2 = std::ranges::iter_move(&f1);
+    return f2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r34_iter_move_box_field_return() {
+    int x = 1;
+    R33Box b([&x] { return x; });
+    auto b2 = std::ranges::iter_move(&b);
+    return b2.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r34_iter_move_lambda_rref_return() {
+    int x = 1;
+    auto f1 = [&x] { return x; };
+    auto&& rf = std::ranges::iter_move(&f1);
+    return rf; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Negative (MUST NOT warn): unconsumed, const, reinitialized, unrelated siblings, safe cb ---
+
+int ok_r34_iter_move_discarded() {
+    auto p = std::make_unique<int>(42);
+    (void)std::ranges::iter_move(&p);
+    return *p;
+}
+
+int ok_r34_iter_move_rref_unconsumed() {
+    auto p = std::make_unique<int>(42);
+    auto&& r = std::ranges::iter_move(&p);
+    (void)r;
+    return *p;
+}
+
+int ok_r34_iter_move_const_ref_unconsumed() {
+    auto p = std::make_unique<int>(42);
+    const auto& cr = std::ranges::iter_move(&p);
+    (void)cr;
+    return *p;
+}
+
+int ok_r34_iter_move_const_ref_param() {
+    auto p = std::make_unique<int>(42);
+    r34_observe_const_ref(std::ranges::iter_move(&p));
+    return *p;
+}
+
+int ok_r34_iter_move_vector_rref_unconsumed() {
+    std::vector<int> v;
+    auto it = v.begin();
+    auto&& rv = std::ranges::iter_move(&v);
+    (void)rv;
+    return *it;
+}
+
+int ok_r34_iter_move_forward_as_tuple_unconsumed() {
+    auto p = std::make_unique<int>(42);
+    auto t = std::forward_as_tuple(std::ranges::iter_move(&p));
+    (void)t;
+    return *p;
+}
+
+int ok_r34_iter_move_const_vector_copies() {
+    const std::vector<int> cv;
+    auto it = cv.begin();
+    auto v2 = std::ranges::iter_move(&cv);
+    (void)v2;
+    return *it;
+}
+
+int ok_r34_iter_move_reinitialized() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(&p);
+    (void)taken;
+    p = std::make_unique<int>(7);
+    return *p;
+}
+
+int ok_r34_iter_move_reinitialized_via_ptr() {
+    auto p = std::make_unique<int>(42);
+    auto* ptr = &p;
+    auto taken = std::ranges::iter_move(ptr);
+    (void)taken;
+    *ptr = std::make_unique<int>(7);
+    return *p;
+}
+
+int ok_r34_iter_move_unrelated_siblings() {
+    auto [a, b] = std::pair<std::unique_ptr<int>, std::unique_ptr<int>>{
+        std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t1 = std::ranges::iter_move(&b);
+    (void)t1;
+
+    R34Holder h{std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t2 = std::ranges::iter_move(&h.p);
+    (void)t2;
+
+    std::array<std::unique_ptr<int>, 2> arr{
+        std::make_unique<int>(5), std::make_unique<int>(6)};
+    auto t3 = std::ranges::iter_move(arr.begin());
+    (void)t3;
+
+    std::vector<std::vector<int>> vv;
+    auto it1 = vv[1].begin();
+    auto v2 = std::ranges::iter_move(&vv[0]);
+    (void)v2;
+
+    std::array<std::vector<int>, 2> arr_v;
+    auto arr_it1 = arr_v[1].begin();
+    auto arr_v0 = std::ranges::iter_move(arr_v.begin());
+    (void)arr_v0;
+
+    return *a + *h.q + *arr[1] + *it1 + *arr_it1;
+}
+
+int ok_r34_iter_move_pointer_element_copied(std::vector<int*>& vp) {
+    int* p = std::ranges::iter_move(vp.begin());
+    vp.clear();
+    return *p;
+}
+
+bool ok_r34_iter_move_string_elem_outer_iter_valid() {
+    std::vector<std::string> vs;
+    auto it = vs.begin();
+    auto s = std::ranges::iter_move(it);
+    (void)s;
+    return it == vs.end();
+}
+
+auto ok_r34_iter_move_safe_callbacks() {
+    int x = 1;
+    auto f1 = [&x] { return x; };
+    auto f2 = std::ranges::iter_move(&f1);
+    use_int(f2());
+
+    std::function<int()> fn1;
+    fn1 = [&x] { return x; };
+    fn1 = [] { return 0; };
+    std::function<int()> fn2;
+    fn2 = std::ranges::iter_move(&fn1);
+    use_int(fn2());
+
+    R33Box2 b2([&x] { return x; }, [] { return 42; });
+    auto b2_moved = std::ranges::iter_move(&b2);
+    use_int(b2_moved.bad());
+    return b2_moved.safe;
 }
 
 }  // namespace lifetime_ext_tests

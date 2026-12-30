@@ -1512,6 +1512,231 @@ int ok_ctor_opaque_scalar_field() {
                 self.assertIn('lifetime-ext=1', out)
                 self.assertIn('escaping lambda captures local variable or this by reference', out)
 
+    def test_lifetime_ext_ranges_iter_move(self):
+        src = self.root / 'lifetime_ext_iter_move.cc'
+        src.write_text('''#include <array>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace custom_adl {
+template <class T>
+constexpr T&& iter_move(T* p) noexcept {
+    return std::move(*p);
+}
+}  // namespace custom_adl
+
+struct Holder {
+    std::unique_ptr<int> p;
+    std::unique_ptr<int> q;
+};
+
+void sink_by_val(std::unique_ptr<int> p) { (void)p; }
+void observe_const_ref(const std::unique_ptr<int>& p) { (void)p; }
+
+#ifdef TEST_IM_MOVE_CTOR_BAD
+int bad_im_move_ctor() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(&p);
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_COPIED_CPO_BAD
+int bad_im_copied_cpo() {
+    auto p = std::make_unique<int>(42);
+    auto im = std::ranges::iter_move;
+    auto taken = im(&p);
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_TRACKED_PTR_BAD
+int bad_im_tracked_ptr() {
+    auto p = std::make_unique<int>(42);
+    auto* ptr = &p;
+    auto taken = std::ranges::iter_move(ptr);
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_ADDRESSOF_LAUNDER_TO_ADDR_BAD
+int bad_im_helpers() {
+    auto p = std::make_unique<int>(42);
+    auto taken = std::ranges::iter_move(std::to_address(std::launder(std::addressof(p))));
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_FREE_QUALIFIED_BAD
+int bad_im_free_qualified() {
+    auto p = std::make_unique<int>(42);
+    auto taken = custom_adl::iter_move(&p);
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_SB_BAD
+int bad_im_sb() {
+    auto [a, b] = std::make_pair(std::make_unique<int>(1), std::make_unique<int>(2));
+    auto taken = std::ranges::iter_move(&b);
+    (void)a;
+    (void)taken;
+    return *b;
+}
+#endif
+
+#ifdef TEST_IM_SUBOBJECT_BAD
+int bad_im_subobject() {
+    Holder h{std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::ranges::iter_move(&h.p);
+    (void)taken;
+    return *h.p;
+}
+#endif
+
+#ifdef TEST_IM_DEFERRED_RREF_BAD
+int bad_im_deferred_rref() {
+    auto p = std::make_unique<int>(42);
+    auto&& r = std::ranges::iter_move(&p);
+    auto taken = std::move(r);
+    (void)taken;
+    return *p;
+}
+#endif
+
+#ifdef TEST_IM_VECTOR_INVALIDATE_BAD
+int bad_im_vector_invalidate() {
+    std::vector<int> v{1};
+    auto it = v.begin();
+    auto v2 = std::ranges::iter_move(&v);
+    (void)v2;
+    return *it;
+}
+#endif
+
+#ifdef TEST_IM_VECTOR_ITER_INVALIDATE_BAD
+int bad_im_vector_iter_invalidate() {
+    std::vector<std::vector<int>> vv{{1, 2}};
+    auto inner = vv[0].begin();
+    auto outer = vv.begin();
+    auto v2 = std::ranges::iter_move(outer);
+    (void)v2;
+    return *inner;
+}
+#endif
+
+#ifdef TEST_IM_LAMBDA_ESCAPE_BAD
+auto bad_im_lambda_escape() {
+    int x = 1;
+    auto f1 = [&x] { return x; };
+    auto f2 = std::ranges::iter_move(&f1);
+    return f2;
+}
+#endif
+
+#ifdef TEST_IM_STD_FUNCTION_PTR_ESCAPE_BAD
+std::function<int()> bad_im_std_function_ptr_escape() {
+    int x = 1;
+    std::function<int()> f1;
+    f1 = [&x] { return x; };
+    auto* pf = &f1;
+    std::function<int()> f2;
+    f2 = std::ranges::iter_move(pf);
+    return f2;
+}
+#endif
+
+int ok_im_unconsumed_and_safe() {
+    auto p = std::make_unique<int>(42);
+    (void)std::ranges::iter_move(&p);
+    auto&& r = std::ranges::iter_move(&p);
+    const auto& cr = std::ranges::iter_move(&p);
+    observe_const_ref(std::ranges::iter_move(&p));
+    (void)r;
+    (void)cr;
+
+    std::vector<int> v{1, 2};
+    auto it = v.begin();
+    auto&& rv = std::ranges::iter_move(&v);
+    (void)rv;
+
+    const std::vector<int> cv{3, 4};
+    auto cit = cv.begin();
+    auto cv2 = std::ranges::iter_move(&cv);
+    (void)cv2;
+
+    auto taken = std::ranges::iter_move(&p);
+    (void)taken;
+    p = std::make_unique<int>(7);
+
+    auto [a, b] = std::make_pair(std::make_unique<int>(10), std::make_unique<int>(20));
+    auto taken_b = std::ranges::iter_move(&b);
+    (void)taken_b;
+
+    int x = 5;
+    auto f1 = [&x] { return x; };
+    auto f2 = std::ranges::iter_move(&f1);
+
+    std::vector<std::string> vs{"hello"};
+    auto vit = vs.begin();
+    auto moved_s = std::ranges::iter_move(vit);
+    (void)moved_s;
+
+    return *p + *it + *cit + *a + f2() + (vit == vs.end() ? 0 : 1);
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++20', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <iterator>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        uam_msg = 'use of object after std::move'
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        cases = [
+            ('-DTEST_IM_MOVE_CTOR_BAD', uam_msg),
+            ('-DTEST_IM_COPIED_CPO_BAD', uam_msg),
+            ('-DTEST_IM_TRACKED_PTR_BAD', uam_msg),
+            ('-DTEST_IM_ADDRESSOF_LAUNDER_TO_ADDR_BAD', uam_msg),
+            ('-DTEST_IM_FREE_QUALIFIED_BAD', uam_msg),
+            ('-DTEST_IM_SB_BAD', uam_msg),
+            ('-DTEST_IM_SUBOBJECT_BAD', uam_msg),
+            ('-DTEST_IM_DEFERRED_RREF_BAD', uam_msg),
+            ('-DTEST_IM_VECTOR_INVALIDATE_BAD', inv_msg),
+            ('-DTEST_IM_VECTOR_ITER_INVALIDATE_BAD', inv_msg),
+            ('-DTEST_IM_LAMBDA_ESCAPE_BAD', esc_msg),
+            ('-DTEST_IM_STD_FUNCTION_PTR_ESCAPE_BAD', esc_msg),
+        ]
+
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags, define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

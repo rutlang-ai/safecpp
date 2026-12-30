@@ -1221,6 +1221,79 @@ std::optional<StdAlgorithmCall> decode_std_algorithm_call(const CallExpr* call) 
     return info;
 }
 
+bool is_std_ranges_iter_move_cpo_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    const DeclContext* dc = rd->getDeclContext();
+    bool saw_iter_move_ns = false;
+    bool in_std_ranges = false;
+    while (dc) {
+        dc = dc->getRedeclContext();
+        const auto* ns = dyn_cast<NamespaceDecl>(dc);
+        if (!ns) return false;
+        if (!ns->isInline() && ns->getIdentifier()) {
+            const llvm::StringRef ns_name = ns->getName();
+            if (ns_name == "ranges") {
+                in_std_ranges = is_std_namespace_ctx(ns->getParent());
+                break;
+            }
+            if (ns_name == "__iter_move" || ns_name == "_Iter_move" || ns_name == "__imove") {
+                saw_iter_move_ns = true;
+            }
+        }
+        dc = ns->getParent();
+    }
+    if (!in_std_ranges) return false;
+    if (name == "_IMove" || name == "_IterMove" || name == "__iter_move_fn") return true;
+    if (saw_iter_move_ns && (name == "__fn" || name == "_Cpo")) return true;
+    return false;
+}
+
+// If `call` invokes `std::ranges::iter_move` (direct CPO call, copied CPO variable,
+// explicit `.operator()` call, or ADL/qualified free function `iter_move`), returns
+// its single iterator/pointer argument expression; otherwise returns nullptr.
+const Expr* extract_iter_move_arg(const CallExpr* call) {
+    if (!call) return nullptr;
+    if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+        if (ocall->getOperator() != OO_Call || ocall->getNumArgs() != 2) return nullptr;
+        if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(ocall)) {
+            if (alg->is_ranges && alg->name == "iter_move" && alg->num_args == 1) {
+                return ocall->getArg(alg->first_arg);
+            }
+        }
+        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(ocall->getDirectCallee())) {
+            if (is_std_ranges_iter_move_cpo_record(md->getParent())) {
+                return ocall->getArg(1);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+        if (mcall->getNumArgs() != 1) return nullptr;
+        const CXXMethodDecl* md = mcall->getMethodDecl();
+        if (md && md->getOverloadedOperator() == OO_Call &&
+            is_std_ranges_iter_move_cpo_record(md->getParent())) {
+            return mcall->getArg(0);
+        }
+        return nullptr;
+    }
+    if (call->getNumArgs() != 1) return nullptr;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier() || callee->getName() != "iter_move") return nullptr;
+    if (callee->isInStdNamespace() || is_in_std_ranges_namespace(callee) ||
+        is_iter_swap_arg_type(call->getArg(0)->getType())) {
+        return call->getArg(0);
+    }
+    return nullptr;
+}
+
+const Expr* extract_rvalue_iter_move_arg(const CallExpr* call) {
+    const Expr* arg = extract_iter_move_arg(call);
+    if (!arg) return nullptr;
+    if (!call->isXValue() || call->getType().isConstQualified()) return nullptr;
+    return arg;
+}
+
 bool is_ranges_range_arg(const Expr* arg) {
     if (!arg) return false;
     const Expr* stripped = strip_place_casts(arg);
@@ -2856,6 +2929,151 @@ private:
         }
     }
 
+    const Expr* unwrap_iter_move_transparent_adapter(const Expr* e) const {
+        while (e) {
+            e = strip_transparent(e);
+            if (!e) return nullptr;
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        e = cast->getSubExpr();
+                        continue;
+                    default:
+                        break;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    e = bo->getRHS();
+                    continue;
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (call->getNumArgs() == 1 &&
+                    (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                     is_std_to_address_call(call))) {
+                    e = call->getArg(0);
+                    continue;
+                }
+                if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                    if ((alg->name == "make_move_iterator" && alg->num_args == 1) ||
+                        (alg->name == "make_counted_iterator" && alg->num_args == 2)) {
+                        e = call->getArg(alg->first_arg);
+                        continue;
+                    }
+                }
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+                if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                    ctor->getNumArgs() >= 1) {
+                    const llvm::StringRef name = parent->getName();
+                    if ((name == "move_iterator" && ctor->getNumArgs() == 1) ||
+                        (name == "counted_iterator" && ctor->getNumArgs() == 2)) {
+                        e = ctor->getArg(0);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
+    const Expr* extract_fixed_array_first_elem_base(const Expr* e) const {
+        if (!e) return nullptr;
+        if (const Expr* arr_base = unwrap_array_decay(e)) {
+            return arr_base;
+        }
+        const QualType ty = e->getType().getNonReferenceType().getCanonicalType();
+        if (ty->isArrayType()) {
+            return e;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && md->getIdentifier() && mcall->getNumArgs() == 0 &&
+                (md->getName() == "begin" || md->getName() == "data") &&
+                is_std_array_type(obj->getType())) {
+                return obj;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
+                if (alg->num_args == 1 && (alg->name == "begin" || alg->name == "data")) {
+                    const Expr* range_arg = strip_place_casts(call->getArg(alg->first_arg));
+                    if (range_arg) {
+                        const QualType rty =
+                            range_arg->getType().getNonReferenceType().getCanonicalType();
+                        if (is_std_array_type(rty) || rty->isArrayType()) {
+                            return range_arg;
+                        }
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void extract_iter_move_container_keys(const Expr* iter_arg,
+                                          QualType result_ty,
+                                          const CfgState& st,
+                                          ContainerKeyList& out) const {
+        if (!iter_arg) return;
+        const Expr* unwrapped = unwrap_iter_move_transparent_adapter(iter_arg);
+        if (!unwrapped) return;
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(unwrapped)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    extract_iter_move_container_keys(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), result_ty, st, out);
+                    return;
+                }
+            }
+            extract_iter_move_container_keys(cond->getTrueExpr(), result_ty, st, out);
+            extract_iter_move_container_keys(cond->getFalseExpr(), result_ty, st, out);
+            return;
+        }
+        const QualType elem_ty =
+            !result_ty.isNull() ? result_ty.getNonReferenceType().getCanonicalType()
+                                : extract_deref_element_type(unwrapped->getType());
+        if (elem_ty.isNull() ||
+            (!is_container_record_type(elem_ty) && !elem_ty->isArrayType())) {
+            return;
+        }
+        if (const Expr* arr_base = extract_fixed_array_first_elem_base(unwrapped)) {
+            ContainerKeyList base_keys;
+            extract_container_keys(arr_base, st, base_keys);
+            append_container_step(base_keys, ContainerStep::make_index(0, false), out);
+            return;
+        }
+        const QualType arg_ty = unwrapped->getType().getNonReferenceType().getCanonicalType();
+        if (arg_ty->isPointerType() && !arg_ty->isFunctionPointerType()) {
+            TrackedKeySet ptr_info;
+            extract_container_ptr_keys(unwrapped, st, ptr_info);
+            if (!ptr_info.keys.empty()) {
+                for (const ContainerKey& ck : ptr_info.keys) {
+                    add_unique_container_key(out, ck);
+                }
+                return;
+            }
+            const size_t before = out.size();
+            extract_container_keys(unwrapped, st, out);
+            if (out.size() > before) return;
+        }
+        ContainerKeyList origins;
+        extract_alias_origins(unwrapped, st, origins, false);
+        if (!origins.empty()) {
+            append_container_step(origins, ContainerStep::make_wildcard(false), out);
+        }
+    }
+
     // Extract possible ContainerKey(s) from an expression referencing a container variable,
     // member field, or element accessed via subscript / `at` / `front` / `back` / iterator deref.
     void extract_container_keys(const Expr* e,
@@ -2934,6 +3152,24 @@ private:
             }
             extract_container_keys(ase->getBase(), st, out);
             return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                const QualType ty = call->getType().getNonReferenceType().getCanonicalType();
+                if (ty->isPointerType() && !ty->isFunctionPointerType()) {
+                    TrackedKeySet ptr_info;
+                    extract_container_ptr_keys(call, st, ptr_info);
+                    if (!ptr_info.keys.empty()) {
+                        for (const ContainerKey& ck : ptr_info.keys) {
+                            add_unique_container_key(out, ck);
+                        }
+                        return;
+                    }
+                }
+                extract_iter_move_container_keys(iter_arg, call->getType(), st, out);
+                return;
+            }
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
@@ -3278,6 +3514,11 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return expr_container_may_be_unknown(call->getArg(0), st);
             }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                TrackedKeySet ks;
+                extract_container_ptr_keys(iter_arg, st, ks);
+                return ks.may_be_unknown;
+            }
             if (is_std_pointer_identity_call(call)) {
                 TrackedKeySet ks;
                 extract_container_ptr_keys(call, st, ks);
@@ -3404,6 +3645,10 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(sub)) {
             if (is_std_identity_ref_call(call)) {
                 extract_addr_of_record_keys(call->getArg(0), st, out);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_container_ptr_keys(iter_arg, st, out);
                 return;
             }
         }
@@ -3539,6 +3784,27 @@ private:
             const auto expit = st.exchange_ptr_aliases.find(call);
             if (expit != st.exchange_ptr_aliases.end()) {
                 out.join_from(expit->second);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(iter_arg, st);
+                if (!ptr_targets.targets.empty()) {
+                    if (!ptr_targets.is_must_alias) out.may_be_unknown = true;
+                    for (const AliasTarget& at : ptr_targets.targets) {
+                        if (at.tuple_index) {
+                            out.may_be_unknown = true;
+                            continue;
+                        }
+                        const auto pit = st.ptr_aliases.find(at.var);
+                        if (pit != st.ptr_aliases.end() && !pit->second.keys.empty()) {
+                            out.join_from(pit->second);
+                        } else {
+                            out.may_be_unknown = true;
+                        }
+                    }
+                    return;
+                }
+                out.may_be_unknown = true;
                 return;
             }
             if (call->getNumArgs() == 1) {
@@ -4248,6 +4514,9 @@ private:
                 e = strip_place_casts(call->getArg(0));
                 continue;
             }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                return resolve_tuple_var_ptr_targets(iter_arg, st);
+            }
             break;
         }
         if (!e) return res;
@@ -4598,6 +4867,41 @@ private:
             }
             extract_alias_origins(ase->getBase(), st, out, false, false);
             return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                if (allow_direct_container_var && is_container_record_type(call->getType())) {
+                    const size_t before = out.size();
+                    extract_container_keys(call, st, out);
+                    if (out.size() > before) return;
+                }
+                const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(iter_arg, st);
+                if (!ptr_targets.targets.empty()) {
+                    for (const AliasTarget& target : ptr_targets.targets) {
+                        if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                            for (const ContainerKey& ck : info->origins) {
+                                add_unique_container_key(out, ck);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (!lvalue_address && call->isGLValue()) {
+                    const QualType elem_ty =
+                        call->getType().getNonReferenceType().getCanonicalType();
+                    if (elem_ty->isPointerType() || is_non_owning_view_type(elem_ty)) {
+                        return;
+                    }
+                }
+                const size_t before = out.size();
+                extract_alias_origins(iter_arg, st, out, false, false);
+                if (out.size() == before && allow_direct_container_var &&
+                    is_container_record_type(call->getType())) {
+                    extract_container_keys(call, st, out);
+                }
+                return;
+            }
         }
 
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
@@ -4980,6 +5284,13 @@ private:
                 } else {
                     extract_tuple_elem_aliases(ocall->getArg(1), st, out);
                 }
+                return;
+            }
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_tuple_elem_aliases_from_base(iter_arg, /*is_arrow=*/true, st, out);
                 return;
             }
         }
@@ -5386,6 +5697,16 @@ private:
                 }
             }
             extract_container_keys(unwrapped, st, ref_keys.keys);
+        } else if (const auto* call = dyn_cast_or_null<CallExpr>(unwrapped);
+                   call && extract_iter_move_arg(call)) {
+            const Expr* iter_arg = extract_iter_move_arg(call);
+            extract_container_ptr_keys(iter_arg, st, ref_keys);
+            if (ref_keys.keys.empty()) {
+                extract_container_keys(call, st, ref_keys.keys);
+                if (expr_container_may_be_unknown(call, st)) {
+                    ref_keys.may_be_unknown = true;
+                }
+            }
         } else if (const auto* uo = dyn_cast_or_null<UnaryOperator>(unwrapped)) {
             if (uo->getOpcode() == UO_Deref) {
                 extract_container_ptr_keys(uo->getSubExpr(), st, ref_keys);
@@ -5493,6 +5814,10 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_identity_ref_call(call)) {
                 extract_tuple_elem_alias_refs(call->getArg(0), st, out);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_tuple_elem_alias_refs_from_base(iter_arg, /*is_arrow=*/true, st, out);
                 return;
             }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
@@ -5652,6 +5977,10 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_identity_ref_call(call)) {
                 extract_tuple_elem_container_refs(call->getArg(0), st, out);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_tuple_elem_container_refs_from_base(iter_arg, /*is_arrow=*/true, st, out);
                 return;
             }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
@@ -6016,6 +6345,17 @@ private:
                 return expr_has_invalidated_alias(ocall->getArg(0), st);
             }
             if (ook != OO_Call) return false;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                const AliasVarTargets ptr_targets = resolve_alias_var_ptr_targets(iter_arg, st);
+                for (const AliasTarget& target : ptr_targets.targets) {
+                    if (const AliasInfo* info = lookup_alias_target(target, st)) {
+                        if (info->invalidated) return true;
+                    }
+                }
+                return false;
+            }
         }
         if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
             const CXXMethodDecl* md = mcall->getMethodDecl();
@@ -6697,6 +7037,10 @@ private:
                 extract_tuple_elem_callback_refs(call->getArg(0), st, out);
                 return;
             }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_tuple_elem_callback_refs_from_base(iter_arg, /*is_arrow=*/true, st, out);
+                return;
+            }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef name = callee->getName();
@@ -7016,6 +7360,9 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return resolve_callback_targets(call->getArg(0), st);
             }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                return resolve_callback_ptr_targets(iter_arg, st);
+            }
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
                 if (std_get_element_is_reference(call->getArg(0), *idx)) {
                     TupleElementCallbackRefList elem_refs;
@@ -7308,6 +7655,14 @@ private:
             if (const auto ex_it = st.exchange_captures.find(call);
                 ex_it != st.exchange_captures.end() && ex_it->second.has_root_local_borrow) {
                 return true;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                const CallbackSlotTargetSet targets =
+                    resolve_callback_ptr_targets(iter_arg, st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
+                }
+                return false;
             }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
@@ -8580,6 +8935,33 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return extract_expr_capture_tree(call->getArg(0), st, depth + 1);
             }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                const CallbackSlotTargetSet targets =
+                    resolve_callback_ptr_targets(iter_arg, st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    out.join_from(lookup_slot_capture_tree(slot, st, call->getType()));
+                    if (slot.path.empty()) {
+                        if (const auto tcit = st.tuple_elem_callback_refs.find(slot.base);
+                            tcit != st.tuple_elem_callback_refs.end()) {
+                            for (const TupleElementCallbackRef& entry : tcit->second) {
+                                const QualType ety =
+                                    extract_tuple_type_element_type(call->getType(), entry.index);
+                                for (const CallbackSlotTarget& eslot : entry.targets.targets) {
+                                    const CaptureStateTree slot_tree =
+                                        lookup_slot_capture_tree(eslot, st, ety);
+                                    if (!slot_tree.empty()) {
+                                        out.add_shifted(CaptureElemPath{entry.index}, slot_tree);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!out.has_root_local_borrow && expr_borrows_local_storage(call, st)) {
+                    out.has_root_local_borrow = true;
+                }
+                return out;
+            }
             if (const auto ex_it = st.exchange_captures.find(call);
                 ex_it != st.exchange_captures.end()) {
                 out.join_from(ex_it->second);
@@ -9064,6 +9446,12 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return find_escaping_lambda(call->getArg(0), st);
             }
+            if (extract_iter_move_arg(call)) {
+                if (extract_expr_capture_tree(call, st).any_ref_lambda()) {
+                    return std::make_pair(call->getExprLoc(), call->getSourceRange());
+                }
+                return std::nullopt;
+            }
             if (st.exchange_ref_lambdas.count(call)) {
                 return std::make_pair(call->getExprLoc(), call->getSourceRange());
             }
@@ -9260,6 +9648,10 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_identity_ref_call(call)) {
                 extract_alias_var_targets(call->getArg(0), st, out);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                extract_alias_var_ptr_targets(iter_arg, st, out);
                 return;
             }
             if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
@@ -9636,6 +10028,50 @@ private:
         return res;
     }
 
+    MovableTargets resolve_iter_move_targets(const Expr* ptr_expr, const CfgState& st) const {
+        MovableTargets res;
+        ptr_expr = unwrap_iter_move_transparent_adapter(ptr_expr);
+        if (!ptr_expr) return res;
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(ptr_expr)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return resolve_iter_move_targets(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), st);
+            }
+            const MovableTargets t = resolve_iter_move_targets(cond->getTrueExpr(), st);
+            const MovableTargets f = resolve_iter_move_targets(cond->getFalseExpr(), st);
+            for (const ContainerKey& k : t.keys) add_unique_container_key(res.keys, k);
+            for (const ContainerKey& k : f.keys) add_unique_container_key(res.keys, k);
+            res.may_be_unknown =
+                t.may_be_unknown || f.may_be_unknown || t.keys.empty() || f.keys.empty();
+            res.is_must_alias = (t.is_must_alias && f.is_must_alias && res.keys.size() == 1);
+            return res;
+        }
+
+        res = resolve_movable_ptr_targets(ptr_expr, st);
+        if (!res.keys.empty()) return res;
+
+        if (const Expr* arr_base = extract_fixed_array_first_elem_base(ptr_expr)) {
+            ContainerKeyList base_keys;
+            extract_container_keys(arr_base, st, base_keys);
+            ContainerKeyList elem_keys;
+            append_container_step(base_keys, ContainerStep::make_index(0, false), elem_keys);
+            for (const ContainerKey& ck : elem_keys) {
+                if (is_trackable_movable_key(ck)) {
+                    add_unique_container_key(res.keys, ck);
+                }
+            }
+            if (!res.keys.empty()) {
+                res.may_be_unknown = expr_container_may_be_unknown(arr_base, st) ||
+                                     (elem_keys.size() > res.keys.size());
+                res.is_must_alias = (!res.may_be_unknown && res.keys.size() == 1);
+            }
+            return res;
+        }
+
+        return res;
+    }
+
     MovableTargets resolve_movable_targets(const Expr* e, const CfgState& st) const {
         MovableTargets res;
         e = strip_place_casts(e);
@@ -9718,6 +10154,12 @@ private:
                 return lhs;
             }
             return res;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                return resolve_iter_move_targets(iter_arg, st);
+            }
         }
 
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
@@ -10270,6 +10712,10 @@ private:
         }
         if (const Expr* inner = unwrap_consuming_move_expr(arg)) {
             extract_moved_container_target_keys(inner, st, out);
+        } else if (const auto* call = dyn_cast<CallExpr>(arg)) {
+            if (const Expr* iter_arg = extract_rvalue_iter_move_arg(call)) {
+                extract_iter_move_container_keys(iter_arg, call->getType(), st, out);
+            }
         }
     }
 
@@ -10368,6 +10814,52 @@ private:
         }
     }
 
+    void collect_consumed_move_ptr_target_states(const Expr* ptr_expr,
+                                                 const CfgState& st,
+                                                 ConsumedMoveUpdateList& out) const {
+        ptr_expr = unwrap_iter_move_transparent_adapter(ptr_expr);
+        if (!ptr_expr) return;
+        if (const auto* cond = dyn_cast<AbstractConditionalOperator>(ptr_expr)) {
+            if (const auto* co = dyn_cast<ConditionalOperator>(cond)) {
+                if (const std::optional<bool> cval = try_eval_const_bool(co->getCond())) {
+                    collect_consumed_move_ptr_target_states(
+                        *cval ? co->getTrueExpr() : co->getFalseExpr(), st, out);
+                    return;
+                }
+            }
+            ConsumedMoveUpdateList t_updates;
+            ConsumedMoveUpdateList f_updates;
+            collect_consumed_move_ptr_target_states(cond->getTrueExpr(), st, t_updates);
+            collect_consumed_move_ptr_target_states(cond->getFalseExpr(), st, f_updates);
+            auto merge_key = [&](const ContainerKey& k) {
+                MoveState base_s = st.lookup_move_key(k);
+                if (base_s == MoveState::Unknown) base_s = MoveState::Valid;
+                const ConsumedMoveUpdate* tu = find_consumed_move_update(t_updates, k);
+                const ConsumedMoveUpdate* fu = find_consumed_move_update(f_updates, k);
+                const MoveState t_s = tu ? tu->state : base_s;
+                const MoveState f_s = fu ? fu->state : base_s;
+                const bool strong = tu && fu && tu->is_strong && fu->is_strong;
+                record_consumed_move_update(out, k, join_move(t_s, f_s), strong);
+            };
+            for (const ConsumedMoveUpdate& entry : t_updates) merge_key(entry.key);
+            for (const ConsumedMoveUpdate& entry : f_updates) {
+                if (!find_consumed_move_update(t_updates, entry.key)) merge_key(entry.key);
+            }
+            return;
+        }
+        const MovableTargets targets = resolve_iter_move_targets(ptr_expr, st);
+        for (const ContainerKey& moved : targets.keys) {
+            if (targets.is_must_alias) {
+                record_consumed_move_update(out, moved, MoveState::Moved, /*is_strong=*/true);
+            } else {
+                MoveState old_s = st.lookup_move_key(moved);
+                if (old_s == MoveState::Unknown) old_s = MoveState::Valid;
+                record_consumed_move_update(out, moved, join_move(old_s, MoveState::Moved),
+                                            /*is_strong=*/false);
+            }
+        }
+    }
+
     void collect_consumed_move_states(const Expr* arg,
                                       const CfgState& st,
                                       ConsumedMoveUpdateList& out) const {
@@ -10407,6 +10899,10 @@ private:
         }
         if (const Expr* inner = unwrap_consuming_move_expr(arg)) {
             collect_consumed_move_target_states(inner, st, out);
+        } else if (const auto* call = dyn_cast<CallExpr>(arg)) {
+            if (const Expr* iter_arg = extract_rvalue_iter_move_arg(call)) {
+                collect_consumed_move_ptr_target_states(iter_arg, st, out);
+            }
         }
     }
 
@@ -12198,6 +12694,54 @@ private:
         }
     }
 
+    bool ptr_expr_evaluates_direct_target_lvalue(const Expr* e) const {
+        while (e) {
+            e = strip_transparent(e);
+            if (!e) return false;
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                switch (cast->getCastKind()) {
+                    case CK_LValueToRValue:
+                    case CK_NoOp:
+                    case CK_DerivedToBase:
+                    case CK_UncheckedDerivedToBase:
+                    case CK_BaseToDerived:
+                    case CK_AddressSpaceConversion:
+                        e = cast->getSubExpr();
+                        continue;
+                    default:
+                        return false;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    e = bo->getRHS();
+                    continue;
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (call->getNumArgs() == 1) {
+                    if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
+                        e = call->getArg(0);
+                        continue;
+                    }
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        if ((callee->isInStdNamespace() && callee->getIdentifier() &&
+                             callee->getName() == "addressof") ||
+                            callee->getBuiltinID() == Builtin::BI__builtin_addressof) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if (!e) return false;
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            return uo->getOpcode() == UO_AddrOf;
+        }
+        return false;
+    }
+
     void check_lvalue_without_target_checks(const Expr* e,
                                             CfgState& st,
                                             bool emit_diags,
@@ -12229,6 +12773,12 @@ private:
                 check_lvalue_without_target_checks(call->getArg(0), st, emit_diags, current_fn,
                                                    cfg_stmts, unevaluated_stmts, skip_uam,
                                                    skip_invalidated_alias);
+                return;
+            }
+            if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                check_ptr_expr_without_target_checks(iter_arg, st, emit_diags, current_fn,
+                                                     cfg_stmts, unevaluated_stmts, skip_uam,
+                                                     skip_invalidated_alias);
                 return;
             }
         }
@@ -13163,6 +13713,7 @@ private:
             const bool is_ranges_iter_swap =
                 ranges_alg && ranges_alg->is_ranges && ranges_alg->name == "iter_swap" &&
                 ranges_alg->num_args == 2;
+            const Expr* iter_move_arg = extract_iter_move_arg(ocall);
 
             const unsigned arg_offset =
                 (md && !md->isExplicitObjectMemberFunction()) ? 1u : 0u;
@@ -13225,6 +13776,13 @@ private:
                                                   ocall->getSourceRange(), st, emit_diags);
             }
 
+            if (iter_move_arg && !ptr_expr_evaluates_direct_target_lvalue(iter_move_arg)) {
+                check_moved_ptr_deref(iter_move_arg, ocall->getExprLoc(), ocall->getSourceRange(),
+                                      st, emit_diags);
+                check_invalidated_alias_ptr_deref(iter_move_arg, ocall->getExprLoc(),
+                                                  ocall->getSourceRange(), st, emit_diags);
+            }
+
             // Check (b): mutating operator like `s += "abc"` or `unordered_map::operator[]`.
             const InvalidationKind inv_kind =
                 md ? container_invalidation_kind(md)
@@ -13248,7 +13806,7 @@ private:
             // Check (c): SAFECPP_ASYNC_RETAINED parameter on overloaded operator.
             // Check (b)/(e): non-const T&& parameter consumes std::move(x), and SAFECPP_OUT_PARAM
             // restores MoveState::Valid / invalidates container aliases.
-            if (callee) {
+            if (callee && !iter_move_arg) {
                 for (unsigned i = arg_offset; i < ocall->getNumArgs(); ++i) {
                     const unsigned pidx = i - arg_offset;
                     if (param_has_async_retained(callee, pidx) ||
@@ -13397,8 +13955,17 @@ private:
                 }
             }
 
+            const Expr* mcall_iter_move_arg = extract_iter_move_arg(mcall);
+            if (mcall_iter_move_arg &&
+                !ptr_expr_evaluates_direct_target_lvalue(mcall_iter_move_arg)) {
+                check_moved_ptr_deref(mcall_iter_move_arg, mcall->getExprLoc(),
+                                      mcall->getSourceRange(), st, emit_diags);
+                check_invalidated_alias_ptr_deref(mcall_iter_move_arg, mcall->getExprLoc(),
+                                                  mcall->getSourceRange(), st, emit_diags);
+            }
+
             // Check (b)/(e): consuming T&& arguments and SAFECPP_OUT_PARAM effects.
-            if (md) {
+            if (md && !mcall_iter_move_arg) {
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                     const unsigned pidx = i + param_offset;
                     if (pidx >= md->getNumParams()) break;
@@ -13524,6 +14091,7 @@ private:
                   callee->getParamDecl(1)->getType()->isLValueReferenceType() &&
                   !callee->getParamDecl(1)->getType().getNonReferenceType().isConstQualified()));
             const bool is_free_iter_swap = is_free_iter_swap_call(call);
+            const Expr* free_iter_move_arg = extract_iter_move_arg(call);
             const bool is_std_exchange =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 callee->getName() == "exchange" && call->getNumArgs() == 2;
@@ -13719,9 +14287,17 @@ private:
                 free_swap_ptr1 = resolve_swap_ptr_slot(call->getArg(1), st);
             }
 
+            if (free_iter_move_arg &&
+                !ptr_expr_evaluates_direct_target_lvalue(free_iter_move_arg)) {
+                check_moved_ptr_deref(free_iter_move_arg, call->getExprLoc(),
+                                      call->getSourceRange(), st, emit_diags);
+                check_invalidated_alias_ptr_deref(free_iter_move_arg, call->getExprLoc(),
+                                                  call->getSourceRange(), st, emit_diags);
+            }
+
             // Check (b)/(e): non-const T&& parameters consume std::move(x) (except
             // identity-reference wrappers like std::move/forward/as_const).
-            if (callee && !is_std_identity_ref_call(call)) {
+            if (callee && !is_std_identity_ref_call(call) && !free_iter_move_arg) {
                 for (unsigned i = 0; i < call->getNumArgs() && i < callee->getNumParams(); ++i) {
                     const ParmVarDecl* param = callee->getParamDecl(i);
                     if (param && param->getType()->isRValueReferenceType() &&
@@ -14060,6 +14636,9 @@ private:
                 if (is_std_identity_ref_call(call)) {
                     return mark_if_in_comma(self_lv(self_lv, self_ptr, call->getArg(0), in_comma));
                 }
+                if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                    return mark_if_in_comma(self_ptr(self_lv, self_ptr, iter_arg, in_comma));
+                }
                 // `std::get` calls are suppressed via `assign_lhs_std_get_calls`; deferring the
                 // enclosing `BO_Comma` (without hiding the call itself) is sufficient.
                 return extract_std_get_index(call).has_value();
@@ -14191,105 +14770,113 @@ private:
             }
             return false;
         };
-        auto record_suppressed_uam_subobject = [&](const Expr* expr) {
-            auto visit = [&](auto& self, const Expr* e) -> void {
-                e = strip_place_casts(e);
-                if (!e) return;
-                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-                    self(self, cond->getTrueExpr());
-                    self(self, cond->getFalseExpr());
+        auto record_suppressed_uam_subobject_lv = [&](auto& self_lv, auto& self_ptr,
+                                                    const Expr* e) -> void {
+            e = strip_place_casts(e);
+            if (!e) return;
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                self_lv(self_lv, self_ptr, cond->getTrueExpr());
+                self_lv(self_lv, self_ptr, cond->getFalseExpr());
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    self_lv(self_lv, self_ptr, bo->getRHS());
+                }
+                return;
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                if (!me->isArrow()) self_lv(self_lv, self_ptr, me->getBase());
+                return;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (is_std_identity_ref_call(call)) {
+                    self_lv(self_lv, self_ptr, call->getArg(0));
                     return;
                 }
-                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-                    if (bo->getOpcode() == BO_Comma) {
-                        self(self, bo->getRHS());
+                if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                    self_ptr(self_lv, self_ptr, iter_arg);
+                    return;
+                }
+                if (is_uam_subobject_access_call(call) &&
+                    is_trackable_movable_type(call->getType())) {
+                    suppressed_uam_subobject_calls.insert(call);
+                    if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                        const auto* mme =
+                            dyn_cast_or_null<MemberExpr>(strip_transparent(mcall->getCallee()));
+                        if (!mme || !mme->isArrow()) {
+                            self_lv(self_lv, self_ptr, mcall->getImplicitObjectArgument());
+                        }
+                    } else if (call->getNumArgs() >= 1) {
+                        self_lv(self_lv, self_ptr, call->getArg(0));
                     }
-                    return;
                 }
-                if (const auto* me = dyn_cast<MemberExpr>(e)) {
-                    if (!me->isArrow()) self(self, me->getBase());
-                    return;
+            }
+        };
+        auto record_suppressed_uam_subobject_p = [&](auto& self_lv, auto& self_ptr,
+                                                   const Expr* e) -> void {
+            while (e) {
+                e = strip_transparent(e);
+                if (!e) return;
+                if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                    switch (cast->getCastKind()) {
+                        case CK_LValueToRValue:
+                        case CK_NoOp:
+                        case CK_DerivedToBase:
+                        case CK_UncheckedDerivedToBase:
+                        case CK_BaseToDerived:
+                        case CK_AddressSpaceConversion:
+                            e = cast->getSubExpr();
+                            continue;
+                        default:
+                            return;
+                    }
                 }
-                if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (is_std_identity_ref_call(call)) {
-                        self(self, call->getArg(0));
+                break;
+            }
+            if (!e) return;
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                self_ptr(self_lv, self_ptr, cond->getTrueExpr());
+                self_ptr(self_lv, self_ptr, cond->getFalseExpr());
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    self_ptr(self_lv, self_ptr, bo->getRHS());
+                }
+                return;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_AddrOf) {
+                    self_lv(self_lv, self_ptr, uo->getSubExpr());
+                }
+                return;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (call->getNumArgs() == 1) {
+                    if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
+                        self_ptr(self_lv, self_ptr, call->getArg(0));
                         return;
                     }
-                    if (is_uam_subobject_access_call(call) &&
-                        is_trackable_movable_type(call->getType())) {
-                        suppressed_uam_subobject_calls.insert(call);
-                        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-                            const auto* mme = dyn_cast_or_null<MemberExpr>(
-                                strip_transparent(mcall->getCallee()));
-                            if (!mme || !mme->isArrow()) {
-                                self(self, mcall->getImplicitObjectArgument());
-                            }
-                        } else if (call->getNumArgs() >= 1) {
-                            self(self, call->getArg(0));
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        const bool is_addressof =
+                            (callee->isInStdNamespace() && callee->getIdentifier() &&
+                             callee->getName() == "addressof") ||
+                            callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                        if (is_addressof) {
+                            self_lv(self_lv, self_ptr, call->getArg(0));
                         }
                     }
                 }
-            };
-            visit(visit, expr);
+            }
+        };
+        auto record_suppressed_uam_subobject = [&](const Expr* expr) {
+            record_suppressed_uam_subobject_lv(record_suppressed_uam_subobject_lv,
+                                               record_suppressed_uam_subobject_p, expr);
         };
         auto record_suppressed_uam_subobject_ptr = [&](const Expr* expr) {
-            auto visit = [&](auto& self, const Expr* e) -> void {
-                while (e) {
-                    e = strip_transparent(e);
-                    if (!e) return;
-                    if (const auto* cast = dyn_cast<CastExpr>(e)) {
-                        switch (cast->getCastKind()) {
-                            case CK_LValueToRValue:
-                            case CK_NoOp:
-                            case CK_DerivedToBase:
-                            case CK_UncheckedDerivedToBase:
-                            case CK_BaseToDerived:
-                            case CK_AddressSpaceConversion:
-                                e = cast->getSubExpr();
-                                continue;
-                            default:
-                                return;
-                        }
-                    }
-                    break;
-                }
-                if (!e) return;
-                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-                    self(self, cond->getTrueExpr());
-                    self(self, cond->getFalseExpr());
-                    return;
-                }
-                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-                    if (bo->getOpcode() == BO_Comma) {
-                        self(self, bo->getRHS());
-                    }
-                    return;
-                }
-                if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-                    if (uo->getOpcode() == UO_AddrOf) {
-                        record_suppressed_uam_subobject(uo->getSubExpr());
-                    }
-                    return;
-                }
-                if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (call->getNumArgs() == 1) {
-                        if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
-                            self(self, call->getArg(0));
-                            return;
-                        }
-                        if (const FunctionDecl* callee = call->getDirectCallee()) {
-                            const bool is_addressof =
-                                (callee->isInStdNamespace() && callee->getIdentifier() &&
-                                 callee->getName() == "addressof") ||
-                                callee->getBuiltinID() == Builtin::BI__builtin_addressof;
-                            if (is_addressof) {
-                                record_suppressed_uam_subobject(call->getArg(0));
-                            }
-                        }
-                    }
-                }
-            };
-            visit(visit, expr);
+            record_suppressed_uam_subobject_p(record_suppressed_uam_subobject_lv,
+                                              record_suppressed_uam_subobject_p, expr);
         };
         auto defer_comma_out_param = [&](const FunctionDecl* callee, unsigned pidx,
                                          const Expr* arg) {
@@ -14304,95 +14891,103 @@ private:
                 defer_comma_lvalue(arg);
             }
         };
-        auto record_suppressed_std_get = [&](const Expr* expr, bool require_trackable) {
-            auto visit = [&](auto& self, const Expr* e) -> void {
-                e = strip_place_casts(e);
-                if (!e) return;
-                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-                    self(self, cond->getTrueExpr());
-                    self(self, cond->getFalseExpr());
+        auto record_suppressed_std_get_lv = [&](auto& self_lv, auto& self_ptr, const Expr* e,
+                                                bool require_trackable) -> void {
+            e = strip_place_casts(e);
+            if (!e) return;
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                self_lv(self_lv, self_ptr, cond->getTrueExpr(), require_trackable);
+                self_lv(self_lv, self_ptr, cond->getFalseExpr(), require_trackable);
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    self_lv(self_lv, self_ptr, bo->getRHS(), require_trackable);
+                }
+                return;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (is_std_identity_ref_call(call)) {
+                    self_lv(self_lv, self_ptr, call->getArg(0), require_trackable);
                     return;
                 }
-                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-                    if (bo->getOpcode() == BO_Comma) {
-                        self(self, bo->getRHS());
+                if (const Expr* iter_arg = extract_iter_move_arg(call)) {
+                    self_ptr(self_lv, self_ptr, iter_arg);
+                    return;
+                }
+                if (extract_std_get_index(call).has_value()) {
+                    if (!require_trackable ||
+                        can_hold_container_alias(call->getType().getNonReferenceType())) {
+                        assign_lhs_std_get_calls.insert(call);
                     }
-                    return;
                 }
-                if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (is_std_identity_ref_call(call)) {
-                        self(self, call->getArg(0));
+            }
+        };
+        auto record_suppressed_std_get_p = [&](auto& self_lv, auto& self_ptr,
+                                               const Expr* e) -> void {
+            while (e) {
+                e = strip_transparent(e);
+                if (!e) return;
+                if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                    switch (cast->getCastKind()) {
+                        case CK_LValueToRValue:
+                        case CK_NoOp:
+                        case CK_DerivedToBase:
+                        case CK_UncheckedDerivedToBase:
+                        case CK_BaseToDerived:
+                        case CK_AddressSpaceConversion:
+                            e = cast->getSubExpr();
+                            continue;
+                        default:
+                            return;
+                    }
+                }
+                break;
+            }
+            if (!e) return;
+            if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+                self_ptr(self_lv, self_ptr, cond->getTrueExpr());
+                self_ptr(self_lv, self_ptr, cond->getFalseExpr());
+                return;
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma) {
+                    self_ptr(self_lv, self_ptr, bo->getRHS());
+                }
+                return;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_AddrOf) {
+                    self_lv(self_lv, self_ptr, uo->getSubExpr(), /*require_trackable=*/true);
+                }
+                return;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (call->getNumArgs() == 1) {
+                    if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
+                        self_ptr(self_lv, self_ptr, call->getArg(0));
                         return;
                     }
-                    if (extract_std_get_index(call).has_value()) {
-                        if (!require_trackable ||
-                            can_hold_container_alias(call->getType().getNonReferenceType())) {
-                            assign_lhs_std_get_calls.insert(call);
+                    if (const FunctionDecl* callee = call->getDirectCallee()) {
+                        const bool is_addressof =
+                            (callee->isInStdNamespace() && callee->getIdentifier() &&
+                             callee->getName() == "addressof") ||
+                            callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                        if (is_addressof) {
+                            self_lv(self_lv, self_ptr, call->getArg(0),
+                                    /*require_trackable=*/true);
                         }
                     }
                 }
-            };
-            visit(visit, expr);
+            }
+        };
+        auto record_suppressed_std_get = [&](const Expr* expr, bool require_trackable) {
+            record_suppressed_std_get_lv(record_suppressed_std_get_lv, record_suppressed_std_get_p,
+                                         expr, require_trackable);
         };
         auto record_suppressed_std_get_ptr = [&](const Expr* expr) {
-            auto visit = [&](auto& self, const Expr* e) -> void {
-                while (e) {
-                    e = strip_transparent(e);
-                    if (!e) return;
-                    if (const auto* cast = dyn_cast<CastExpr>(e)) {
-                        switch (cast->getCastKind()) {
-                            case CK_LValueToRValue:
-                            case CK_NoOp:
-                            case CK_DerivedToBase:
-                            case CK_UncheckedDerivedToBase:
-                            case CK_BaseToDerived:
-                            case CK_AddressSpaceConversion:
-                                e = cast->getSubExpr();
-                                continue;
-                            default:
-                                return;
-                        }
-                    }
-                    break;
-                }
-                if (!e) return;
-                if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-                    self(self, cond->getTrueExpr());
-                    self(self, cond->getFalseExpr());
-                    return;
-                }
-                if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-                    if (bo->getOpcode() == BO_Comma) {
-                        self(self, bo->getRHS());
-                    }
-                    return;
-                }
-                if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-                    if (uo->getOpcode() == UO_AddrOf) {
-                        record_suppressed_std_get(uo->getSubExpr(), /*require_trackable=*/true);
-                    }
-                    return;
-                }
-                if (const auto* call = dyn_cast<CallExpr>(e)) {
-                    if (call->getNumArgs() == 1) {
-                        if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call)) {
-                            self(self, call->getArg(0));
-                            return;
-                        }
-                        if (const FunctionDecl* callee = call->getDirectCallee()) {
-                            const bool is_addressof =
-                                (callee->isInStdNamespace() && callee->getIdentifier() &&
-                                 callee->getName() == "addressof") ||
-                                callee->getBuiltinID() == Builtin::BI__builtin_addressof;
-                            if (is_addressof) {
-                                record_suppressed_std_get(call->getArg(0),
-                                                          /*require_trackable=*/true);
-                            }
-                        }
-                    }
-                }
-            };
-            visit(visit, expr);
+            record_suppressed_std_get_p(record_suppressed_std_get_lv, record_suppressed_std_get_p,
+                                        expr);
         };
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;

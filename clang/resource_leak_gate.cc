@@ -1397,6 +1397,64 @@ const LambdaCaptureSummary* lookup_lambda_call_summary_in_map(
     return nullptr;
 }
 
+void collect_lambda_releases_in_record_in_map(
+    const CXXRecordDecl* rec,
+    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries,
+    llvm::SmallVectorImpl<const Slot*>& out,
+    unsigned depth = 0) {
+    if (!rec || !rec->hasDefinition() || depth > 4) return;
+    if (rec->isLambda()) {
+        if (auto it = summaries.find(rec); it != summaries.end()) {
+            for (const Slot* s : it->second.ref_releasing_slots) {
+                if (std::find(out.begin(), out.end(), s) == out.end()) {
+                    out.push_back(s);
+                }
+            }
+        }
+        return;
+    }
+    for (const FieldDecl* field : rec->fields()) {
+        if (!field) continue;
+        QualType ft = field->getType().getNonReferenceType();
+        if (ft->isPointerType()) ft = ft->getPointeeType();
+        if (const CXXRecordDecl* frec = ft->getAsCXXRecordDecl()) {
+            collect_lambda_releases_in_record_in_map(frec, summaries, out, depth + 1);
+        }
+    }
+    for (const CXXBaseSpecifier& base : rec->bases()) {
+        if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
+            collect_lambda_releases_in_record_in_map(brec, summaries, out, depth + 1);
+        }
+    }
+}
+
+bool type_has_known_lambda_summary_in_map(
+    QualType qt,
+    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& summaries,
+    unsigned depth = 0) {
+    if (qt.isNull() || depth > 4) return false;
+    qt = qt.getNonReferenceType();
+    if (qt->isPointerType()) qt = qt->getPointeeType();
+    const CXXRecordDecl* rec = qt->getAsCXXRecordDecl();
+    if (!rec || !rec->hasDefinition()) return false;
+    if (rec->isLambda()) {
+        auto it = summaries.find(rec);
+        return it != summaries.end() &&
+               (!it->second.ref_releasing_slots.empty() || !it->second.ref_returned_slots.empty());
+    }
+    for (const FieldDecl* field : rec->fields()) {
+        if (field && type_has_known_lambda_summary_in_map(field->getType(), summaries, depth + 1)) {
+            return true;
+        }
+    }
+    for (const CXXBaseSpecifier& base : rec->bases()) {
+        if (type_has_known_lambda_summary_in_map(base.getType(), summaries, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool is_fieldwise_identity_copy_or_move_ctor(
     const CXXConstructorDecl* decl,
     llvm::SmallPtrSetImpl<const CXXRecordDecl*>* visited = nullptr);
@@ -3256,28 +3314,70 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
     const FunctionDecl* current_op;
     const LambdaExpr* root_lam;
     SlotPool& slots;
-    const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries;
+    llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries;
     llvm::DenseMap<const ValueDecl*, const Slot*> tracked;
     llvm::SmallPtrSet<const Slot*, 4> releasing;
     llvm::SmallPtrSet<const Slot*, 4> returned;
     llvm::SmallPtrSet<const Slot*, 4> direct_returned;
     bool has_non_direct_ret = false;
-    unsigned nested_depth = 0;
-
-    const LambdaCaptureSummary* lookup_lambda_summary(QualType qt) const {
-        return lookup_lambda_summary_in_map(qt, known_summaries);
-    }
 
     const LambdaCaptureSummary* lookup_lambda_call_summary(const CallExpr* call) const {
         return lookup_lambda_call_summary_in_map(call, known_summaries);
     }
 
-    void mark_releasing_lambda_expr(const Expr* expr) {
-        if (!expr) return;
-        if (const LambdaCaptureSummary* sum = lookup_lambda_summary(expr->getType())) {
-            for (const Slot* s : sum->ref_releasing_slots) {
+    void mark_releasing_lambda_type(QualType qt) {
+        if (qt.isNull()) return;
+        qt = qt.getNonReferenceType();
+        if (qt->isPointerType()) qt = qt->getPointeeType();
+        if (const CXXRecordDecl* rec = qt->getAsCXXRecordDecl()) {
+            llvm::SmallVector<const Slot*, 4> lam_slots;
+            collect_lambda_releases_in_record_in_map(rec, known_summaries, lam_slots);
+            for (const Slot* s : lam_slots) {
                 releasing.insert(s);
             }
+        }
+    }
+
+    void mark_releasing_lambda_expr(const Expr* expr) {
+        if (!expr) return;
+        mark_releasing_lambda_type(expr->getType());
+        expr = strip_wrappers(expr);
+        if (!expr) return;
+        mark_releasing_lambda_type(expr->getType());
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            mark_releasing_lambda_expr(cond->getTrueExpr());
+            mark_releasing_lambda_expr(cond->getFalseExpr());
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            mark_releasing_lambda_expr(bin->getRHS());
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr);
+            cast_expr && !cast_expr->getType()->isVoidType() &&
+            !is_boolean_converting_cast(cast_expr)) {
+            mark_releasing_lambda_expr(cast_expr->getSubExpr());
+            return;
+        }
+        if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_AddrOf) {
+            mark_releasing_lambda_expr(un->getSubExpr());
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(expr)) {
+            for (const Expr* arg : ctor->arguments()) {
+                mark_releasing_lambda_expr(arg);
+            }
+            return;
+        }
+        if (const auto* init_list = dyn_cast<InitListExpr>(expr)) {
+            const InitListExpr* sem =
+                (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                    ? init_list->getSemanticForm()
+                    : init_list;
+            for (const Expr* init : sem->inits()) {
+                mark_releasing_lambda_expr(init);
+            }
+            return;
         }
     }
 
@@ -3473,7 +3573,8 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         if (!lhs || !rhs) return;
         if (const auto* ref = dyn_cast<DeclRefExpr>(lhs)) {
             if (const auto* lhs_vd = dyn_cast<VarDecl>(ref->getDecl())) {
-                if (current_op && is_in_current_fn(lhs_vd, current_op)) {
+                if (current_op && is_in_current_fn(lhs_vd, current_op) &&
+                    !lhs_vd->getType()->isReferenceType()) {
                     if (const Slot* outer = resolve_tracked(rhs)) {
                         tracked[lhs_vd] = outer;
                     }
@@ -3495,18 +3596,81 @@ class LambdaBodyEffectAnalyzer : public RecursiveASTVisitor<LambdaBodyEffectAnal
         mark_releasing_lambda_expr(rhs);
     }
 
+    void summarize_nested_lambda(const LambdaExpr* nested) {
+        if (!nested) return;
+        const CXXRecordDecl* cls = nested->getLambdaClass();
+        if (!cls) return;
+
+        llvm::DenseMap<const ValueDecl*, const Slot*> inner_tracked;
+        bool captures_tracked_lambda = false;
+        auto cap_it = nested->capture_begin();
+        auto init_it = nested->capture_init_begin();
+        for (; cap_it != nested->capture_end() && init_it != nested->capture_init_end();
+             ++cap_it, ++init_it) {
+            const LambdaCapture& cap = *cap_it;
+            const Expr* init = *init_it;
+            if (!init) continue;
+            // Evaluate capture initializers in the enclosing lambda's context first so any
+            // nested lambdas constructed inside init-captures are summarized before use.
+            TraverseStmt(const_cast<Expr*>(init));
+            if (cap.capturesVariable()) {
+                if (type_has_known_lambda_summary_in_map(init->getType(), known_summaries)) {
+                    captures_tracked_lambda = true;
+                }
+                if (cap.getCaptureKind() == LCK_ByCopy) {
+                    mark_releasing_expr(init, false);
+                } else if (cap.getCaptureKind() == LCK_ByRef) {
+                    if (const Slot* outer = resolve_tracked(init)) {
+                        if (const ValueDecl* inner_vd = cap.getCapturedVar()) {
+                            inner_tracked[inner_vd] = outer;
+                        }
+                    }
+                }
+            }
+        }
+        if (inner_tracked.empty() && !captures_tracked_lambda) return;
+        if (known_summaries.count(cls)) return;
+
+        LambdaCaptureSummary summary;
+        const CXXMethodDecl* op = nested->getCallOperator();
+        bool analyzed_spec = false;
+        if (op) {
+            if (const FunctionTemplateDecl* tmpl = op->getDescribedFunctionTemplate()) {
+                for (const FunctionDecl* spec : tmpl->specializations()) {
+                    if (!spec || !spec->hasBody() || spec->isDependentContext()) continue;
+                    LambdaBodyEffectAnalyzer analyzer(spec, nested, slots, known_summaries,
+                                                      inner_tracked);
+                    analyzer.TraverseStmt(spec->getBody());
+                    analyzer.collect_into(summary);
+                    analyzed_spec = true;
+                }
+            }
+        }
+        if (!analyzed_spec && nested->getBody()) {
+            LambdaBodyEffectAnalyzer analyzer(op, nested, slots, known_summaries, inner_tracked);
+            analyzer.TraverseStmt(nested->getBody());
+            analyzer.collect_into(summary);
+        }
+        known_summaries[cls] = std::move(summary);
+    }
+
 public:
     LambdaBodyEffectAnalyzer(
         const FunctionDecl* current_op,
         const LambdaExpr* root_lam,
         SlotPool& slots,
-        const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries,
+        llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>& known_summaries,
         const llvm::DenseMap<const ValueDecl*, const Slot*>& initial_tracked)
         : current_op(current_op),
           root_lam(root_lam),
           slots(slots),
           known_summaries(known_summaries),
           tracked(initial_tracked) {}
+
+    // Traverse children before visiting parent expressions so inline nested lambdas
+    // (e.g., immediately-invoked `[&]{...}()`, `return [&]{...};`, `ScopeGuard([&]{...})`)
+    // are summarized into `known_summaries` before their consuming/escaping parent is visited.
+    bool shouldTraversePostOrder() const { return true; }
 
     void collect_into(LambdaCaptureSummary& summary) const {
         for (const Slot* s : releasing) {
@@ -3548,41 +3712,21 @@ public:
         if (nested == root_lam) {
             return TraverseStmt(nested->getBody());
         }
-        auto cap_it = nested->capture_begin();
-        auto init_it = nested->capture_init_begin();
-        for (; cap_it != nested->capture_end() && init_it != nested->capture_init_end();
-             ++cap_it, ++init_it) {
-            const LambdaCapture& cap = *cap_it;
-            const Expr* init = *init_it;
-            if (!init) continue;
-            if (cap.capturesVariable()) {
-                if (const Slot* outer = resolve_tracked(init)) {
-                    if (cap.getCaptureKind() == LCK_ByCopy) {
-                        releasing.insert(outer);
-                    } else if (cap.getCaptureKind() == LCK_ByRef) {
-                        if (const ValueDecl* inner_vd = cap.getCapturedVar()) {
-                            tracked[inner_vd] = outer;
-                        }
-                    }
-                    continue;
-                }
-            }
-            TraverseStmt(const_cast<Expr*>(init));
-        }
-        ++nested_depth;
-        const FunctionDecl* saved_op = current_op;
-        current_op = nested->getCallOperator();
-        TraverseStmt(nested->getBody());
-        current_op = saved_op;
-        --nested_depth;
+        // Constructing a nested lambda does not execute its body. Summarize it separately
+        // so its release/return effects apply only if it is invoked or escapes.
+        summarize_nested_lambda(nested);
         return true;
     }
 
     bool VisitVarDecl(VarDecl* vd) {
-        if (vd && vd->hasInit()) {
-            if (const Slot* outer = resolve_tracked(vd->getInit())) {
-                tracked[vd] = outer;
-            }
+        if (!vd || !vd->hasInit()) return true;
+        if (!vd->hasLocalStorage()) {
+            mark_releasing_expr(vd->getInit(), false);
+            mark_releasing_lambda_expr(vd->getInit());
+            return true;
+        }
+        if (const Slot* outer = resolve_tracked(vd->getInit())) {
+            tracked[vd] = outer;
         }
         return true;
     }
@@ -3603,11 +3747,27 @@ public:
 
     bool VisitCallExpr(CallExpr* call) {
         if (!call || is_std_move_or_forward(call)) return true;
-        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
-            mark_releasing_lambda_expr(mcall->getImplicitObjectArgument());
-        }
-        for (const Expr* arg : call->arguments()) {
-            mark_releasing_lambda_expr(arg);
+        const bool is_local_identity_assign = [&]() -> bool {
+            const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+            if (!op || op->getOperator() != OO_Equal || op->getNumArgs() < 2) return false;
+            const auto* md = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+            if (!md || is_raii_class(md->getParent()) ||
+                !is_fieldwise_identity_copy_or_move_assign(md)) {
+                return false;
+            }
+            const Expr* lhs = strip_wrappers(op->getArg(0));
+            const auto* ref = dyn_cast_or_null<DeclRefExpr>(lhs);
+            const auto* vd = ref ? dyn_cast_or_null<VarDecl>(ref->getDecl()) : nullptr;
+            return vd && current_op && is_in_current_fn(vd, current_op) &&
+                   !vd->getType()->isReferenceType();
+        }();
+        if (!is_local_identity_assign) {
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                mark_releasing_lambda_expr(mcall->getImplicitObjectArgument());
+            }
+            for (const Expr* arg : call->arguments()) {
+                mark_releasing_lambda_expr(arg);
+            }
         }
         const FunctionDecl* callee = call->getDirectCallee();
         if (!callee) {
@@ -3654,8 +3814,10 @@ public:
         const bool is_lambda_copy_or_move = decl && decl->getParent() &&
                                             decl->getParent()->isLambda() &&
                                             decl->isCopyOrMoveConstructor();
+        const bool is_identity_copy_or_move =
+            decl && !raii && is_fieldwise_identity_copy_or_move_ctor(decl);
         for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
-            if (!is_lambda_copy_or_move) {
+            if (!is_lambda_copy_or_move && !is_identity_copy_or_move) {
                 mark_releasing_lambda_expr(ctor->getArg(i));
             }
             const bool annotated =
@@ -3670,9 +3832,13 @@ public:
 
     bool VisitInitListExpr(InitListExpr* init_list) {
         if (!init_list) return true;
-        const CXXRecordDecl* rec = init_list->getType()->getAsCXXRecordDecl();
-        if (is_raii_class(rec) || init_list->getType()->isArrayType()) {
-            for (const Expr* init : init_list->inits()) {
+        const InitListExpr* sem =
+            (init_list->isSyntacticForm() && init_list->getSemanticForm())
+                ? init_list->getSemanticForm()
+                : init_list;
+        const CXXRecordDecl* rec = sem->getType()->getAsCXXRecordDecl();
+        if (is_raii_class(rec) || sem->getType()->isArrayType()) {
+            for (const Expr* init : sem->inits()) {
                 mark_releasing_expr(init, false);
                 mark_releasing_lambda_expr(init);
             }
@@ -3680,8 +3846,16 @@ public:
         return true;
     }
 
+    bool VisitCXXNewExpr(CXXNewExpr* ne) {
+        if (ne && ne->hasInitializer()) {
+            mark_releasing_expr(ne->getInitializer(), false);
+            mark_releasing_lambda_expr(ne->getInitializer());
+        }
+        return true;
+    }
+
     bool VisitReturnStmt(ReturnStmt* ret) {
-        if (nested_depth == 0 && ret && ret->getRetValue()) {
+        if (ret && ret->getRetValue()) {
             mark_releasing_lambda_expr(ret->getRetValue());
             if (!collect_direct_return_slots(ret->getRetValue(), direct_returned)) {
                 has_non_direct_ret = true;
@@ -3704,8 +3878,7 @@ class LambdaSummaryCollector : public RecursiveASTVisitor<LambdaSummaryCollector
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
     bool has_known_lambda_summary(QualType qt) const {
-        const LambdaCaptureSummary* sum = lookup_lambda_summary_in_map(qt, summaries);
-        return sum && (!sum->ref_releasing_slots.empty() || !sum->ref_returned_slots.empty());
+        return type_has_known_lambda_summary_in_map(qt, summaries);
     }
 
     void summarize_lambda(const LambdaExpr* lam) {
@@ -4408,31 +4581,8 @@ private:
     void collect_lambda_releases_in_record(const CXXRecordDecl* rec,
                                            llvm::SmallVectorImpl<const Slot*>& out,
                                            unsigned depth = 0) const {
-        if (!rec || !rec->hasDefinition() || !current_lambda_summaries || depth > 4) return;
-        if (rec->isLambda()) {
-            if (auto it = current_lambda_summaries->find(rec);
-                it != current_lambda_summaries->end()) {
-                for (const Slot* s : it->second.ref_releasing_slots) {
-                    if (std::find(out.begin(), out.end(), s) == out.end()) {
-                        out.push_back(s);
-                    }
-                }
-            }
-            return;
-        }
-        for (const FieldDecl* field : rec->fields()) {
-            if (!field) continue;
-            QualType ft = field->getType().getNonReferenceType();
-            if (ft->isPointerType()) ft = ft->getPointeeType();
-            if (const CXXRecordDecl* frec = ft->getAsCXXRecordDecl()) {
-                collect_lambda_releases_in_record(frec, out, depth + 1);
-            }
-        }
-        for (const CXXBaseSpecifier& base : rec->bases()) {
-            if (const CXXRecordDecl* brec = base.getType()->getAsCXXRecordDecl()) {
-                collect_lambda_releases_in_record(brec, out, depth + 1);
-            }
-        }
+        if (!current_lambda_summaries) return;
+        collect_lambda_releases_in_record_in_map(rec, *current_lambda_summaries, out, depth);
     }
 
     // Recursively mark any handles returned via direct ref / member / wrapper ctor / init-list as escaped.

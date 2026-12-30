@@ -7461,3 +7461,546 @@ void bad_r20_default_arg_raw_box_unclosed() {
     RawBoxDefaultR20 b;
     (void)b;
 }  // expected-warning {{resource handle leaked without release}}
+
+// ============================================================================
+// Round 21: Exclude uninvoked nested lambda bodies from outer lambda summaries
+// ============================================================================
+
+static SimpleFunction g_cb_r21;
+
+void register_callback_r21(SimpleFunction cb) {
+    (void)cb;
+}
+
+void register_callback_ref_r21(const SimpleFunction& cb) {
+    (void)cb;
+}
+
+int ok_r21_nested_lambda_return_value_escape() {
+    int fd = open("a", 0);
+    if (fd < 0) return -1;
+    auto outer = [&fd] {
+        auto inner = [&fd] { return fd; };
+        return inner();
+    };
+    return outer();
+}
+
+void ok_r21_nested_lambda_invoked_and_escaping(SimpleFunction& out_cb) {
+    {
+        // Nested lambda invoked inside outer.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        auto outer = [&fd] {
+            auto inner = [&fd] { close(fd); };
+            inner();
+        };
+        outer();
+    }
+    {
+        // Explicit operator()(), reference, and pointer invocation of nested lambda.
+        int fd1 = open("a1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            inner.operator()();
+        };
+        o1();
+
+        int fd2 = open("a2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] {
+            auto inner = [&fd2] { close(fd2); };
+            auto& ref = inner;
+            ref();
+        };
+        o2();
+
+        int fd3 = open("a3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3] { close(fd3); };
+            auto* ptr = &inner;
+            (*ptr)();
+        };
+        o3();
+
+        int fd4 = open("a4", 0);
+        if (fd4 < 0) return;
+        auto o4 = [&fd4] {
+            auto inner = [&fd4] { close(fd4); };
+            auto* ptr = &inner;
+            ptr->operator()();
+        };
+        o4();
+    }
+    {
+        // Implicit default capture, init-capture by ref, generic nested lambda invoked.
+        int fd1 = open("b1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&] {
+            auto inner = [&] { close(fd1); };
+            inner();
+        };
+        o1();
+
+        int fd2 = open("b2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] {
+            auto inner = [&r = fd2] { close(r); };
+            inner();
+        };
+        o2();
+
+        int fd3 = open("b3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3](auto x) {
+                (void)x;
+                close(fd3);
+            };
+            inner(1);
+        };
+        o3();
+    }
+    {
+        // Immediately-invoked nested lambdas (regular, generic, explicit operator()).
+        int fd1 = open("c1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            [&fd1] { close(fd1); }();
+        };
+        o1();
+
+        int fd2 = open("c2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] {
+            [&fd2](auto x) {
+                (void)x;
+                close(fd2);
+            }(42);
+        };
+        o2();
+
+        int fd3 = open("c3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            ([&fd3] { close(fd3); }).operator()();
+        };
+        o3();
+    }
+    {
+        // Nested lambda returned from outer (named, inline, wrapped in PlainCallableHolder).
+        int fd1 = open("d1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            return inner;
+        };
+        auto fn1 = o1();
+        fn1();
+
+        int fd2 = open("d2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] { return [&fd2] { close(fd2); }; };
+        auto fn2 = o2();
+        (void)fn2;
+
+        int fd3 = open("d3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3] { close(fd3); };
+            return PlainCallableHolder<decltype(inner)>{inner};
+        };
+        auto h3 = o3();
+        h3.fn();
+    }
+    {
+        // Nested lambda passed to opaque callbacks and type-erased function params.
+        int fd1 = open("e1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            enqueue_task(inner);
+        };
+        o1();
+
+        int fd2 = open("e2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] { invoke_callback([&fd2] { close(fd2); }); };
+        o2();
+
+        int fd3 = open("e3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3] { close(fd3); };
+            register_callback_r21(inner);
+        };
+        o3();
+
+        int fd4 = open("e4", 0);
+        if (fd4 < 0) return;
+        auto o4 = [&fd4] { register_callback_ref_r21([&fd4] { close(fd4); }); };
+        o4();
+
+        int fd5 = open("e5", 0);
+        if (fd5 < 0) return;
+        auto o5 = [&fd5] {
+            auto inner = [&fd5] { close(fd5); };
+            PlainCallableHolder<decltype(inner)> h{inner};
+            enqueue_task(h);
+        };
+        o5();
+    }
+    {
+        // Nested lambda stored in non-local / escaping storage or type-erased local callable.
+        int fd1 = open("f1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            g_cb_r21 = inner;
+        };
+        o1();
+
+        int fd2 = open("f2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2, &out_cb] {
+            auto inner = [&fd2] { close(fd2); };
+            out_cb = inner;
+        };
+        o2();
+
+        int fd3 = open("f3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3](SimpleFunction& dest) {
+            auto inner = [&fd3] { close(fd3); };
+            dest = inner;
+        };
+        o3(out_cb);
+
+        int fd4 = open("f4", 0);
+        if (fd4 < 0) return;
+        auto o4 = [&fd4] {
+            static auto cached = [&fd4] { close(fd4); };
+            (void)cached;
+        };
+        o4();
+
+        int fd5 = open("f5", 0);
+        if (fd5 < 0) return;
+        auto o5 = [&fd5] {
+            SimpleFunction cb;
+            cb = [&fd5] { close(fd5); };
+            register_callback_r21(cb);
+        };
+        o5();
+    }
+    {
+        // Nested lambda stored in ScopeGuard / DeferAggregate / make_scope_guard.
+        int fd1 = open("g1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            ScopeGuard g(inner);
+        };
+        o1();
+
+        int fd2 = open("g2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] { ScopeGuard g([&fd2] { close(fd2); }); };
+        o2();
+
+        int fd3 = open("g3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3] { close(fd3); };
+            DeferAggregate g{inner};
+        };
+        o3();
+
+        int fd4 = open("g4", 0);
+        if (fd4 < 0) return;
+        auto o4 = [&fd4] { DeferAggregate g{[&fd4] { close(fd4); }}; };
+        o4();
+
+        int fd5 = open("g5", 0);
+        if (fd5 < 0) return;
+        auto o5 = [&fd5] {
+            auto g = make_scope_guard([&fd5] { close(fd5); });
+            (void)g;
+        };
+        o5();
+
+        int fd6 = open("g6", 0);
+        if (fd6 < 0) return;
+        auto o6 = [&fd6] {
+            auto inner = [&fd6] { close(fd6); };
+            ScopeGuard g([&inner] { inner(); });
+        };
+        o6();
+    }
+    {
+        // Nested lambda stored in PlainCallableHolder and invoked, or closing returned fd.
+        int fd1 = open("h1", 0);
+        if (fd1 < 0) return;
+        auto o1 = [&fd1] {
+            auto inner = [&fd1] { close(fd1); };
+            PlainCallableHolder<decltype(inner)> h{inner};
+            h.fn();
+        };
+        o1();
+
+        int fd2 = open("h2", 0);
+        if (fd2 < 0) return;
+        auto o2 = [&fd2] {
+            auto inner = [&fd2] { return fd2; };
+            close(inner());
+        };
+        o2();
+
+        int fd3 = open("h3", 0);
+        if (fd3 < 0) return;
+        auto o3 = [&fd3] {
+            auto inner = [&fd3] { return fd3; };
+            return inner();
+        };
+        int copy3 = o3();
+        close(copy3);
+    }
+    {
+        // Deeper nesting (3+ levels) where innermost is invoked, guarded, or returned.
+        int fd1 = open("i1", 0);
+        if (fd1 < 0) return;
+        auto l1 = [&fd1] {
+            auto l2 = [&fd1] {
+                auto l3 = [&fd1] { close(fd1); };
+                l3();
+            };
+            l2();
+        };
+        l1();
+
+        int fd2 = open("i2", 0);
+        if (fd2 < 0) return;
+        auto m1 = [&fd2] {
+            auto m2 = [&fd2] {
+                [&fd2] { close(fd2); }();
+            };
+            m2();
+        };
+        m1();
+
+        int fd3 = open("i3", 0);
+        if (fd3 < 0) return;
+        auto n1 = [&fd3] {
+            auto n2 = [&fd3] {
+                auto n3 = [&fd3] { close(fd3); };
+                ScopeGuard g(n3);
+            };
+            n2();
+        };
+        n1();
+
+        int fd4 = open("i4", 0);
+        if (fd4 < 0) return;
+        auto p1 = [&fd4] {
+            auto p2 = [&fd4] { return [&fd4] { close(fd4); }; };
+            auto fn = p2();
+            fn();
+        };
+        p1();
+    }
+}
+
+void bad_r21_exact_repro_uninvoked_nested_lambda() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        auto inner = [&fd] { close(fd); };
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_uninvoked_nested_default_capture() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&] {
+        auto inner = [&] { close(fd); };
+        (void)inner;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_uninvoked_nested_temporary_and_copies() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        (void)[&fd] { close(fd); };
+        auto inner = [&fd] { close(fd); };
+        auto copy = inner;
+        auto moved = std::move(copy);
+        auto& ref = moved;
+        auto* ptr = &ref;
+        (void)ptr;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_uninvoked_nested_in_plain_holder() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        auto inner = [&fd] { close(fd); };
+        PlainCallableHolder<decltype(inner)> h{inner};
+        auto h2 = h;
+        PlainCallableHolder<decltype(inner)*> p{&inner};
+        auto p2 = p;
+        p2 = p;
+        (void)h2;
+        (void)p2;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_uninvoked_nested_init_capture_and_generic() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        auto inner1 = [&r = fd] { close(r); };
+        auto inner2 = [f = [&fd] { close(fd); }] { f(); };
+        auto inner3 = [&fd](auto x) {
+            (void)x;
+            close(fd);
+        };
+        (void)inner1;
+        (void)inner2;
+        (void)inner3;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_unevaluated_nested_iife() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        (void)sizeof(([&fd] { close(fd); }(), 0));
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_scope_guard_does_not_invoke_nested() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] {
+        auto inner = [&fd] { close(fd); };
+        ScopeGuard g([&inner] { (void)inner; });
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_outer_invokes_one_nested_leaves_other() {
+    int fd1 = open("a", 0);
+    if (fd1 < 0) return;
+    int fd2 = open("b", 0);
+    if (fd2 < 0) {
+        close(fd1);
+        return;
+    }
+    auto outer = [&fd1, &fd2] {
+        auto c1 = [&fd1] { close(fd1); };
+        auto c2 = [&fd2] { close(fd2); };
+        c1();
+        (void)c2;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_aggregate_nested_invokes_one_field_leaks_sibling() {
+    FdPair p{open("a", 0), open("b", 0)};
+    if (p.a < 0) {
+        if (p.b >= 0) close(p.b);
+        return;
+    }
+    if (p.b < 0) {
+        close(p.a);
+        return;
+    }
+    auto outer = [&p] {
+        auto c1 = [&p] { close(p.a); };
+        auto c2 = [&p] { close(p.b); };
+        c1();
+        (void)c2;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_outer_returns_nested_but_outer_uninvoked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto outer = [&fd] { return [&fd] { close(fd); }; };
+    (void)outer;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_outer_wraps_existing_closer_in_uninvoked_nested() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto cleanup = [&fd] { close(fd); };
+    auto outer = [&cleanup] {
+        auto inner = [&cleanup] { cleanup(); };
+        (void)inner;
+    };
+    outer();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_deep_nesting_innermost_uninvoked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto l1 = [&fd] {
+        auto l2 = [&fd] {
+            auto l3 = [&fd] { close(fd); };
+            (void)l3;
+        };
+        l2();
+    };
+    l1();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_deep_nesting_middle_uninvoked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto l1 = [&fd] {
+        auto l2 = [&fd] {
+            auto l3 = [&fd] { close(fd); };
+            l3();
+        };
+        (void)l2;
+    };
+    l1();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_deep_nesting_middle_guard_uninvoked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto l1 = [&fd] {
+        auto l2 = [&fd] {
+            auto l3 = [&fd] { close(fd); };
+            ScopeGuard g(l3);
+        };
+        (void)l2;
+    };
+    l1();
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r21_deep_nesting_sibling_wrapper_uninvoked() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    auto l1 = [&fd] {
+        auto l2 = [&fd] {
+            auto l3 = [&fd] { close(fd); };
+            auto l4 = [l3] { l3(); };
+            (void)l4;
+        };
+        l2();
+    };
+    l1();
+}  // expected-warning {{resource handle leaked without release}}

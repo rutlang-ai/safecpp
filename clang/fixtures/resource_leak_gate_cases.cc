@@ -10599,3 +10599,661 @@ void bad_r25_dmi_side_effects_and_self_ref() {
         (void)c;
     }
 }
+
+// ============================================================================
+// Round 26: Ordinary CFG std::swap / ranges::swap / iter_swap / ADL swap
+//           & void-cast compound expression side effects
+// ============================================================================
+
+namespace std {
+template <typename It1, typename It2>
+void iter_swap(It1 a, It2 b) {
+    std::swap(*a, *b);
+}
+
+namespace ranges {
+inline constexpr struct _Swap {
+    template <typename T>
+    void operator()(T& a, T& b) const noexcept {
+        std::swap(a, b);
+    }
+} swap{};
+
+inline constexpr struct _IterSwap {
+    template <typename It1, typename It2>
+    void operator()(It1&& a, It2&& b) const noexcept {
+        std::swap(*a, *b);
+    }
+} iter_swap{};
+}  // namespace ranges
+}  // namespace std
+
+static int g_fd_r26 = -1;
+extern bool g_flag_r26;
+void use_fd_r26(int fd);
+int noop_r26();
+
+namespace adl_r26 {
+struct Handle {
+    int fd;
+};
+inline void swap(Handle& a, Handle& b) noexcept {
+    std::swap(a.fd, b.fd);
+}
+}  // namespace adl_r26
+
+struct FriendSwapR26 {
+    int fd;
+    friend void swap(FriendSwapR26& a, FriendSwapR26& b) noexcept {
+        std::swap(a.fd, b.fd);
+    }
+};
+
+struct PairR26 {
+    int a;
+    int b;
+};
+
+struct MemberSwapOwnerR26 {
+    int fd_ = -1;
+
+    void swap_in_from_local() {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        std::swap(this->fd_, fd);
+        if (fd >= 0) close(fd);
+    }
+
+    void swap_in_reversed_order() {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        std::swap(fd, this->fd_);
+    }
+
+    void swap_in_closed_local_uac() {
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        std::swap(this->fd_, fd);  // expected-warning {{use of resource handle after close/release}}
+    }
+};
+
+template <typename F>
+struct ScopeGuardR26 {
+    F fn;
+    explicit ScopeGuardR26(F f) : fn(f) {}
+    ~ScopeGuardR26() { fn(); }
+};
+
+struct DmiSwapR26 {
+    int a = open("a", 0);
+    int b = -1;
+    int c = (std::swap(a, b), 0);
+};
+
+struct DmiVoidCommaCloseR26 {
+    int a = open("a", 0);
+    int b = ((void)(close(a), 0), 0);
+};
+
+struct DmiVoidAssignR26 {
+    int a = -1;
+    int b = ((void)(a = open("a", 0)), 0);
+};
+
+struct DmiVoidClosedFieldR26 {
+    int a = open("a", 0);
+    int b = (close(a), (void)a, (void)(noop_r26(), a), 0);
+};
+
+struct DmiVoidCommaLeakR26 {
+    int x = ((void)(open("a", 0), 0), 0);
+};
+
+struct DmiVoidStaticCastLeakR26 {
+    int x = (static_cast<void>((open("a", 0), 0)), 0);
+};
+
+struct DmiVoidCondLeakR26 {
+    int x = ((void)(g_flag_r26 ? open("a", 0) : -1), 0);
+};
+
+void ok_def_void_close_r26(int = ((void)(close(open("a", 0)), 0), 0));
+void ok_def_void_dead_cond_r26(int = ((void)(false ? open("a", 0) : -1), 0));
+void ok_def_void_escape_assign_r26(int = ((void)(g_fd_r26 = open("a", 0)), 0));
+
+void bad_def_void_comma_r26(int = ((void)(open("a", 0), 0), 0));
+void bad_def_void_static_cast_r26(int = (static_cast<void>((open("a", 0), 0)), 0));
+void bad_def_void_cond_r26(int = ((void)(g_flag_r26 ? open("a", 0) : -1), 0));
+void bad_def_void_direct_r26(int = ((void)open("a", 0), 0));
+void bad_def_void_temp_r26(int = ((void)ParenH(open("a", 0)), 0));
+void bad_def_void_nested_r26(int = ((void)((void)(open("a", 0), 0), 0), 0));
+
+void ok_r26_swap_ordinary_and_variants(bool cond, int n, int* out_ptr, int& ref_param) {
+    {
+        // Exact Codex repro: std::swap transfers ownership to other.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int other = -1;
+        std::swap(fd, other);
+        close(other);
+    }
+    {
+        // Swapping two open fds and closing both.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("b", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        std::swap(fd1, fd2);
+        close(fd1);
+        close(fd2);
+    }
+    {
+        // Self-swap (direct and via local reference) is a no-op.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int& r = fd;
+        std::swap(fd, fd);
+        std::swap(r, fd);
+        close(fd);
+    }
+    {
+        // Local reference swap.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int& r = fd;
+        int other = -1;
+        std::swap(r, other);
+        close(other);
+    }
+    {
+        // std::ranges::swap, std::iter_swap, std::ranges::iter_swap.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int o1 = -1;
+        std::ranges::swap(fd1, o1);
+        close(o1);
+
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        int o2 = -1;
+        std::iter_swap(&fd2, &o2);
+        close(o2);
+
+        int fd3 = open("c", 0);
+        if (fd3 < 0) return;
+        int o3 = -1;
+        std::ranges::iter_swap(&fd3, &o3);
+        close(o3);
+    }
+    {
+        // ADL swap (namespace-scope and friend).
+        using std::swap;
+        adl_r26::Handle h1{open("a", 0)};
+        if (h1.fd < 0) return;
+        adl_r26::Handle h2{-1};
+        swap(h1, h2);
+        close(h2.fd);
+
+        FriendSwapR26 f1{open("b", 0)};
+        if (f1.fd < 0) return;
+        FriendSwapR26 f2{-1};
+        swap(f1, f2);
+        close(f2.fd);
+    }
+    {
+        // Aggregate and field swaps.
+        PairR26 p1{open("a", 0), open("b", 0)};
+        if (p1.a < 0) {
+            if (p1.b >= 0) close(p1.b);
+            return;
+        }
+        if (p1.b < 0) {
+            close(p1.a);
+            return;
+        }
+        PairR26 p2{-1, -1};
+        std::swap(p1, p2);
+        close(p2.a);
+        close(p2.b);
+
+        PairR26 s{open("c", 0), -1};
+        if (s.a < 0) return;
+        std::swap(s.a, s.b);
+        int dst = -1;
+        std::swap(s.b, dst);
+        close(dst);
+    }
+    {
+        // Escaping LHS swaps (global, *ptr, ref param, iter_swap with external pointer).
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        std::swap(g_fd_r26, fd1);
+        if (fd1 >= 0) close(fd1);
+
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        std::swap(*out_ptr, fd2);
+
+        int fd3 = open("c", 0);
+        if (fd3 < 0) return;
+        std::swap(ref_param, fd3);
+
+        int fd4 = open("d", 0);
+        if (fd4 < 0) return;
+        std::iter_swap(out_ptr, &fd4);
+
+        int fd5 = open("e", 0);
+        if (fd5 < 0) return;
+        std::ranges::iter_swap(&fd5, out_ptr);
+    }
+    {
+        // Swapping a closed handle with an open handle does NOT trigger false UAC at swap.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        close(fd1);
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        std::swap(fd1, fd2);
+        close(fd1);
+
+        int fd3 = open("c", 0);
+        if (fd3 < 0) return;
+        close(fd3);
+        int fd4 = open("d", 0);
+        if (fd4 < 0) return;
+        std::iter_swap(&fd3, &fd4);
+        close(fd3);
+    }
+    {
+        // Alias groups, open_alias_deps, bool_guards, adopted_from, and kinds survive swap.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        int other = -1;
+        std::swap(fd, other);
+        close(copy);
+        // fd now holds -1 (Unowned), not the closed descriptor.
+        use_fd_r26(fd);
+
+        int a = open("b1", 0);
+        if (a < 0) return;
+        int b = open("b2", 0);
+        if (b < 0) {
+            close(a);
+            return;
+        }
+        int chosen = cond ? a : b;
+        int moved_a = -1;
+        std::swap(a, moved_a);
+        close(moved_a);
+        close(b);
+        (void)chosen;
+
+        int gfd = open("c", 0);
+        bool ok = (gfd >= 0);
+        int dst = -1;
+        std::swap(gfd, dst);
+        if (ok) close(dst);
+
+        int afd = open("d", 0);
+        if (afd < 0) return;
+        FILE* fp = fdopen(afd, "r");
+        FILE* fp2 = nullptr;
+        std::swap(fp, fp2);
+        if (!fp2) {
+            close(afd);
+            return;
+        }
+        fclose(fp2);
+
+        int afd2 = open("d2", 0);
+        if (afd2 < 0) return;
+        FILE* fp3 = fdopen(afd2, "r");
+        int afd3 = -1;
+        std::swap(afd2, afd3);
+        if (!fp3) {
+            close(afd3);
+            return;
+        }
+        fclose(fp3);
+
+        int dsrc = open("dsrc", 0);
+        if (dsrc < 0) return;
+        int ddst = open("ddst", 0);
+        if (ddst < 0) {
+            close(dsrc);
+            return;
+        }
+        int dr = dup2(dsrc, ddst);
+        int dr2 = -1;
+        std::swap(dr, dr2);
+        if (dr2 < 0) {
+            close(dsrc);
+            close(ddst);
+            return;
+        }
+        close(dsrc);
+        close(dr2);
+
+        int k1 = open("e", 0);
+        if (k1 < 0) return;
+        int k2 = acquire_custom_id();
+        if (k2 < 0) {
+            close(k1);
+            return;
+        }
+        std::swap(k1, k2);
+        release_custom_id(k1);
+        close(k2);
+    }
+    {
+        // Loop swap, conditional operand swap, DMI swap, and lambda ranges::swap/iter_swap.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int other = -1;
+        for (int i = 0; i < n; ++i) {
+            std::swap(fd, other);
+        }
+        if (fd >= 0) close(fd);
+        if (other >= 0) close(other);
+
+        int c1 = open("b1", 0);
+        if (c1 < 0) return;
+        int c2 = open("b2", 0);
+        if (c2 < 0) {
+            close(c1);
+            return;
+        }
+        int slot = -1;
+        std::swap(cond ? c1 : c2, slot);
+        if (c1 >= 0) close(c1);
+        if (c2 >= 0) close(c2);
+        close(slot);
+
+        DmiSwapR26 ds{};
+        if (ds.b >= 0) close(ds.b);
+
+        int lfd = open("c", 0);
+        if (lfd < 0) return;
+        auto rel = [&lfd] {
+            int tmp = -1;
+            std::ranges::swap(lfd, tmp);
+            close(tmp);
+        };
+        rel();
+
+        int lfd2 = open("d", 0);
+        if (lfd2 < 0) return;
+        auto rel2 = [&lfd2] {
+            int tmp = -1;
+            std::iter_swap(&lfd2, &tmp);
+            close(tmp);
+        };
+        rel2();
+    }
+}
+
+void bad_r26_swap_leaks_and_errors(int n) {
+    {
+        // Unclosed swapped destination leaks.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int other = -1;
+        std::swap(fd, other);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Swapping two open fds and closing only one leaks the other.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int fd2 = open("b", 0);
+        if (fd2 < 0) {
+            close(fd1);
+            return;
+        }
+        std::swap(fd1, fd2);
+        close(fd1);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Self-swap still leaks if never closed.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        std::swap(fd, fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // std::ranges::swap, std::iter_swap, std::ranges::iter_swap leaks.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        int o1 = -1;
+        std::ranges::swap(fd1, o1);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        int o2 = -1;
+        std::iter_swap(&fd2, &o2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd3 = open("c", 0);
+        if (fd3 < 0) return;
+        int o3 = -1;
+        std::ranges::iter_swap(&fd3, &o3);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // ADL swap leaks when swapped target is unclosed.
+        using std::swap;
+        adl_r26::Handle h1{open("a", 0)};
+        if (h1.fd < 0) return;
+        adl_r26::Handle h2{-1};
+        swap(h1, h2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        using std::swap;
+        FriendSwapR26 f1{open("b", 0)};
+        if (f1.fd < 0) return;
+        FriendSwapR26 f2{-1};
+        swap(f1, f2);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Aggregate / field swap leaks when new owner is not closed.
+        PairR26 p1{open("a", 0), -1};
+        if (p1.a < 0) return;
+        PairR26 p2{-1, -1};
+        std::swap(p1, p2);
+        if (p1.a >= 0) close(p1.a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Swapping closed handle with open handle preserves closed state on receiving slot.
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        close(fd1);
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        std::swap(fd1, fd2);
+        close(fd1);
+        use_fd_r26(fd2);  // expected-warning {{use of resource handle after close/release}}
+        close(fd2);       // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Alias group double release after swap.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int copy = fd;
+        int other = -1;
+        std::swap(fd, other);
+        close(other);
+        close(copy);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Adopted fd double release after swapping FILE* wrapper.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        FILE* fp = fdopen(fd, "r");
+        FILE* fp2 = nullptr;
+        std::swap(fp, fp2);
+        if (!fp2) {
+            close(fd);
+            return;
+        }
+        fclose(fp2);
+        close(fd);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        // Pending rebind failure after swap restores dst, which leaks if not closed.
+        int dsrc = open("dsrc", 0);
+        if (dsrc < 0) return;
+        int ddst = open("ddst", 0);
+        if (ddst < 0) {
+            close(dsrc);
+            return;
+        }
+        int dr = dup2(dsrc, ddst);
+        int dr2 = -1;
+        std::swap(dr, dr2);
+        if (dr2 < 0) {
+            close(dsrc);
+            return;  // expected-warning {{resource handle leaked without release}}
+        }
+        close(dsrc);
+        close(dr2);
+    }
+    {
+        // Mismatched releasers after swap.
+        int k1 = open("a", 0);
+        if (k1 < 0) return;
+        int k2 = acquire_custom_id();
+        if (k2 < 0) {
+            close(k1);
+            return;
+        }
+        std::swap(k1, k2);
+        close(k1);              // expected-warning {{resource handle released with mismatched releaser}}
+        release_custom_id(k2);  // expected-warning {{resource handle released with mismatched releaser}}
+    }
+    {
+        // ScopeGuard capturing &fd closes fd (now -1), so swapped-out other still leaks.
+        int fd = -1;
+        ScopeGuardR26 guard([&fd] {
+            if (fd >= 0) close(fd);
+        });
+        fd = open("a", 0);
+        if (fd < 0) return;
+        int other = -1;
+        std::swap(fd, other);
+        (void)guard;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Loop swap forgetting to close other leaks.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        int other = -1;
+        for (int i = 0; i < n; ++i) {
+            std::swap(fd, other);
+        }
+        if (fd >= 0) close(fd);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // DMI swap leaving s.b open leaks if caller only closes s.a.
+        DmiSwapR26 ds{};
+        if (ds.a >= 0) close(ds.a);
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+void ok_r26_void_cast_compound_exprs(bool cond) {
+    {
+        // Bare void casts and void-cast commas/ternaries on closed handles do not emit UAC.
+        int fd = open("a", 0);
+        if (fd < 0) return;
+        close(fd);
+        (void)fd;
+        static_cast<void>(fd);
+        (void)(noop_r26(), fd);
+        (void)(cond ? fd : -1);
+
+        PairR26 p{open("b", 0), -1};
+        if (p.a < 0) return;
+        close(p.a);
+        (void)p.a;
+        static_cast<void>(p.a);
+        (void)(noop_r26(), p.a);
+    }
+    {
+        // Side effects beneath void casts execute properly (close and assignment).
+        int fd1 = open("a", 0);
+        if (fd1 < 0) return;
+        (void)(close(fd1), 0);
+
+        int fd2 = open("b", 0);
+        if (fd2 < 0) return;
+        (void)(close(fd2), fd2);
+
+        int fd3 = -1;
+        (void)(fd3 = open("c", 0));
+        if (fd3 >= 0) close(fd3);
+    }
+    {
+        // Safe default arguments and DMIs with void-cast compound expressions.
+        ok_def_void_close_r26();
+        ok_def_void_dead_cond_r26();
+        ok_def_void_escape_assign_r26();
+
+        DmiVoidCommaCloseR26 s1{};
+        DmiVoidCommaCloseR26 s2;
+        (void)s1;
+        (void)s2;
+
+        DmiVoidAssignR26 s3{};
+        if (s3.a >= 0) close(s3.a);
+
+        DmiVoidClosedFieldR26 s4{};
+        (void)s4;
+    }
+}
+
+void bad_r26_void_cast_compound_exprs(bool cond) {
+    {
+        // Exact Codex repro and default-argument variants under void casts.
+        bad_def_void_comma_r26();        // expected-warning {{resource handle leaked without release}}
+        bad_def_void_static_cast_r26();  // expected-warning {{resource handle leaked without release}}
+        bad_def_void_cond_r26();         // expected-warning {{resource handle leaked without release}}
+        bad_def_void_direct_r26();       // expected-warning {{resource handle leaked without release}}
+        bad_def_void_temp_r26();         // expected-warning {{resource handle leaked without release}}
+        bad_def_void_nested_r26();       // expected-warning {{resource handle leaked without release}}
+    }
+    {
+        // DMI variants under void casts.
+        DmiVoidCommaLeakR26 s1{};       // expected-warning {{resource handle leaked without release}}
+        DmiVoidStaticCastLeakR26 s2{};  // expected-warning {{resource handle leaked without release}}
+        DmiVoidCondLeakR26 s3{};        // expected-warning {{resource handle leaked without release}}
+        (void)s1;
+        (void)s2;
+        (void)s3;
+
+        DmiVoidCommaCloseR26 s4{};
+        close(s4.a);  // expected-warning {{double release/close of resource handle}}
+    }
+    {
+        DmiVoidAssignR26 s{};
+        (void)s;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Ordinary function-body void-cast compound leaks and UAC.
+        (void)(open("a", 0), 0);                    // expected-warning {{resource handle leaked without release}}
+        static_cast<void>((open("b", 0), 0));       // expected-warning {{resource handle leaked without release}}
+        (void)(cond ? open("c", 0) : -1);           // expected-warning {{resource handle leaked without release}}
+        (void)ParenH(open("d", 0));                 // expected-warning {{resource handle leaked without release}}
+
+        int fd = open("e", 0);
+        if (fd < 0) return;
+        close(fd);
+        (void)(use_fd_r26(fd), 0);  // expected-warning {{use of resource handle after close/release}}
+        (void)(fd + 1);             // expected-warning {{use of resource handle after close/release}}
+    }
+    {
+        int a = -1;
+        (void)(a = open("f", 0));
+    }  // expected-warning {{resource handle leaked without release}}
+}

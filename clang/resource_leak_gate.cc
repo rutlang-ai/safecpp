@@ -1057,6 +1057,41 @@ struct CfgState {
         return out;
     }
 
+    llvm::SmallVector<const Slot*, 8> all_slots_with_prefix(const Slot* prefix) const {
+        llvm::SmallPtrSet<const Slot*, 8> seen;
+        llvm::SmallVector<const Slot*, 8> out;
+        if (!prefix) return out;
+        auto add = [&](const Slot* s) {
+            if (s && s->has_prefix(prefix) && seen.insert(s).second) out.push_back(s);
+        };
+        for (const auto& [s, _] : vars) add(s);
+        for (const auto& [m, rep] : alias_of) {
+            add(m);
+            add(rep);
+        }
+        for (const auto& [h, deps] : open_alias_deps) {
+            add(h);
+            for (const Slot* d : deps) add(d);
+        }
+        for (const auto& [gs, gi] : bool_guards) {
+            add(gs);
+            add(gi.target);
+        }
+        for (const auto& [w, info] : adopted_from) {
+            add(w);
+            add(info.src_fd);
+        }
+        for (const auto& [k, info] : pending_rebinds) {
+            add(k);
+            add(info.target);
+            add(info.overwritten_slot);
+            for (const auto& [sv, _] : info.saved_states) add(sv);
+            for (const Slot* d : info.saved_open_deps) add(d);
+        }
+        std::sort(out.begin(), out.end(), slot_less);
+        return out;
+    }
+
     // If `slot` currently holds Open ownership and another live slot remains in its
     // alias group (excluding slots owned by `skip_var` if provided), transfer Open ownership
     // to a surviving alias and return true.
@@ -1347,6 +1382,167 @@ const Expr* strip_wrappers(const Expr* expr, bool unwrap_bool_casts = false) {
         break;
     }
     return expr;
+}
+
+struct SwapCallInfo {
+    const Expr* arg0 = nullptr;
+    const Expr* arg1 = nullptr;
+    bool is_iter_swap = false;
+};
+
+bool is_std_ns_ctx(const DeclContext* dc) {
+    while (dc && (isa<LinkageSpecDecl>(dc) ||
+                  (isa<NamespaceDecl>(dc) && cast<NamespaceDecl>(dc)->isInline()))) {
+        dc = dc->getParent();
+    }
+    const auto* ns = dyn_cast_or_null<NamespaceDecl>(dc);
+    if (!ns || !ns->getIdentifier() || ns->getName() != "std") return false;
+    const DeclContext* parent = ns->getParent();
+    while (parent && (isa<LinkageSpecDecl>(parent) ||
+                      (isa<NamespaceDecl>(parent) && cast<NamespaceDecl>(parent)->isInline()))) {
+        parent = parent->getParent();
+    }
+    return parent && parent->isTranslationUnit();
+}
+
+bool is_std_ranges_ns_ctx(const DeclContext* dc,
+                          bool allow_helper_ns = false,
+                          llvm::StringRef* helper_ns_out = nullptr) {
+    llvm::SmallVector<llvm::StringRef, 4> names;
+    while (dc) {
+        if (isa<LinkageSpecDecl>(dc)) {
+            dc = dc->getParent();
+            continue;
+        }
+        if (const auto* ns = dyn_cast<NamespaceDecl>(dc)) {
+            if (!ns->isInline()) {
+                if (!ns->getIdentifier()) return false;
+                names.push_back(ns->getName());
+            }
+            dc = ns->getParent();
+            continue;
+        }
+        if (dc->isTranslationUnit()) break;
+        return false;
+    }
+    if (!dc || !dc->isTranslationUnit()) return false;
+    if (names.size() == 2 && names[0] == "ranges" && names[1] == "std") {
+        if (helper_ns_out) *helper_ns_out = {};
+        return true;
+    }
+    if (allow_helper_ns && names.size() == 3 && names[1] == "ranges" && names[2] == "std") {
+        if (helper_ns_out) *helper_ns_out = names[0];
+        return true;
+    }
+    return false;
+}
+
+bool has_any_resource_param_annotation(const FunctionDecl* fn, unsigned count) {
+    if (!fn) return false;
+    const unsigned n = std::min<unsigned>(count, fn->getNumParams());
+    for (unsigned p = 0; p < n; ++p) {
+        if (!find_param_annotation(fn, p, kReleasePrefix).empty() ||
+            !find_param_annotation(fn, p, kEscapePrefix).empty() ||
+            !find_param_annotation(fn, p, kAcquirePrefix).empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool classify_swap_call(const CallExpr* call, SwapCallInfo& out) {
+    if (!call) return false;
+
+    // C++20 customization point objects: std::ranges::swap / std::ranges::iter_swap.
+    const Expr* cpo_obj = nullptr;
+    const Expr* cpo_a0 = nullptr;
+    const Expr* cpo_a1 = nullptr;
+    const CXXMethodDecl* cpo_md = nullptr;
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+        op && op->getOperator() == OO_Call && op->getNumArgs() == 3) {
+        cpo_obj = op->getArg(0);
+        cpo_a0 = op->getArg(1);
+        cpo_a1 = op->getArg(2);
+        cpo_md = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+    } else if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call); mcall && mcall->getNumArgs() == 2) {
+        cpo_md = mcall->getMethodDecl();
+        if (cpo_md && cpo_md->getOverloadedOperator() == OO_Call) {
+            cpo_obj = mcall->getImplicitObjectArgument();
+            cpo_a0 = mcall->getArg(0);
+            cpo_a1 = mcall->getArg(1);
+        }
+    }
+    if (cpo_obj && cpo_a0 && cpo_a1) {
+        if (const auto* ref = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(cpo_obj))) {
+            if (const auto* vd = dyn_cast<VarDecl>(ref->getDecl());
+                vd && vd->getIdentifier() && is_std_ranges_ns_ctx(vd->getDeclContext())) {
+                if (vd->getName() == "swap") {
+                    out = SwapCallInfo{cpo_a0, cpo_a1, /*is_iter_swap=*/false};
+                    return true;
+                }
+                if (vd->getName() == "iter_swap") {
+                    out = SwapCallInfo{cpo_a0, cpo_a1, /*is_iter_swap=*/true};
+                    return true;
+                }
+            }
+        }
+        if (cpo_md) {
+            if (const CXXRecordDecl* rec = cpo_md->getParent()) {
+                llvm::StringRef helper_ns;
+                if (is_std_ranges_ns_ctx(rec->getDeclContext(), /*allow_helper_ns=*/true,
+                                         &helper_ns)) {
+                    const llvm::StringRef rname =
+                        rec->getIdentifier() ? rec->getName() : llvm::StringRef();
+                    if (helper_ns == "__swap" || helper_ns == "__cust_swap" ||
+                        helper_ns == "_Swap" || rname == "_Swap") {
+                        out = SwapCallInfo{cpo_a0, cpo_a1, /*is_iter_swap=*/false};
+                        return true;
+                    }
+                    if (helper_ns == "__iswap" || helper_ns == "__iter_swap" ||
+                        helper_ns == "__cust_iswap" || helper_ns == "_Iter_swap" ||
+                        rname == "_IterSwap" || rname == "_Iter_swap") {
+                        out = SwapCallInfo{cpo_a0, cpo_a1, /*is_iter_swap=*/true};
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Free/non-member std::swap, std::iter_swap, std::ranges::swap (if free), and ADL swap.
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || isa<CXXMethodDecl>(fn) || !fn->getIdentifier() || call->getNumArgs() != 2) {
+        return false;
+    }
+    if (has_any_resource_param_annotation(fn, 2)) return false;
+
+    const llvm::StringRef name = fn->getName();
+    if (name == "iter_swap") {
+        if (is_std_ns_ctx(fn->getDeclContext()) || is_std_ranges_ns_ctx(fn->getDeclContext())) {
+            out = SwapCallInfo{call->getArg(0), call->getArg(1), /*is_iter_swap=*/true};
+            return true;
+        }
+        return false;
+    }
+    if (name == "swap") {
+        if (is_std_ns_ctx(fn->getDeclContext()) || is_std_ranges_ns_ctx(fn->getDeclContext())) {
+            out = SwapCallInfo{call->getArg(0), call->getArg(1), /*is_iter_swap=*/false};
+            return true;
+        }
+        // ADL / global / friend swap(T&, T&) -> void.
+        if (fn->getNumParams() == 2 && fn->getReturnType()->isVoidType()) {
+            const QualType t0 = fn->getParamDecl(0)->getType();
+            const QualType t1 = fn->getParamDecl(1)->getType();
+            if (t0->isLValueReferenceType() && !t0.getNonReferenceType().isConstQualified() &&
+                t1->isLValueReferenceType() && !t1.getNonReferenceType().isConstQualified() &&
+                t0.getNonReferenceType().getCanonicalType().getUnqualifiedType() ==
+                    t1.getNonReferenceType().getCanonicalType().getUnqualifiedType()) {
+                out = SwapCallInfo{call->getArg(0), call->getArg(1), /*is_iter_swap=*/false};
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 struct AggregateInitInfo {
@@ -3796,7 +3992,7 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
     llvm::DenseSet<const Stmt*>& release_arg_commas;
     const llvm::DenseSet<const Stmt*>& unevaluated;
 
-    void mark_release_arg_commas(const Expr* expr) {
+    void mark_release_arg_commas(const Expr* expr, bool allow_diff_cond_branches = false) {
         expr = strip_wrappers(expr);
         if (!expr || unevaluated.count(expr)) return;
         if (isa<DeclRefExpr>(expr)) {
@@ -3805,16 +4001,21 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
             if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
-                mark_release_arg_commas(cast_expr->getSubExpr());
+                mark_release_arg_commas(cast_expr->getSubExpr(), allow_diff_cond_branches);
             }
             return;
         }
         if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
             release_arg_commas.insert(bin);
-            mark_release_arg_commas(bin->getRHS());
+            mark_release_arg_commas(bin->getRHS(), allow_diff_cond_branches);
             return;
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            if (allow_diff_cond_branches) {
+                mark_release_arg_commas(cond->getTrueExpr(), true);
+                mark_release_arg_commas(cond->getFalseExpr(), true);
+                return;
+            }
             const Slot* t = extract_result_slot(cond->getTrueExpr(), fn, slots);
             const Slot* f = extract_result_slot(cond->getFalseExpr(), fn, slots);
             if (t && t == f) {
@@ -3827,14 +4028,14 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
             const CXXConstructorDecl* decl = ctor->getConstructor();
             if (decl && !is_raii_class(decl->getParent()) && ctor->getNumArgs() == 1 &&
                 is_fieldwise_identity_copy_or_move_ctor(decl)) {
-                mark_release_arg_commas(ctor->getArg(0));
+                mark_release_arg_commas(ctor->getArg(0), allow_diff_cond_branches);
             }
             return;
         }
         if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
             if (!mem->isArrow()) {
                 release_arg_commas.insert(mem);
-                mark_release_arg_commas(mem->getBase());
+                mark_release_arg_commas(mem->getBase(), allow_diff_cond_branches);
                 return;
             }
             llvm::SmallVector<FieldStep, 4> this_path;
@@ -3842,6 +4043,51 @@ class ConsumedAcquirerCollector : public RecursiveASTVisitor<ConsumedAcquirerCol
                 release_arg_commas.insert(mem);
                 return;
             }
+        }
+    }
+
+    void mark_iter_swap_arg_commas(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr || unevaluated.count(expr)) return;
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            release_arg_commas.insert(bin);
+            mark_iter_swap_arg_commas(bin->getRHS());
+            return;
+        }
+        if (const auto* un = dyn_cast<UnaryOperator>(expr); un && un->getOpcode() == UO_AddrOf) {
+            mark_release_arg_commas(un->getSubExpr(), /*allow_diff_cond_branches=*/true);
+        }
+    }
+
+    // Mark bare handle-value leaves discarded directly by a void cast (including beneath
+    // comma, ternary, or nested casts) so CFG evaluation does not emit false use-after-close
+    // when Clang emits subexpressions as standalone CFGStmts before the enclosing void cast.
+    void mark_void_discarded_leaves(const Expr* expr) {
+        expr = strip_wrappers(expr);
+        if (!expr || unevaluated.count(expr)) return;
+        if (isa<DeclRefExpr>(expr)) {
+            release_arg_commas.insert(expr);
+            return;
+        }
+        if (const auto* mem = dyn_cast<MemberExpr>(expr)) {
+            if (!mem->isArrow() && extract_direct_slot(mem, fn, slots)) {
+                release_arg_commas.insert(mem);
+            }
+            return;
+        }
+        if (const auto* bin = dyn_cast<BinaryOperator>(expr); bin && bin->getOpcode() == BO_Comma) {
+            mark_void_discarded_leaves(bin->getLHS());
+            mark_void_discarded_leaves(bin->getRHS());
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
+            mark_void_discarded_leaves(cond->getTrueExpr());
+            mark_void_discarded_leaves(cond->getFalseExpr());
+            return;
+        }
+        if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
+            mark_void_discarded_leaves(cast_expr->getSubExpr());
+            return;
         }
     }
 
@@ -4131,6 +4377,21 @@ public:
         return true;
     }
 
+    bool VisitExplicitCastExpr(ExplicitCastExpr* cast_expr) {
+        if (cast_expr && !unevaluated.count(cast_expr) && cast_expr->getType()->isVoidType()) {
+            mark_void_discarded_leaves(cast_expr->getSubExpr());
+        }
+        return true;
+    }
+
+    bool VisitImplicitCastExpr(ImplicitCastExpr* cast_expr) {
+        if (cast_expr && !unevaluated.count(cast_expr) &&
+            (cast_expr->getCastKind() == CK_ToVoid || cast_expr->getType()->isVoidType())) {
+            mark_void_discarded_leaves(cast_expr->getSubExpr());
+        }
+        return true;
+    }
+
     bool VisitReturnStmt(ReturnStmt* ret) {
         if (ret && ret->getRetValue() && !unevaluated.count(ret)) {
             mark_consumed_expr(ret->getRetValue());
@@ -4176,6 +4437,17 @@ public:
         if (is_std_exchange(call)) {
             mark_consumed_expr(call->getArg(1));
             mark_release_arg_commas(call->getArg(0));
+            return true;
+        }
+        SwapCallInfo swap_info;
+        if (classify_swap_call(call, swap_info)) {
+            if (swap_info.is_iter_swap) {
+                mark_iter_swap_arg_commas(swap_info.arg0);
+                mark_iter_swap_arg_commas(swap_info.arg1);
+            } else {
+                mark_release_arg_commas(swap_info.arg0, /*allow_diff_cond_branches=*/true);
+                mark_release_arg_commas(swap_info.arg1, /*allow_diff_cond_branches=*/true);
+            }
             return true;
         }
         const FunctionDecl* callee = call->getDirectCallee();
@@ -5878,14 +6150,32 @@ public:
             return true;
         }
 
+        SwapCallInfo swap_info;
+        if (classify_swap_call(call, swap_info)) {
+            auto unwrap_swap_arg = [&](const Expr* arg) -> const Expr* {
+                if (!swap_info.is_iter_swap) return arg;
+                const Expr* cur = strip_wrappers(arg);
+                while (const auto* bin = dyn_cast_or_null<BinaryOperator>(cur)) {
+                    if (bin->getOpcode() == BO_Comma) {
+                        cur = strip_wrappers(bin->getRHS());
+                        continue;
+                    }
+                    break;
+                }
+                if (const auto* un = dyn_cast_or_null<UnaryOperator>(cur);
+                    un && un->getOpcode() == UO_AddrOf) {
+                    return un->getSubExpr();
+                }
+                return arg;
+            };
+            handle_swap(unwrap_swap_arg(swap_info.arg0), unwrap_swap_arg(swap_info.arg1));
+            return true;
+        }
+
         if (is_global_or_std_ns(callee) && callee->getIdentifier()) {
             if (callee->getName() == "exchange" && call->getNumArgs() >= 2) {
                 exchange_old_subtrees[call] = snapshot_expr(call->getArg(0));
                 handle_assign(call->getArg(0), call->getArg(1));
-                return true;
-            }
-            if (callee->getName() == "swap" && call->getNumArgs() == 2) {
-                handle_swap(call->getArg(0), call->getArg(1));
                 return true;
             }
             if (callee->getName() == "get" && call->getNumArgs() == 1) {
@@ -9554,7 +9844,11 @@ private:
         if (!arg || unevaluated.count(arg) || cfg_stmts.count(arg)) return;
         if (resolve_direct_slot(arg, fn)) return;
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(arg)) {
-            if (cast_expr->getType()->isVoidType()) return;
+            if (cast_expr->getType()->isVoidType()) {
+                eval_stmt(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                return;
+            }
             if (!is_boolean_converting_cast(cast_expr)) {
                 eval_release_arg(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts,
                                  unevaluated, consumed_calls);
@@ -10243,6 +10537,341 @@ private:
         }
     }
 
+    // Swap two disjoint tracked slots (including their nested sub-slots) by applying the
+    // exact slot-subpath involution across vars, alias groups, open_alias_deps, bool_guards,
+    // adopted_from, and pending_rebinds. RAII scope-guard references (`raii_guards`) remain
+    // bound to their original variables and are intentionally not remapped.
+    void swap_tracked_slots(const Slot* a, const Slot* b, CfgState& state) {
+        if (!a || !b || a == b) return;
+        if (a->has_prefix(b) || b->has_prefix(a)) return;
+
+        const auto a_slots = state.all_slots_with_prefix(a);
+        const auto b_slots = state.all_slots_with_prefix(b);
+        if (a_slots.empty() && b_slots.empty()) return;
+
+        // Guard against exotic cross-type swaps where record FieldDecl subpaths wouldn't match.
+        const RecordDecl* rec_a = !a->type.isNull() ? a->type->getAsRecordDecl() : nullptr;
+        const RecordDecl* rec_b = !b->type.isNull() ? b->type->getAsRecordDecl() : nullptr;
+        if ((rec_a || rec_b) &&
+            (!rec_a || !rec_b || rec_a->getCanonicalDecl() != rec_b->getCanonicalDecl())) {
+            escape_slot_if_open(a, state);
+            escape_slot_if_open(b, state);
+            for (const Slot* s : a_slots) {
+                state.invalidate_adoptions_for(s);
+                state.invalidate_pending_rebinds_for(s);
+                state.break_aliases_for(s);
+                state.invalidate_guards_for(s);
+                state.bool_guards.erase(s);
+                if (s == a) state.vars[s] = ResourceValue::unowned();
+                else state.vars.erase(s);
+            }
+            for (const Slot* s : b_slots) {
+                state.invalidate_adoptions_for(s);
+                state.invalidate_pending_rebinds_for(s);
+                state.break_aliases_for(s);
+                state.invalidate_guards_for(s);
+                state.bool_guards.erase(s);
+                if (s == b) state.vars[s] = ResourceValue::unowned();
+                else state.vars.erase(s);
+            }
+            return;
+        }
+
+        llvm::DenseMap<const Slot*, const Slot*> perm;
+        perm.reserve((a_slots.size() + b_slots.size()) * 2 + 2);
+        for (const Slot* sa : a_slots) {
+            const llvm::ArrayRef<FieldStep> suffix =
+                llvm::ArrayRef<FieldStep>(sa->path).drop_front(a->path.size());
+            const Slot* sb = current_slots->get_subpath(b, suffix, sa->type);
+            if (!sb) continue;
+            perm[sa] = sb;
+            perm[sb] = sa;
+        }
+        for (const Slot* sb : b_slots) {
+            const llvm::ArrayRef<FieldStep> suffix =
+                llvm::ArrayRef<FieldStep>(sb->path).drop_front(b->path.size());
+            const Slot* sa = current_slots->get_subpath(a, suffix, sb->type);
+            if (!sa) continue;
+            perm[sb] = sa;
+            perm[sa] = sb;
+        }
+
+        auto map_slot = [&](const Slot* s) -> const Slot* {
+            if (!s) return nullptr;
+            auto it = perm.find(s);
+            return (it != perm.end()) ? it->second : s;
+        };
+
+        // 1. Remap vars.
+        llvm::DenseMap<const Slot*, ResourceValue> new_vars;
+        new_vars.reserve(state.vars.size());
+        for (auto& [slot, rv] : state.vars) {
+            new_vars[map_slot(slot)] = std::move(rv);
+        }
+        state.vars = std::move(new_vars);
+
+        // 2. Remap alias_of and re-canonicalize each equivalence class to its minimum-id root.
+        if (!state.alias_of.empty()) {
+            llvm::DenseMap<const Slot*, llvm::SmallVector<const Slot*, 4>> groups;
+            for (const auto& [member, rep] : state.alias_of) {
+                auto& g = groups[rep];
+                if (g.empty()) g.push_back(map_slot(rep));
+                g.push_back(map_slot(member));
+            }
+            llvm::DenseMap<const Slot*, const Slot*> new_aliases;
+            new_aliases.reserve(state.alias_of.size());
+            for (auto& [_, members] : groups) {
+                if (members.size() < 2) continue;
+                const Slot* new_root = members[0];
+                for (size_t i = 1; i < members.size(); ++i) {
+                    if (CfgState::slot_less(members[i], new_root)) new_root = members[i];
+                }
+                for (const Slot* m : members) {
+                    if (m != new_root) new_aliases[m] = new_root;
+                }
+            }
+            state.alias_of = std::move(new_aliases);
+        }
+
+        // 3. Remap open_alias_deps.
+        if (!state.open_alias_deps.empty()) {
+            llvm::DenseMap<const Slot*, llvm::SmallVector<const Slot*, 2>> new_deps;
+            new_deps.reserve(state.open_alias_deps.size());
+            for (auto& [holder, deps] : state.open_alias_deps) {
+                const Slot* nh = map_slot(holder);
+                llvm::SmallVector<const Slot*, 2> nd;
+                nd.reserve(deps.size());
+                for (const Slot* d : deps) nd.push_back(map_slot(d));
+                CfgState::normalize_dep_list(nh, nd);
+                if (!nd.empty()) new_deps[nh] = std::move(nd);
+            }
+            state.open_alias_deps = std::move(new_deps);
+        }
+
+        // 4. Remap bool_guards.
+        if (!state.bool_guards.empty()) {
+            llvm::DenseMap<const Slot*, GuardInfo> new_guards;
+            new_guards.reserve(state.bool_guards.size());
+            for (const auto& [gs, gi] : state.bool_guards) {
+                GuardInfo ngi = gi;
+                ngi.target = map_slot(gi.target);
+                new_guards[map_slot(gs)] = ngi;
+            }
+            state.bool_guards = std::move(new_guards);
+        }
+
+        // 5. Remap adopted_from.
+        if (!state.adopted_from.empty()) {
+            llvm::DenseMap<const Slot*, AdoptedInfo> new_adopted;
+            new_adopted.reserve(state.adopted_from.size());
+            for (const auto& [wrapper, info] : state.adopted_from) {
+                AdoptedInfo ninfo = info;
+                if (ninfo.src_fd) ninfo.src_fd = map_slot(ninfo.src_fd);
+                new_adopted[map_slot(wrapper)] = ninfo;
+            }
+            state.adopted_from = std::move(new_adopted);
+        }
+
+        // 6. Remap pending_rebinds (preserving id-sorted saved_states and normalized deps).
+        if (!state.pending_rebinds.empty()) {
+            llvm::DenseMap<const Slot*, PendingRebindInfo> new_rebinds;
+            new_rebinds.reserve(state.pending_rebinds.size());
+            for (auto& [k, info] : state.pending_rebinds) {
+                PendingRebindInfo ninfo = std::move(info);
+                if (ninfo.target) ninfo.target = map_slot(ninfo.target);
+                if (ninfo.overwritten_slot) {
+                    ninfo.overwritten_slot = map_slot(ninfo.overwritten_slot);
+                }
+                for (auto& [sv, _] : ninfo.saved_states) {
+                    sv = map_slot(sv);
+                }
+                std::sort(ninfo.saved_states.begin(), ninfo.saved_states.end(),
+                          [](const auto& x, const auto& y) {
+                              return CfgState::slot_less(x.first, y.first);
+                          });
+                for (const Slot*& d : ninfo.saved_open_deps) {
+                    d = map_slot(d);
+                }
+                if (ninfo.target) {
+                    CfgState::normalize_dep_list(ninfo.target, ninfo.saved_open_deps);
+                }
+                new_rebinds[map_slot(k)] = std::move(ninfo);
+            }
+            state.pending_rebinds = std::move(new_rebinds);
+        }
+    }
+
+    // Escape a tracked slot swapped with an untracked/escaping lvalue (e.g. `this->fd_`,
+    // global, `*ptr`, `arr[i]`, ref param), then reset the slot (and sub-slots) to Unowned.
+    void escape_and_reset_swapped_slot(const Slot* slot,
+                                       const Expr* arg_expr,
+                                       SourceLocation loc,
+                                       CfgState& state,
+                                       bool diagnose) {
+        if (!slot) return;
+        escape_lambda_releases_in_expr(arg_expr, state);
+        escape_slot(slot, loc, state, diagnose);
+        llvm::SmallVector<const Slot*, 8> targets = state.all_slots_with_prefix(slot);
+        if (targets.empty()) targets.push_back(slot);
+        for (const Slot* cur : targets) {
+            state.invalidate_adoptions_for(cur);
+            state.invalidate_pending_rebinds_for(cur);
+            state.break_aliases_for(cur);
+            state.invalidate_guards_for(cur);
+            state.bool_guards.erase(cur);
+            if (cur == slot) {
+                state.vars[cur] = ResourceValue::unowned();
+            } else {
+                state.vars.erase(cur);
+            }
+        }
+    }
+
+    // Extract the pointee lvalue expression from an `iter_swap` argument (`&x` or comma -> `&x`).
+    // Returns nullptr if the iterator does not directly take the address of an lvalue (in which
+    // case the iterator expression itself is evaluated and its pointee is treated as escaping).
+    const Expr* extract_iter_swap_target(const Expr* arg,
+                                         const FunctionDecl* fn,
+                                         CfgState& state,
+                                         bool diagnose,
+                                         const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                                         const llvm::DenseSet<const Stmt*>& unevaluated,
+                                         const llvm::DenseSet<const CallExpr*>& consumed_calls) {
+        const Expr* cur = strip_wrappers(arg);
+        while (const auto* bin = dyn_cast_or_null<BinaryOperator>(cur)) {
+            if (bin->getOpcode() == BO_Comma) {
+                eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false);
+                cur = strip_wrappers(bin->getRHS());
+                continue;
+            }
+            break;
+        }
+        if (const auto* un = dyn_cast_or_null<UnaryOperator>(cur);
+            un && un->getOpcode() == UO_AddrOf) {
+            return un->getSubExpr();
+        }
+        eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+        return nullptr;
+    }
+
+    void eval_swap_operands(const Expr* t0,
+                            const Expr* t1,
+                            SourceLocation call_loc,
+                            const FunctionDecl* fn,
+                            CfgState& state,
+                            bool diagnose,
+                            const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                            const llvm::DenseSet<const Stmt*>& unevaluated,
+                            const llvm::DenseSet<const CallExpr*>& consumed_calls,
+                            unsigned depth = 0) {
+        if (depth < 4) {
+            if (const auto* cond0 = dyn_cast_or_null<ConditionalOperator>(strip_wrappers(t0));
+                cond0 && !resolve_result_slot(t0, fn, &state, true)) {
+                bool cond_val = false;
+                if (cond0->getCond() && !cond0->getCond()->isValueDependent() &&
+                    !cond0->getCond()->HasSideEffects(context) &&
+                    cond0->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                    eval_swap_operands(cond_val ? cond0->getTrueExpr() : cond0->getFalseExpr(), t1,
+                                       call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
+                                       consumed_calls, depth + 1);
+                    return;
+                }
+                eval_stmt(cond0->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                CfgState t_state = state;
+                CfgState f_state = state;
+                refine_cond_branch(cond0->getCond(), true, fn, t_state, false);
+                refine_cond_branch(cond0->getCond(), false, fn, f_state, false);
+                eval_swap_operands(cond0->getTrueExpr(), t1, call_loc, fn, t_state, diagnose,
+                                   cfg_stmts, unevaluated, consumed_calls, depth + 1);
+                eval_swap_operands(cond0->getFalseExpr(), t1, call_loc, fn, f_state, diagnose,
+                                   cfg_stmts, unevaluated, consumed_calls, depth + 1);
+                state = std::move(t_state);
+                state.join_from(f_state);
+                return;
+            }
+            if (const auto* cond1 = dyn_cast_or_null<ConditionalOperator>(strip_wrappers(t1));
+                cond1 && !resolve_result_slot(t1, fn, &state, true)) {
+                bool cond_val = false;
+                if (cond1->getCond() && !cond1->getCond()->isValueDependent() &&
+                    !cond1->getCond()->HasSideEffects(context) &&
+                    cond1->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                    eval_swap_operands(t0, cond_val ? cond1->getTrueExpr() : cond1->getFalseExpr(),
+                                       call_loc, fn, state, diagnose, cfg_stmts, unevaluated,
+                                       consumed_calls, depth + 1);
+                    return;
+                }
+                eval_stmt(cond1->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
+                CfgState t_state = state;
+                CfgState f_state = state;
+                refine_cond_branch(cond1->getCond(), true, fn, t_state, false);
+                refine_cond_branch(cond1->getCond(), false, fn, f_state, false);
+                eval_swap_operands(t0, cond1->getTrueExpr(), call_loc, fn, t_state, diagnose,
+                                   cfg_stmts, unevaluated, consumed_calls, depth + 1);
+                eval_swap_operands(t0, cond1->getFalseExpr(), call_loc, fn, f_state, diagnose,
+                                   cfg_stmts, unevaluated, consumed_calls, depth + 1);
+                state = std::move(t_state);
+                state.join_from(f_state);
+                return;
+            }
+        }
+
+        const Slot* s0 = t0 ? resolve_result_slot(t0, fn, &state, true) : nullptr;
+        if (s0 && s0->is_exchange_result()) s0 = nullptr;
+        const Slot* s1 = t1 ? resolve_result_slot(t1, fn, &state, true) : nullptr;
+        if (s1 && s1->is_exchange_result()) s1 = nullptr;
+
+        auto eval_side = [&](const Expr* t, const Slot* s) {
+            if (!t) return;
+            if (s) {
+                if (!resolve_direct_slot(t, fn)) {
+                    eval_release_arg(t, fn, state, diagnose, cfg_stmts, unevaluated,
+                                     consumed_calls);
+                }
+            } else if (is_escaping_lhs(t, fn, *current_slots, current_dmi_this_slot)) {
+                eval_lhs_subexprs(t, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls);
+            } else {
+                eval_stmt(t, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
+            }
+        };
+        eval_side(t0, s0);
+        eval_side(t1, s1);
+
+        if (s0 && s1) {
+            swap_tracked_slots(s0, s1, state);
+        } else if (s0) {
+            const SourceLocation loc =
+                (t0 && t0->getBeginLoc().isValid()) ? t0->getBeginLoc() : call_loc;
+            escape_and_reset_swapped_slot(s0, t0, loc, state, diagnose);
+        } else if (s1) {
+            const SourceLocation loc =
+                (t1 && t1->getBeginLoc().isValid()) ? t1->getBeginLoc() : call_loc;
+            escape_and_reset_swapped_slot(s1, t1, loc, state, diagnose);
+        }
+    }
+
+    void eval_swap_call(const CallExpr* call,
+                        const SwapCallInfo& swap_info,
+                        const FunctionDecl* fn,
+                        CfgState& state,
+                        bool diagnose,
+                        const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                        const llvm::DenseSet<const Stmt*>& unevaluated,
+                        const llvm::DenseSet<const CallExpr*>& consumed_calls) {
+        const Expr* t0 = swap_info.is_iter_swap
+                             ? extract_iter_swap_target(swap_info.arg0, fn, state, diagnose,
+                                                        cfg_stmts, unevaluated, consumed_calls)
+                             : swap_info.arg0;
+        const Expr* t1 = swap_info.is_iter_swap
+                             ? extract_iter_swap_target(swap_info.arg1, fn, state, diagnose,
+                                                        cfg_stmts, unevaluated, consumed_calls)
+                             : swap_info.arg1;
+        eval_swap_operands(t0, t1, call->getBeginLoc(), fn, state, diagnose, cfg_stmts, unevaluated,
+                           consumed_calls);
+    }
+
     // Evaluate a statement/expression in CFG order.
     // `is_root` is true for the top-level CFGStmt being evaluated; subexpressions that are
     // themselves in `cfg_stmts` were already evaluated by the CFG and are not re-evaluated.
@@ -10399,12 +11028,18 @@ private:
                 return;
             }
 
-            if (bin->getOpcode() == BO_Comma && current_release_arg_commas &&
-                current_release_arg_commas->count(bin)) {
+            if (bin->getOpcode() == BO_Comma) {
+                if (current_release_arg_commas && current_release_arg_commas->count(bin)) {
+                    eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                              consumed_calls, false);
+                    eval_release_arg(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                                     consumed_calls);
+                    return;
+                }
                 eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated,
-                          consumed_calls, false);
-                eval_release_arg(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
-                                 consumed_calls);
+                          consumed_calls, false, in_comparison);
+                eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
                 return;
             }
 
@@ -10518,6 +11153,12 @@ private:
             if (is_std_exchange(call)) {
                 eval_std_exchange(call, fn, state, diagnose, cfg_stmts, unevaluated,
                                   consumed_calls);
+                return;
+            }
+            SwapCallInfo swap_info;
+            if (classify_swap_call(call, swap_info)) {
+                eval_swap_call(call, swap_info, fn, state, diagnose, cfg_stmts, unevaluated,
+                               consumed_calls);
                 return;
             }
 
@@ -11154,21 +11795,14 @@ private:
             return;
         }
 
-        // Explicit cast to void: `(void)fd;` is not a resource use, but a discarded aggregate
-        // temporary like `(void)DmiHolder{};` or `(void)H(open(...));` still runs its initializers.
+        // Explicit cast to void: `(void)fd;` / `(void)s.fd;` is not a handle-value use, but
+        // side-effecting subexpressions beneath a void cast (such as comma, ternary, assignment,
+        // call, or discarded temporary construction) must still be evaluated.
         // Explicit cast to bool: `static_cast<bool>(f)` is a check, not a resource use.
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(s)) {
             if (cast_expr->getType()->isVoidType()) {
-                const Expr* sub = strip_wrappers(cast_expr->getSubExpr());
-                if (const auto* fcast = dyn_cast_or_null<CXXFunctionalCastExpr>(sub)) {
-                    sub = strip_wrappers(fcast->getSubExpr());
-                }
-                if (sub && (isa<InitListExpr>(sub) || isa<CXXParenListInitExpr>(sub) ||
-                            isa<CXXConstructExpr>(sub) || isa<CXXDefaultInitExpr>(sub) ||
-                            isa<CallExpr>(sub) || isa<CXXDefaultArgExpr>(sub))) {
-                    eval_stmt(sub, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
-                              false, true);
-                }
+                eval_stmt(cast_expr->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, true);
                 return;
             }
             const bool cmp_cast = in_comparison || is_boolean_converting_cast(cast_expr);
@@ -11261,7 +11895,8 @@ private:
 
         // Implicit cast to bool (e.g., `if (f)`): treat as comparison/check, not resource use.
         if (const auto* imp = dyn_cast<ImplicitCastExpr>(s)) {
-            const bool cmp_cast = in_comparison || is_boolean_converting_cast(imp);
+            const bool cmp_cast = in_comparison || is_boolean_converting_cast(imp) ||
+                                  imp->getCastKind() == CK_ToVoid || imp->getType()->isVoidType();
             eval_stmt(imp->getSubExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
                       consumed_calls, false, cmp_cast);
             return;

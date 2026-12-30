@@ -5080,6 +5080,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     llvm::DenseMap<const CXXRecordDecl*, bool> optional_cache;
     llvm::DenseMap<const CXXRecordDecl*, bool> callable_cache;
     llvm::DenseMap<const CXXRecordDecl*, bool> mutating_dtor_cache;
+    llvm::DenseMap<std::pair<const FunctionDecl*, unsigned>, bool> std_delegated_op_pure_cache;
     bool tu_has_replacement_global_new = false;
     bool tu_has_replacement_global_array_new = false;
     bool tu_has_replacement_global_delete = false;
@@ -9033,7 +9034,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     }
 
     bool is_pure_span_ctor_args(llvm::ArrayRef<const Expr*> explicit_args,
-                                const CXXConstructorDecl* cdecl = nullptr) const {
+                                const CXXConstructorDecl* cdecl = nullptr) {
         if (explicit_args.empty()) return true;
         if (explicit_args.size() == 1) {
             return is_std_pure_contiguous_range_type(explicit_args[0]->getType());
@@ -9041,20 +9042,24 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (explicit_args.size() == 2) {
             const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
             const QualType t1 = explicit_args[1]->getType().getNonReferenceType();
-            if (!is_std_pure_contiguous_iterator_type(t0)) return false;
+            if (!is_std_pure_contiguous_iterator_type(t0) ||
+                std_iterator_type_ops_may_have_side_effects(t0)) {
+                return false;
+            }
             const bool count_param_ok =
                 !cdecl || (cdecl->getNumParams() >= 2 &&
                            cdecl->getParamDecl(1)->getType()->isIntegerType());
             if (count_param_ok && t1->isIntegerType()) {
                 return true;
             }
-            return is_std_pure_contiguous_iterator_type(t1);
+            return is_std_pure_contiguous_iterator_type(t1) &&
+                   !std_iterator_type_ops_may_have_side_effects(t1);
         }
         return false;
     }
 
     bool is_pure_string_view_ctor_args(llvm::ArrayRef<const Expr*> explicit_args,
-                                       const CXXConstructorDecl* cdecl = nullptr) const {
+                                       const CXXConstructorDecl* cdecl = nullptr) {
         if (explicit_args.empty()) return true;
         if (explicit_args.size() == 1) {
             const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
@@ -9063,14 +9068,18 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (explicit_args.size() == 2) {
             const QualType t0 = explicit_args[0]->getType().getNonReferenceType();
             const QualType t1 = explicit_args[1]->getType().getNonReferenceType();
-            if (!is_std_pure_contiguous_iterator_type(t0)) return false;
+            if (!is_std_pure_contiguous_iterator_type(t0) ||
+                std_iterator_type_ops_may_have_side_effects(t0)) {
+                return false;
+            }
             const bool count_param_ok =
                 !cdecl || (cdecl->getNumParams() >= 2 &&
                            cdecl->getParamDecl(1)->getType()->isIntegerType());
             if (count_param_ok && t1->isIntegerType()) {
                 return true;
             }
-            return is_std_pure_contiguous_iterator_type(t1);
+            return is_std_pure_contiguous_iterator_type(t1) &&
+                   !std_iterator_type_ops_may_have_side_effects(t1);
         }
         return false;
     }
@@ -9312,7 +9321,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     bool std_view_target_ctor_args_may_have_side_effects(
         QualType target_ty,
         llvm::ArrayRef<const Expr*> explicit_args,
-        unsigned depth = 0) const {
+        unsigned depth = 0) {
         if (target_ty.isNull()) return false;
         if (depth > 8) return true;
         const CXXRecordDecl* rd = target_ty.getNonReferenceType()->getAsCXXRecordDecl();
@@ -9575,7 +9584,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                         llvm::ArrayRef<const Expr*> args,
                                                         unsigned arg_offset,
                                                         bool check_error_type = true,
-                                                        unsigned depth = 0) const {
+                                                        unsigned depth = 0) {
         if (depth > 8) return true;
         const QualType val_ty = get_optional_value_type(target_opt_ty);
         const QualType err_ty =
@@ -11186,6 +11195,673 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true;
     }
 
+    static bool is_local_or_this_member_lvalue(const Expr* e, bool this_is_local) {
+        while (e) {
+            if (const auto* pe = dyn_cast<ParenExpr>(e)) {
+                e = pe->getSubExpr();
+            } else if (const auto* ce = dyn_cast<CastExpr>(e)) {
+                const CastKind ck = ce->getCastKind();
+                if (ck == CK_NoOp || ck == CK_DerivedToBase ||
+                    ck == CK_UncheckedDerivedToBase) {
+                    e = ce->getSubExpr();
+                } else {
+                    return false;
+                }
+            } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                const Expr* sub = mte->getSubExpr();
+                return sub && sub->isPRValue();
+            } else if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                       uo && uo->getOpcode() == UO_Deref) {
+                const Expr* sub = strip_transparent(uo->getSubExpr());
+                return this_is_local && isa_and_nonnull<CXXThisExpr>(sub);
+            } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                if (!fd || fd->getType()->isReferenceType()) return false;
+                if (me->isArrow()) {
+                    const Expr* base = strip_transparent(me->getBase());
+                    return this_is_local && isa_and_nonnull<CXXThisExpr>(base);
+                }
+                e = me->getBase();
+            } else if (isa<CXXThisExpr>(e)) {
+                return this_is_local;
+            } else if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                if (!vd) return false;
+                return vd->hasLocalStorage() && !vd->isStaticLocal() &&
+                       vd->getTLSKind() == VarDecl::TLS_None &&
+                       !vd->getType()->isReferenceType();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool is_trusted_system_header_fn(const FunctionDecl* fn) const {
+        if (!fn || fn->isInvalidDecl()) return false;
+        if (fn->isImplicit()) {
+            if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+                if (md->isTrivial()) return true;
+                const CXXRecordDecl* parent = md->getParent();
+                return parent && is_system_header_loc(parent->getLocation()) &&
+                       (!parent->isInStdNamespace() || is_std_non_user_specialized(parent));
+            }
+            return false;
+        }
+        if (!is_system_header_loc(fn->getLocation())) return false;
+        for (const FunctionDecl* rd : fn->redecls()) {
+            if (rd && !rd->isImplicit() && !is_system_header_loc(rd->getLocation())) {
+                return false;
+            }
+        }
+        if (const FunctionTemplateDecl* ftd = fn->getPrimaryTemplate();
+            ftd && !is_system_header_loc(ftd->getLocation())) {
+            return false;
+        }
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            const CXXRecordDecl* parent = md->getParent();
+            if (!parent || !is_system_header_loc(parent->getLocation())) return false;
+            if (parent->isInStdNamespace() && !is_std_non_user_specialized(parent)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool is_trusted_std_noreturn_helper(const FunctionDecl* fn) const {
+        return fn && fn->isNoReturn() && is_trusted_system_header_fn(fn);
+    }
+
+    bool is_std_delegated_stmt_pure(
+        const Stmt* s,
+        llvm::SmallDenseSet<std::pair<const FunctionDecl*, unsigned>, 16>& active,
+        unsigned call_depth,
+        unsigned stmt_depth,
+        bool this_is_local,
+        bool& hit_cycle) {
+        if (!s) return true;
+        if (stmt_depth > 48) return false;
+
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            for (const Stmt* child : cs->body()) {
+                if (!is_std_delegated_stmt_pure(child, active, call_depth, stmt_depth + 1,
+                                                this_is_local, hit_cycle)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (const auto* rs = dyn_cast<ReturnStmt>(s)) {
+            return is_std_delegated_stmt_pure(rs->getRetValue(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle);
+        }
+        if (isa<NullStmt>(s)) return true;
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                if (isa<TypedefNameDecl, StaticAssertDecl, UsingDirectiveDecl, UsingDecl,
+                        UsingShadowDecl>(d)) {
+                    continue;
+                }
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) return false;
+                if (!vd->hasLocalStorage() || vd->isStaticLocal() ||
+                    vd->getTLSKind() != VarDecl::TLS_None) {
+                    return false;
+                }
+                if (vd->getType().isVolatileQualified()) return false;
+                if (dtor_may_mutate_type(vd->getType())) return false;
+                if (const Expr* init = vd->getInit()) {
+                    if (!is_std_delegated_stmt_pure(init, active, call_depth, stmt_depth + 1,
+                                                    this_is_local, hit_cycle)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (const auto* ifs = dyn_cast<IfStmt>(s)) {
+            if (ifs->getInit() &&
+                !is_std_delegated_stmt_pure(ifs->getInit(), active, call_depth, stmt_depth + 1,
+                                             this_is_local, hit_cycle)) {
+                return false;
+            }
+            if (ifs->isConstexpr()) {
+                if (const auto active_case = ifs->getNondiscardedCase(context)) {
+                    return is_std_delegated_stmt_pure(*active_case, active, call_depth,
+                                                      stmt_depth + 1, this_is_local, hit_cycle);
+                }
+                return false;
+            }
+            if (ifs->getConditionVariableDeclStmt() &&
+                !is_std_delegated_stmt_pure(ifs->getConditionVariableDeclStmt(), active,
+                                             call_depth, stmt_depth + 1, this_is_local,
+                                             hit_cycle)) {
+                return false;
+            }
+            return is_std_delegated_stmt_pure(ifs->getCond(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(ifs->getThen(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(ifs->getElse(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ws = dyn_cast<WhileStmt>(s)) {
+            if (ws->getConditionVariableDeclStmt() &&
+                !is_std_delegated_stmt_pure(ws->getConditionVariableDeclStmt(), active, call_depth,
+                                             stmt_depth + 1, this_is_local, hit_cycle)) {
+                return false;
+            }
+            return is_std_delegated_stmt_pure(ws->getCond(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(ws->getBody(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* dws = dyn_cast<DoStmt>(s)) {
+            return is_std_delegated_stmt_pure(dws->getBody(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(dws->getCond(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* fs = dyn_cast<ForStmt>(s)) {
+            if (fs->getConditionVariableDeclStmt() &&
+                !is_std_delegated_stmt_pure(fs->getConditionVariableDeclStmt(), active, call_depth,
+                                             stmt_depth + 1, this_is_local, hit_cycle)) {
+                return false;
+            }
+            return is_std_delegated_stmt_pure(fs->getInit(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(fs->getCond(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(fs->getInc(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(fs->getBody(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* pe = dyn_cast<ParenExpr>(s)) {
+            return is_std_delegated_stmt_pure(pe->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ewc = dyn_cast<ExprWithCleanups>(s)) {
+            return is_std_delegated_stmt_pure(ewc->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(s)) {
+            return is_std_delegated_stmt_pure(mte->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ce = dyn_cast<ConstantExpr>(s)) {
+            return is_std_delegated_stmt_pure(ce->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* snt = dyn_cast<SubstNonTypeTemplateParmExpr>(s)) {
+            return is_std_delegated_stmt_pure(snt->getReplacement(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle);
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+            return is_std_delegated_stmt_pure(die->getExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+            return is_std_delegated_stmt_pure(dae->getExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* rbo = dyn_cast<CXXRewrittenBinaryOperator>(s)) {
+            return is_std_delegated_stmt_pure(rbo->getSemanticForm(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle);
+        }
+        if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s)) {
+            if (dtor_may_mutate_type(bte->getType())) return false;
+            return is_std_delegated_stmt_pure(bte->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* cast_e = dyn_cast<CastExpr>(s)) {
+            if (cast_e->getCastKind() == CK_Dynamic) return false;
+            if (cast_e->getCastKind() == CK_LValueToRValue && cast_e->getSubExpr() &&
+                cast_e->getSubExpr()->getType().isVolatileQualified()) {
+                return false;
+            }
+            return is_std_delegated_stmt_pure(cast_e->getSubExpr(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle);
+        }
+        if (isa<CXXThisExpr, DeclRefExpr, IntegerLiteral, CXXBoolLiteralExpr,
+                CXXNullPtrLiteralExpr, FloatingLiteral, CharacterLiteral, GNUNullExpr,
+                StringLiteral, PredefinedExpr, ImplicitValueInitExpr, CXXScalarValueInitExpr,
+                UnaryExprOrTypeTraitExpr, TypeTraitExpr, ConceptSpecializationExpr,
+                RequiresExpr>(s)) {
+            return true;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(s)) {
+            return is_std_delegated_stmt_pure(me->getBase(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(s)) {
+            return is_std_delegated_stmt_pure(ase->getBase(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(ase->getIdx(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Expr* init : sem->inits()) {
+                if (!is_std_delegated_stmt_pure(init, active, call_depth, stmt_depth + 1,
+                                                this_is_local, hit_cycle)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            for (const Expr* init : plie->getInitExprs()) {
+                if (!is_std_delegated_stmt_pure(init, active, call_depth, stmt_depth + 1,
+                                                this_is_local, hit_cycle)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(s)) {
+            return is_std_delegated_stmt_pure(cond->getCond(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(cond->getTrueExpr(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(cond->getFalseExpr(), active, call_depth,
+                                              stmt_depth + 1, this_is_local, hit_cycle);
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            if (uo->isIncrementDecrementOp()) {
+                if (!is_local_or_this_member_lvalue(uo->getSubExpr(), this_is_local)) {
+                    return false;
+                }
+            }
+            return is_std_delegated_stmt_pure(uo->getSubExpr(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(s)) {
+            if (bo->isAssignmentOp()) {
+                if (!is_local_or_this_member_lvalue(bo->getLHS(), this_is_local)) {
+                    return false;
+                }
+            }
+            return is_std_delegated_stmt_pure(bo->getLHS(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle) &&
+                   is_std_delegated_stmt_pure(bo->getRHS(), active, call_depth, stmt_depth + 1,
+                                              this_is_local, hit_cycle);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            for (const Expr* arg : ctor->arguments()) {
+                if (!is_std_delegated_stmt_pure(arg, active, call_depth, stmt_depth + 1,
+                                                this_is_local, hit_cycle)) {
+                    return false;
+                }
+            }
+            const CXXConstructorDecl* cdecl = ctor->getConstructor();
+            if (!cdecl) return false;
+            if (cdecl->isTrivial()) return true;
+            return is_std_delegated_op_body_pure_impl(cdecl, active, call_depth + 1,
+                                                      /*this_is_local=*/true, hit_cycle);
+        }
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (!callee) return false;
+            for (const Expr* arg : call->arguments()) {
+                if (!is_std_delegated_stmt_pure(arg, active, call_depth, stmt_depth + 1,
+                                                this_is_local, hit_cycle)) {
+                    return false;
+                }
+            }
+            if (is_trusted_std_noreturn_helper(callee)) {
+                return true;
+            }
+            if (callee->isVariadic() && callee->getBuiltinID() == 0) return false;
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (!obj || !is_std_delegated_stmt_pure(obj, active, call_depth, stmt_depth + 1,
+                                                        this_is_local, hit_cycle)) {
+                    return false;
+                }
+                const CXXMethodDecl* cmd = mcall->getMethodDecl();
+                if (!cmd || cmd->isVirtual()) return false;
+                const bool callee_this_local =
+                    is_local_or_this_member_lvalue(obj, this_is_local);
+                return is_std_delegated_op_body_pure_impl(cmd, active, call_depth + 1,
+                                                          callee_this_local, hit_cycle);
+            }
+            if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if (const auto* cmd = dyn_cast<CXXMethodDecl>(callee)) {
+                    if (cmd->isVirtual() || ocall->getNumArgs() < 1) return false;
+                    const bool callee_this_local =
+                        is_local_or_this_member_lvalue(ocall->getArg(0), this_is_local);
+                    return is_std_delegated_op_body_pure_impl(cmd, active, call_depth + 1,
+                                                              callee_this_local, hit_cycle);
+                }
+            }
+            return is_std_delegated_op_body_pure_impl(callee, active, call_depth + 1,
+                                                      /*this_is_local=*/false, hit_cycle);
+        }
+        return false;
+    }
+
+    bool is_std_delegated_op_body_pure_impl(
+        const FunctionDecl* fn,
+        llvm::SmallDenseSet<std::pair<const FunctionDecl*, unsigned>, 16>& active,
+        unsigned call_depth,
+        bool this_is_local,
+        bool& hit_cycle) {
+        if (!fn || fn->isInvalidDecl() || call_depth > 12) return false;
+
+        if (const unsigned bid = fn->getBuiltinID()) {
+            switch (bid) {
+                case Builtin::BIaddressof:
+                case Builtin::BI__addressof:
+                case Builtin::BIas_const:
+                case Builtin::BIforward:
+                case Builtin::BIforward_like:
+                case Builtin::BImove:
+                case Builtin::BImove_if_noexcept:
+                case Builtin::BI__builtin_addressof:
+                case Builtin::BI__builtin_expect:
+                case Builtin::BI__builtin_expect_with_probability:
+                case Builtin::BI__builtin_is_constant_evaluated:
+                case Builtin::BI__builtin_constant_p:
+                case Builtin::BI__builtin_unreachable:
+                case Builtin::BI__builtin_assume:
+                case Builtin::BI__builtin_assume_aligned:
+                case Builtin::BI__builtin_trap:
+                case Builtin::BI__builtin_launder:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            if (md->isVirtual()) return false;
+            if (md->isTrivial()) {
+                if (isa<CXXConstructorDecl, CXXDestructorDecl>(md)) return true;
+                return this_is_local;
+            }
+        }
+
+        const FunctionDecl* canon = fn->getCanonicalDecl();
+        const std::pair<const FunctionDecl*, unsigned> key{
+            canon, static_cast<unsigned>(this_is_local)};
+        if (const auto it = std_delegated_op_pure_cache.find(key);
+            it != std_delegated_op_pure_cache.end()) {
+            return it->second;
+        }
+
+        if (!is_trusted_system_header_fn(fn)) {
+            std_delegated_op_pure_cache[key] = false;
+            return false;
+        }
+
+        // Known out-of-line libstdc++ red-black tree iterator pointer steppers.
+        if (fn->isInStdNamespace() && fn->getIdentifier()) {
+            const llvm::StringRef fname = fn->getName();
+            if (fname == "_Rb_tree_increment" || fname == "_Rb_tree_decrement") {
+                std_delegated_op_pure_cache[key] = true;
+                return true;
+            }
+        }
+
+        if (is_trusted_std_noreturn_helper(fn)) {
+            return true;
+        }
+
+        const FunctionDecl* def_fn = nullptr;
+        if (!fn->hasBody(def_fn) || !def_fn || !def_fn->getBody()) {
+            if (const auto* cdecl = dyn_cast<CXXConstructorDecl>(fn);
+                cdecl && cdecl->isDefaulted()) {
+                const bool pure =
+                    !ctor_decl_may_have_side_effects(cdecl, cdecl->getParent(), {});
+                std_delegated_op_pure_cache[key] = pure;
+                return pure;
+            }
+            return false;
+        }
+        if (!is_trusted_system_header_fn(def_fn)) {
+            std_delegated_op_pure_cache[key] = false;
+            return false;
+        }
+
+        for (const ParmVarDecl* p : def_fn->parameters()) {
+            if (p && !p->getType()->isReferenceType() && dtor_may_mutate_type(p->getType())) {
+                std_delegated_op_pure_cache[key] = false;
+                return false;
+            }
+        }
+
+        if (!active.insert(key).second) {
+            hit_cycle = true;
+            return false;
+        }
+
+        bool local_hit_cycle = false;
+        bool pure = true;
+        if (const auto* def_cdecl = dyn_cast<CXXConstructorDecl>(def_fn)) {
+            for (const CXXCtorInitializer* init : def_cdecl->inits()) {
+                if (!init || !init->getInit()) continue;
+                if (!is_std_delegated_stmt_pure(init->getInit(), active, call_depth, 0,
+                                                this_is_local, local_hit_cycle)) {
+                    pure = false;
+                    break;
+                }
+            }
+        }
+        if (pure) {
+            pure = is_std_delegated_stmt_pure(def_fn->getBody(), active, call_depth, 0,
+                                              this_is_local, local_hit_cycle);
+        }
+
+        active.erase(key);
+        if (local_hit_cycle) {
+            hit_cycle = true;
+        } else {
+            std_delegated_op_pure_cache[key] = pure;
+        }
+        return pure;
+    }
+
+    bool is_std_delegated_op_body_pure(const FunctionDecl* fn) {
+        if (!fn) return false;
+        const std::pair<const FunctionDecl*, unsigned> key{fn->getCanonicalDecl(), 0u};
+        if (const auto it = std_delegated_op_pure_cache.find(key);
+            it != std_delegated_op_pure_cache.end()) {
+            return it->second;
+        }
+        llvm::SmallDenseSet<std::pair<const FunctionDecl*, unsigned>, 16> active;
+        bool hit_cycle = false;
+        return is_std_delegated_op_body_pure_impl(fn, active, 0, /*this_is_local=*/false,
+                                                  hit_cycle);
+    }
+
+    bool iterator_op_decl_matches_record(const NamedDecl* nd,
+                                         const CXXRecordDecl* def,
+                                         unsigned min_arity,
+                                         unsigned max_arity) const {
+        if (!nd || !def) return false;
+        const NamedDecl* target = unwrap_using_shadow(nd);
+        if (!target || target->isInvalidDecl()) return false;
+        if (is_system_header_loc(target->getLocation())) {
+            if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+                for (const FunctionDecl* spec : ftd->specializations()) {
+                    if (spec && !spec->isInvalidDecl() &&
+                        spec->getTemplateSpecializationKind() == TSK_ExplicitSpecialization &&
+                        !is_system_header_loc(spec->getLocation()) &&
+                        iterator_op_decl_matches_record(spec, def, min_arity, max_arity)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        auto fn_matches = [&](const FunctionDecl* fd) -> bool {
+            if (!fd || fd->isInvalidDecl() || fd->isDeleted() || isa<CXXMethodDecl>(fd)) {
+                return false;
+            }
+            bool arity_ok = false;
+            for (unsigned a = min_arity; a <= max_arity; ++a) {
+                if (fn_accepts_arity(fd, a)) {
+                    arity_ok = true;
+                    break;
+                }
+            }
+            if (!arity_ok || fd->getNumParams() == 0) return false;
+            for (const ParmVarDecl* p : fd->parameters()) {
+                if (p && record_concrete_param_can_accept(p->getType(), def)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (const auto* fd = dyn_cast<FunctionDecl>(target)) {
+            return fn_matches(fd);
+        }
+        if (const auto* ftd = dyn_cast<FunctionTemplateDecl>(target)) {
+            for (const FunctionDecl* spec : ftd->specializations()) {
+                if (fn_matches(spec)) return true;
+            }
+            const FunctionDecl* tfn = ftd->getTemplatedDecl();
+            if (!tfn || tfn->isDeleted() || isa<CXXMethodDecl>(tfn)) return false;
+            bool arity_ok = false;
+            for (unsigned a = min_arity; a <= max_arity; ++a) {
+                if (fn_accepts_arity(tfn, a)) {
+                    arity_ok = true;
+                    break;
+                }
+            }
+            if (!arity_ok || tfn->getNumParams() == 0) return false;
+            bool any_param_accepts = false;
+            bool names_concrete = false;
+            for (const ParmVarDecl* p : tfn->parameters()) {
+                if (!p) continue;
+                if (p->isParameterPack()) {
+                    if (!is_template_constrained(ftd)) return true;
+                    continue;
+                }
+                const QualType pty = p->getType();
+                if (record_template_param_can_accept(pty, def)) {
+                    any_param_accepts = true;
+                    if (!pty.getNonReferenceType()->isDependentType()) {
+                        names_concrete = true;
+                    }
+                }
+            }
+            if (!any_param_accepts) return false;
+            return names_concrete || !is_template_constrained(ftd);
+        }
+        return false;
+    }
+
+    bool std_iterator_type_ops_may_have_side_effects(QualType qt, unsigned depth = 0) {
+        if (qt.isNull() || depth > 8) return true;
+        qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (qt.isNull()) return true;
+        if (qt->isPointerType()) return false;
+        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const CXXRecordDecl* def = rd->getDefinition() ? rd->getDefinition() : rd;
+        if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
+
+        if (qual_pair_non_member_comparison_may_have_side_effects(qt, qt, /*is_ordering=*/false) ||
+            qual_pair_non_member_comparison_may_have_side_effects(qt, qt, /*is_ordering=*/true)) {
+            return true;
+        }
+
+        llvm::SmallVector<const CXXRecordDecl*, 8> assoc_classes;
+        llvm::SmallVector<const DeclContext*, 8> assoc_nss;
+        llvm::DenseSet<const Decl*> visited_entities;
+        collect_record_associated_entities(def, assoc_classes, assoc_nss, visited_entities);
+
+        struct IterOpSpec {
+            OverloadedOperatorKind op;
+            const char* ident;
+            unsigned min_arity;
+            unsigned max_arity;
+        };
+        static constexpr IterOpSpec kIterOps[] = {
+            {OO_Star, nullptr, 1, 1},
+            {OO_PlusPlus, nullptr, 1, 2},
+            {OO_MinusMinus, nullptr, 1, 2},
+            {OO_Plus, nullptr, 2, 2},
+            {OO_Minus, nullptr, 2, 2},
+            {OO_PlusEqual, nullptr, 2, 2},
+            {OO_MinusEqual, nullptr, 2, 2},
+            {OO_None, "iter_move", 1, 1},
+            {OO_None, "iter_swap", 2, 2},
+        };
+
+        auto check_decl_for_any_op = [&](const NamedDecl* fnd) -> bool {
+            if (!fnd) return false;
+            const NamedDecl* target = unwrap_using_shadow(fnd);
+            const FunctionDecl* fn = dyn_cast_or_null<FunctionDecl>(target);
+            if (!fn) {
+                if (const auto* ftd = dyn_cast_or_null<FunctionTemplateDecl>(target)) {
+                    fn = ftd->getTemplatedDecl();
+                }
+            }
+            if (!fn) return false;
+            const OverloadedOperatorKind ook = fn->getOverloadedOperator();
+            for (const IterOpSpec& spec : kIterOps) {
+                if (spec.op != OO_None) {
+                    if (ook == spec.op &&
+                        iterator_op_decl_matches_record(target, def, spec.min_arity,
+                                                        spec.max_arity)) {
+                        return true;
+                    }
+                } else if (fn->getIdentifier() && fn->getName() == spec.ident) {
+                    if (iterator_op_decl_matches_record(target, def, spec.min_arity,
+                                                        spec.max_arity)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        for (const CXXRecordDecl* canon_cls : assoc_classes) {
+            const CXXRecordDecl* cls_def = canon_cls->getDefinition();
+            if (!cls_def || !cls_def->isCompleteDefinition() || cls_def->isInvalidDecl()) continue;
+            for (const FriendDecl* fr : cls_def->friends()) {
+                if (check_decl_for_any_op(fr->getFriendDecl())) return true;
+            }
+        }
+
+        for (const DeclContext* ans : assoc_nss) {
+            if (!ans || is_std_namespace_context(ans)) continue;
+            for (const IterOpSpec& spec : kIterOps) {
+                const DeclarationName dn =
+                    spec.op != OO_None
+                        ? context.DeclarationNames.getCXXOperatorName(spec.op)
+                        : DeclarationName(&context.Idents.get(spec.ident));
+                for (const NamedDecl* nd : ans->lookup(dn)) {
+                    if (iterator_op_decl_matches_record(nd, def, spec.min_arity, spec.max_arity)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        const QualType adaptor_base = get_std_iterator_adaptor_base_type(def);
+        if (!adaptor_base.isNull()) {
+            return std_iterator_type_ops_may_have_side_effects(adaptor_base, depth + 1);
+        }
+        if (def->isInStdNamespace() && def->getIdentifier() &&
+            def->getName() == "basic_const_iterator" && is_std_non_user_specialized(def)) {
+            if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+                const TemplateArgumentList& targs = spec->getTemplateArgs();
+                if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                    return std_iterator_type_ops_may_have_side_effects(targs[0].getAsType(),
+                                                                       depth + 1);
+                }
+            }
+        }
+        return false;
+    }
+
     bool is_pure_const_observer_op(const CallExpr* call, const FunctionDecl* callee) {
         const auto* ocall = dyn_cast<CXXOperatorCallExpr>(call);
         if (!ocall || !callee) return false;
@@ -11258,7 +11934,19 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (std_comparison_may_invoke_error_category_virtual(t0, t1)) {
                         return false;
                     }
-                    return !type_pair_comparison_may_have_side_effects(t0, t1, is_ordering);
+                    if (type_pair_comparison_may_have_side_effects(t0, t1, is_ordering)) {
+                        return false;
+                    }
+                    auto is_std_iter_adaptor = [&](QualType qt) -> bool {
+                        const CXXRecordDecl* rd = qt->getAsCXXRecordDecl();
+                        const CXXRecordDecl* def =
+                            rd ? (rd->getDefinition() ? rd->getDefinition() : rd) : nullptr;
+                        return def && !get_std_iterator_adaptor_base_type(def).isNull();
+                    };
+                    if (is_std_iter_adaptor(t0) || is_std_iter_adaptor(t1)) {
+                        return is_std_delegated_op_body_pure(callee);
+                    }
+                    return true;
                 }
 
                 if (is_in_gnu_cxx_namespace(callee) &&
@@ -11301,7 +11989,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
                         if (type_ops_may_have_side_effects(arg->getType())) return false;
                     }
-                    return true;
+                    return is_std_delegated_op_body_pure(md);
                 }
                 return is_std_pure_const_observer(md->getParent(), md, explicit_args);
             }
@@ -11443,7 +12131,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (has_allocator && !has_std_container_builtin_pointer_type(def, cls)) {
                 return false;
             }
-            if (md->getOverloadedOperator() == OO_Subscript) return true;
+            if (md->getOverloadedOperator() == OO_Subscript) {
+                if (has_allocator) return is_std_delegated_op_body_pure(md);
+                return true;
+            }
             if (!md->getIdentifier()) return false;
             const llvm::StringRef name = md->getName();
             if (name == "max_size" && md->getNumParams() == 0) {
@@ -11451,6 +12142,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
             if (name == "get_allocator" && md->getNumParams() == 0) {
                 return has_allocator && has_std_container_default_allocator(def, cls);
+            }
+            if (has_allocator && (name == "front" || name == "back" || name == "at")) {
+                return is_std_delegated_op_body_pure(md);
             }
             return name == "size" || name == "empty" || name == "capacity" ||
                    name == "data" || name == "front" || name == "back" || name == "at" ||
@@ -11531,9 +12225,11 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (!md->getIdentifier()) return false;
             if (!has_std_adaptor_pure_container(def)) return false;
             const llvm::StringRef name = md->getName();
-            return name == "size" || name == "empty" ||
-                   ((cls == "stack" || cls == "priority_queue") && name == "top") ||
-                   (cls == "queue" && (name == "front" || name == "back"));
+            if (((cls == "stack" || cls == "priority_queue") && name == "top") ||
+                (cls == "queue" && (name == "front" || name == "back"))) {
+                return is_std_delegated_op_body_pure(md);
+            }
+            return name == "size" || name == "empty";
         }
 
         if (cls == "bitset") {
@@ -12816,6 +13512,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         continue;
                     }
                     if (is_std_iterator_type(aty, /*check_increment=*/true)) {
+                        if (std_iterator_type_ops_may_have_side_effects(aty, depth + 1)) {
+                            return true;
+                        }
                         if (const QualType elem_ty = get_std_iterator_pointee_type(aty);
                             !elem_ty.isNull() &&
                             type_ops_may_have_side_effects(elem_ty, depth + 1)) {
@@ -13056,7 +13755,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                                                             .getNonReferenceType()
                                                             .getCanonicalType();
                                     if (p0.getUnqualifiedType() == p1.getUnqualifiedType()) {
-                                        if (!is_std_iterator_type(p0, /*check_increment=*/true)) {
+                                        if (!is_std_iterator_type(p0, /*check_increment=*/true) ||
+                                            std_iterator_type_ops_may_have_side_effects(p0,
+                                                                                        depth + 1)) {
                                             return true;
                                         }
                                         if (const QualType elem_ty =

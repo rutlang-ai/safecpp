@@ -21905,6 +21905,471 @@ int ok_r57_value_owning_and_rechecked(std::optional<int>& backing, std::string_v
 
 }  // namespace r57_external_receiver_observers
 
+// ---------------------------------------------------------------------------
+// 8bh. Round-58: check delegated iterator operations before exempting
+//      standard iterator / iterator adaptor dereferences and accessors
+// ---------------------------------------------------------------------------
+
+namespace r58_delegated_iterator_ops {
+
+static std::optional<int> g;
+
+// 1. Exact Codex reproducer: ADL operator*(Iter&) on vector<Tag>::iterator via reverse_iterator.
+namespace model {
+struct Tag {
+    int x = 1;
+};
+using Iter = std::vector<Tag>::iterator;
+Tag& operator*(Iter& it) {
+    g.reset();
+    return *std::to_address(it);
+}
+}  // namespace model
+
+// 2. Hidden friend operator*(Iter&) on vector<FriendTag>::iterator.
+namespace friend_model {
+struct FriendTag {
+    int x = 2;
+    friend FriendTag& operator*(std::vector<FriendTag>::iterator& it) {
+        g.reset();
+        return *std::to_address(it);
+    }
+};
+}  // namespace friend_model
+
+// 3. Constrained template ADL operator* on vector<ConstrainedTag>::iterator.
+namespace constrained_model {
+struct ConstrainedTag {
+    int x = 3;
+};
+using Iter = std::vector<ConstrainedTag>::iterator;
+template <typename T>
+requires std::same_as<T, Iter>
+ConstrainedTag& operator*(T& it) {
+    g.reset();
+    return *std::to_address(it);
+}
+}  // namespace constrained_model
+
+// 4. ADL iter_move on vector<MoveTag>::iterator via std::move_iterator.
+namespace move_model {
+struct MoveTag {
+    int x = 4;
+};
+using Iter = std::vector<MoveTag>::iterator;
+MoveTag&& iter_move(const Iter& it) {
+    g.reset();
+    return std::move(*std::to_address(it));
+}
+MoveTag&& iter_move(Iter&& it) {
+    g.reset();
+    return std::move(*std::to_address(it));
+}
+}  // namespace move_model
+
+// 5. ADL rvalue operator*(Iter&&) invoked by std::move_iterator::operator[] (no iter_move).
+namespace move_rval_model {
+struct MoveRvalTag {
+    int x = 5;
+};
+using Iter = std::vector<MoveRvalTag>::iterator;
+MoveRvalTag& operator*(Iter&& it) {
+    g.reset();
+    return *std::to_address(it);
+}
+}  // namespace move_rval_model
+
+// 6. ADL operator*(DIter&&) and operator*(DIter&) on std::deque<Tag>::iterator.
+namespace deque_model {
+struct DequeTag {
+    int x = 6;
+};
+using DIter = std::deque<DequeTag>::iterator;
+DequeTag& operator*(DIter&& it) {
+    g.reset();
+    return *it.operator->();
+}
+DequeTag& operator*(DIter& it) {
+    g.reset();
+    return *it.operator->();
+}
+}  // namespace deque_model
+
+// 7. ADL operator* on std::list<Tag>::iterator and std::map<Tag, int>::iterator.
+namespace node_model {
+struct ListTag {
+    int x = 7;
+};
+using LIter = std::list<ListTag>::iterator;
+ListTag& operator*(LIter& it) {
+    g.reset();
+    return *it.operator->();
+}
+
+struct MapTag {
+    int k = 0;
+    bool operator<(const MapTag& o) const { return k < o.k; }
+};
+using MIter = std::map<MapTag, int>::iterator;
+std::pair<const MapTag, int>& operator*(MIter& it) {
+    g.reset();
+    return *it.operator->();
+}
+}  // namespace node_model
+
+// 8. ADL operator== on vector<CmpTag>::iterator via reverse_iterator comparison.
+namespace cmp_model {
+struct CmpTag {
+    int x = 8;
+};
+using Iter = std::vector<CmpTag>::iterator;
+bool operator==(Iter&& a, Iter&& b) {
+    g.reset();
+    return std::to_address(a) == std::to_address(b);
+}
+}  // namespace cmp_model
+
+// 9. User-defined iterator class wrapped in std::reverse_iterator.
+struct CustomIter {
+    using iterator_category = std::random_access_iterator_tag;
+    using value_type = int;
+    using difference_type = std::ptrdiff_t;
+    using pointer = int*;
+    using reference = int&;
+    int* p;
+    int& operator*() const {
+        g.reset();
+        return *p;
+    }
+    int* operator->() const {
+        g.reset();
+        return p;
+    }
+    CustomIter& operator++() {
+        g.reset();
+        ++p;
+        return *this;
+    }
+    CustomIter& operator--() {
+        g.reset();
+        --p;
+        return *this;
+    }
+    CustomIter operator+(difference_type n) const {
+        g.reset();
+        return {p + n};
+    }
+    CustomIter operator-(difference_type n) const {
+        g.reset();
+        return {p - n};
+    }
+    int& operator[](difference_type n) const {
+        g.reset();
+        return p[n];
+    }
+};
+
+// 10. Custom optional proxy whose has_value() dereferences an ADL-hijacked reverse_iterator.
+struct BadRevIterOptProxy {
+    std::reverse_iterator<model::Iter> r;
+    bool has_value() const { return (*r).x != 0; }
+    int& operator*();
+};
+
+// 11. Negative-control clean struct in a namespace with an unrelated operator*.
+namespace clean_ns {
+struct CleanStruct {
+    int x = 42;
+};
+struct Unrelated {};
+int& operator*(Unrelated&);
+}  // namespace clean_ns
+
+int bad_r58_codex_exact_reverse_iter_adl_deref(std::vector<model::Tag>& v) {
+    auto r = std::reverse_iterator<model::Iter>(v.end());
+    g.emplace(1);
+    (void)*r;
+    return *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r58_reverse_iter_subscript_nested_friend_constrained(
+    std::vector<model::Tag>& v,
+    std::vector<friend_model::FriendTag>& fv,
+    std::vector<constrained_model::ConstrainedTag>& cv) {
+    int sum = 0;
+    {
+        auto r = std::reverse_iterator<model::Iter>(v.end());
+        g.emplace(1);
+        (void)r[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r1 = std::reverse_iterator<model::Iter>(v.end());
+        auto r2 = std::reverse_iterator<decltype(r1)>(r1);
+        g.emplace(1);
+        (void)*r2;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r1 = std::reverse_iterator<model::Iter>(v.end());
+        auto r2 = std::reverse_iterator<decltype(r1)>(r1);
+        g.emplace(1);
+        (void)r2[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r = fv.rbegin();
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r = cv.rbegin();
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r58_move_iter_and_nested_adaptors(std::vector<move_model::MoveTag>& mv,
+                                          std::vector<move_rval_model::MoveRvalTag>& mrv,
+                                          std::vector<model::Tag>& v) {
+    int sum = 0;
+    {
+        auto m = std::make_move_iterator(mv.begin());
+        g.emplace(1);
+        (void)*m;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto m = std::make_move_iterator(mv.begin());
+        g.emplace(1);
+        (void)m[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto m = std::make_move_iterator(mv.rbegin());
+        g.emplace(1);
+        (void)*m;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto m = std::make_move_iterator(mrv.begin());
+        g.emplace(1);
+        (void)m[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto m = std::make_move_iterator(v.rbegin());
+        g.emplace(1);
+        (void)*m;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r58_deque_list_map_cmp_and_range_ctors(std::deque<deque_model::DequeTag>& d,
+                                               std::list<node_model::ListTag>& l,
+                                               std::map<node_model::MapTag, int>& m,
+                                               std::vector<cmp_model::CmpTag>& cv,
+                                               std::vector<model::Tag>& v,
+                                               std::vector<move_model::MoveTag>& mv) {
+    int sum = 0;
+    {
+        auto it = d.begin();
+        g.emplace(1);
+        (void)it[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r = d.rbegin();
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r = l.rbegin();
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r = m.rbegin();
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto r1 = cv.rbegin();
+        auto r2 = cv.rend();
+        g.emplace(1);
+        (void)(r1 == r2);
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        g.emplace(1);
+        std::vector<model::Tag> v2(v.rbegin(), v.rend());
+        (void)v2;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        g.emplace(1);
+        std::vector<move_model::MoveTag> mv2(std::make_move_iterator(mv.begin()),
+                                             std::make_move_iterator(mv.end()));
+        (void)mv2;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r58_custom_user_iter_non_pure_std_iters_and_opt_proxy(int* p,
+                                                              std::vector<int>& vi,
+                                                              std::vector<model::Tag>& v) {
+    int sum = 0;
+    {
+        std::reverse_iterator<CustomIter> r(CustomIter{p});
+        g.emplace(1);
+        (void)*r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::reverse_iterator<CustomIter> r(CustomIter{p});
+        g.emplace(1);
+        (void)r.operator->();
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::reverse_iterator<CustomIter> r(CustomIter{p});
+        g.emplace(1);
+        (void)r[0];
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::reverse_iterator<CustomIter> r(CustomIter{p});
+        g.emplace(1);
+        ++r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::reverse_iterator<CustomIter> r(CustomIter{p});
+        g.emplace(1);
+        --r;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        auto bi = std::back_inserter(vi);
+        g.emplace(1);
+        *bi = 7;
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        BadRevIterOptProxy proxy{v.rbegin()};
+        g.emplace(1);
+        (void)proxy.has_value();
+        sum += *g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int good_r58_clean_std_iterators_adaptors_and_accessors(
+    std::vector<int>& vi,
+    const std::vector<int>& cvi,
+    std::vector<clean_ns::CleanStruct>& vc,
+    std::deque<int>& di,
+    const std::deque<int>& cdi,
+    std::list<int>& li,
+    const std::list<int>& cli,
+    std::forward_list<int>& fli,
+    const std::forward_list<int>& cfli,
+    std::map<int, int>& mi,
+    std::unordered_map<int, int>& umi,
+    const std::stack<int>& sti,
+    const std::queue<int>& qi,
+    const std::priority_queue<int>& pqi,
+    int* raw_p) {
+    auto rp = std::reverse_iterator<int*>(raw_p);
+    auto mp = std::move_iterator<int*>(raw_p);
+    auto rvi = vi.rbegin();
+    auto mvi = std::move_iterator(vi.begin());
+    auto rrvi = std::reverse_iterator(rvi);
+    auto mrvi = std::move_iterator(rvi);
+    auto rvc = vc.rbegin();
+    auto mvc = std::move_iterator(vc.begin());
+    auto dit = di.begin();
+    auto rdi = di.rbegin();
+    auto lit = li.begin();
+    auto rli = li.rbegin();
+    auto flit = fli.begin();
+    auto mit = mi.begin();
+    auto rmi = mi.rbegin();
+    auto umit = umi.begin();
+
+    g.emplace(42);
+    // Clean raw-pointer adaptors.
+    (void)*rp;
+    (void)rp[0];
+    (void)(rp == rp);
+    (void)*mp;
+    (void)mp[0];
+    // Clean vector<int> iterators & adaptors (including nested adaptors).
+    (void)*rvi;
+    (void)rvi[0];
+    (void)(rvi == vi.rend());
+    (void)(rvi < vi.rend());
+    (void)*mvi;
+    (void)mvi[0];
+    (void)*rrvi;
+    (void)rrvi[0];
+    (void)*mrvi;
+    (void)mrvi[0];
+    // Clean vector<CleanStruct> (with unrelated operator* in clean_ns).
+    (void)*rvc;
+    (void)rvc->x;
+    (void)rvc[0];
+    (void)*mvc;
+    (void)mvc[0];
+    // Clean deque/list/forward_list/map/unordered_map iterators & adaptors.
+    (void)*dit;
+    (void)dit[0];
+    (void)*rdi;
+    (void)rdi[0];
+    (void)*lit;
+    (void)*rli;
+    (void)*flit;
+    (void)*mit;
+    (void)mit->second;
+    (void)*rmi;
+    (void)rmi->second;
+    (void)*umit;
+    (void)umit->second;
+    // Clean const container & container-adaptor element accessors.
+    (void)cvi.front();
+    (void)cvi.back();
+    (void)cvi[0];
+    (void)cvi.at(0);
+    (void)cdi.front();
+    (void)cdi.back();
+    (void)cdi[0];
+    (void)cdi.at(0);
+    (void)cli.front();
+    (void)cli.back();
+    (void)cfli.front();
+    (void)sti.top();
+    (void)qi.front();
+    (void)qi.back();
+    (void)pqi.top();
+    // Clean range constructors with reverse_iterator.
+    std::vector<int> vi2(vi.rbegin(), vi.rend());
+    std::vector<clean_ns::CleanStruct> vc2(vc.rbegin(), vc.rend());
+    (void)vi2;
+    (void)vc2;
+    return *g;
+}
+
+}  // namespace r58_delegated_iterator_ops
+
+
 
 
 

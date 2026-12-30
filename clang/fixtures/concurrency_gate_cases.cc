@@ -14485,4 +14485,356 @@ void test_r40_ref_capture_unlock_and_relock_clean_ok(std::mutex& m,
     }
 }
 
+// ============================================================================
+// Round 41: std::exchange guard ownership transfer (and std::thread exchange)
+// ============================================================================
+
+struct R41Holder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R41PairHolder {
+    std::unique_lock<std::mutex> g1;
+    std::unique_lock<std::mutex> g2;
+};
+
+// --- Positive (must warn on mutex leak / double lock / detached stack ref) ---
+
+void test_r41_exchange_codex_repro_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto b = std::exchange(a, std::unique_lock<std::mutex>{});
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_shared_lock_release_bad(std::shared_mutex& sm) {
+    std::shared_lock<std::shared_mutex> a(sm);
+    auto b = std::exchange(a, std::shared_lock<std::shared_mutex>{});
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_member_guard_release_bad(std::mutex& m) {
+    R41Holder h{std::unique_lock<std::mutex>(m)};
+    auto b = std::exchange(h.g, {});
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_member_guard_temp_release_bad(std::mutex& m) {
+    R41Holder h{std::unique_lock<std::mutex>(m)};
+    std::exchange(h.g, {}).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_temp_result_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::exchange(a, {}).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_move_replacement_old_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    std::unique_lock<std::mutex> c(m2);
+    auto b = std::exchange(a, std::move(c));
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_move_replacement_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    std::unique_lock<std::mutex> c(m2);
+    auto b = std::exchange(a, std::move(c));
+    (void)b;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r41_exchange_fresh_replacement_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    auto b = std::exchange(a, std::unique_lock<std::mutex>(m2));
+    (void)b;
+    a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_fresh_replacement_double_lock_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    auto b = std::exchange(a, std::unique_lock<std::mutex>(m2));
+    (void)b;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r41_exchange_move_assign_result_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::unique_lock<std::mutex> b;
+    b = std::exchange(a, {});
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_brace_init_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::unique_lock<std::mutex> b{std::exchange(a, {})};
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_std_move_result_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    std::unique_lock<std::mutex> b = std::move(std::exchange(a, {}));
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_aggregate_release_bad(std::mutex& m) {
+    R41Holder h1{std::unique_lock<std::mutex>(m)};
+    auto h2 = std::exchange(h1, R41Holder{});
+    h2.g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_aggregate_temp_member_release_bad(std::mutex& m) {
+    R41Holder h1{std::unique_lock<std::mutex>(m)};
+    std::exchange(h1, R41Holder{}).g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_aggregate_fresh_replacement_release_bad(std::mutex& m1, std::mutex& m2) {
+    R41Holder h1{std::unique_lock<std::mutex>(m1)};
+    auto h2 = std::exchange(h1, R41Holder{std::unique_lock<std::mutex>(m2)});
+    (void)h2;
+    h1.g.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_self_move_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto b = std::exchange(a, std::move(a));
+    b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_nested_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    std::unique_lock<std::mutex> c(m2);
+    auto b = std::exchange(a, std::exchange(c, {}));
+    (void)b;
+    a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_lambda_ref_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    [&g] {
+        auto b = std::exchange(g, {});
+        b.release();
+    }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_lambda_ref_temp_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> g(m);
+    [&g] { std::exchange(g, {}).release(); }();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_lambda_byval_release_bad(std::mutex& m) {
+    auto fn = [g = std::unique_lock<std::mutex>(m)]() mutable {
+        auto b = std::exchange(g, {});
+        b.release();
+    };
+    fn();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_thread_detach_bad() {
+    int x = 0;
+    std::thread t([&x] { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto t2 = std::exchange(t, std::thread{});
+    t2.detach();
+}
+
+void test_r41_exchange_thread_temp_detach_bad() {
+    int x = 0;
+    std::thread t([&x] { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::exchange(t, std::thread{}).detach();
+}
+
+void test_r41_exchange_thread_replacement_detach_bad() {
+    int x = 0;
+    std::thread t1([] {});
+    std::thread t2([&x] { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto old = std::exchange(t1, std::move(t2));
+    old.join();
+    t1.detach();
+}
+
+void test_r41_exchange_self_reassign_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    a = std::exchange(a, {});
+    a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_try_to_lock_replacement_release_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1);
+    auto b = std::exchange(a, std::unique_lock<std::mutex>(m2, std::try_to_lock));
+    (void)b;
+    if (a.owns_lock()) {
+        a.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_conditional_release_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> a(m);
+    if (cond) {
+        auto b = std::exchange(a, {});
+        b.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r41_exchange_jthread_detach_bad() {
+    int x = 0;
+    std::jthread t([&x] { (void)x; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto t2 = std::exchange(t, std::jthread{});
+    t2.detach();
+}
+
+// --- Negative (must stay warning-free) ---
+
+std::unique_lock<std::mutex> test_r41_exchange_return_guard_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    return std::exchange(a, {});
+}
+
+void test_r41_exchange_clean_ok(std::mutex& m, std::mutex& m2, std::shared_mutex& sm) {
+    // Both a and b go out of scope cleanly -> b unlocks m.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto b = std::exchange(a, {});
+        (void)b;
+    }
+
+    // Discarded temporary guard unlocks m at full-expression end -> no false double-lock.
+    {
+        std::unique_lock<std::mutex> a(m);
+        (void)std::exchange(a, {});
+        m.lock();
+        m.unlock();
+    }
+
+    // Temporary .unlock() unlocks m cleanly.
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::exchange(a, {}).unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Temporary .release()->unlock() unlocks m cleanly.
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::exchange(a, {}).release()->unlock();
+        m.lock();
+        m.unlock();
+    }
+
+    // Replacement with fresh lock cleanly unlocks m via b and m2 via a.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto b = std::exchange(a, std::unique_lock<std::mutex>(m2));
+        (void)b;
+    }
+
+    // Explicit manual unlock after release is clean.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto b = std::exchange(a, {});
+        b.release();
+        m.unlock();
+    }
+
+    // std::shared_lock clean exchange + manual unlock_shared.
+    {
+        std::shared_lock<std::shared_mutex> a(sm);
+        auto b = std::exchange(a, {});
+        b.release();
+        sm.unlock_shared();
+    }
+
+    // Self-exchange preserves clean single unlock without double-unlock.
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto b = std::exchange(a, std::move(a));
+        (void)b;
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        (void)std::exchange(a, std::move(a));
+        m.lock();
+        m.unlock();
+    }
+
+    // Swap-via-exchange idiom: b = std::exchange(a, std::move(b)).
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::unique_lock<std::mutex> b(m2);
+        b = std::exchange(a, std::move(b));
+    }
+
+    // Move-assignment from std::exchange replacing an existing guard.
+    {
+        std::unique_lock<std::mutex> a(m);
+        std::unique_lock<std::mutex> b(m2);
+        b = std::exchange(a, {});
+    }
+
+    // Guard-owning aggregate exchange with fresh replacement.
+    {
+        R41Holder h1{std::unique_lock<std::mutex>(m)};
+        auto h2 = std::exchange(h1, R41Holder{std::unique_lock<std::mutex>(m2)});
+        (void)h2;
+    }
+
+    // Pair member exchange within same aggregate.
+    {
+        R41PairHolder p{std::unique_lock<std::mutex>(m), std::unique_lock<std::mutex>(m2)};
+        auto old = std::exchange(p.g1, std::move(p.g2));
+        (void)old;
+    }
+
+    // try_to_lock guard exchange preserves owns_lock() branch precision.
+    {
+        std::unique_lock<std::mutex> a(m, std::try_to_lock);
+        auto b = std::exchange(a, {});
+        if (b.owns_lock()) {
+            b.release();
+            m.unlock();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> a(m);
+        auto b = std::exchange(a, std::unique_lock<std::mutex>(m2, std::try_to_lock));
+        (void)b;
+        if (a.owns_lock()) {
+            a.release();
+            m2.unlock();
+        }
+    }
+
+    // Self-reassign from std::exchange preserves clean ownership.
+    {
+        std::unique_lock<std::mutex> a(m);
+        a = std::exchange(a, {});
+    }
+
+    // Guard-owning std::move_only_function discarded exchange unlocks m cleanly.
+    {
+        std::move_only_function<void()> fn([g = std::unique_lock<std::mutex>(m)] {});
+        (void)std::exchange(fn, nullptr);
+        m.lock();
+        m.unlock();
+    }
+
+    // Lambda ref-capture clean exchange unlocks m before subsequent m.lock().
+    {
+        std::unique_lock<std::mutex> g(m);
+        [&g] { auto b = std::exchange(g, {}); (void)b; }();
+        m.lock();
+        m.unlock();
+    }
+
+    // std::thread exchange moves thread to t2 (joined); detaching emptied t is not a stack escape.
+    {
+        int x = 0;
+        std::thread t([&x] { (void)x; });
+        auto t2 = std::exchange(t, std::thread{});
+        t.detach();
+        t2.join();
+    }
+}
+
 #pragma clang diagnostic pop

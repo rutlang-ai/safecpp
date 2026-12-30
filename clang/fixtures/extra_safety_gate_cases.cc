@@ -11147,3 +11147,514 @@ void bad_r30_out_param_postfix_inc_in_conditional_loop(SAFECPP_OUT_PARAM int* ou
     }
 }
 
+// ============================================================================
+// Round 31 regression tests: PRRT_kwDOWaTJHM7KXanl
+// Respect conditional initialization by bool-returning SAFECPP_OUT_PARAM helpers.
+// ============================================================================
+
+bool r31_try_fill(SAFECPP_OUT_PARAM int* p) {
+    (void)p;
+    return false;
+}
+
+bool r31_try_fill_backup(SAFECPP_OUT_PARAM int* p) {
+    *p = 7;
+    return true;
+}
+
+bool r31_try_fill_ref(SAFECPP_OUT_PARAM int& r) {
+    (void)r;
+    return false;
+}
+
+bool r31_try_fill_two(SAFECPP_OUT_PARAM int* a, SAFECPP_OUT_PARAM int* b) {
+    (void)a;
+    (void)b;
+    return false;
+}
+
+void r31_must_fill(SAFECPP_OUT_PARAM int* p) { *p = 42; }
+void r31_fill_raw(int* p) { *p = 99; }
+void r31_mutate_bool_ptr(bool* b) { *b = true; }
+void r31_mutate_bool_ref(bool& b) { b = true; }
+
+struct R31OutHelper {
+    bool try_fill(SAFECPP_OUT_PARAM int* p) const {
+        (void)p;
+        return false;
+    }
+    bool operator()(SAFECPP_OUT_PARAM int* p) const {
+        (void)p;
+        return false;
+    }
+};
+
+struct R31VirtualBase {
+    virtual ~R31VirtualBase() = default;
+    virtual bool try_fill(SAFECPP_OUT_PARAM int* p) = 0;
+};
+
+struct R31VirtualDerived : R31VirtualBase {
+    bool try_fill(int* p) override {
+        (void)p;
+        return false;
+    }
+};
+
+struct R31BoolRefHolder {
+    bool& rb;
+};
+
+// Positive cases (MUST warn)
+
+// Exact Codex repro: forwarding to bool-returning out helper without checking result.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_unchecked_try_fill(SAFECPP_OUT_PARAM int* p) {
+    r31_try_fill(p);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_unchecked_try_fill_ref(SAFECPP_OUT_PARAM int& r) {
+    r31_try_fill_ref(r);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_try_fill_only_returns_on_true(SAFECPP_OUT_PARAM int* p) {
+    if (r31_try_fill(p)) return;
+}
+
+void bad_r31_void_try_fill_early_return_on_false(SAFECPP_OUT_PARAM int* p) {
+    if (!r31_try_fill(p)) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+}
+
+bool bad_r31_bool_unchecked_try_fill_returns_true(SAFECPP_OUT_PARAM int* p) {
+    r31_try_fill(p);
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool bad_r31_bool_return_negated_try_fill(SAFECPP_OUT_PARAM int* p) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return !r31_try_fill(p);
+}
+
+bool bad_r31_bool_return_try_fill_eq_false(SAFECPP_OUT_PARAM int* p) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return r31_try_fill(p) == false;
+}
+
+bool bad_r31_bool_return_comma_discard_try_fill(SAFECPP_OUT_PARAM int* p) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return (r31_try_fill(p), true);
+}
+
+void bad_r31_void_saved_bool_mutated_assign(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    ok = true;
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+bool bad_r31_bool_saved_bool_mutated_assign(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    ok = true;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+void bad_r31_void_saved_bool_mutated_branch(bool cond, SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    if (cond) {
+        ok = true;
+    }
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_compound_or(bool cond, SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    ok |= cond;
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_escaped_ptr(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    r31_mutate_bool_ptr(&ok);
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_escaped_ref(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    r31_mutate_bool_ref(ok);
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_escaped_local_ref(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    bool& r = ok;
+    r = true;
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_escaped_holder(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    R31BoolRefHolder h{ok};
+    h.rb = true;
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+void bad_r31_void_saved_bool_escaped_lambda(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    auto mut = [&ok] { ok = true; };
+    mut();
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+bool bad_r31_bool_or_two_different_out_params(SAFECPP_OUT_PARAM int* a,
+                                              SAFECPP_OUT_PARAM int* b) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return r31_try_fill(a) || r31_try_fill(b);
+}
+
+bool bad_r31_bool_or_unknown_cond(bool cond, SAFECPP_OUT_PARAM int* p) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return cond || r31_try_fill(p);
+}
+
+void bad_r31_void_bool_escaped_before_assign(SAFECPP_OUT_PARAM int* p) {
+    bool ok = false;
+    bool* bp = &ok;
+    ok = r31_try_fill(p);
+    *bp = true;
+    if (ok) {
+        // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        return;
+    }
+    *p = 0;
+}
+
+bool bad_r31_bool_ternary_true_unwritten(bool cond, SAFECPP_OUT_PARAM int* p) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return cond ? r31_try_fill(p) : true;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_member_unchecked_try_fill(SAFECPP_OUT_PARAM int* p) {
+    R31OutHelper h;
+    h.try_fill(p);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_functor_unchecked_try_fill(SAFECPP_OUT_PARAM int* p) {
+    R31OutHelper h;
+    h(p);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_virtual_override_unchecked_try_fill(SAFECPP_OUT_PARAM int* p) {
+    R31VirtualDerived d;
+    d.try_fill(p);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r31_void_try_fill_postfix_unchecked(SAFECPP_OUT_PARAM int* p) {
+    r31_try_fill(p++);
+}
+
+// Clean cases (MUST NOT warn)
+
+void good_r31_void_fallback_on_false(SAFECPP_OUT_PARAM int* p) {
+    if (!r31_try_fill(p)) *p = 0;
+}
+
+void good_r31_void_ref_fallback_on_false(SAFECPP_OUT_PARAM int& r) {
+    if (!r31_try_fill_ref(r)) r = 0;
+}
+
+bool good_r31_bool_direct_return(SAFECPP_OUT_PARAM int* p) {
+    return r31_try_fill(p);
+}
+
+bool good_r31_bool_ref_direct_return(SAFECPP_OUT_PARAM int& r) {
+    return r31_try_fill_ref(r);
+}
+
+bool good_r31_bool_if_return_true_else_false(SAFECPP_OUT_PARAM int* p) {
+    if (r31_try_fill(p)) return true;
+    return false;
+}
+
+bool good_r31_bool_if_not_return_false_else_true(SAFECPP_OUT_PARAM int* p) {
+    if (!r31_try_fill(p)) return false;
+    return true;
+}
+
+void good_r31_void_saved_bool_fallback(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    if (!ok) *p = 0;
+}
+
+bool good_r31_bool_saved_bool_return(SAFECPP_OUT_PARAM int* p) {
+    bool ok = r31_try_fill(p);
+    return ok;
+}
+
+bool good_r31_bool_saved_bool_init_false_conditional(bool cond, SAFECPP_OUT_PARAM int* p) {
+    bool ok = false;
+    if (cond) {
+        ok = r31_try_fill(p);
+    }
+    return ok;
+}
+
+void good_r31_void_saved_bool_branch_write_or_try(bool cond, SAFECPP_OUT_PARAM int* p) {
+    bool ok = false;
+    if (cond) {
+        *p = 1;
+        ok = true;
+    } else {
+        ok = r31_try_fill(p);
+    }
+    if (!ok) *p = 2;
+}
+
+bool good_r31_bool_and_two_out_params(SAFECPP_OUT_PARAM int* a, SAFECPP_OUT_PARAM int* b) {
+    return r31_try_fill(a) && r31_try_fill(b);
+}
+
+bool good_r31_bool_and_unknown_cond(bool cond, SAFECPP_OUT_PARAM int* p) {
+    return cond && r31_try_fill(p);
+}
+
+void good_r31_void_not_or_two_out_params(SAFECPP_OUT_PARAM int* a, SAFECPP_OUT_PARAM int* b) {
+    if (!r31_try_fill(a) || !r31_try_fill(b)) {
+        *a = 0;
+        *b = 0;
+    }
+}
+
+bool good_r31_bool_or_same_out_param(SAFECPP_OUT_PARAM int* p) {
+    return r31_try_fill(p) || r31_try_fill_backup(p);
+}
+
+bool good_r31_bool_try_fill_two_params(SAFECPP_OUT_PARAM int* a, SAFECPP_OUT_PARAM int* b) {
+    return r31_try_fill_two(a, b);
+}
+
+bool good_r31_bool_compare_eq_true(SAFECPP_OUT_PARAM int* p) {
+    return r31_try_fill(p) == true;
+}
+
+bool good_r31_bool_compare_ne_false(SAFECPP_OUT_PARAM int* p) {
+    return r31_try_fill(p) != false;
+}
+
+bool good_r31_bool_ternary_false_arm(bool cond, SAFECPP_OUT_PARAM int* p) {
+    return cond ? r31_try_fill(p) : false;
+}
+
+void good_r31_void_while_retry_loop(SAFECPP_OUT_PARAM int* p) {
+    while (!r31_try_fill(p)) {
+    }
+}
+
+void good_r31_void_member_and_functor_checked(SAFECPP_OUT_PARAM int* a,
+                                              SAFECPP_OUT_PARAM int* b) {
+    R31OutHelper h;
+    if (!h.try_fill(a)) *a = 0;
+    if (!h(b)) *b = 0;
+}
+
+void good_r31_void_must_fill_unconditional(SAFECPP_OUT_PARAM int* p) {
+    r31_must_fill(p);
+}
+
+void good_r31_void_fill_raw_unannotated(SAFECPP_OUT_PARAM int* p) {
+    r31_fill_raw(p);
+}
+
+bool good_r31_bool_postfix_return(SAFECPP_OUT_PARAM int* p) {
+    return r31_try_fill(p++);
+}
+
+// ============================================================================
+// Round 31 regression tests: PRRT_kwDOWaTJHM7KXanq
+// Check accessed byte range before reporting struct padding leaks.
+// ============================================================================
+
+struct R31Packet {
+    char tag;
+    int value;
+};
+
+struct R31Trailing {
+    int id;
+    char tag;
+};
+
+struct R31Nested {
+    int hdr;
+    R31Packet inner;
+};
+
+struct R31Bitfield {
+    uint32_t a : 10;
+    uint32_t b : 10;
+};
+
+struct R31SubByteBitfield {
+    uint8_t a : 4;
+};
+
+struct R31BasePadded {
+    char tag;
+    int x;
+};
+
+struct R31DerivedPadded : R31BasePadded {
+    int y;
+};
+
+union R31DiffUnion {
+    uint64_t wide;
+    uint32_t narrow;
+};
+
+void good_r31_padding_range_safe(int fd, std::FILE* fp, size_t dyn_len) {
+    R31Packet pkt{'a', 42};
+    R31Packet pkt2{'b', 99};
+    R31Trailing tr{1, 'z'};
+    R31Nested nest{7, {'c', 8}};
+    R31Bitfield bf{1, 2};
+    R31SubByteBitfield sbf{3};
+    R31DerivedPadded drv{{'k', 1}, 2};
+    R31DiffUnion du{};
+    du.narrow = 5;
+    char buf[64]{};
+
+    // Exact Codex repro: copying only initialized prefix before first padding byte.
+    std::memcpy(buf, &pkt, sizeof(pkt.tag));
+    std::memmove(buf, &pkt, sizeof(pkt.tag));
+    (void)std::memcmp(&pkt, &pkt2, sizeof(pkt.tag));
+    (void)write(fd, &pkt, sizeof(pkt.tag));
+    (void)send(fd, &pkt, sizeof(pkt.tag), 0);
+    (void)sendto(fd, &pkt, sizeof(pkt.tag), 0, nullptr, 0);
+    (void)std::fwrite(&pkt, 1, 1, fp);
+    (void)std::fwrite(&pkt, sizeof(pkt.tag), 1, fp);
+
+    // Zero-length operations across all raw byte APIs.
+    std::memcpy(buf, &pkt, 0);
+    std::memmove(buf, &pkt, 0);
+    (void)std::memcmp(&pkt, &pkt2, 0);
+    (void)write(fd, &pkt, 0);
+    (void)send(fd, &pkt, 0, 0);
+    (void)sendto(fd, &pkt, 0, 0, nullptr, 0);
+    (void)std::fwrite(&pkt, 0, sizeof(pkt), fp);
+    (void)std::fwrite(&pkt, sizeof(pkt), 0, fp);
+    (void)std::fwrite(&pkt, 0, dyn_len, fp);
+    (void)std::fwrite(&pkt, dyn_len, 0, fp);
+
+    // Trailing, nested, bitfield, base, union safe prefix ranges.
+    std::memcpy(buf, &tr, sizeof(tr.id));
+    std::memcpy(buf, &tr, sizeof(tr.id) + sizeof(tr.tag));
+    std::memcpy(buf, &nest, sizeof(nest.hdr));
+    std::memcpy(buf, &nest, sizeof(nest.hdr) + sizeof(nest.inner.tag));
+    std::memcpy(buf, &bf, 2);
+    std::memcpy(buf, &sbf, 0);
+    std::memcpy(buf, &drv, sizeof(drv.tag));
+    std::memcpy(buf, &du, sizeof(du.narrow));
+
+    // Constant byte-pointer offset skipping past padding onto initialized trailing field.
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + offsetof(R31Packet, value),
+                sizeof(pkt.value));
+}
+
+void bad_r31_padding_range_leaks(int fd, std::FILE* fp, size_t dyn_len) {
+    R31Packet pkt{'a', 42};
+    R31Packet pkt2{'b', 99};
+    R31Trailing tr{1, 'z'};
+    R31Nested nest{7, {'c', 8}};
+    R31Bitfield bf{1, 2};
+    R31SubByteBitfield sbf{3};
+    R31DerivedPadded drv{{'k', 1}, 2};
+    R31DiffUnion du{};
+    du.narrow = 5;
+    char buf[64]{};
+
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, offsetof(R31Packet, value));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, sizeof(pkt));
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &pkt, dyn_len);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memmove(buf, &pkt, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::memcmp(&pkt, &pkt2, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)write(fd, &pkt, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)send(fd, &pkt, 2, 0);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)sendto(fd, &pkt, 2, 0, nullptr, 0);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&pkt, 1, 2, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&pkt, 2, 1, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&pkt, sizeof(pkt), 1, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&pkt, 1, dyn_len, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    (void)std::fwrite(&pkt, size_t{1} << 40, size_t{1} << 40, fp);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &tr, 6);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &nest, 6);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &bf, 3);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &sbf, 1);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &drv, 2);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, &du, 5);
+    // expected-warning@+1 {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    std::memcpy(buf, reinterpret_cast<const char*>(&pkt) + 1, 1);
+}
+

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1959,28 +1960,33 @@ OutInitState join_out_init(OutInitState a, OutInitState b) {
 
 bool has_out_param_annotation(const FunctionDecl* fn, unsigned param_idx) {
     if (!fn || param_idx >= fn->getNumParams()) return false;
-    if (safecpp_plugin::has_annotation(fn->getParamDecl(param_idx), "safecpp.out_param")) {
-        return true;
-    }
-    for (const FunctionDecl* redecl : fn->redecls()) {
-        if (param_idx < redecl->getNumParams() &&
-            safecpp_plugin::has_annotation(redecl->getParamDecl(param_idx), "safecpp.out_param")) {
+    auto check_single = [&](const FunctionDecl* candidate) -> bool {
+        if (!candidate || param_idx >= candidate->getNumParams()) return false;
+        if (safecpp_plugin::has_annotation(candidate->getParamDecl(param_idx),
+                                           "safecpp.out_param")) {
             return true;
         }
-    }
-    return false;
-}
-
-bool is_known_false_return_expr(ASTContext& context, const Expr* expr) {
-    if (!expr) return false;
-    expr = expr->IgnoreParenImpCasts();
-    if (const auto* b = dyn_cast<CXXBoolLiteralExpr>(expr)) {
-        return !b->getValue();
-    }
-    if (!expr->isValueDependent()) {
-        bool result = false;
-        if (expr->EvaluateAsBooleanCondition(result, context)) {
-            return !result;
+        for (const FunctionDecl* redecl : candidate->redecls()) {
+            if (param_idx < redecl->getNumParams() &&
+                safecpp_plugin::has_annotation(redecl->getParamDecl(param_idx),
+                                               "safecpp.out_param")) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (check_single(fn)) return true;
+    if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+        llvm::SmallVector<const CXXMethodDecl*, 8> worklist(md->overridden_methods().begin(),
+                                                            md->overridden_methods().end());
+        llvm::DenseSet<const CXXMethodDecl*> seen;
+        while (!worklist.empty()) {
+            const CXXMethodDecl* base_md = worklist.pop_back_val();
+            if (!base_md || !seen.insert(base_md->getCanonicalDecl()).second) continue;
+            if (check_single(base_md)) return true;
+            for (const CXXMethodDecl* next : base_md->overridden_methods()) {
+                worklist.push_back(next);
+            }
         }
     }
     return false;
@@ -1994,7 +2000,119 @@ class OutParamAnalyzer {
     bool fn_returns_void = false;
     bool fn_returns_bool = false;
     llvm::SmallVector<const ParmVarDecl*, 4> out_params;
+    llvm::DenseSet<const Stmt*> cfg_split_ops;
     mutable unsigned default_expr_depth = 0;
+
+    struct CondOutFact {
+        bool can_be_true = true;
+        bool can_be_false = true;
+        llvm::BitVector on_true;
+        llvm::BitVector on_false;
+
+        static CondOutFact top(unsigned n) {
+            CondOutFact f;
+            f.can_be_true = true;
+            f.can_be_false = true;
+            f.on_true.resize(n, false);
+            f.on_false.resize(n, false);
+            return f;
+        }
+
+        static CondOutFact always_true(unsigned n) {
+            CondOutFact f;
+            f.can_be_true = true;
+            f.can_be_false = false;
+            f.on_true.resize(n, false);
+            f.on_false.resize(n, false);
+            return f;
+        }
+
+        static CondOutFact always_false(unsigned n) {
+            CondOutFact f;
+            f.can_be_true = false;
+            f.can_be_false = true;
+            f.on_true.resize(n, false);
+            f.on_false.resize(n, false);
+            return f;
+        }
+
+        bool is_top() const {
+            return can_be_true && can_be_false && on_true.none() && on_false.none();
+        }
+
+        CondOutFact negated() const {
+            CondOutFact res;
+            res.can_be_true = can_be_false;
+            res.can_be_false = can_be_true;
+            res.on_true = on_false;
+            res.on_false = on_true;
+            return res;
+        }
+
+        CondOutFact lifted_with(const llvm::BitVector& init_mask) const {
+            CondOutFact res = *this;
+            if (res.can_be_true) {
+                res.on_true |= init_mask;
+            } else {
+                res.on_true.reset();
+            }
+            if (res.can_be_false) {
+                res.on_false |= init_mask;
+            } else {
+                res.on_false.reset();
+            }
+            return res;
+        }
+
+        bool operator==(const CondOutFact& o) const {
+            return can_be_true == o.can_be_true && can_be_false == o.can_be_false &&
+                   on_true == o.on_true && on_false == o.on_false;
+        }
+
+        bool operator!=(const CondOutFact& o) const { return !(*this == o); }
+    };
+
+    static CondOutFact join_cond_facts(const CondOutFact& a,
+                                       const llvm::BitVector& init_a,
+                                       const CondOutFact& b,
+                                       const llvm::BitVector& init_b) {
+        const unsigned n = static_cast<unsigned>(init_a.size());
+        CondOutFact res;
+        res.can_be_true = a.can_be_true || b.can_be_true;
+        res.can_be_false = a.can_be_false || b.can_be_false;
+        if (a.can_be_true && b.can_be_true) {
+            res.on_true = a.on_true;
+            res.on_true |= init_a;
+            llvm::BitVector tb = b.on_true;
+            tb |= init_b;
+            res.on_true &= tb;
+        } else if (a.can_be_true) {
+            res.on_true = a.on_true;
+            res.on_true |= init_a;
+        } else if (b.can_be_true) {
+            res.on_true = b.on_true;
+            res.on_true |= init_b;
+        } else {
+            res.on_true.resize(n, false);
+        }
+
+        if (a.can_be_false && b.can_be_false) {
+            res.on_false = a.on_false;
+            res.on_false |= init_a;
+            llvm::BitVector fb = b.on_false;
+            fb |= init_b;
+            res.on_false &= fb;
+        } else if (a.can_be_false) {
+            res.on_false = a.on_false;
+            res.on_false |= init_a;
+        } else if (b.can_be_false) {
+            res.on_false = b.on_false;
+            res.on_false |= init_b;
+        } else {
+            res.on_false.resize(n, false);
+        }
+        return res;
+    }
 
     struct CfgState {
         bool visited = false;
@@ -2010,6 +2128,19 @@ class OutParamAnalyzer {
         // Must-alias map for evaluated postfix ++/-- pointer expressions:
         // UnaryOperator -> out_params index of the pointer's pre-mutation value.
         llvm::DenseMap<const UnaryOperator*, unsigned> postfix_expr_aliases;
+        // Conditional out-param initialization facts tracked on boolean variables
+        // (e.g. `bool ok = try_fill(p);`) and evaluated boolean expressions.
+        llvm::DenseMap<const VarDecl*, CondOutFact> bool_guards;
+        llvm::DenseSet<const VarDecl*> escaped_bool_vars;
+        llvm::DenseMap<const Expr*, CondOutFact> expr_guards;
+
+        llvm::BitVector init_mask() const {
+            llvm::BitVector mask(static_cast<unsigned>(out_params.size()), false);
+            for (unsigned i = 0; i < out_params.size(); ++i) {
+                if (out_params[i] == OutInitState::Init) mask.set(i);
+            }
+            return mask;
+        }
 
         bool join_from(const CfgState& other) {
             if (!other.visited) return false;
@@ -2020,6 +2151,10 @@ class OutParamAnalyzer {
                 return true;
             }
             bool changed = false;
+            const llvm::BitVector init_a = init_mask();
+            const llvm::BitVector init_b = other.init_mask();
+            const unsigned n = static_cast<unsigned>(out_params.size());
+
             for (size_t i = 0; i < out_params.size(); ++i) {
                 const OutInitState next = join_out_init(out_params[i], other.out_params[i]);
                 if (next != out_params[i]) {
@@ -2054,6 +2189,66 @@ class OutParamAnalyzer {
             for (const UnaryOperator* uo : drop_postfix_aliases) {
                 postfix_expr_aliases.erase(uo);
                 changed = true;
+            }
+
+            for (const VarDecl* vd : other.escaped_bool_vars) {
+                if (escaped_bool_vars.insert(vd).second) {
+                    changed = true;
+                }
+            }
+
+            llvm::SmallVector<const VarDecl*, 8> bool_keys;
+            bool_keys.reserve(bool_guards.size() + other.bool_guards.size());
+            for (const auto& entry : bool_guards) bool_keys.push_back(entry.first);
+            for (const auto& entry : other.bool_guards) {
+                if (!bool_guards.count(entry.first)) bool_keys.push_back(entry.first);
+            }
+            for (const VarDecl* vd : bool_keys) {
+                if (escaped_bool_vars.count(vd)) {
+                    if (bool_guards.erase(vd)) changed = true;
+                    continue;
+                }
+                const auto it_a = bool_guards.find(vd);
+                const auto it_b = other.bool_guards.find(vd);
+                const CondOutFact fa =
+                    (it_a != bool_guards.end()) ? it_a->second : CondOutFact::top(n);
+                const CondOutFact fb =
+                    (it_b != other.bool_guards.end()) ? it_b->second : CondOutFact::top(n);
+                CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
+                if (merged.is_top()) {
+                    if (it_a != bool_guards.end()) {
+                        bool_guards.erase(it_a);
+                        changed = true;
+                    }
+                } else if (it_a == bool_guards.end() || it_a->second != merged) {
+                    bool_guards[vd] = std::move(merged);
+                    changed = true;
+                }
+            }
+
+            llvm::SmallVector<const Expr*, 8> expr_keys;
+            expr_keys.reserve(expr_guards.size() + other.expr_guards.size());
+            for (const auto& entry : expr_guards) expr_keys.push_back(entry.first);
+            for (const auto& entry : other.expr_guards) {
+                if (!expr_guards.count(entry.first)) expr_keys.push_back(entry.first);
+            }
+            for (const Expr* ex : expr_keys) {
+                const auto it_a = expr_guards.find(ex);
+                const auto it_b = other.expr_guards.find(ex);
+                const CondOutFact fa =
+                    (it_a != expr_guards.end()) ? it_a->second : CondOutFact::top(n);
+                const CondOutFact fb =
+                    (it_b != other.expr_guards.end()) ? it_b->second : CondOutFact::top(n);
+                CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
+                if (merged.is_top()) {
+                    if (it_a != expr_guards.end()) {
+                        expr_guards.erase(it_a);
+                        changed = true;
+                    }
+                } else if (it_a == expr_guards.end() || it_a->second != merged) {
+                    expr_guards[ex] = std::move(merged);
+                    changed = true;
+                }
             }
             return changed;
         }
@@ -2251,15 +2446,199 @@ class OutParamAnalyzer {
         invalidate_ptr_alias(state, expr, /*mark_escaped=*/true);
     }
 
-    void handle_call_args(const FunctionDecl* callee,
+    void invalidate_bool_guard(CfgState& state,
+                               const Expr* expr,
+                               bool mark_escaped,
+                               unsigned depth = 0) const {
+        if (!expr || depth > 16) return;
+        const Expr* stripped = strip_lvalue_wrappers(expr);
+        if (!stripped) return;
+        if (const auto* dre = dyn_cast<DeclRefExpr>(stripped)) {
+            if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
+                const QualType vt = var->getType().getCanonicalType();
+                if (vt->isBooleanType() && !vt.isConstQualified()) {
+                    const VarDecl* cv = var->getCanonicalDecl();
+                    state.bool_guards.erase(cv);
+                    if (mark_escaped) {
+                        state.escaped_bool_vars.insert(cv);
+                    }
+                }
+            }
+            return;
+        }
+        if (const auto* bop = dyn_cast<BinaryOperator>(stripped)) {
+            if (bop->getOpcode() == BO_Comma) {
+                invalidate_bool_guard(state, bop->getRHS(), mark_escaped, depth + 1);
+            } else if (bop->isAssignmentOp()) {
+                invalidate_bool_guard(state, bop->getLHS(), mark_escaped, depth + 1);
+            }
+            return;
+        }
+        if (const auto* cond = dyn_cast<ConditionalOperator>(stripped)) {
+            invalidate_bool_guard(state, cond->getTrueExpr(), mark_escaped, depth + 1);
+            invalidate_bool_guard(state, cond->getFalseExpr(), mark_escaped, depth + 1);
+            return;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                call->getNumArgs() == 1 &&
+                (callee->getName() == "move" || callee->getName() == "forward")) {
+                invalidate_bool_guard(state, call->getArg(0), mark_escaped, depth + 1);
+            }
+        }
+    }
+
+    void erase_bool_guard(CfgState& state, const Expr* expr) const {
+        invalidate_bool_guard(state, expr, /*mark_escaped=*/false);
+    }
+
+    void escape_bool_var(CfgState& state, const Expr* expr) const {
+        invalidate_bool_guard(state, expr, /*mark_escaped=*/true);
+    }
+
+    static const Expr* strip_bool_wrappers(const Expr* e) {
+        while (e) {
+            e = strip_transparent(e);
+            if (!e) return nullptr;
+            if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                const CastKind ck = cast->getCastKind();
+                const Expr* sub = cast->getSubExpr();
+                if (ck == CK_LValueToRValue || ck == CK_NoOp) {
+                    e = sub;
+                    continue;
+                }
+                if ((ck == CK_IntegralCast || ck == CK_IntegralToBoolean) && sub &&
+                    sub->getType()->isBooleanType()) {
+                    e = sub;
+                    continue;
+                }
+            }
+            break;
+        }
+        return e;
+    }
+
+    CondOutFact eval_cond_out_fact(const Expr* expr,
+                                   const CfgState& state,
+                                   const llvm::DenseSet<const Stmt*>* cfg_stmts = nullptr,
+                                   bool at_cfg_terminator = false,
+                                   unsigned depth = 0) const {
+        const unsigned n = static_cast<unsigned>(out_params.size());
+        if (!expr || depth > 24) return CondOutFact::top(n);
+
+        const Expr* cur = strip_bool_wrappers(expr);
+        if (!cur) return CondOutFact::top(n);
+
+        if (const auto it = state.expr_guards.find(cur); it != state.expr_guards.end()) {
+            return it->second;
+        }
+
+        if (const auto known = eval_known_bool_condition(cur)) {
+            return *known ? CondOutFact::always_true(n) : CondOutFact::always_false(n);
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+            if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
+                if (var->getType().getCanonicalType()->isBooleanType()) {
+                    const auto it = state.bool_guards.find(var->getCanonicalDecl());
+                    if (it != state.bool_guards.end()) {
+                        return it->second;
+                    }
+                }
+            }
+            return CondOutFact::top(n);
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
+            if (uo->getOpcode() == UO_LNot) {
+                return eval_cond_out_fact(uo->getSubExpr(), state, cfg_stmts, at_cfg_terminator,
+                                          depth + 1)
+                    .negated();
+            }
+            return CondOutFact::top(n);
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(cur)) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if (op == BO_LAnd || op == BO_LOr) {
+                if (at_cfg_terminator && cfg_stmts && !cfg_stmts->count(bo)) {
+                    // Clang splits short-circuiting `&&`/`||` without materializing `bo` as a
+                    // CFGStmt: reaching a terminator referencing `bo` means LHS already took its
+                    // non-short-circuit edge and RHS just ran.
+                    return eval_cond_out_fact(bo->getRHS(), state, cfg_stmts, at_cfg_terminator,
+                                              depth + 1);
+                }
+                return CondOutFact::top(n);
+            }
+            if (op == BO_Comma) {
+                return eval_cond_out_fact(bo->getRHS(), state, cfg_stmts, at_cfg_terminator,
+                                          depth + 1);
+            }
+            if (op == BO_Assign) {
+                return eval_cond_out_fact(bo->getRHS(), state, cfg_stmts, at_cfg_terminator,
+                                          depth + 1);
+            }
+            if (op == BO_EQ || op == BO_NE) {
+                const Expr* lhs = strip_bool_wrappers(bo->getLHS());
+                const Expr* rhs = strip_bool_wrappers(bo->getRHS());
+                auto combine_cmp = [&](const Expr* other, bool lit) -> CondOutFact {
+                    if (!other || !other->getType()->isBooleanType()) {
+                        return CondOutFact::top(n);
+                    }
+                    CondOutFact f =
+                        eval_cond_out_fact(other, state, cfg_stmts, at_cfg_terminator, depth + 1);
+                    const bool same_polarity = (op == BO_EQ) ? lit : !lit;
+                    return same_polarity ? f : f.negated();
+                };
+                if (const auto rlit = eval_known_bool_condition(rhs)) {
+                    return combine_cmp(lhs, *rlit);
+                }
+                if (const auto llit = eval_known_bool_condition(lhs)) {
+                    return combine_cmp(rhs, *llit);
+                }
+                return CondOutFact::top(n);
+            }
+        }
+
+        return CondOutFact::top(n);
+    }
+
+    bool refine_cond_branch(const Expr* cond,
+                            bool branch_truth,
+                            CfgState& state,
+                            const llvm::DenseSet<const Stmt*>& cfg_stmts) const {
+        const CondOutFact fact =
+            eval_cond_out_fact(cond, state, &cfg_stmts, /*at_cfg_terminator=*/true);
+        if (branch_truth) {
+            if (!fact.can_be_true) return false;
+            for (unsigned idx : fact.on_true.set_bits()) {
+                state.out_params[idx] = OutInitState::Init;
+            }
+        } else {
+            if (!fact.can_be_false) return false;
+            for (unsigned idx : fact.on_false.set_bits()) {
+                state.out_params[idx] = OutInitState::Init;
+            }
+        }
+        return true;
+    }
+
+    void handle_call_args(const CallExpr* call_expr,
+                          const FunctionDecl* callee,
                           const FunctionProtoType* proto,
                           llvm::ArrayRef<const Expr*> args,
                           CfgState& state) const {
+        if (call_expr) {
+            state.expr_guards.erase(call_expr);
+        }
+
         if (callee && callee->isInStdNamespace() && callee->getIdentifier()) {
             const llvm::StringRef n = callee->getName();
             if (n == "addressof") {
                 if (args.size() == 1) {
                     escape_ptr_alias(state, args[0]);
+                    escape_bool_var(state, args[0]);
                 }
                 return;
             }
@@ -2293,36 +2672,70 @@ class OutParamAnalyzer {
             }
         }
 
-        auto get_param_type = [&](unsigned i) -> QualType {
-            if (callee && i < callee->getNumParams()) {
-                return callee->getParamDecl(i)->getType();
+        // For CXXOperatorCallExpr invoking an instance method (e.g. functor/lambda `operator()`),
+        // args[0] is the implicit object argument and args[1..] correspond to callee params 0..N-1.
+        unsigned arg_start = 0;
+        if (call_expr && isa<CXXOperatorCallExpr>(call_expr)) {
+            if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+                md && md->isInstance() && !args.empty()) {
+                arg_start = 1;
+                if (!md->isConst() && args[0]) {
+                    mark_lvalue_written(state, args[0]);
+                }
             }
-            if (proto && i < proto->getNumParams()) {
-                return proto->getParamType(i);
+        }
+
+        const bool callee_returns_bool = callee && callee->getReturnType()->isBooleanType();
+        llvm::BitVector cond_on_true(static_cast<unsigned>(out_params.size()), false);
+
+        auto get_param_type = [&](unsigned param_idx) -> QualType {
+            if (callee && param_idx < callee->getNumParams()) {
+                return callee->getParamDecl(param_idx)->getType();
+            }
+            if (proto && param_idx < proto->getNumParams()) {
+                return proto->getParamType(param_idx);
             }
             return QualType();
         };
 
-        for (unsigned i = 0; i < args.size(); ++i) {
+        for (unsigned i = arg_start; i < args.size(); ++i) {
             const Expr* arg = args[i];
             if (!arg) continue;
-            const QualType pt = get_param_type(i);
+            const unsigned param_idx = i - arg_start;
+            const bool is_cond_out_param =
+                callee_returns_bool && has_out_param_annotation(callee, param_idx);
+            const QualType pt = get_param_type(param_idx);
             if (!pt.isNull()) {
                 const QualType can_pt = pt.getCanonicalType();
                 if (can_pt->isLValueReferenceType() &&
                     !can_pt.getNonReferenceType().isConstQualified()) {
-                    mark_lvalue_written(state, arg);
+                    if (is_cond_out_param) {
+                        if (const auto idx = match_out_param_lvalue(state, arg)) {
+                            cond_on_true.set(*idx);
+                        }
+                    } else {
+                        mark_lvalue_written(state, arg);
+                    }
                     escape_ptr_alias(state, arg);
+                    escape_bool_var(state, arg);
                 } else if (can_pt->isRValueReferenceType() &&
                            !can_pt.getNonReferenceType().isConstQualified()) {
                     escape_ptr_alias(state, arg);
+                    escape_bool_var(state, arg);
                 } else if (can_pt->isPointerType() &&
                            !can_pt->getPointeeType().isConstQualified()) {
-                    mark_ptr_written(state, arg);
+                    if (is_cond_out_param) {
+                        if (const auto idx = match_out_param_ptr(state, arg)) {
+                            cond_on_true.set(*idx);
+                        }
+                    } else {
+                        mark_ptr_written(state, arg);
+                    }
                     const Expr* stripped = strip_ptr_casts(arg);
                     if (const auto* uo = dyn_cast_or_null<UnaryOperator>(stripped);
                         uo && uo->getOpcode() == UO_AddrOf) {
                         escape_ptr_alias(state, uo->getSubExpr());
+                        escape_bool_var(state, uo->getSubExpr());
                     }
                 }
             } else {
@@ -2331,6 +2744,12 @@ class OutParamAnalyzer {
                     mark_ptr_written(state, arg);
                 }
             }
+        }
+
+        if (call_expr && cond_on_true.any()) {
+            CondOutFact fact = CondOutFact::top(static_cast<unsigned>(out_params.size()));
+            fact.on_true = std::move(cond_on_true);
+            state.expr_guards[call_expr] = std::move(fact);
         }
     }
 
@@ -2377,6 +2796,10 @@ class OutParamAnalyzer {
                     !ft.getNonReferenceType().isConstQualified() &&
                     ft.getNonReferenceType()->isPointerType()) {
                     escape_ptr_alias(state, init);
+                } else if (ft->isLValueReferenceType() &&
+                           !ft.getNonReferenceType().isConstQualified() &&
+                           ft.getNonReferenceType()->isBooleanType()) {
+                    escape_bool_var(state, init);
                 } else {
                     recurse_sub_init(init);
                 }
@@ -2487,6 +2910,7 @@ class OutParamAnalyzer {
                 if (!var) continue;
                 const VarDecl* cv = var->getCanonicalDecl();
                 state.escaped_ptr_vars.erase(cv);
+                state.escaped_bool_vars.erase(cv);
                 const Expr* init = var->getInit();
                 if (init) {
                     eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
@@ -2498,11 +2922,15 @@ class OutParamAnalyzer {
                     if (vt.getNonReferenceType()->isPointerType()) {
                         escape_ptr_alias(state, init);
                         state.aliases.erase(cv);
+                    } else if (vt.getNonReferenceType()->isBooleanType()) {
+                        escape_bool_var(state, init);
+                        state.aliases.erase(cv);
                     } else if (const auto out_idx = match_out_param_lvalue(state, init)) {
                         state.aliases[cv] = *out_idx;
                     } else {
                         state.aliases.erase(cv);
                     }
+                    state.bool_guards.erase(cv);
                 } else if (init && vt->isPointerType() &&
                            !vt->getPointeeType().isConstQualified()) {
                     if (!state.escaped_ptr_vars.count(cv)) {
@@ -2514,8 +2942,23 @@ class OutParamAnalyzer {
                     } else {
                         state.aliases.erase(cv);
                     }
+                    state.bool_guards.erase(cv);
+                } else if (init && vt->isBooleanType()) {
+                    state.aliases.erase(cv);
+                    if (!state.escaped_bool_vars.count(cv)) {
+                        CondOutFact fact =
+                            eval_cond_out_fact(init, state, &cfg_stmts, /*at_cfg_terminator=*/false);
+                        if (!fact.is_top()) {
+                            state.bool_guards[cv] = std::move(fact);
+                        } else {
+                            state.bool_guards.erase(cv);
+                        }
+                    } else {
+                        state.bool_guards.erase(cv);
+                    }
                 } else {
                     state.aliases.erase(cv);
+                    state.bool_guards.erase(cv);
                 }
             }
             return;
@@ -2528,11 +2971,12 @@ class OutParamAnalyzer {
                 if (state.terminated) return;
                 mark_lvalue_written(state, bop->getLHS());
                 const Expr* lhs_stripped = strip_lvalue_wrappers(bop->getLHS());
+                bool handled_direct_bool = false;
                 if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(lhs_stripped)) {
                     if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
                         const QualType vt = var->getType().getCanonicalType();
+                        const VarDecl* cv = var->getCanonicalDecl();
                         if (vt->isPointerType()) {
-                            const VarDecl* cv = var->getCanonicalDecl();
                             if (!vt->getPointeeType().isConstQualified() &&
                                 !state.escaped_ptr_vars.count(cv)) {
                                 if (const auto out_idx =
@@ -2544,8 +2988,25 @@ class OutParamAnalyzer {
                             } else {
                                 state.aliases.erase(cv);
                             }
+                        } else if (vt->isBooleanType()) {
+                            handled_direct_bool = true;
+                            if (!state.escaped_bool_vars.count(cv)) {
+                                CondOutFact fact = eval_cond_out_fact(bop->getRHS(), state,
+                                                                      &cfg_stmts,
+                                                                      /*at_cfg_terminator=*/false);
+                                if (!fact.is_top()) {
+                                    state.bool_guards[cv] = std::move(fact);
+                                } else {
+                                    state.bool_guards.erase(cv);
+                                }
+                            } else {
+                                state.bool_guards.erase(cv);
+                            }
                         }
                     }
+                }
+                if (!handled_direct_bool) {
+                    erase_bool_guard(state, bop->getLHS());
                 }
                 return;
             }
@@ -2555,6 +3016,7 @@ class OutParamAnalyzer {
                 if (state.terminated) return;
                 mark_lvalue_written(state, bop->getLHS());
                 erase_ptr_alias(state, bop->getLHS());
+                erase_bool_guard(state, bop->getLHS());
                 return;
             }
             if (bop->getOpcode() == BO_Comma) {
@@ -2564,6 +3026,7 @@ class OutParamAnalyzer {
                 return;
             }
             if (bop->getOpcode() == BO_LAnd || bop->getOpcode() == BO_LOr) {
+                if (cfg_split_ops.count(bop)) return;
                 eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
                 if (state.terminated) return;
                 const bool is_and = (bop->getOpcode() == BO_LAnd);
@@ -2585,6 +3048,7 @@ class OutParamAnalyzer {
         }
 
         if (const auto* cond_op = dyn_cast<ConditionalOperator>(stmt)) {
+            if (cfg_split_ops.count(cond_op)) return;
             eval_stmt(cond_op->getCond(), state, emit_diag, cfg_stmts, unevaluated, false);
             if (state.terminated) return;
             if (const auto known = eval_known_bool_condition(cond_op->getCond())) {
@@ -2601,6 +3065,7 @@ class OutParamAnalyzer {
         }
 
         if (const auto* bco = dyn_cast<BinaryConditionalOperator>(stmt)) {
+            if (cfg_split_ops.count(bco)) return;
             eval_stmt(bco->getCommon(), state, emit_diag, cfg_stmts, unevaluated, false);
             if (state.terminated) return;
             eval_stmt(bco->getCond(), state, emit_diag, cfg_stmts, unevaluated, false);
@@ -2630,6 +3095,7 @@ class OutParamAnalyzer {
                 }
                 mark_lvalue_written(state, uo->getSubExpr());
                 erase_ptr_alias(state, uo->getSubExpr());
+                erase_bool_guard(state, uo->getSubExpr());
                 if (is_postfix_ptr) {
                     if (pre_alias) {
                         state.postfix_expr_aliases[uo] = *pre_alias;
@@ -2639,6 +3105,7 @@ class OutParamAnalyzer {
                 }
             } else if (uo->getOpcode() == UO_AddrOf) {
                 escape_ptr_alias(state, uo->getSubExpr());
+                escape_bool_var(state, uo->getSubExpr());
             }
             return;
         }
@@ -2667,7 +3134,7 @@ class OutParamAnalyzer {
             }
             if (state.terminated) return;
             const CXXMethodDecl* method = mcall->getMethodDecl();
-            handle_call_args(method, nullptr, args, state);
+            handle_call_args(mcall, method, nullptr, args, state);
             if (obj && method && !method->isConst()) {
                 mark_lvalue_written(state, obj);
                 mark_ptr_written(state, obj);
@@ -2694,7 +3161,7 @@ class OutParamAnalyzer {
                 if (ct->isPointerType()) ct = ct->getPointeeType().getCanonicalType();
                 proto = dyn_cast<FunctionProtoType>(ct.getTypePtr());
             }
-            handle_call_args(callee, proto, args, state);
+            handle_call_args(call, callee, proto, args, state);
             if (is_noreturn_call(call)) {
                 state.terminated = true;
                 if (call_may_throw(call)) state.terminated_by_throw = true;
@@ -2709,7 +3176,7 @@ class OutParamAnalyzer {
                 args.push_back(arg);
             }
             if (state.terminated) return;
-            handle_call_args(ce->getConstructor(), nullptr, args, state);
+            handle_call_args(nullptr, ce->getConstructor(), nullptr, args, state);
             return;
         }
 
@@ -2742,10 +3209,13 @@ class OutParamAnalyzer {
                 if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByRef) {
                     if (const auto* var = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
                         const QualType vt = var->getType().getCanonicalType();
+                        const VarDecl* cv = var->getCanonicalDecl();
                         if (vt->isPointerType() && !vt.isConstQualified()) {
-                            const VarDecl* cv = var->getCanonicalDecl();
                             state.aliases.erase(cv);
                             state.escaped_ptr_vars.insert(cv);
+                        } else if (vt->isBooleanType() && !vt.isConstQualified()) {
+                            state.bool_guards.erase(cv);
+                            state.escaped_bool_vars.insert(cv);
                         }
                     }
                 }
@@ -2759,17 +3229,28 @@ class OutParamAnalyzer {
                 if (state.terminated) return;
             }
             if (emit_diag) {
-                bool require_written = fn_returns_void;
-                if (fn_returns_bool) {
-                    require_written = !is_known_false_return_expr(context, ret->getRetValue());
-                }
-                if (require_written) {
+                if (fn_returns_void) {
                     for (unsigned i = 0; i < out_params.size(); ++i) {
                         if (state.out_params[i] != OutInitState::Init) {
                             report_fn(ret->getReturnLoc(),
                                       ret->getSourceRange(),
                                       kOutParamUninit,
                                       kWarnOutParamUninit);
+                        }
+                    }
+                } else if (fn_returns_bool) {
+                    const CondOutFact ret_fact =
+                        eval_cond_out_fact(ret->getRetValue(), state, &cfg_stmts,
+                                           /*at_cfg_terminator=*/false);
+                    if (ret_fact.can_be_true) {
+                        for (unsigned i = 0; i < out_params.size(); ++i) {
+                            if (state.out_params[i] != OutInitState::Init &&
+                                !ret_fact.on_true.test(i)) {
+                                report_fn(ret->getReturnLoc(),
+                                          ret->getSourceRange(),
+                                          kOutParamUninit,
+                                          kWarnOutParamUninit);
+                            }
                         }
                     }
                 }
@@ -2833,12 +3314,85 @@ public:
         }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
+        cfg_split_ops.clear();
+        llvm::DenseMap<const AbstractConditionalOperator*, const CFGBlock*> aco_to_merge;
         for (const CFGBlock* b : *cfg) {
-            if (!b) continue;
+            if (!b || !reachable.test(b->getBlockID())) continue;
             for (const CFGElement& elem : *b) {
                 if (const auto cs = elem.getAs<CFGStmt>()) {
                     cfg_stmts.insert(cs->getStmt());
                 }
+            }
+            if (const Stmt* term = b->getTerminatorStmt()) {
+                if (const auto* bo = dyn_cast<BinaryOperator>(term);
+                    bo && (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr)) {
+                    cfg_split_ops.insert(bo);
+                } else if (const auto* aco = dyn_cast<AbstractConditionalOperator>(term)) {
+                    cfg_split_ops.insert(aco);
+                }
+            }
+            if (!b->empty()) {
+                if (const auto first_stmt = (*b)[0].getAs<CFGStmt>()) {
+                    if (const auto* aco =
+                            dyn_cast_or_null<AbstractConditionalOperator>(first_stmt->getStmt());
+                        aco && aco->getType()->isBooleanType()) {
+                        aco_to_merge[aco] = b;
+                    }
+                }
+            }
+        }
+
+        struct TernaryMergeInfo {
+            const AbstractConditionalOperator* aco = nullptr;
+            const CFGBlock* term_block = nullptr;
+            llvm::BitVector true_arm_blocks;
+            llvm::BitVector false_arm_blocks;
+        };
+        llvm::DenseMap<const CFGBlock*, TernaryMergeInfo> ternary_merges;
+        if (!aco_to_merge.empty()) {
+            auto mark_arm = [&](const CFGBlock* entry,
+                                const CFGBlock* term_block,
+                                const CFGBlock* merge_block,
+                                llvm::BitVector& visited) {
+                visited.resize(num_blocks, false);
+                if (!entry || entry == merge_block || entry == term_block) return;
+                llvm::SmallVector<const CFGBlock*, 16> arm_stack;
+                visited.set(entry->getBlockID());
+                arm_stack.push_back(entry);
+                while (!arm_stack.empty()) {
+                    const CFGBlock* cur_b = arm_stack.pop_back_val();
+                    for (const CFGBlock::AdjacentBlock& s_adj : cur_b->succs()) {
+                        const CFGBlock* s_blk = s_adj.getReachableBlock();
+                        if (!s_blk || s_blk == merge_block || s_blk == term_block) continue;
+                        if (is_eh_dispatch_or_catch_block(s_blk)) continue;
+                        const unsigned sid = s_blk->getBlockID();
+                        if (!visited.test(sid)) {
+                            visited.set(sid);
+                            arm_stack.push_back(s_blk);
+                        }
+                    }
+                }
+            };
+            for (const CFGBlock* b : *cfg) {
+                if (!b || b->succ_size() != 2) continue;
+                const auto* aco =
+                    dyn_cast_or_null<AbstractConditionalOperator>(b->getTerminatorStmt());
+                if (!aco) continue;
+                const auto mit = aco_to_merge.find(aco);
+                if (mit == aco_to_merge.end()) continue;
+                const CFGBlock* merge_block = mit->second;
+                auto succ_it = b->succ_begin();
+                const CFGBlock* t_entry = succ_it->getReachableBlock();
+                if (!t_entry) t_entry = succ_it->getPossiblyUnreachableBlock();
+                ++succ_it;
+                const CFGBlock* f_entry = succ_it->getReachableBlock();
+                if (!f_entry) f_entry = succ_it->getPossiblyUnreachableBlock();
+                TernaryMergeInfo info;
+                info.aco = aco;
+                info.term_block = b;
+                mark_arm(t_entry, b, merge_block, info.true_arm_blocks);
+                mark_arm(f_entry, b, merge_block, info.false_arm_blocks);
+                ternary_merges[merge_block] = std::move(info);
             }
         }
 
@@ -2855,6 +3409,7 @@ public:
         worklist.push_back(&cfg->getEntry());
         in_worklist.set(entry_bid);
 
+        const unsigned num_out = static_cast<unsigned>(out_params.size());
         const unsigned max_steps = num_blocks * 16 + 64;
         unsigned steps = 0;
         while (!worklist.empty() && steps < max_steps) {
@@ -2884,9 +3439,20 @@ public:
                     eval_stmt(cs->getStmt(), cur, false, cfg_stmts, unevaluated, true);
                 }
             }
+            const Stmt* term_stmt = b->getTerminatorStmt();
+            const Expr* term_cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition());
+            if (!cur.terminated && b->getTerminator().isStmtBranch() && term_cond &&
+                !cfg_stmts.count(term_cond) && !unevaluated.count(term_cond) &&
+                !cfg_split_ops.count(term_cond)) {
+                eval_stmt(term_cond, cur, false, cfg_stmts, unevaluated, true);
+            }
             out_states[bid] = cur;
 
             if (cur.terminated && !cur.terminated_by_throw) continue;
+
+            const bool cond_branch = !cur.terminated && b->getTerminator().isStmtBranch() &&
+                                     is_conditional_terminator(term_stmt) && term_cond &&
+                                     b->succ_size() == 2;
 
             CfgState eh_state;
             bool eh_state_ready = false;
@@ -2937,6 +3503,89 @@ public:
                 edge_state.terminated = false;
                 edge_state.terminated_by_throw = false;
 
+                if (!is_eh_edge && cond_branch) {
+                    const bool branch_truth = (idx == 0);
+                    if (!refine_cond_branch(term_cond, branch_truth, edge_state, cfg_stmts)) {
+                        continue;
+                    }
+                }
+
+                if (!is_eh_edge && !s->empty()) {
+                    if (const auto first_stmt = (*s)[0].getAs<CFGStmt>()) {
+                        if (const auto* merge_bo =
+                                dyn_cast_or_null<BinaryOperator>(first_stmt->getStmt());
+                            merge_bo && (merge_bo->getOpcode() == BO_LAnd ||
+                                         merge_bo->getOpcode() == BO_LOr)) {
+                            const llvm::BitVector imask = edge_state.init_mask();
+                            const auto* term_bo = dyn_cast_or_null<BinaryOperator>(term_stmt);
+                            CondOutFact mfact = CondOutFact::top(num_out);
+                            if (cond_branch && term_bo == merge_bo &&
+                                term_bo->getOpcode() == BO_LAnd && idx == 1) {
+                                mfact = CondOutFact::always_false(num_out).lifted_with(imask);
+                            } else if (cond_branch && term_bo == merge_bo &&
+                                       term_bo->getOpcode() == BO_LOr && idx == 0) {
+                                mfact = CondOutFact::always_true(num_out).lifted_with(imask);
+                            } else {
+                                mfact = eval_cond_out_fact(merge_bo->getRHS(), edge_state,
+                                                           &cfg_stmts,
+                                                           /*at_cfg_terminator=*/true)
+                                            .lifted_with(imask);
+                            }
+                            if (!mfact.is_top()) {
+                                edge_state.expr_guards[merge_bo] = std::move(mfact);
+                            } else {
+                                edge_state.expr_guards.erase(merge_bo);
+                            }
+                        }
+                    }
+                    const auto tmit = ternary_merges.find(s);
+                    if (tmit != ternary_merges.end()) {
+                        const TernaryMergeInfo& info = tmit->second;
+                        const AbstractConditionalOperator* merge_aco = info.aco;
+                        bool in_true = false;
+                        bool in_false = false;
+                        if (b == info.term_block && cond_branch) {
+                            in_true = (idx == 0);
+                            in_false = (idx == 1);
+                        } else {
+                            const unsigned pred_id = b->getBlockID();
+                            in_true = pred_id < info.true_arm_blocks.size() &&
+                                      info.true_arm_blocks.test(pred_id);
+                            in_false = pred_id < info.false_arm_blocks.size() &&
+                                       info.false_arm_blocks.test(pred_id);
+                        }
+                        const llvm::BitVector imask = edge_state.init_mask();
+                        auto eval_true_arm = [&]() -> CondOutFact {
+                            if (const auto* bco =
+                                    dyn_cast<BinaryConditionalOperator>(merge_aco)) {
+                                return CondOutFact::always_true(num_out).lifted_with(imask);
+                            }
+                            return eval_cond_out_fact(merge_aco->getTrueExpr(), edge_state,
+                                                      &cfg_stmts, /*at_cfg_terminator=*/true)
+                                .lifted_with(imask);
+                        };
+                        auto eval_false_arm = [&]() -> CondOutFact {
+                            return eval_cond_out_fact(merge_aco->getFalseExpr(), edge_state,
+                                                      &cfg_stmts, /*at_cfg_terminator=*/true)
+                                .lifted_with(imask);
+                        };
+                        CondOutFact arm_fact = CondOutFact::top(num_out);
+                        if (in_true && !in_false) {
+                            arm_fact = eval_true_arm();
+                        } else if (in_false && !in_true) {
+                            arm_fact = eval_false_arm();
+                        } else {
+                            arm_fact = join_cond_facts(eval_true_arm(), imask, eval_false_arm(),
+                                                       imask);
+                        }
+                        if (!arm_fact.is_top()) {
+                            edge_state.expr_guards[merge_aco] = std::move(arm_fact);
+                        } else {
+                            edge_state.expr_guards.erase(merge_aco);
+                        }
+                    }
+                }
+
                 const unsigned sid = s->getBlockID();
                 if (in_states[sid].join_from(edge_state)) {
                     if (!in_worklist.test(sid)) {
@@ -2966,7 +3615,9 @@ public:
         // Check implicit fallthrough at end of a `void` function.
         const unsigned exit_bid = cfg->getExit().getBlockID();
         if (fn_returns_void && reachable.test(exit_bid)) {
+            bool reported_fallthrough = false;
             for (const CFGBlock::AdjacentBlock& pred : cfg->getExit().preds()) {
+                if (reported_fallthrough) break;
                 const CFGBlock* pb = pred.getReachableBlock();
                 if (!pb || !reachable.test(pb->getBlockID()) || pb->hasNoReturnElement()) continue;
                 const unsigned pbid = pb->getBlockID();
@@ -2982,14 +3633,39 @@ public:
                 }
                 if (ends_in_return_or_throw) continue;
 
-                for (unsigned i = 0; i < out_params.size(); ++i) {
-                    if (out_states[pbid].out_params[i] != OutInitState::Init) {
-                        report_fn(fn->getLocation(),
-                                  fn->getSourceRange(),
-                                  kOutParamUninit,
-                                  kWarnOutParamUninit);
-                        break;
+                const Stmt* pterm_stmt = pb->getTerminatorStmt();
+                const Expr* pterm_cond = dyn_cast_or_null<Expr>(pb->getTerminatorCondition());
+                const bool pcond_branch = pb->getTerminator().isStmtBranch() &&
+                                          is_conditional_terminator(pterm_stmt) && pterm_cond &&
+                                          pb->succ_size() == 2;
+
+                unsigned psucc_idx = 0;
+                for (const CFGBlock::AdjacentBlock& psucc : pb->succs()) {
+                    const unsigned idx = psucc_idx++;
+                    if (psucc.getReachableBlock() != &cfg->getExit()) continue;
+                    const bool is_eh_edge =
+                        !pb->getTerminator().isValid() && pb->succ_size() >= 2 && idx > 0;
+                    if (is_eh_edge) continue;
+
+                    CfgState edge_state = out_states[pbid];
+                    if (pcond_branch) {
+                        if (!refine_cond_branch(pterm_cond, /*branch_truth=*/idx == 0, edge_state,
+                                                cfg_stmts)) {
+                            continue;
+                        }
                     }
+
+                    for (unsigned i = 0; i < out_params.size(); ++i) {
+                        if (edge_state.out_params[i] != OutInitState::Init) {
+                            report_fn(fn->getLocation(),
+                                      fn->getSourceRange(),
+                                      kOutParamUninit,
+                                      kWarnOutParamUninit);
+                            reported_fallthrough = true;
+                            break;
+                        }
+                    }
+                    if (reported_fallthrough) break;
                 }
             }
         }
@@ -3013,39 +3689,78 @@ bool is_raw_byte_or_void_ptr(QualType qt) {
     return false;
 }
 
-bool intervals_cover_full_range(
-    llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
-    uint64_t total_bits) {
+using BitInterval = std::pair<uint64_t, uint64_t>;
+
+void normalize_bit_intervals(llvm::SmallVectorImpl<BitInterval>& intervals) {
+    if (intervals.empty()) return;
     std::sort(intervals.begin(), intervals.end());
-    uint64_t covered = 0;
-    for (auto [start, end] : intervals) {
-        if (start > covered) return false;
-        if (end > covered) covered = end;
+    size_t out = 0;
+    for (const auto& iv : intervals) {
+        if (iv.first >= iv.second) continue;
+        if (out == 0 || iv.first > intervals[out - 1].second) {
+            intervals[out++] = iv;
+        } else if (iv.second > intervals[out - 1].second) {
+            intervals[out - 1].second = iv.second;
+        }
     }
-    return covered >= total_bits;
+    intervals.resize(out);
 }
 
-bool collect_value_bits(ASTContext& context,
+void intersect_bit_intervals(llvm::ArrayRef<BitInterval> a,
+                             llvm::ArrayRef<BitInterval> b,
+                             llvm::SmallVectorImpl<BitInterval>& out) {
+    out.clear();
+    size_t i = 0;
+    size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        const uint64_t s = std::max(a[i].first, b[j].first);
+        const uint64_t e = std::min(a[i].second, b[j].second);
+        if (s < e) {
+            out.push_back({s, e});
+        }
+        if (a[i].second < b[j].second) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+}
+
+bool intervals_cover_range(llvm::ArrayRef<BitInterval> intervals,
+                           uint64_t range_start,
+                           uint64_t range_end) {
+    if (range_start >= range_end) return true;
+    uint64_t covered = range_start;
+    for (const auto& [start, end] : intervals) {
+        if (end <= covered) continue;
+        if (start > covered) return false;
+        covered = end;
+        if (covered >= range_end) return true;
+    }
+    return covered >= range_end;
+}
+
+void collect_value_bits(ASTContext& context,
                         const RecordDecl* rd,
                         uint64_t base_bit_offset,
-                        llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                        llvm::SmallVectorImpl<BitInterval>& intervals,
                         unsigned depth = 0);
 
-bool collect_field_value_bits(ASTContext& context,
+void collect_field_value_bits(ASTContext& context,
                               const FieldDecl* f,
                               uint64_t foff,
-                              llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                              llvm::SmallVectorImpl<BitInterval>& intervals,
                               unsigned depth) {
     if (f->isBitField()) {
         const uint64_t bw = f->getBitWidthValue();
         if (bw > 0) {
             intervals.push_back({foff, foff + bw});
         }
-        return false;
+        return;
     }
 
     const QualType ft = f->getType().getCanonicalType();
-    if (ft->isIncompleteType() || ft->isDependentType()) return false;
+    if (ft->isIncompleteType() || ft->isDependentType()) return;
 
     uint64_t count = 1;
     QualType elem = ft;
@@ -3053,7 +3768,7 @@ bool collect_field_value_bits(ASTContext& context,
         count *= arr->getZExtSize();
         elem = arr->getElementType().getCanonicalType();
     }
-    if (count == 0 || elem->isIncompleteType() || elem->isDependentType()) return false;
+    if (count == 0 || elem->isIncompleteType() || elem->isDependentType()) return;
 
     if (const RecordDecl* sub_rd = elem->getAsRecordDecl()) {
         sub_rd = sub_rd->getDefinition();
@@ -3061,41 +3776,47 @@ bool collect_field_value_bits(ASTContext& context,
             sub_rd->isDependentContext()) {
             const uint64_t fbits = context.getTypeSize(ft);
             intervals.push_back({foff, foff + fbits});
-            return false;
+            return;
         }
         if (const auto* sub_cxx = dyn_cast<CXXRecordDecl>(sub_rd);
             sub_cxx && sub_cxx->isEmpty()) {
-            return false;
+            return;
         }
         if (count == 1) {
-            return collect_value_bits(context, sub_rd, foff, intervals, depth + 1);
+            collect_value_bits(context, sub_rd, foff, intervals, depth + 1);
+            return;
         }
         const uint64_t elem_bits = context.getTypeSize(elem);
-        llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> elem_intervals;
-        if (collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1)) {
-            return true;
+        llvm::SmallVector<BitInterval, 16> elem_intervals;
+        collect_value_bits(context, sub_rd, 0, elem_intervals, depth + 1);
+        normalize_bit_intervals(elem_intervals);
+        if (intervals_cover_range(elem_intervals, 0, elem_bits)) {
+            const uint64_t fbits = context.getTypeSize(ft);
+            intervals.push_back({foff, foff + fbits});
+            return;
         }
-        if (!intervals_cover_full_range(elem_intervals, elem_bits)) {
-            return true;
+        const uint64_t limit = std::min<uint64_t>(count, 64);
+        for (uint64_t i = 0; i < limit; ++i) {
+            const uint64_t shift = foff + i * elem_bits;
+            for (const auto& [s, e] : elem_intervals) {
+                intervals.push_back({shift + s, shift + e});
+            }
         }
-        const uint64_t fbits = context.getTypeSize(ft);
-        intervals.push_back({foff, foff + fbits});
-        return false;
+        return;
     }
 
     const uint64_t fbits = context.getTypeSize(ft);
     intervals.push_back({foff, foff + fbits});
-    return false;
 }
 
-bool collect_value_bits(ASTContext& context,
+void collect_value_bits(ASTContext& context,
                         const RecordDecl* rd,
                         uint64_t base_bit_offset,
-                        llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>>& intervals,
+                        llvm::SmallVectorImpl<BitInterval>& intervals,
                         unsigned depth) {
     rd = rd->getDefinition();
     if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
-        return false;
+        return;
     }
 
     const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
@@ -3104,37 +3825,42 @@ bool collect_value_bits(ASTContext& context,
         if (total_bits > 0) {
             intervals.push_back({base_bit_offset, base_bit_offset + total_bits});
         }
-        return false;
+        return;
     }
 
     if (rd->isUnion()) {
-        if (rd->field_empty()) return false;
+        if (rd->field_empty()) return;
         bool has_member = false;
+        llvm::SmallVector<BitInterval, 16> common;
+        llvm::SmallVector<BitInterval, 16> next_common;
         for (const FieldDecl* f : rd->fields()) {
             if (f->isUnnamedBitField()) continue;
             if (!f->isBitField()) {
                 const QualType ft = f->getType().getCanonicalType();
                 if (ft->isIncompleteType() || ft->isDependentType()) continue;
             }
-            has_member = true;
-            llvm::SmallVector<std::pair<uint64_t, uint64_t>, 16> member_intervals;
+            llvm::SmallVector<BitInterval, 16> member_intervals;
             const uint64_t foff = layout.getFieldOffset(f->getFieldIndex());
-            if (collect_field_value_bits(context, f, foff, member_intervals, depth)) {
-                return true;
-            }
-            if (!intervals_cover_full_range(member_intervals, total_bits)) {
-                return true;
+            collect_field_value_bits(context, f, foff, member_intervals, depth);
+            normalize_bit_intervals(member_intervals);
+            if (!has_member) {
+                has_member = true;
+                common = std::move(member_intervals);
+            } else {
+                intersect_bit_intervals(common, member_intervals, next_common);
+                common.swap(next_common);
             }
         }
-        if (!has_member) return total_bits > 0;
-        if (total_bits > 0) {
-            intervals.push_back({base_bit_offset, base_bit_offset + total_bits});
+        if (has_member) {
+            for (const auto& [s, e] : common) {
+                intervals.push_back({base_bit_offset + s, base_bit_offset + e});
+            }
         }
-        return false;
+        return;
     }
 
     if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
-        if (cxx->isEmpty()) return false;
+        if (cxx->isEmpty()) return;
         if (layout.hasOwnVFPtr()) {
             const uint64_t ptr_bits = context.getTypeSize(context.VoidPtrTy);
             intervals.push_back({base_bit_offset, base_bit_offset + ptr_bits});
@@ -3148,24 +3874,21 @@ bool collect_value_bits(ASTContext& context,
                                                     : layout.getBaseClassOffset(base_rd);
             const uint64_t base_bits =
                 base_bit_offset + static_cast<uint64_t>(context.toBits(boff));
-            if (collect_value_bits(context, base_rd, base_bits, intervals, depth + 1)) {
-                return true;
-            }
+            collect_value_bits(context, base_rd, base_bits, intervals, depth + 1);
         }
     }
 
     for (const FieldDecl* f : rd->fields()) {
         if (f->isUnnamedBitField()) continue;
         const uint64_t foff = base_bit_offset + layout.getFieldOffset(f->getFieldIndex());
-        if (collect_field_value_bits(context, f, foff, intervals, depth)) {
-            return true;
-        }
+        collect_field_value_bits(context, f, foff, intervals, depth);
     }
-
-    return false;
 }
 
-bool record_has_padding_bytes(ASTContext& context, const RecordDecl* rd) {
+bool record_has_padding_in_range(ASTContext& context,
+                                 const RecordDecl* rd,
+                                 uint64_t byte_offset,
+                                 std::optional<uint64_t> length_bytes) {
     if (!rd) return false;
     rd = rd->getDefinition();
     if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() || rd->isDependentContext()) {
@@ -3174,30 +3897,79 @@ bool record_has_padding_bytes(ASTContext& context, const RecordDecl* rd) {
     if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd); cxx && cxx->isEmpty()) {
         return false;
     }
+    if (rd->isUnion() && rd->field_empty()) {
+        return false;
+    }
 
     const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
     const uint64_t total_bits = static_cast<uint64_t>(context.toBits(layout.getSize()));
     if (total_bits == 0) return false;
 
-    llvm::SmallVector<std::pair<uint64_t, uint64_t>, 32> intervals;
-    if (collect_value_bits(context, rd, 0, intervals)) {
+    if (length_bytes && *length_bytes == 0) {
+        return false;
+    }
+
+    llvm::SmallVector<BitInterval, 32> intervals;
+    collect_value_bits(context, rd, 0, intervals);
+    normalize_bit_intervals(intervals);
+
+    if (intervals_cover_range(intervals, 0, total_bits)) {
+        return false;
+    }
+
+    if (!length_bytes) {
         return true;
     }
-    if (intervals.empty()) return false;
 
-    return !intervals_cover_full_range(intervals, total_bits);
+    const uint64_t char_width = context.getCharWidth();
+    if (char_width == 0) return true;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    if (byte_offset > max_u64 / char_width || *length_bytes > max_u64 / char_width) {
+        return true;
+    }
+    const uint64_t start_bit = byte_offset * char_width;
+    const uint64_t len_bits = (*length_bytes) * char_width;
+    if (start_bit > max_u64 - len_bits) {
+        return true;
+    }
+    const uint64_t end_bit = start_bit + len_bits;
+    if (end_bit > total_bits) {
+        return true;
+    }
+
+    return !intervals_cover_range(intervals, start_bit, end_bit);
 }
 
-const RecordDecl* unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr* arg) {
-    if (!arg) return nullptr;
+struct RawByteRecordAccess {
+    const RecordDecl* rd = nullptr;
+    uint64_t byte_offset = 0;
+};
+
+bool is_single_byte_ptr_type(ASTContext& context, QualType qt) {
+    if (qt.isNull()) return false;
+    qt = qt.getCanonicalType();
+    if (!qt->isPointerType()) return false;
+    const QualType p = qt->getPointeeType().getCanonicalType().getUnqualifiedType();
+    if (p->isVoidType() || p->isIncompleteType() || p->isDependentType()) return false;
+    if (!is_raw_byte_or_void_ptr(qt)) return false;
+    return context.getTypeSizeInChars(p).getQuantity() == 1;
+}
+
+RawByteRecordAccess unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr* arg) {
+    if (!arg) return {};
     const Expr* cur = arg->IgnoreParens();
+    __int128 signed_offset = 0;
     unsigned depth = 0;
     while (cur && depth++ < 16) {
         const QualType qt = cur->getType().getCanonicalType();
         if (qt->isPointerType()) {
             const QualType pointee = qt->getPointeeType().getCanonicalType();
             if (const RecordDecl* rd = pointee->getAsRecordDecl()) {
-                return rd;
+                if (signed_offset < 0 ||
+                    signed_offset > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
+                    return {};
+                }
+                return {rd, static_cast<uint64_t>(signed_offset)};
             }
         } else if (const auto* arr = context.getAsConstantArrayType(qt)) {
             QualType elem = arr->getElementType().getCanonicalType();
@@ -3205,8 +3977,45 @@ const RecordDecl* unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr*
                 elem = inner->getElementType().getCanonicalType();
             }
             if (const RecordDecl* rd = elem->getAsRecordDecl()) {
-                return rd;
+                if (signed_offset < 0 ||
+                    signed_offset > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
+                    return {};
+                }
+                return {rd, static_cast<uint64_t>(signed_offset)};
             }
+        }
+
+        if (const auto* bop = dyn_cast<BinaryOperator>(cur)) {
+            const BinaryOperatorKind op = bop->getOpcode();
+            if (op == BO_Add || op == BO_Sub) {
+                const Expr* ptr_op = nullptr;
+                const Expr* int_op = nullptr;
+                if (is_single_byte_ptr_type(context, bop->getLHS()->getType()) &&
+                    bop->getRHS()->getType()->isIntegerType()) {
+                    ptr_op = bop->getLHS();
+                    int_op = bop->getRHS();
+                } else if (op == BO_Add &&
+                           is_single_byte_ptr_type(context, bop->getRHS()->getType()) &&
+                           bop->getLHS()->getType()->isIntegerType()) {
+                    ptr_op = bop->getRHS();
+                    int_op = bop->getLHS();
+                }
+                if (ptr_op && int_op && !int_op->isValueDependent() &&
+                    !int_op->isTypeDependent()) {
+                    if (const auto val = int_op->getIntegerConstantExpr(context)) {
+                        if (val->getSignificantBits() <= 64) {
+                            const __int128 delta =
+                                val->isUnsigned()
+                                    ? static_cast<__int128>(val->getZExtValue())
+                                    : static_cast<__int128>(val->getSExtValue());
+                            signed_offset += (op == BO_Add) ? delta : -delta;
+                            cur = ptr_op->IgnoreParens();
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
         }
 
         if (const auto* cast = dyn_cast<CastExpr>(cur)) {
@@ -3233,7 +4042,34 @@ const RecordDecl* unwrap_raw_byte_ptr_to_record(ASTContext& context, const Expr*
         }
         break;
     }
-    return nullptr;
+    return {};
+}
+
+std::optional<uint64_t> eval_nonneg_const_u64(ASTContext& context, const Expr* expr) {
+    if (!expr || expr->isValueDependent() || expr->isTypeDependent()) return std::nullopt;
+    const auto val = expr->getIntegerConstantExpr(context);
+    if (!val) return std::nullopt;
+    if (val->isNegative()) return std::nullopt;
+    if (val->getActiveBits() > 64) return std::nullopt;
+    return val->getZExtValue();
+}
+
+std::optional<uint64_t> eval_raw_byte_op_length(ASTContext& context,
+                                                llvm::StringRef name,
+                                                const CallExpr* call) {
+    if (name == "fwrite") {
+        if (call->getNumArgs() < 3) return std::nullopt;
+        const auto sz = eval_nonneg_const_u64(context, call->getArg(1));
+        const auto cnt = eval_nonneg_const_u64(context, call->getArg(2));
+        if ((sz && *sz == 0) || (cnt && *cnt == 0)) return uint64_t{0};
+        if (!sz || !cnt) return std::nullopt;
+        if (*sz > std::numeric_limits<uint64_t>::max() / *cnt) {
+            return std::nullopt;
+        }
+        return (*sz) * (*cnt);
+    }
+    if (call->getNumArgs() < 3) return std::nullopt;
+    return eval_nonneg_const_u64(context, call->getArg(2));
 }
 
 // ============================================================================
@@ -9512,11 +10348,20 @@ public:
         } else if (name == "fwrite") {
             if (call->getNumArgs() >= 1) pad_arg_indices.push_back(0);
         }
-        for (unsigned idx : pad_arg_indices) {
-            const RecordDecl* rd = unwrap_raw_byte_ptr_to_record(context, call->getArg(idx));
-            if (rd && record_has_padding_bytes(context, rd)) {
-                report(call->getExprLoc(), call->getSourceRange(), kPaddingLeak, kWarnPaddingLeak);
-                break;
+        if (!pad_arg_indices.empty()) {
+            const std::optional<uint64_t> op_len = eval_raw_byte_op_length(context, name, call);
+            if (!op_len || *op_len > 0) {
+                for (unsigned idx : pad_arg_indices) {
+                    const RawByteRecordAccess access =
+                        unwrap_raw_byte_ptr_to_record(context, call->getArg(idx));
+                    if (access.rd &&
+                        record_has_padding_in_range(context, access.rd, access.byte_offset,
+                                                    op_len)) {
+                        report(call->getExprLoc(), call->getSourceRange(), kPaddingLeak,
+                               kWarnPaddingLeak);
+                        break;
+                    }
+                }
             }
         }
 

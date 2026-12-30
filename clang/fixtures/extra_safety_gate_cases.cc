@@ -14382,6 +14382,173 @@ int good_r38_std_optional_and_expected_ctors() {
     return sum;
 }
 
+// ============================================================================
+// Round 39 regression tests: PRRT_kwDOWaTJHM7Kcdhq
+// Preserve out-parameter reference aliases for mutable bool/pointer references
+// (lvalue and std::move/std::forward rvalue references) while independently
+// invalidating escaped local pointer aliases and boolean guards.
+// ============================================================================
+
+struct R39BoolPtrPair {
+    bool flag;
+    int* ptr;
+};
+
+struct R39BoolRRefHolder {
+    bool&& ref;
+};
+
+struct R39PtrRRefHolder {
+    int*&& ref;
+};
+
+// Safe cases (MUST NOT warn)
+
+void good_r39_bool_ptr_out_via_ref(SAFECPP_OUT_PARAM bool* out) {
+    bool& ref = *out;
+    ref = true;
+}
+
+void good_r39_bool_ref_out_via_ref(SAFECPP_OUT_PARAM bool& out) {
+    bool& ref = out;
+    ref = true;
+}
+
+void good_r39_ptr_ptr_out_via_ref(SAFECPP_OUT_PARAM int** out) {
+    int*& ref = *out;
+    ref = nullptr;
+}
+
+void good_r39_ptr_ref_out_via_ref(SAFECPP_OUT_PARAM int*& out) {
+    int*& ref = out;
+    ref = nullptr;
+}
+
+void good_r39_bool_out_via_chained_ref(SAFECPP_OUT_PARAM bool* out) {
+    bool& r1 = *out;
+    bool& r2 = r1;
+    r2 = true;
+}
+
+void good_r39_ptr_out_via_chained_ref(SAFECPP_OUT_PARAM int** out) {
+    int*& r1 = *out;
+    int*& r2 = r1;
+    r2 = nullptr;
+}
+
+void good_r39_bool_out_via_rvalue_ref(SAFECPP_OUT_PARAM bool* out) {
+    bool&& rr = std::move(*out);
+    rr = true;
+}
+
+void good_r39_ptr_out_via_rvalue_ref(SAFECPP_OUT_PARAM int** out) {
+    int*&& prr = std::move(*out);
+    prr = nullptr;
+}
+
+void good_r39_bool_out_via_forward_ref(SAFECPP_OUT_PARAM bool& out) {
+    bool&& rr = std::forward<bool>(out);
+    rr = true;
+}
+
+void good_r39_struct_field_bool_and_ptr_refs(SAFECPP_OUT_PARAM R39BoolPtrPair* a,
+                                             SAFECPP_OUT_PARAM R39BoolPtrPair* b) {
+    bool& fb = a->flag;
+    fb = true;
+    int*& fp = b->ptr;
+    fp = nullptr;
+}
+
+// Unsafe cases (MUST warn)
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_bool_ptr_out_ref_unwritten(SAFECPP_OUT_PARAM bool* out) {
+    bool& ref = *out;
+    (void)ref;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_ptr_ptr_out_ref_unwritten(SAFECPP_OUT_PARAM int** out) {
+    int*& ref = *out;
+    (void)ref;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_ptr_ptr_out_ref_deref_only(SAFECPP_OUT_PARAM int** out) {
+    int*& ref = *out;
+    *ref = 42;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_bool_out_rref_unwritten(SAFECPP_OUT_PARAM bool* out) {
+    bool&& rr = std::move(*out);
+    (void)rr;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_ptr_out_rref_unwritten(SAFECPP_OUT_PARAM int** out) {
+    int*&& prr = std::move(*out);
+    (void)prr;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_bool_out_rref_temp_write(SAFECPP_OUT_PARAM bool* out) {
+    bool&& rr = bool(*out);
+    rr = true;
+}
+
+bool bad_r39_bool_guard_escaped_by_lvalue_ref(SAFECPP_OUT_PARAM int* out) {
+    bool ok = r31_try_fill(out);
+    bool& r = ok;
+    r = true;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_ptr_alias_escaped_by_lvalue_ref(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* p = out;
+    int*& rp = p;
+    rp = &other;
+    *p = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_ptr_alias_escaped_by_rvalue_ref(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* p = out;
+    int*&& prr = std::move(p);
+    prr = &other;
+    *p = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_out_ptr_param_escaped_by_ref(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int*& ref = out;
+    ref = &other;
+    *out = 1;
+}
+
+bool bad_r39_agg_rref_escapes_bool_guard(SAFECPP_OUT_PARAM int* out) {
+    bool ok = r31_try_fill(out);
+    R39BoolRRefHolder h{std::move(ok)};
+    h.ref = true;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r39_agg_rref_escapes_ptr_alias(SAFECPP_OUT_PARAM int* out) {
+    int other = 0;
+    int* p = out;
+    R39PtrRRefHolder h{std::move(p)};
+    h.ref = &other;
+    *p = 1;
+}
+
+
 
 
 

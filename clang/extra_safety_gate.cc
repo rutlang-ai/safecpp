@@ -2336,6 +2336,25 @@ class OutParamAnalyzer {
         return e;
     }
 
+    static const Expr* unwrap_xvalue_move_or_forward(const Expr* expr) {
+        const Expr* cur = strip_lvalue_wrappers(expr);
+        const Expr* unwrapped = nullptr;
+        for (unsigned depth = 0; depth < 16; ++depth) {
+            const auto* call = dyn_cast_or_null<CallExpr>(cur);
+            if (!call) break;
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+                call->getNumArgs() != 1) {
+                break;
+            }
+            const llvm::StringRef name = callee->getName();
+            if (name != "move" && name != "forward") break;
+            unwrapped = call->getArg(0);
+            cur = strip_lvalue_wrappers(unwrapped);
+        }
+        return unwrapped;
+    }
+
     std::optional<unsigned> match_out_param_lvalue(const CfgState& state,
                                                    const Expr* expr,
                                                    unsigned depth = 0) const {
@@ -2344,7 +2363,7 @@ class OutParamAnalyzer {
         while (cur) {
             if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
                 if (const auto* v = dyn_cast<VarDecl>(dre->getDecl())) {
-                    if (v->getType()->isLValueReferenceType()) {
+                    if (v->getType()->isReferenceType()) {
                         const auto it = state.aliases.find(v->getCanonicalDecl());
                         if (it != state.aliases.end()) return it->second;
                     }
@@ -2416,7 +2435,7 @@ class OutParamAnalyzer {
             if (const auto* v = dyn_cast<VarDecl>(dre->getDecl())) {
                 const QualType vt = v->getType();
                 if (vt->isPointerType() ||
-                    (vt->isLValueReferenceType() && vt.getNonReferenceType()->isArrayType())) {
+                    (vt->isReferenceType() && vt.getNonReferenceType()->isArrayType())) {
                     const auto it = state.aliases.find(v->getCanonicalDecl());
                     if (it != state.aliases.end()) return it->second;
                 }
@@ -2856,11 +2875,11 @@ class OutParamAnalyzer {
                 if (idx >= inits.size()) break;
                 const Expr* init = inits[idx++];
                 const QualType ft = fd->getType().getCanonicalType();
-                if (ft->isLValueReferenceType() &&
+                if (ft->isReferenceType() &&
                     !ft.getNonReferenceType().isConstQualified() &&
                     ft.getNonReferenceType()->isPointerType()) {
                     escape_ptr_alias(state, init);
-                } else if (ft->isLValueReferenceType() &&
+                } else if (ft->isReferenceType() &&
                            !ft.getNonReferenceType().isConstQualified() &&
                            ft.getNonReferenceType()->isBooleanType()) {
                     escape_bool_var(state, init);
@@ -2985,16 +3004,19 @@ class OutParamAnalyzer {
                     !vt.getNonReferenceType().isConstQualified()) {
                     if (vt.getNonReferenceType()->isPointerType()) {
                         escape_ptr_alias(state, init);
-                        state.aliases.erase(cv);
                     } else if (vt.getNonReferenceType()->isBooleanType()) {
                         escape_bool_var(state, init);
-                        state.aliases.erase(cv);
-                    } else if (vt->isLValueReferenceType()) {
-                        if (const auto out_idx = match_out_param_lvalue(state, init)) {
-                            state.aliases[cv] = *out_idx;
-                        } else {
-                            state.aliases.erase(cv);
+                    }
+                    std::optional<unsigned> out_idx;
+                    if (vt->isLValueReferenceType()) {
+                        out_idx = match_out_param_lvalue(state, init);
+                    } else if (vt->isRValueReferenceType()) {
+                        if (const Expr* moved = unwrap_xvalue_move_or_forward(init)) {
+                            out_idx = match_out_param_lvalue(state, moved);
                         }
+                    }
+                    if (out_idx) {
+                        state.aliases[cv] = *out_idx;
                     } else {
                         state.aliases.erase(cv);
                     }

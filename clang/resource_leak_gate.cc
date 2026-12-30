@@ -1524,7 +1524,7 @@ bool eval_int_const_expr(const Expr* expr, ASTContext& ctx, int64_t& out) {
     if (expr->EvaluateAsInt(res, ctx)) {
         const llvm::APSInt val = res.Val.getInt();
         if (val.isSignedIntN(64)) {
-            out = val.getSExtValue();
+            out = val.getExtValue();
             return true;
         }
     }
@@ -2946,6 +2946,10 @@ public:
             consumed_inits.insert(die);
             return;
         }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            consumed_inits.insert(dae);
+            return;
+        }
         if (const auto* cond = dyn_cast<ConditionalOperator>(expr)) {
             mark_consumed_expr(cond->getTrueExpr());
             mark_consumed_expr(cond->getFalseExpr());
@@ -3782,6 +3786,8 @@ class ResourceLeakGateVisitor : public RecursiveASTVisitor<ResourceLeakGateVisit
         current_consumed_ctor_fields = nullptr;
     const llvm::DenseMap<const CXXRecordDecl*, LambdaCaptureSummary>* current_lambda_summaries =
         nullptr;
+    const CXXDefaultArgExpr* current_default_arg = nullptr;
+    llvm::SmallPtrSet<const Expr*, 4> active_default_args;
     mutable std::unordered_map<const CXXConstructorDecl*, CtorParamSummary> ctor_param_cache;
 
 public:
@@ -3850,11 +3856,23 @@ private:
         return h;
     }
 
+    SourceLocation default_arg_loc(const CXXDefaultArgExpr* dae) const {
+        if (!dae) return SourceLocation();
+        return dae->getUsedLocation().isValid() ? dae->getUsedLocation() : dae->getBeginLoc();
+    }
+
     void emit_key(SourceLocation loc,
                   DiagKind kind,
                   llvm::StringRef message,
                   uint64_t key_id,
                   SourceRange range = SourceRange()) {
+        if (current_default_arg) {
+            const SourceLocation override_loc = default_arg_loc(current_default_arg);
+            if (override_loc.isValid()) {
+                loc = override_loc;
+                range = SourceRange();
+            }
+        }
         if (!safecpp_plugin::is_in_scope(context, checkout, loc)) return;
         const auto& sm = context.getSourceManager();
         const SourceLocation exp = sm.getExpansionLoc(loc);
@@ -4197,6 +4215,37 @@ private:
             const Expr* lhs = bin->getLHS();
             const Expr* rhs = bin->getRHS();
 
+            // Compose equality/inequality comparisons of a boolean guard expression against a
+            // boolean/0/1 literal (e.g., `ok == false`, `ok != true`, `false == ok`, `(!ok) == 1`).
+            if (op == BO_EQ || op == BO_NE) {
+                auto try_bool_guard_cmp = [&](const Expr* guard_expr,
+                                              const Expr* const_expr) -> bool {
+                    const Expr* stripped = strip_wrappers(guard_expr);
+                    if (!stripped || stripped->getType().isNull() ||
+                        !stripped->getType()->isBooleanType()) {
+                        return false;
+                    }
+                    int64_t cval = 0;
+                    if (!eval_int_const(const_expr, cval) || (cval != 0 && cval != 1)) {
+                        return false;
+                    }
+                    GuardInfo inner;
+                    if (!extract_guard(stripped, fn, state, inner)) {
+                        return false;
+                    }
+                    const bool cmp_true = (cval == 1);
+                    const bool flip = (op == BO_EQ) ? !cmp_true : cmp_true;
+                    out = inner;
+                    if (flip != negate) {
+                        out.true_means_valid = !out.true_means_valid;
+                    }
+                    return true;
+                };
+                if (try_bool_guard_cmp(lhs, rhs) || try_bool_guard_cmp(rhs, lhs)) {
+                    return true;
+                }
+            }
+
             bool cmp_direct_call = false;
             const Slot* slot = extract_checked_slot(lhs, fn, &state, &cmp_direct_call);
             const Expr* other = rhs;
@@ -4228,7 +4277,7 @@ private:
                         true_is_valid = true;
                     }
                 }
-            } else if (slot->type->isIntegerType()) {
+            } else if (slot->type->isIntegerType() && !slot->type->isBooleanType()) {
                 int64_t cval = 0;
                 if (eval_int_const(other, cval)) {
                     if (cval == 0) {
@@ -4458,6 +4507,10 @@ private:
             return;
         }
         if (isa<ConditionalOperator>(expr)) {
+            return;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(expr)) {
+            escape_return_expr(dae->getExpr(), fn, state, diagnose);
             return;
         }
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr)) {
@@ -4939,6 +4992,17 @@ private:
             return res;
         }
 
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(rhs)) {
+            const Expr* inner = dae->getExpr();
+            if (!inner) return {};
+            llvm::SmallPtrSet<const Expr*, 8> local_visited;
+            auto* visited = visited_default_inits ? visited_default_inits : &local_visited;
+            if (!visited->insert(inner).second) return {};
+            const RhsInfo res = compute_rhs(inner, fn, state, depth + 1, visited, init_ctx);
+            visited->erase(inner);
+            return res;
+        }
+
         if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(rhs)) {
             if (!cast_expr->getType()->isVoidType() && !is_boolean_converting_cast(cast_expr)) {
                 return compute_rhs(cast_expr->getSubExpr(), fn, state, depth + 1,
@@ -5127,6 +5191,13 @@ private:
         }
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
+            bool cond_val = false;
+            if (cond->getCond() && !cond->getCond()->isValueDependent() &&
+                !cond->getCond()->HasSideEffects(context) &&
+                cond->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                return compute_rhs(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(), fn,
+                                   state, depth + 1, visited_default_inits, init_ctx);
+            }
             const RhsInfo t = compute_rhs(cond->getTrueExpr(), fn, state, depth + 1,
                                           visited_default_inits, init_ctx);
             const RhsInfo f = compute_rhs(cond->getFalseExpr(), fn, state, depth + 1,
@@ -5414,6 +5485,17 @@ private:
             visited->erase(inner);
             return res;
         }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(rhs)) {
+            const Expr* inner = dae->getExpr();
+            if (!inner) return false;
+            llvm::SmallPtrSet<const Expr*, 8> local_visited;
+            auto* visited = visited_default_inits ? visited_default_inits : &local_visited;
+            if (!visited->insert(inner).second) return false;
+            const bool res = collect_aggregate_rhs(inner, fn, state, prefix, out, depth + 1,
+                                                   visited, visited_ctors, init_ctx);
+            visited->erase(inner);
+            return res;
+        }
         if (const auto* ivi = dyn_cast<ImplicitValueInitExpr>(rhs)) {
             if (const CXXRecordDecl* rec = ivi->getType()->getAsCXXRecordDecl();
                 rec && !is_raii_class(rec) && !rec->isLambda()) {
@@ -5448,6 +5530,14 @@ private:
                                          visited_default_inits, visited_ctors, init_ctx);
         }
         if (const auto* cond = dyn_cast<ConditionalOperator>(rhs)) {
+            bool cond_val = false;
+            if (cond->getCond() && !cond->getCond()->isValueDependent() &&
+                !cond->getCond()->HasSideEffects(context) &&
+                cond->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                return collect_aggregate_rhs(cond_val ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                             fn, state, prefix, out, depth + 1,
+                                             visited_default_inits, visited_ctors, init_ctx);
+            }
             llvm::SmallVector<FieldStep, 4> empty_prefix;
             llvm::SmallVector<SubSlotRhs, 4> t_subs;
             llvm::SmallVector<SubSlotRhs, 4> f_subs;
@@ -6580,6 +6670,77 @@ private:
         eval_stmt(arg, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls, false);
     }
 
+    void eval_default_arg(const CXXDefaultArgExpr* dae,
+                          const FunctionDecl* fn,
+                          CfgState& state,
+                          bool diagnose,
+                          bool in_comparison) {
+        if (!dae) return;
+        const Expr* inner = dae->getExpr();
+        if (!inner || active_default_args.size() >= 8) return;
+        if (!active_default_args.insert(inner).second) return;
+        struct ActiveGuard {
+            llvm::SmallPtrSetImpl<const Expr*>& set;
+            const Expr* expr;
+            ~ActiveGuard() { set.erase(expr); }
+        } active_guard{active_default_args, inner};
+
+        const bool dae_consumed = current_consumed_inits && current_consumed_inits->count(dae);
+
+        llvm::DenseSet<const Stmt*> local_unevaluated;
+        UnevaluatedStmtCollector(local_unevaluated).TraverseStmt(const_cast<Expr*>(inner));
+
+        llvm::DenseSet<const CallExpr*> local_consumed_calls;
+        llvm::DenseSet<const Stmt*> local_consumed_inits;
+        llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>
+            local_consumed_ctor_fields;
+        llvm::DenseSet<const Stmt*> local_release_arg_commas;
+        ConsumedAcquirerCollector local_collector(
+            context, fn, *current_slots, ctor_param_cache, local_consumed_calls,
+            local_consumed_inits, local_consumed_ctor_fields, local_release_arg_commas,
+            local_unevaluated);
+        local_collector.TraverseStmt(const_cast<Expr*>(inner));
+        if (dae_consumed) {
+            local_collector.mark_consumed_expr(inner);
+        }
+
+        const CXXDefaultArgExpr* prev_default_arg = current_default_arg;
+        const llvm::DenseSet<const Stmt*>* prev_escaped = current_escaped_cond_exprs;
+        const llvm::DenseSet<const Stmt*>* prev_rel_commas = current_release_arg_commas;
+        const llvm::DenseSet<const Stmt*>* prev_consumed_inits = current_consumed_inits;
+        const llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>*
+            prev_consumed_ctor_fields = current_consumed_ctor_fields;
+        struct ScopeRestore {
+            ResourceLeakGateVisitor& self;
+            const CXXDefaultArgExpr* prev_default_arg;
+            const llvm::DenseSet<const Stmt*>* prev_escaped;
+            const llvm::DenseSet<const Stmt*>* prev_rel_commas;
+            const llvm::DenseSet<const Stmt*>* prev_consumed_inits;
+            const llvm::DenseMap<const CXXConstructExpr*, llvm::SmallVector<const FieldDecl*, 2>>*
+                prev_consumed_ctor_fields;
+            ~ScopeRestore() {
+                self.current_default_arg = prev_default_arg;
+                self.current_escaped_cond_exprs = prev_escaped;
+                self.current_release_arg_commas = prev_rel_commas;
+                self.current_consumed_inits = prev_consumed_inits;
+                self.current_consumed_ctor_fields = prev_consumed_ctor_fields;
+            }
+        } restore{*this, prev_default_arg, prev_escaped, prev_rel_commas, prev_consumed_inits,
+                  prev_consumed_ctor_fields};
+
+        if (!current_default_arg) {
+            current_default_arg = dae;
+        }
+        current_escaped_cond_exprs = nullptr;
+        current_release_arg_commas = &local_release_arg_commas;
+        current_consumed_inits = &local_consumed_inits;
+        current_consumed_ctor_fields = &local_consumed_ctor_fields;
+
+        const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+        eval_stmt(inner, fn, state, diagnose, empty_cfg_stmts, local_unevaluated,
+                  local_consumed_calls, /*is_root=*/true, in_comparison);
+    }
+
     // Evaluate a statement/expression in CFG order.
     // `is_root` is true for the top-level CFGStmt being evaluated; subexpressions that are
     // themselves in `cfg_stmts` were already evaluated by the CFG and are not re-evaluated.
@@ -6731,6 +6892,16 @@ private:
             const bool is_cmp = bin->isComparisonOp() || bin->isLogicalOp();
             eval_stmt(bin->getLHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, is_cmp);
+            if (bin->isLogicalOp() && !bin->getLHS()->isValueDependent() &&
+                !bin->getLHS()->HasSideEffects(context)) {
+                bool lhs_val = false;
+                if (bin->getLHS()->EvaluateAsBooleanCondition(lhs_val, context)) {
+                    if ((bin->getOpcode() == BO_LAnd && !lhs_val) ||
+                        (bin->getOpcode() == BO_LOr && lhs_val)) {
+                        return;
+                    }
+                }
+            }
             eval_stmt(bin->getRHS(), fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                       false, is_cmp);
             return;
@@ -6865,8 +7036,10 @@ private:
                         resolve_existing_adopted_fd_slot(arg0, fn, state, needs_temp_slot)) {
                     check_use_after_close(fd_slot, arg0->getBeginLoc(), state, diagnose);
                 } else if (needs_temp_slot && consumed_calls.count(call)) {
+                    const Expr* temp_loc_expr =
+                        current_default_arg ? static_cast<const Expr*>(current_default_arg) : arg0;
                     const Slot* temp_slot =
-                        current_slots->get_temp_fd(call, arg0, context.IntTy);
+                        current_slots->get_temp_fd(call, temp_loc_expr, context.IntTy);
                     if (state.get_slot(temp_slot).may_be_open() && diagnose) {
                         emit_slot(temp_slot->temp_expr->getBeginLoc(), DiagKind::Leak, kDiagLeak,
                                   temp_slot);
@@ -7246,6 +7419,44 @@ private:
             return;
         }
 
+        // Default argument expression: `CXXDefaultArgExpr::children()` is empty and the caller's
+        // CFG does not expand `getExpr()`, so explicitly unwrap and evaluate it at the call site.
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+            eval_default_arg(dae, fn, state, diagnose, in_comparison);
+            return;
+        }
+
+        // Conditional operator (`cond ? t : f`): prune constant-boolean dead branches and
+        // fork/join state when evaluating inline outside the CFG (e.g. inside default arguments).
+        if (const auto* cond_op = dyn_cast<ConditionalOperator>(s)) {
+            bool cond_val = false;
+            if (cond_op->getCond() && !cond_op->getCond()->isValueDependent() &&
+                !cond_op->getCond()->HasSideEffects(context) &&
+                cond_op->getCond()->EvaluateAsBooleanCondition(cond_val, context)) {
+                eval_stmt(cond_val ? cond_op->getTrueExpr() : cond_op->getFalseExpr(), fn, state,
+                          diagnose, cfg_stmts, unevaluated, consumed_calls, false, in_comparison);
+                return;
+            }
+            eval_stmt(cond_op->getCond(), fn, state, diagnose, cfg_stmts, unevaluated,
+                      consumed_calls, false, true);
+            if (!current_default_arg) {
+                eval_stmt(cond_op->getTrueExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+                eval_stmt(cond_op->getFalseExpr(), fn, state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+            } else {
+                CfgState t_state = state;
+                CfgState f_state = state;
+                eval_stmt(cond_op->getTrueExpr(), fn, t_state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+                eval_stmt(cond_op->getFalseExpr(), fn, f_state, diagnose, cfg_stmts, unevaluated,
+                          consumed_calls, false, in_comparison);
+                state = std::move(t_state);
+                state.join_from(f_state);
+            }
+            return;
+        }
+
         // Default member initializer expression inside a discarded aggregate temporary.
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
             if (diagnose && (!current_consumed_inits || !current_consumed_inits->count(die))) {
@@ -7300,7 +7511,8 @@ private:
                     sub = strip_wrappers(fcast->getSubExpr());
                 }
                 if (sub && (isa<InitListExpr>(sub) || isa<CXXConstructExpr>(sub) ||
-                            isa<CXXDefaultInitExpr>(sub))) {
+                            isa<CXXDefaultInitExpr>(sub) || isa<CallExpr>(sub) ||
+                            isa<CXXDefaultArgExpr>(sub))) {
                     eval_stmt(sub, fn, state, diagnose, cfg_stmts, unevaluated, consumed_calls,
                               false, true);
                 }

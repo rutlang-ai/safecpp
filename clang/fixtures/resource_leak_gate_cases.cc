@@ -7161,3 +7161,303 @@ void bad_r19_user_dup_assign_leaks_src() {
     b = a;
     if (b.fd >= 0) close(b.fd);
 }  // expected-warning {{resource handle leaked without release}}
+
+// --- 9q. Saved boolean guards in equality comparisons & default argument acquisitions (round 20) ---
+
+void ok_r20_bool_guard_equality_comparisons(bool cond) {
+    {
+        // Exact Codex repro: ok == false
+        int fd = open("a", 0);
+        bool ok = fd >= 0;
+        if (ok == false) return;
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = fd >= 0;
+        if (ok == true) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = fd >= 0;
+        if (ok != false) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("d", 0);
+        bool ok = fd >= 0;
+        if (ok != true) return;
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        bool ok = fd >= 0;
+        if (false == ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("f", 0);
+        bool ok = fd >= 0;
+        if (true == ok) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("g", 0);
+        bool ok = fd >= 0;
+        if (false != ok) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("h", 0);
+        bool ok = fd >= 0;
+        if (true != ok) return;
+        close(fd);
+    }
+    {
+        int fd = open("i", 0);
+        bool ok = fd >= 0;
+        if (ok == 0) return;
+        close(fd);
+    }
+    {
+        int fd = open("j", 0);
+        bool ok = fd >= 0;
+        if (ok != 0) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("k", 0);
+        bool ok = fd >= 0;
+        if (ok == 1) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("l", 0);
+        bool ok = fd >= 0;
+        if (ok != 1) return;
+        close(fd);
+    }
+    {
+        int fd = open("m", 0);
+        bool ok = fd >= 0;
+        if ((!ok) == true) return;
+        close(fd);
+    }
+    {
+        int fd = open("n", 0);
+        bool ok = fd >= 0;
+        if ((!ok) == false) {
+            close(fd);
+        }
+    }
+    {
+        int fd = open("o", 0);
+        bool ok = fd >= 0;
+        if (!(ok == true)) return;
+        close(fd);
+    }
+    {
+        // Chained saved boolean guard via equality comparison.
+        int fd = open("p", 0);
+        bool ok = fd >= 0;
+        bool bad = (ok == false);
+        if (bad) return;
+        close(fd);
+    }
+    {
+        int fd = open("q", 0);
+        bool ok = fd >= 0;
+        bool bad = (ok == false);
+        bool ok2 = (bad == false);
+        if (!ok2) return;
+        close(fd);
+    }
+    {
+        // Compound && containing ok == true.
+        int fd = open("r", 0);
+        bool ok = fd >= 0;
+        if (ok == true && cond) {
+            close(fd);
+            return;
+        }
+        if (ok == true) {
+            close(fd);
+        }
+    }
+    {
+        // Pointer resource guard compared with boolean literal.
+        FILE* f = fopen("s", "r");
+        bool ok = (f != nullptr);
+        if (ok == false) return;
+        fclose(f);
+    }
+    {
+        // Direct comparison wrapped in boolean equality.
+        int fd = open("t", 0);
+        if ((fd >= 0) == false) return;
+        close(fd);
+    }
+    {
+        // Non-boolean integer comparisons continue to work identically.
+        int fd = open("u", 0);
+        if (fd == -1) return;
+        close(fd);
+    }
+}
+
+void bad_r20_bool_guard_equality_comparisons(bool cond) {
+    {
+        int fd = open("a", 0);
+        bool ok = fd >= 0;
+        if (ok == true) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("b", 0);
+        bool ok = fd >= 0;
+        if (ok != false) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("c", 0);
+        bool ok = fd >= 0;
+        if (ok == false) {
+            close(fd);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        int fd = open("d", 0);
+        bool ok = fd >= 0;
+        bool bad = (ok == false);
+        if (!bad) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        int fd = open("e", 0);
+        bool ok = fd >= 0;
+        if (ok == false || cond) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        // Comparing a bool guard against a runtime integer must not refine fd to invalid.
+        int fd = open("f", 0);
+        bool ok = fd >= 0;
+        int runtime_val = cond ? 1 : 0;
+        if (ok == runtime_val) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+    {
+        // Non-boolean fd == 0 (stdin is valid) must still warn on early return.
+        int fd = open("g", 0);
+        if (fd == 0) return;  // expected-warning {{resource handle leaked without release}}
+        close(fd);
+    }
+}
+
+extern bool ext_cond_r20();
+
+void ignore_r20(int = open("a", 0)) {}
+void never_called_r20(int = open("a", 0)) {}
+void ignore_file_r20(FILE* = fopen("a", "r")) {}
+void ignore_second_r20(int, FILE* = fopen("a", "r")) {}
+void ignore_cond_r20(int = ext_cond_r20() ? open("a", 0) : -1) {}
+void ignore_dead_branch_r20(int = false ? open("a", 0) : -1) {}
+void ignore_self_close_r20(int = (close(open("a", 0)), 0)) {}
+void ignore_uneval_r20(int = (int)sizeof(open("a", 0))) {}
+void ignore_fdopen_r20(FILE* = fdopen(open("a", 0), "r")) {}
+
+int helper_default_r20(int = open("a", 0)) { return 0; }
+void outer_default_r20(int = helper_default_r20()) {}
+
+void escape_default_r20(int fd [[clang::annotate("safecpp.escape_resource:fd")]] = open("a", 0)) {
+    (void)fd;
+}
+
+void release_default_r20(int fd [[clang::annotate("safecpp.release_resource:fd")]] = open("a", 0)) {
+    if (fd >= 0) close(fd);
+}
+
+void escape_comma_default_r20(
+    int fd [[clang::annotate("safecpp.escape_resource:fd")]] = (open("a", 0), open("b", 0))) {
+    (void)fd;
+}
+
+void ignore_ref_r20(const int& = open("a", 0)) {}
+void ignore_long_r20(long = open("a", 0)) {}
+
+struct MethodDefaultR20 {
+    void m(int = open("a", 0)) {}
+};
+
+struct RaiiDefaultGuardR20 {
+    int fd;
+    explicit RaiiDefaultGuardR20(int f = open("a", 0)) : fd(f) {}
+    ~RaiiDefaultGuardR20() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct RawBoxDefaultR20 {
+    int fd;
+    explicit RawBoxDefaultR20(int f = open("a", 0)) : fd(f) {}
+};
+
+void ok_r20_default_arg_safe_cases() {
+    // Explicitly passing a non-acquiring arg overrides the default.
+    ignore_r20(-1);
+    ignore_file_r20(nullptr);
+    ignore_second_r20(1, nullptr);
+
+    // Escaping / releasing parameters consume the default acquisition.
+    escape_default_r20();
+    release_default_r20();
+
+    // RAII constructor consumes the default acquisition.
+    RaiiDefaultGuardR20 g;
+    (void)g;
+    (void)RaiiDefaultGuardR20();
+
+    // Non-RAII struct constructor tracks default acquisition in field and closes cleanly.
+    RawBoxDefaultR20 b;
+    if (b.fd >= 0) close(b.fd);
+
+    // Default arg that closes its own acquisition, has a dead constant branch, or is unevaluated.
+    ignore_self_close_r20();
+    ignore_dead_branch_r20();
+    ignore_uneval_r20();
+}
+
+void bad_r20_default_arg_leaks(MethodDefaultR20& obj) {
+    // Exact Codex repro + repeated call sites must each warn at their own call site.
+    ignore_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_file_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_second_r20(1);  // expected-warning {{resource handle leaked without release}}
+    obj.m();  // expected-warning {{resource handle leaked without release}}
+    outer_default_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_cond_r20();  // expected-warning {{resource handle leaked without release}}
+    escape_comma_default_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_fdopen_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_ref_r20();  // expected-warning {{resource handle leaked without release}}
+    ignore_long_r20();  // expected-warning {{resource handle leaked without release}}
+
+    auto lam = [](int = open("a", 0)) {};
+    lam();  // expected-warning {{resource handle leaked without release}}
+
+    // Consuming RawBoxDefaultR20 in one statement must not suppress a discarded temporary's leak.
+    RawBoxDefaultR20 b;
+    if (b.fd >= 0) close(b.fd);
+    (void)RawBoxDefaultR20();  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r20_default_arg_raw_box_unclosed() {
+    RawBoxDefaultR20 b;
+    (void)b;
+}  // expected-warning {{resource handle leaked without release}}

@@ -19596,6 +19596,513 @@ int good_r52_const_custom_opt_container_readonly_iteration(const R52VecProbe cp,
     return sum;
 }
 
+// ---------------------------------------------------------------------------
+// 8zzz. Round-53: ADL comparison side effects on std iterators, smart pointers,
+//       and containers inside std::optional / wrappers and direct comparisons
+// ---------------------------------------------------------------------------
+
+namespace r53_model {
+
+inline std::optional<int> g;
+
+#if !defined(_LIBCPP_VERSION)
+// 1. Exact Codex reproducer (libstdc++): ADL operator== on std::vector<Tag>::iterator.
+struct Tag {};
+bool operator==(const std::vector<Tag>::iterator&, const std::vector<Tag>::iterator&) {
+    g.reset();
+    return true;
+}
+#endif
+
+// 1b. Direct non-const iterator == iterator (beats both libstdc++ and libc++ hidden friends).
+struct DirectTag {};
+bool operator==(std::vector<DirectTag>::iterator&, std::vector<DirectTag>::iterator&) {
+    g.reset();
+    return true;
+}
+
+// 2. ADL operator!= on std::vector<NeTag>::iterator (portable across libstdc++ and libc++).
+struct NeTag {};
+bool operator!=(const std::vector<NeTag>::iterator&, const std::vector<NeTag>::iterator&) {
+    g.reset();
+    return false;
+}
+
+// 3. ADL operator< on std::vector<LtTag>::iterator.
+struct LtTag {};
+bool operator<(const std::vector<LtTag>::iterator&, const std::vector<LtTag>::iterator&) {
+    g.reset();
+    return false;
+}
+
+// 4. ADL operator<=> on std::vector<SpaceTag>::iterator.
+struct SpaceTag {};
+std::strong_ordering operator<=>(const std::vector<SpaceTag>::iterator&,
+                                 const std::vector<SpaceTag>::iterator&) {
+    g.reset();
+    return std::strong_ordering::equal;
+}
+
+// 5. ADL on const_iterator and heterogeneous iterator vs const_iterator.
+struct ConstIterTag {};
+bool operator!=(const std::vector<ConstIterTag>::const_iterator&,
+                const std::vector<ConstIterTag>::const_iterator&) {
+    g.reset();
+    return false;
+}
+
+struct HetIterTag {};
+bool operator==(const std::vector<HetIterTag>::iterator&,
+                const std::vector<HetIterTag>::const_iterator&) {
+    g.reset();
+    return true;
+}
+
+// 6. ADL operator== directly on std::reverse_iterator<std::vector<RevTag>::iterator>.
+struct RevTag {};
+bool operator==(const std::reverse_iterator<std::vector<RevTag>::iterator>&,
+                const std::reverse_iterator<std::vector<RevTag>::iterator>&) {
+    g.reset();
+    return true;
+}
+
+// 7. ADL operator!= on std::list<ListTag>::iterator and operator< on std::deque<DequeTag>::iterator.
+struct ListTag {};
+bool operator!=(const std::list<ListTag>::iterator&, const std::list<ListTag>::iterator&) {
+    g.reset();
+    return false;
+}
+
+struct DequeTag {};
+bool operator<(const std::deque<DequeTag>::iterator&, const std::deque<DequeTag>::iterator&) {
+    g.reset();
+    return false;
+}
+
+// 8. Hidden friend operator!= inside Tag (associated class of vector<FriendTag>::iterator).
+struct FriendTag {
+    friend bool operator!=(const std::vector<FriendTag>::iterator&,
+                           const std::vector<FriendTag>::iterator&) {
+        g.reset();
+        return false;
+    }
+};
+
+// 9. ADL operator== on std::unique_ptr, std::shared_ptr, std::vector, and unique_ptr vs nullptr_t.
+struct UniqueTag {};
+bool operator==(const std::unique_ptr<UniqueTag>&, const std::unique_ptr<UniqueTag>&) {
+    g.reset();
+    return true;
+}
+
+struct UniqueNullTag {};
+bool operator==(const std::unique_ptr<UniqueNullTag>&, std::nullptr_t) {
+    g.reset();
+    return true;
+}
+
+struct SharedTag {};
+bool operator==(const std::shared_ptr<SharedTag>&, const std::shared_ptr<SharedTag>&) {
+    g.reset();
+    return true;
+}
+
+struct VecTag {
+    int v = 0;
+    auto operator<=>(const VecTag&) const = default;
+};
+bool operator==(const std::vector<VecTag>&, const std::vector<VecTag>&) {
+    g.reset();
+    return true;
+}
+
+}  // namespace r53_model
+
+// 10. Using-declaration (`using impl::operator!=;` / `using impl::operator==;`) for non-template
+//     and template ADL operators.
+namespace r53_using_ns {
+struct Tag {};
+}  // namespace r53_using_ns
+namespace r53_using_impl {
+bool operator!=(const std::vector<r53_using_ns::Tag>::iterator&,
+                const std::vector<r53_using_ns::Tag>::iterator&) {
+    r53_model::g.reset();
+    return false;
+}
+}  // namespace r53_using_impl
+namespace r53_using_ns {
+using r53_using_impl::operator!=;
+}  // namespace r53_using_ns
+
+namespace r53_using_tmpl_ns {
+struct Tag {};
+}  // namespace r53_using_tmpl_ns
+namespace r53_using_tmpl_impl {
+template <class It>
+bool operator==(const std::reverse_iterator<It>&, const std::reverse_iterator<It>&) {
+    r53_model::g.reset();
+    return true;
+}
+}  // namespace r53_using_tmpl_impl
+namespace r53_using_tmpl_ns {
+using r53_using_tmpl_impl::operator==;
+}  // namespace r53_using_tmpl_ns
+
+// 11. Inline namespace ADL lookup.
+namespace r53_inline_ns {
+inline namespace v1 {
+struct Tag {};
+}  // namespace v1
+bool operator!=(const std::vector<v1::Tag>::iterator&, const std::vector<v1::Tag>::iterator&) {
+    r53_model::g.reset();
+    return false;
+}
+}  // namespace r53_inline_ns
+
+// 12. Plain namespace with NO custom comparison operators (negative control).
+namespace r53_plain {
+struct PlainTag {
+    int v = 0;
+    auto operator<=>(const PlainTag&) const = default;
+};
+}  // namespace r53_plain
+
+// Positive cases (MUST warn on unchecked *r53_model::g):
+
+#if !defined(_LIBCPP_VERSION)
+int bad_r53_codex_optional_vec_iter_eq() {
+    std::vector<r53_model::Tag> v(1);
+    std::optional<std::vector<r53_model::Tag>::iterator> a = v.begin();
+    std::optional<std::vector<r53_model::Tag>::iterator> b = v.begin();
+    r53_model::g.emplace(1);
+    (void)(a == b);
+    return *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+#endif
+
+int bad_r53_optional_vec_iter_ne_and_ordering() {
+    int sum = 0;
+#if !defined(_LIBCPP_VERSION)
+    {
+        std::vector<r53_model::Tag> v(1);
+        std::optional<std::vector<r53_model::Tag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::Tag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+#endif
+    {
+        std::vector<r53_model::NeTag> v(1);
+        std::optional<std::vector<r53_model::NeTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::NeTag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::vector<r53_model::LtTag> v(1);
+        std::optional<std::vector<r53_model::LtTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::LtTag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a < b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::vector<r53_model::SpaceTag> v(1);
+        std::optional<std::vector<r53_model::SpaceTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::SpaceTag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a <=> b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::vector<r53_model::SpaceTag> v(1);
+        std::optional<std::vector<r53_model::SpaceTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::SpaceTag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a < b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r53_optional_const_rev_move_list_deque_iterators() {
+    int sum = 0;
+    {
+        std::vector<r53_model::ConstIterTag> v(1);
+        std::optional<std::vector<r53_model::ConstIterTag>::const_iterator> a = v.cbegin();
+        std::optional<std::vector<r53_model::ConstIterTag>::const_iterator> b = v.cbegin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::vector<r53_model::HetIterTag> v(1);
+        std::optional<std::vector<r53_model::HetIterTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::HetIterTag>::const_iterator> b = v.cbegin();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Underlying vector<NeTag>::iterator has ADL operator!=; reverse_iterator delegates to base().
+        std::vector<r53_model::NeTag> v(1);
+        std::optional<std::reverse_iterator<std::vector<r53_model::NeTag>::iterator>> a = v.rbegin();
+        std::optional<std::reverse_iterator<std::vector<r53_model::NeTag>::iterator>> b = v.rbegin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Direct reverse_iterator != reverse_iterator delegating to base() with ADL operator!=.
+        std::vector<r53_model::NeTag> v(1);
+        auto ra = v.rbegin();
+        auto rb = v.rbegin();
+        r53_model::g.emplace(1);
+        (void)(ra != rb);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // move_iterator delegating to base() with ADL operator!=.
+        std::vector<r53_model::NeTag> v(1);
+        std::optional<std::move_iterator<std::vector<r53_model::NeTag>::iterator>> a =
+            std::make_move_iterator(v.begin());
+        std::optional<std::move_iterator<std::vector<r53_model::NeTag>::iterator>> b =
+            std::make_move_iterator(v.begin());
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // ADL operator== directly on reverse_iterator<vector<RevTag>::iterator>.
+        std::vector<r53_model::RevTag> v(1);
+        std::optional<std::reverse_iterator<std::vector<r53_model::RevTag>::iterator>> a =
+            v.rbegin();
+        std::optional<std::reverse_iterator<std::vector<r53_model::RevTag>::iterator>> b =
+            v.rbegin();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Heterogeneous reverse_iterator<iterator> vs reverse_iterator<const_iterator>.
+        std::vector<r53_model::HetIterTag> v(1);
+        std::optional<std::reverse_iterator<std::vector<r53_model::HetIterTag>::iterator>> a =
+            v.rbegin();
+        std::optional<std::reverse_iterator<std::vector<r53_model::HetIterTag>::const_iterator>> b =
+            v.crbegin();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::list<r53_model::ListTag> l(1);
+        std::optional<std::list<r53_model::ListTag>::iterator> a = l.begin();
+        std::optional<std::list<r53_model::ListTag>::iterator> b = l.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::deque<r53_model::DequeTag> d(1);
+        std::optional<std::deque<r53_model::DequeTag>::iterator> a = d.begin();
+        std::optional<std::deque<r53_model::DequeTag>::iterator> b = d.begin();
+        r53_model::g.emplace(1);
+        (void)(a < b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r53_direct_iter_and_using_inline_friend_adl() {
+    int sum = 0;
+    {
+        // Direct it1 == it2 selecting r53_model::operator==.
+        std::vector<r53_model::DirectTag> v(1);
+        auto it1 = v.begin();
+        auto it2 = v.begin();
+        r53_model::g.emplace(1);
+        (void)(it1 == it2);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Direct it1 != it2 rewritten to r53_model::operator==.
+        std::vector<r53_model::DirectTag> v(1);
+        auto it1 = v.begin();
+        auto it2 = v.begin();
+        r53_model::g.emplace(1);
+        (void)(it1 != it2);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Optional vs value comparison (a != it).
+        std::vector<r53_model::NeTag> v(1);
+        std::optional<std::vector<r53_model::NeTag>::iterator> a = v.begin();
+        auto it = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != it);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Hidden friend inside associated class FriendTag.
+        std::vector<r53_model::FriendTag> v(1);
+        std::optional<std::vector<r53_model::FriendTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_model::FriendTag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // using r53_using_impl::operator!=; (non-template).
+        std::vector<r53_using_ns::Tag> v(1);
+        std::optional<std::vector<r53_using_ns::Tag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_using_ns::Tag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // using r53_using_tmpl_impl::operator==; (template).
+        std::vector<r53_using_tmpl_ns::Tag> v(1);
+        std::optional<std::reverse_iterator<std::vector<r53_using_tmpl_ns::Tag>::iterator>> a =
+            v.rbegin();
+        std::optional<std::reverse_iterator<std::vector<r53_using_tmpl_ns::Tag>::iterator>> b =
+            v.rbegin();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        // Inline namespace ADL lookup.
+        std::vector<r53_inline_ns::Tag> v(1);
+        std::optional<std::vector<r53_inline_ns::Tag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_inline_ns::Tag>::iterator> b = v.begin();
+        r53_model::g.emplace(1);
+        (void)(a != b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r53_optional_smart_ptr_and_container_adl() {
+    int sum = 0;
+    {
+        std::optional<std::unique_ptr<r53_model::UniqueTag>> a =
+            std::make_unique<r53_model::UniqueTag>();
+        std::optional<std::unique_ptr<r53_model::UniqueTag>> b =
+            std::make_unique<r53_model::UniqueTag>();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<std::unique_ptr<r53_model::UniqueNullTag>> a =
+            std::make_unique<r53_model::UniqueNullTag>();
+        r53_model::g.emplace(1);
+        (void)(a == nullptr);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<std::shared_ptr<r53_model::SharedTag>> a =
+            std::make_shared<r53_model::SharedTag>();
+        std::optional<std::shared_ptr<r53_model::SharedTag>> b =
+            std::make_shared<r53_model::SharedTag>();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<std::vector<r53_model::VecTag>> a(std::in_place, 1);
+        std::optional<std::vector<r53_model::VecTag>> b(std::in_place, 1);
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        sum += *r53_model::g;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// Negative cases (MUST remain 100% warning-free):
+
+int good_r53_plain_std_iterators_smart_ptrs_and_containers() {
+    int sum = 0;
+    {
+        std::vector<int> v = {1, 2};
+        std::optional<std::vector<int>::iterator> a = v.begin();
+        std::optional<std::vector<int>::iterator> b = v.end();
+        r53_model::g.emplace(1);
+        (void)(a == b);
+        (void)(a != b);
+        (void)(a < b);
+        (void)(a <=> b);
+        (void)(v.begin() == v.end());
+        (void)(v.begin() != v.end());
+        (void)(v.begin() < v.end());
+        sum += *r53_model::g;
+    }
+    {
+        std::vector<r53_plain::PlainTag> v(2);
+        std::optional<std::vector<r53_plain::PlainTag>::iterator> a = v.begin();
+        std::optional<std::vector<r53_plain::PlainTag>::iterator> b = v.end();
+        std::optional<std::vector<r53_plain::PlainTag>::const_iterator> ca = v.cbegin();
+        std::optional<std::vector<r53_plain::PlainTag>::const_iterator> cb = v.cend();
+        std::optional<std::reverse_iterator<std::vector<r53_plain::PlainTag>::iterator>> ra =
+            v.rbegin();
+        std::optional<std::reverse_iterator<std::vector<r53_plain::PlainTag>::iterator>> rb =
+            v.rend();
+        std::optional<std::move_iterator<std::vector<r53_plain::PlainTag>::iterator>> ma =
+            std::make_move_iterator(v.begin());
+        std::optional<std::move_iterator<std::vector<r53_plain::PlainTag>::iterator>> mb =
+            std::make_move_iterator(v.end());
+        r53_model::g.emplace(2);
+        (void)(a == b);
+        (void)(a != b);
+        (void)(a < b);
+        (void)(ca == cb);
+        (void)(a == ca);
+        (void)(ra == rb);
+        (void)(ma == mb);
+        (void)(v.begin() == v.end());
+        (void)(v.rbegin() == v.rend());
+        sum += *r53_model::g;
+    }
+    {
+        std::list<r53_plain::PlainTag> l(2);
+        std::deque<r53_plain::PlainTag> d(2);
+        std::optional<std::list<r53_plain::PlainTag>::iterator> la = l.begin();
+        std::optional<std::list<r53_plain::PlainTag>::iterator> lb = l.end();
+        std::optional<std::deque<r53_plain::PlainTag>::iterator> da = d.begin();
+        std::optional<std::deque<r53_plain::PlainTag>::iterator> db = d.end();
+        r53_model::g.emplace(3);
+        (void)(la == lb);
+        (void)(la != lb);
+        (void)(da == db);
+        (void)(da < db);
+        sum += *r53_model::g;
+    }
+    {
+        std::optional<std::unique_ptr<r53_plain::PlainTag>> ua =
+            std::make_unique<r53_plain::PlainTag>();
+        std::optional<std::unique_ptr<r53_plain::PlainTag>> ub =
+            std::make_unique<r53_plain::PlainTag>();
+        std::optional<std::shared_ptr<r53_plain::PlainTag>> sa =
+            std::make_shared<r53_plain::PlainTag>();
+        std::optional<std::shared_ptr<r53_plain::PlainTag>> sb =
+            std::make_shared<r53_plain::PlainTag>();
+        std::optional<std::vector<r53_plain::PlainTag>> va(std::in_place, 1);
+        std::optional<std::vector<r53_plain::PlainTag>> vb(std::in_place, 1);
+        r53_model::g.emplace(4);
+        (void)(ua == ub);
+        (void)(ua == nullptr);
+        (void)(sa == sb);
+        (void)(sa == nullptr);
+        (void)(va == vb);
+        sum += *r53_model::g;
+    }
+    return sum;
+}
+
+
 
 
 

@@ -8584,9 +8584,24 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                name == "__map_iterator" || name == "__map_const_iterator" ||
                name == "__tree_iterator" || name == "__tree_const_iterator" ||
                name == "__list_iterator" || name == "__list_const_iterator" ||
+               name == "__forward_list_iterator" || name == "__forward_list_const_iterator" ||
                name == "__deque_iterator" || name == "__hash_iterator" ||
                name == "__hash_const_iterator" || name == "__hash_map_iterator" ||
                name == "__hash_map_const_iterator";
+    }
+
+    QualType get_std_iterator_adaptor_base_type(const CXXRecordDecl* def) const {
+        if (!def || !def->isInStdNamespace() || !def->getIdentifier()) return QualType();
+        const llvm::StringRef name = def->getName();
+        if (name != "reverse_iterator" && name != "move_iterator") return QualType();
+        if (!is_std_non_user_specialized(def)) return QualType();
+        if (const auto* spec = dyn_cast<ClassTemplateSpecializationDecl>(def)) {
+            const TemplateArgumentList& targs = spec->getTemplateArgs();
+            if (targs.size() >= 1 && targs[0].getKind() == TemplateArgument::Type) {
+                return targs[0].getAsType();
+            }
+        }
+        return QualType();
     }
 
     bool is_std_iterator_type(QualType qt, bool check_increment = false) {
@@ -9870,7 +9885,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         llvm::SmallVectorImpl<const DeclContext*>& assoc_nss,
         llvm::DenseSet<const Decl*>& visited,
         unsigned depth) const {
-        if (qt.isNull() || depth > 8) return;
+        if (qt.isNull() || depth > 16) return;
         qt = qt.getNonReferenceType().getCanonicalType().getUnqualifiedType();
         if (qt.isNull()) return;
         if (qt->isPointerType()) {
@@ -9916,7 +9931,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return;
         }
         if (const CXXRecordDecl* rd = qt->getAsCXXRecordDecl()) {
-            collect_record_associated_entities(rd, assoc_classes, assoc_nss, visited, depth + 1);
+            collect_record_associated_entities(rd, assoc_classes, assoc_nss, visited, depth);
         }
     }
 
@@ -9926,7 +9941,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         llvm::SmallVectorImpl<const DeclContext*>& assoc_nss,
         llvm::DenseSet<const Decl*>& visited,
         unsigned depth = 0) const {
-        if (!rd || depth > 8) return;
+        if (!rd || depth > 16) return;
         const CXXRecordDecl* def = rd->getDefinition();
         if (!def) def = rd;
         const CXXRecordDecl* canon = def->getCanonicalDecl();
@@ -10053,20 +10068,112 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         return true;
     }
 
-    bool record_pair_non_member_comparison_may_have_side_effects(const CXXRecordDecl* def_a,
-                                                                 const CXXRecordDecl* def_b,
-                                                                 bool is_ordering) {
-        if (!def_a || !def_a->isCompleteDefinition() || def_a->isInvalidDecl()) return true;
-        if (!def_b || !def_b->isCompleteDefinition() || def_b->isInvalidDecl()) return true;
+    bool qual_concrete_param_can_accept(QualType param_ty, QualType arg_ty) const {
+        if (param_ty.isNull() || arg_ty.isNull()) return false;
+        const QualType p = param_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const QualType a = arg_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (p.isNull() || a.isNull()) return false;
+        if (const CXXRecordDecl* a_rd = a->getAsCXXRecordDecl()) {
+            const CXXRecordDecl* a_def = a_rd->getDefinition();
+            if (!a_def) a_def = a_rd;
+            return record_concrete_param_can_accept(p, a_def);
+        }
+        if (p == a) return true;
+        if (a->isNullPtrType()) {
+            return p->isNullPtrType() || p->isPointerType() || p->isMemberPointerType();
+        }
+        auto ptr_pointee_compatible = [](QualType p_ptee, QualType a_ptee) -> bool {
+            p_ptee = p_ptee.getCanonicalType().getUnqualifiedType();
+            a_ptee = a_ptee.getCanonicalType().getUnqualifiedType();
+            if (p_ptee == a_ptee || p_ptee->isVoidType()) return true;
+            const CXXRecordDecl* p_rd = p_ptee->getAsCXXRecordDecl();
+            const CXXRecordDecl* a_rd = a_ptee->getAsCXXRecordDecl();
+            if (p_rd && a_rd) {
+                const CXXRecordDecl* p_def = p_rd->getDefinition() ? p_rd->getDefinition() : p_rd;
+                const CXXRecordDecl* a_def = a_rd->getDefinition() ? a_rd->getDefinition() : a_rd;
+                return a_def->isCompleteDefinition() && p_def->isCompleteDefinition() &&
+                       a_def->isDerivedFrom(p_def);
+            }
+            return false;
+        };
+        if (const auto* at = context.getAsArrayType(a)) {
+            return p->isPointerType() &&
+                   ptr_pointee_compatible(p->getPointeeType(), at->getElementType());
+        }
+        if (a->isPointerType()) {
+            return p->isPointerType() &&
+                   ptr_pointee_compatible(p->getPointeeType(), a->getPointeeType());
+        }
+        if (a->isMemberPointerType()) {
+            return p->isMemberPointerType();
+        }
+        if (a->isArithmeticType() && !a->isEnumeralType()) {
+            return p->isArithmeticType() && !p->isEnumeralType();
+        }
+        if (a->isEnumeralType() && !a->isScopedEnumeralType()) {
+            return p->isArithmeticType() && !p->isEnumeralType();
+        }
+        return false;
+    }
+
+    bool qual_template_param_can_accept(QualType param_ty, QualType arg_ty) const {
+        if (param_ty.isNull() || arg_ty.isNull()) return false;
+        const QualType a = arg_ty.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (a.isNull()) return false;
+        if (const CXXRecordDecl* a_rd = a->getAsCXXRecordDecl()) {
+            const CXXRecordDecl* a_def = a_rd->getDefinition();
+            if (!a_def) a_def = a_rd;
+            return record_template_param_can_accept(param_ty, a_def);
+        }
+        const QualType nr = param_ty.getNonReferenceType();
+        if (!nr->isDependentType()) {
+            return qual_concrete_param_can_accept(nr, a);
+        }
+        const Type* t = nr.getCanonicalType().getTypePtr();
+        if (isa<RecordType, TemplateSpecializationType, InjectedClassNameType>(t)) {
+            return false;
+        }
+        if (isa<PointerType>(t)) {
+            return a->isPointerType() || a->isArrayType();
+        }
+        if (isa<ArrayType>(t)) {
+            return a->isArrayType();
+        }
+        if (isa<MemberPointerType>(t)) {
+            return a->isMemberPointerType();
+        }
+        if (isa<FunctionType>(t)) {
+            return a->isFunctionType();
+        }
+        return true;
+    }
+
+    bool qual_pair_non_member_comparison_may_have_side_effects(QualType lhs,
+                                                               QualType rhs,
+                                                               bool is_ordering) {
+        if (lhs.isNull() || rhs.isNull()) return true;
+        lhs = lhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        rhs = rhs.getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        if (lhs.isNull() || rhs.isNull()) return true;
+
+        if (const CXXRecordDecl* rd_a = lhs->getAsCXXRecordDecl()) {
+            const CXXRecordDecl* def_a = rd_a->getDefinition();
+            if (!def_a || !def_a->isCompleteDefinition() || def_a->isInvalidDecl()) return true;
+        }
+        if (const CXXRecordDecl* rd_b = rhs->getAsCXXRecordDecl()) {
+            const CXXRecordDecl* def_b = rd_b->getDefinition();
+            if (!def_b || !def_b->isCompleteDefinition() || def_b->isInvalidDecl()) return true;
+        }
 
         scan_tu_user_comparison_ops();
 
         llvm::SmallVector<const CXXRecordDecl*, 8> assoc_classes;
         llvm::SmallVector<const DeclContext*, 8> assoc_nss;
         llvm::DenseSet<const Decl*> visited_entities;
-        collect_record_associated_entities(def_a, assoc_classes, assoc_nss, visited_entities);
-        if (def_b->getCanonicalDecl() != def_a->getCanonicalDecl()) {
-            collect_record_associated_entities(def_b, assoc_classes, assoc_nss, visited_entities);
+        collect_type_associated_entities(lhs, assoc_classes, assoc_nss, visited_entities, 0);
+        const bool same_ty = (lhs == rhs);
+        if (!same_ty) {
+            collect_type_associated_entities(rhs, assoc_classes, assoc_nss, visited_entities, 0);
         }
 
         auto is_assoc_class = [&](const CXXRecordDecl* cls) -> bool {
@@ -10074,19 +10181,17 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return llvm::is_contained(assoc_classes, cls->getCanonicalDecl());
         };
 
-        const bool same_def = (def_a->getCanonicalDecl() == def_b->getCanonicalDecl());
-
         auto concrete_fn_matches = [&](const FunctionDecl* fn) -> bool {
             if (!fn || fn->isInvalidDecl() || is_deleted_or_defaulted_cmp(fn)) return false;
             if (fn->getNumParams() != 2) return false;
             const QualType p0 = fn->getParamDecl(0)->getType();
             const QualType p1 = fn->getParamDecl(1)->getType();
-            if (record_concrete_param_can_accept(p0, def_a) &&
-                record_concrete_param_can_accept(p1, def_b)) {
+            if (qual_concrete_param_can_accept(p0, lhs) &&
+                qual_concrete_param_can_accept(p1, rhs)) {
                 return true;
             }
-            if (!same_def && record_concrete_param_can_accept(p0, def_b) &&
-                record_concrete_param_can_accept(p1, def_a)) {
+            if (!same_ty && qual_concrete_param_can_accept(p0, rhs) &&
+                qual_concrete_param_can_accept(p1, lhs)) {
                 return true;
             }
             return false;
@@ -10106,10 +10211,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (!tfn || tfn->isDeleted() || tfn->getNumParams() != 2) return false;
                 const QualType p0 = tfn->getParamDecl(0)->getType();
                 const QualType p1 = tfn->getParamDecl(1)->getType();
-                const bool fwd_ok = record_template_param_can_accept(p0, def_a) &&
-                                    record_template_param_can_accept(p1, def_b);
-                const bool rev_ok = !same_def && record_template_param_can_accept(p0, def_b) &&
-                                    record_template_param_can_accept(p1, def_a);
+                const bool fwd_ok = qual_template_param_can_accept(p0, lhs) &&
+                                    qual_template_param_can_accept(p1, rhs);
+                const bool rev_ok = !same_ty && qual_template_param_can_accept(p0, rhs) &&
+                                    qual_template_param_can_accept(p1, lhs);
                 if (!fwd_ok && !rev_ok) {
                     return false;
                 }
@@ -10118,7 +10223,10 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (is_template_constrained(op.ftd)) {
                     return !p0_nr->isDependentType() && !p1_nr->isDependentType();
                 }
-                if (!p0_nr->isDependentType() || !p1_nr->isDependentType()) return true;
+                const bool names_concrete_record =
+                    (!p0_nr->isDependentType() && p0_nr->getAsCXXRecordDecl() != nullptr) ||
+                    (!p1_nr->isDependentType() && p1_nr->getAsCXXRecordDecl() != nullptr);
+                if (names_concrete_record) return true;
                 if (op.friend_class) {
                     return is_assoc_class(op.friend_class);
                 }
@@ -10162,11 +10270,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
         return false;
-    }
-
-    bool record_non_member_comparison_may_have_side_effects(const CXXRecordDecl* def,
-                                                            bool is_ordering) {
-        return record_pair_non_member_comparison_may_have_side_effects(def, def, is_ordering);
     }
 
     bool enum_pair_comparison_may_have_side_effects(QualType lhs,
@@ -10347,7 +10450,21 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const CXXRecordDecl* def = rd->getDefinition();
         if (!def || !def->isCompleteDefinition() || def->isInvalidDecl()) return true;
 
-        if (is_std_iterator_record(def, depth + 1) || is_std_cmp_cat_tag(def)) return false;
+        // Check user non-member/ADL/friend comparisons before exempting any standard
+        // iterator, smart pointer, wrapper, or container type (their template arguments,
+        // including pointer arguments like model::Tag*, can introduce user ADL namespaces).
+        if (qual_pair_non_member_comparison_may_have_side_effects(qt, qt, is_ordering)) {
+            return true;
+        }
+
+        if (is_std_cmp_cat_tag(def)) return false;
+        if (is_std_iterator_record(def, depth + 1)) {
+            const QualType base_it = get_std_iterator_adaptor_base_type(def);
+            if (!base_it.isNull()) {
+                return type_comparison_may_have_side_effects(base_it, is_ordering, depth + 1);
+            }
+            return false;
+        }
 
         if (def->isInStdNamespace() && def->getIdentifier()) {
             const llvm::StringRef name = def->getName();
@@ -10508,7 +10625,6 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             is_ordering ? has_defaulted_spaceship
                         : (has_defaulted_eq || (has_defaulted_spaceship && !has_deleted_eq));
         if (!has_defaulted_cmp) return true;
-        if (record_non_member_comparison_may_have_side_effects(def, is_ordering)) return true;
         return record_subobjects_comparison_may_have_side_effects(def, is_ordering, depth);
     }
 
@@ -10712,6 +10828,14 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return enum_pair_comparison_may_have_side_effects(lhs, rhs, is_ordering);
         }
 
+        // Check user non-member/ADL/friend comparisons before exempting any standard
+        // iterator, smart pointer, wrapper, or container pair.
+        if (lhs->getAsCXXRecordDecl() || rhs->getAsCXXRecordDecl()) {
+            if (qual_pair_non_member_comparison_may_have_side_effects(lhs, rhs, is_ordering)) {
+                return true;
+            }
+        }
+
         // Standard comparison category tags (e.g., strong_ordering vs 0 / __unspec).
         auto is_non_enum_integer = [](QualType qt) -> bool {
             return qt->isIntegerType() && !qt->isEnumeralType();
@@ -10727,8 +10851,27 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         }
 
         // Standard container iterators (e.g., iterator vs const_iterator).
-        if (is_std_iterator_type(lhs) && is_std_iterator_type(rhs)) {
-            return false;
+        if (const CXXRecordDecl* lhs_rd = lhs->getAsCXXRecordDecl()) {
+            if (const CXXRecordDecl* rhs_rd = rhs->getAsCXXRecordDecl()) {
+                const CXXRecordDecl* lhs_def =
+                    lhs_rd->getDefinition() ? lhs_rd->getDefinition() : lhs_rd;
+                const CXXRecordDecl* rhs_def =
+                    rhs_rd->getDefinition() ? rhs_rd->getDefinition() : rhs_rd;
+                if (is_std_iterator_record(lhs_def, depth + 1) &&
+                    is_std_iterator_record(rhs_def, depth + 1)) {
+                    const QualType lhs_base = get_std_iterator_adaptor_base_type(lhs_def);
+                    const QualType rhs_base = get_std_iterator_adaptor_base_type(rhs_def);
+                    if (!lhs_base.isNull() || !rhs_base.isNull()) {
+                        if (lhs_base.isNull() || rhs_base.isNull() ||
+                            lhs_def->getName() != rhs_def->getName()) {
+                            return true;
+                        }
+                        return type_pair_comparison_may_have_side_effects(
+                            lhs_base, rhs_base, is_ordering, depth + 1);
+                    }
+                    return false;
+                }
+            }
         }
 
         // std::basic_string / std::basic_string_view vs each other or C-string pointers/arrays
@@ -10801,13 +10944,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (lhs_opt || rhs_opt) {
             if ((lhs_opt && is_std_nullopt_tag_type(rhs)) ||
                 (rhs_opt && is_std_nullopt_tag_type(lhs))) {
-                const CXXRecordDecl* opt_def = lhs_opt ? lhs_opt : rhs_opt;
-                const CXXRecordDecl* nullopt_rd = (lhs_opt ? rhs : lhs)->getAsCXXRecordDecl();
-                if (!nullopt_rd) return true;
-                const CXXRecordDecl* nullopt_def = nullopt_rd->getDefinition();
-                if (!nullopt_def) nullopt_def = nullopt_rd;
-                return record_pair_non_member_comparison_may_have_side_effects(
-                    opt_def, nullopt_def, is_ordering);
+                return false;
             }
             const QualType next_lhs = lhs_opt ? get_targ_type(lhs_opt, 0) : lhs;
             const QualType next_rhs = rhs_opt ? get_targ_type(rhs_opt, 0) : rhs;
@@ -10966,7 +11103,17 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     return !type_pair_comparison_may_have_side_effects(t0, t1, is_ordering);
                 }
 
-                if (is_in_gnu_cxx_namespace(callee)) {
+                if (is_in_gnu_cxx_namespace(callee) &&
+                    is_system_header_loc(callee->getLocation())) {
+                    if (const FunctionTemplateDecl* ftd = callee->getPrimaryTemplate();
+                        ftd && !is_system_header_loc(ftd->getLocation())) {
+                        return false;
+                    }
+                    const FunctionDecl* def_fn = nullptr;
+                    if (callee->hasBody(def_fn) && def_fn &&
+                        !is_system_header_loc(def_fn->getLocation())) {
+                        return false;
+                    }
                     for (const Expr* arg : ocall->arguments()) {
                         if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
                         if (!is_std_iterator_type(arg->getType())) return false;

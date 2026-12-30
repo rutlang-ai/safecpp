@@ -177,17 +177,41 @@ struct ContainerKey {
     }
 };
 
-// True iff `ck` represents function-local storage (a local variable or by-value
-// parameter, or a direct value subobject/element thereof) destroyed when the
-// current function returns. A `ContainerKey` whose `base` is a pointer or
-// reference `VarDecl` represents that pointer's pointee (`*p`) or reference's
-// referent — i.e., caller-owned or external storage, not the stack slot of the
-// pointer/reference variable itself. Crossing a pointer/reference field or an
-// indirect (pointer-valued) element likewise leaves the local object's storage.
+bool is_reference_to_existing_object(const DecompositionDecl* dd) {
+    if (!dd || !dd->getType()->isReferenceType()) return false;
+    const Expr* init = dd->getInit();
+    while (init) {
+        if (const auto* c = dyn_cast<ExprWithCleanups>(init)) {
+            init = c->getSubExpr();
+        } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
+            init = p->getSubExpr();
+        } else {
+            break;
+        }
+    }
+    return init && !isa<MaterializeTemporaryExpr>(init);
+}
+
+// True iff `ck` represents function-local storage (a local variable, owning
+// structured binding, or by-value parameter, or a direct value subobject/element
+// thereof) destroyed when the current function returns. A `ContainerKey` whose
+// `base` is a pointer or reference `VarDecl` represents that pointer's pointee
+// (`*p`) or reference's referent — i.e., caller-owned or external storage, not
+// the stack slot of the pointer/reference variable itself. Crossing a
+// pointer/reference field or an indirect (pointer-valued) element likewise
+// leaves the local object's storage.
 bool is_local_storage_container_key(const ContainerKey& ck) {
-    const auto* vd = dyn_cast_or_null<VarDecl>(ck.base);
-    if (!vd || !vd->hasLocalStorage()) return false;
-    const QualType vty = vd->getType();
+    QualType vty;
+    if (const auto* bd = dyn_cast_or_null<BindingDecl>(ck.base)) {
+        const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+        if (!dd || !dd->hasLocalStorage() || is_reference_to_existing_object(dd)) return false;
+        vty = bd->getType();
+    } else if (const auto* vd = dyn_cast_or_null<VarDecl>(ck.base)) {
+        if (!vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
+        vty = vd->getType();
+    } else {
+        return false;
+    }
     if (vty.isNull() || vty->isReferenceType() || vty->isPointerType()) return false;
     for (const ContainerStep& step : ck.steps) {
         if (step.kind == ContainerStep::Kind::Field) {
@@ -1647,6 +1671,191 @@ inline bool add_tuple_elem_container_ref(TupleElementContainerRefList& out,
     return true;
 }
 
+using CaptureElemPath = llvm::SmallVector<unsigned, 2>;
+
+inline bool add_unique_capture_path(llvm::SmallVectorImpl<CaptureElemPath>& out,
+                                    const CaptureElemPath& path) {
+    for (const CaptureElemPath& existing : out) {
+        if (existing == path) return false;
+    }
+    out.push_back(path);
+    return true;
+}
+
+inline bool capture_path_has_prefix(const CaptureElemPath& path,
+                                    const CaptureElemPath& prefix) {
+    if (path.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (path[i] != prefix[i]) return false;
+    }
+    return true;
+}
+
+struct CaptureStateTree {
+    bool has_root_ref_lambda = false;
+    bool has_root_local_borrow = false;
+    llvm::SmallVector<CaptureElemPath, 2> elem_ref_lambdas;
+    llvm::SmallVector<CaptureElemPath, 2> elem_local_borrows;
+
+    bool any_ref_lambda() const { return has_root_ref_lambda || !elem_ref_lambdas.empty(); }
+    bool any_local_borrow() const { return has_root_local_borrow || !elem_local_borrows.empty(); }
+    bool has_elems() const { return !elem_ref_lambdas.empty() || !elem_local_borrows.empty(); }
+    bool empty() const { return !any_ref_lambda() && !any_local_borrow(); }
+
+    bool join_from(const CaptureStateTree& other) {
+        bool changed = false;
+        if (other.has_root_ref_lambda && !has_root_ref_lambda) {
+            has_root_ref_lambda = true;
+            changed = true;
+        }
+        if (other.has_root_local_borrow && !has_root_local_borrow) {
+            has_root_local_borrow = true;
+            changed = true;
+        }
+        for (const CaptureElemPath& p : other.elem_ref_lambdas) {
+            if (add_unique_capture_path(elem_ref_lambdas, p)) changed = true;
+        }
+        for (const CaptureElemPath& p : other.elem_local_borrows) {
+            if (add_unique_capture_path(elem_local_borrows, p)) changed = true;
+        }
+        return changed;
+    }
+
+    CaptureStateTree slice(const CaptureElemPath& prefix) const {
+        if (prefix.empty()) return *this;
+        CaptureStateTree out;
+        for (const CaptureElemPath& p : elem_ref_lambdas) {
+            if (!capture_path_has_prefix(p, prefix)) continue;
+            if (p.size() == prefix.size()) {
+                out.has_root_ref_lambda = true;
+            } else {
+                CaptureElemPath sub(p.begin() + prefix.size(), p.end());
+                add_unique_capture_path(out.elem_ref_lambdas, sub);
+            }
+        }
+        for (const CaptureElemPath& p : elem_local_borrows) {
+            if (!capture_path_has_prefix(p, prefix)) continue;
+            if (p.size() == prefix.size()) {
+                out.has_root_local_borrow = true;
+            } else {
+                CaptureElemPath sub(p.begin() + prefix.size(), p.end());
+                add_unique_capture_path(out.elem_local_borrows, sub);
+            }
+        }
+        return out;
+    }
+
+    void add_shifted(const CaptureElemPath& prefix, const CaptureStateTree& incoming) {
+        if (prefix.empty()) {
+            join_from(incoming);
+            return;
+        }
+        if (incoming.has_root_ref_lambda) {
+            add_unique_capture_path(elem_ref_lambdas, prefix);
+        }
+        for (const CaptureElemPath& p : incoming.elem_ref_lambdas) {
+            CaptureElemPath full = prefix;
+            full.append(p.begin(), p.end());
+            add_unique_capture_path(elem_ref_lambdas, full);
+        }
+        if (incoming.has_root_local_borrow) {
+            add_unique_capture_path(elem_local_borrows, prefix);
+        }
+        for (const CaptureElemPath& p : incoming.elem_local_borrows) {
+            CaptureElemPath full = prefix;
+            full.append(p.begin(), p.end());
+            add_unique_capture_path(elem_local_borrows, full);
+        }
+    }
+
+    void overwrite_prefix(const CaptureElemPath& prefix, const CaptureStateTree& incoming) {
+        if (prefix.empty()) {
+            *this = incoming;
+            return;
+        }
+        elem_ref_lambdas.erase(
+            std::remove_if(elem_ref_lambdas.begin(), elem_ref_lambdas.end(),
+                           [&](const CaptureElemPath& p) {
+                               return capture_path_has_prefix(p, prefix);
+                           }),
+            elem_ref_lambdas.end());
+        elem_local_borrows.erase(
+            std::remove_if(elem_local_borrows.begin(), elem_local_borrows.end(),
+                           [&](const CaptureElemPath& p) {
+                               return capture_path_has_prefix(p, prefix);
+                           }),
+            elem_local_borrows.end());
+        add_shifted(prefix, incoming);
+    }
+};
+
+struct CallbackSlotTarget {
+    const ValueDecl* base = nullptr;
+    CaptureElemPath path;
+
+    bool operator==(const CallbackSlotTarget& other) const {
+        return base == other.base && path == other.path;
+    }
+};
+
+inline bool add_unique_callback_slot(llvm::SmallVectorImpl<CallbackSlotTarget>& out,
+                                     const CallbackSlotTarget& target) {
+    for (const CallbackSlotTarget& existing : out) {
+        if (existing == target) return false;
+    }
+    out.push_back(target);
+    return true;
+}
+
+struct CallbackSlotTargetSet {
+    llvm::SmallVector<CallbackSlotTarget, 2> targets;
+    // True iff the expression may refer to storage that is NOT a tracked local callback slot
+    // (e.g. global, static local, member of this/non-local, out-param, unknown pointer, dynamic idx).
+    bool may_be_unknown = false;
+    // True iff the expression may refer to storage that outlives the current function scope
+    // (global, static local, member of this/non-local, ref/ptr param, unknown deref/ref).
+    bool may_escape = false;
+
+    bool is_must_alias() const {
+        return !may_be_unknown && !may_escape && targets.size() == 1;
+    }
+
+    bool join_from(const CallbackSlotTargetSet& other) {
+        bool changed = false;
+        for (const CallbackSlotTarget& t : other.targets) {
+            if (add_unique_callback_slot(targets, t)) changed = true;
+        }
+        if (other.may_be_unknown && !may_be_unknown) {
+            may_be_unknown = true;
+            changed = true;
+        }
+        if (other.may_escape && !may_escape) {
+            may_escape = true;
+            changed = true;
+        }
+        return changed;
+    }
+};
+
+struct TupleElementCallbackRef {
+    unsigned index = 0;
+    CallbackSlotTargetSet targets;
+};
+
+using TupleElementCallbackRefList = llvm::SmallVector<TupleElementCallbackRef, 2>;
+
+inline bool add_tuple_elem_callback_ref(TupleElementCallbackRefList& out,
+                                        unsigned index,
+                                        const CallbackSlotTargetSet& targets) {
+    for (TupleElementCallbackRef& existing : out) {
+        if (existing.index == index) {
+            return existing.targets.join_from(targets);
+        }
+    }
+    out.push_back(TupleElementCallbackRef{index, targets});
+    return true;
+}
+
 struct CfgState {
     bool initialized = false;
     bool terminated = false;
@@ -1684,14 +1893,32 @@ struct CfgState {
     llvm::DenseMap<const CallExpr*, TrackedKeySet> exchange_ptr_aliases;
     llvm::DenseMap<const CallExpr*, AliasVarTargetSet> exchange_alias_ptrs;
 
-    // Check (c): local variables currently holding a ref/this-capturing lambda closure or callback.
+    // Check (c): local variables / owning bindings currently holding a ref/this-capturing lambda.
     llvm::DenseSet<const ValueDecl*> ref_lambdas;
-    // Check (c): local non-reference pointer/view/iterator variables borrowing local storage.
+    // Check (c): local non-reference pointer/view/iterator variables / bindings borrowing local storage.
     llvm::DenseSet<const ValueDecl*> local_borrows;
+    // Check (c): per-element capture/borrow subobject paths for composite local variables / bindings
+    // (e.g. `std::pair`, `std::tuple`, aggregates, `std::array`, C arrays).
+    llvm::DenseMap<const ValueDecl*, CaptureStateTree> elem_captures;
+    // Check (c): local references / reference structured bindings pointing to local callback/value slots
+    // (or marked `may_escape` when referencing non-local storage).
+    llvm::DenseMap<const ValueDecl*, CallbackSlotTargetSet> callback_refs;
+    // Check (c): per-element callback/value slot references for tuples/pairs with reference elements
+    // (e.g. `auto t = std::tie(cb, tag);`, `std::forward_as_tuple(cb, tag)`).
+    llvm::DenseMap<const ValueDecl*, TupleElementCallbackRefList> tuple_elem_callback_refs;
     // Check (c): pre-update capture/borrow state preserved for `std::exchange(obj, new_val)`
     // call expressions so enclosing initializers/assignments/returns observe `obj`'s old state.
     llvm::DenseSet<const CallExpr*> exchange_ref_lambdas;
     llvm::DenseSet<const CallExpr*> exchange_local_borrows;
+    llvm::DenseMap<const CallExpr*, CaptureStateTree> exchange_captures;
+
+    void erase_capture_state(const ValueDecl* cvd) {
+        ref_lambdas.erase(cvd);
+        local_borrows.erase(cvd);
+        elem_captures.erase(cvd);
+        callback_refs.erase(cvd);
+        tuple_elem_callback_refs.erase(cvd);
+    }
 
     // Check (e): local movable class variable / owning BindingDecl -> MoveState.
     llvm::DenseMap<const ValueDecl*, MoveState> move_states;
@@ -1983,8 +2210,12 @@ struct CfgState {
             ptr_aliases = other.ptr_aliases;
             ref_lambdas = other.ref_lambdas;
             local_borrows = other.local_borrows;
+            elem_captures = other.elem_captures;
+            callback_refs = other.callback_refs;
+            tuple_elem_callback_refs = other.tuple_elem_callback_refs;
             exchange_ref_lambdas = other.exchange_ref_lambdas;
             exchange_local_borrows = other.exchange_local_borrows;
+            exchange_captures = other.exchange_captures;
             move_states = other.move_states;
             subobject_move_states = other.subobject_move_states;
             return true;
@@ -2161,12 +2392,58 @@ struct CfgState {
             if (local_borrows.insert(vd).second) changed = true;
         }
 
+        // Join elem_captures (union of subobject capture/borrow paths).
+        for (const auto& entry : other.elem_captures) {
+            auto it = elem_captures.find(entry.first);
+            if (it == elem_captures.end()) {
+                elem_captures[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+
+        // Join callback_refs (union of referenced callback/value slots).
+        for (const auto& entry : other.callback_refs) {
+            auto it = callback_refs.find(entry.first);
+            if (it == callback_refs.end()) {
+                callback_refs[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
+        }
+
+        // Join tuple_elem_callback_refs (union per element index).
+        for (const auto& entry : other.tuple_elem_callback_refs) {
+            auto it = tuple_elem_callback_refs.find(entry.first);
+            if (it == tuple_elem_callback_refs.end()) {
+                tuple_elem_callback_refs[entry.first] = entry.second;
+                changed = true;
+            } else {
+                for (const TupleElementCallbackRef& elem : entry.second) {
+                    if (add_tuple_elem_callback_ref(it->second, elem.index, elem.targets)) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // Join std::exchange expression capture/borrow results (union).
         for (const CallExpr* call : other.exchange_ref_lambdas) {
             if (exchange_ref_lambdas.insert(call).second) changed = true;
         }
         for (const CallExpr* call : other.exchange_local_borrows) {
             if (exchange_local_borrows.insert(call).second) changed = true;
+        }
+        for (const auto& entry : other.exchange_captures) {
+            auto it = exchange_captures.find(entry.first);
+            if (it == exchange_captures.end()) {
+                exchange_captures[entry.first] = entry.second;
+                changed = true;
+            } else {
+                if (it->second.join_from(entry.second)) changed = true;
+            }
         }
 
         // Join subobject_move_states BEFORE mutating move_states so that keys absent on one
@@ -3578,6 +3855,82 @@ private:
             if (name == "pair" || name == "tuple" || name == "tuple_pair") return true;
         }
         return is_std_ranges_result_record(rd) || is_std_ranges_subrange_type(qt);
+    }
+
+    static bool is_std_array_type(QualType qt) {
+        if (qt.isNull()) return false;
+        const CXXRecordDecl* rd = qt.getNonReferenceType().getCanonicalType()->getAsCXXRecordDecl();
+        return rd && rd->isInStdNamespace() && rd->getIdentifier() && rd->getName() == "array";
+    }
+
+    static std::optional<unsigned> extract_std_array_size(QualType qt) {
+        if (qt.isNull()) return std::nullopt;
+        const auto* cts = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+            qt.getNonReferenceType().getCanonicalType()->getAsCXXRecordDecl());
+        if (!cts || !cts->isInStdNamespace() || !cts->getIdentifier() ||
+            cts->getName() != "array") {
+            return std::nullopt;
+        }
+        const TemplateArgumentList& ctargs = cts->getTemplateArgs();
+        if (ctargs.size() >= 2 && ctargs[1].getKind() == TemplateArgument::Integral) {
+            const llvm::APSInt val = ctargs[1].getAsIntegral();
+            if (val.isNonNegative() && val.getActiveBits() <= 32) {
+                return static_cast<unsigned>(val.getZExtValue());
+            }
+        }
+        return std::nullopt;
+    }
+
+    static bool is_materialized_temporary_expr(const Expr* e) {
+        while (e) {
+            if (isa<MaterializeTemporaryExpr>(e)) return true;
+            if (const auto* c = dyn_cast<ExprWithCleanups>(e)) {
+                e = c->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+            } else if (const auto* b = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = b->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                if (ice->getCastKind() == CK_NoOp) {
+                    e = ice->getSubExpr();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        return false;
+    }
+
+    static std::optional<unsigned> field_capture_index(const FieldDecl* fd) {
+        if (!fd) return std::nullopt;
+        if (const auto* parent = dyn_cast_or_null<CXXRecordDecl>(fd->getParent())) {
+            if (parent->isInStdNamespace() && parent->getIdentifier()) {
+                const llvm::StringRef pname = parent->getName();
+                if (pname == "pair" || pname == "tuple_pair") {
+                    if (fd->getIdentifier()) {
+                        if (fd->getName() == "first") return 0u;
+                        if (fd->getName() == "second") return 1u;
+                    }
+                    return std::nullopt;
+                }
+                if (pname == "array") return std::nullopt;
+            }
+            if (parent->hasDefinition() && parent->getNumBases() == 0) {
+                return fd->getFieldIndex();
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<unsigned> extract_const_unsigned_index(const Expr* idx_expr) const {
+        const ContainerStep step = extract_subscript_step(idx_expr, false);
+        if (step.kind == ContainerStep::Kind::ConstIndex && step.index >= 0 &&
+            static_cast<uint64_t>(step.index) <= std::numeric_limits<unsigned>::max()) {
+            return static_cast<unsigned>(step.index);
+        }
+        return std::nullopt;
     }
 
     static QualType extract_tuple_type_element_type(QualType tuple_ty, unsigned idx) {
@@ -5822,22 +6175,19 @@ private:
         return false;
     }
 
-    struct CallbackVarTargets {
-        llvm::SmallVector<const VarDecl*, 2> vars;
-        // True iff the expression unambiguously refers to a single tracked local non-reference
-        // variable (no unknown/untracked/escaping targets on any path).
-        bool is_must_alias = false;
-        // True iff the expression may refer to storage that is NOT a tracked local non-reference
-        // variable (e.g. global, static local, member field, out-param, unknown pointer, element).
-        bool may_be_unknown = false;
-        // True iff the expression may refer to storage that outlives the current function scope
-        // (global, static local, member of this/non-local, ref/ptr param, unknown deref/ref).
-        bool may_escape = false;
-    };
-
-    static bool is_trackable_callback_var(const VarDecl* vd) {
-        if (!vd || vd->isImplicit() || isa<DecompositionDecl>(vd)) return false;
-        if (!vd->hasLocalStorage()) return false;
+    static bool is_trackable_callback_decl(const ValueDecl* d) {
+        if (!d || d->isImplicit()) return false;
+        const ValueDecl* cvd = canonical_value_decl(d);
+        if (const auto* bd = dyn_cast<BindingDecl>(cvd)) {
+            const auto* dd = dyn_cast_or_null<DecompositionDecl>(bd->getDecomposedDecl());
+            if (!dd || !dd->hasLocalStorage()) return false;
+            if (is_reference_to_existing_object(dd)) return false;
+            const QualType qt = bd->getType();
+            if (qt.isNull() || qt->isReferenceType()) return false;
+            return true;
+        }
+        const auto* vd = dyn_cast<VarDecl>(cvd);
+        if (!vd || !vd->hasLocalStorage() || isa<DecompositionDecl>(vd)) return false;
         const QualType qt = vd->getType();
         if (qt.isNull() || qt->isReferenceType()) return false;
         return true;
@@ -5847,14 +6197,350 @@ private:
         return !is_local_storage_container_key(ck);
     }
 
-    CallbackVarTargets resolve_callback_ptr_targets(const Expr* ptr_expr,
-                                                    const CfgState& st) const {
-        CallbackVarTargets res;
+    static std::optional<CallbackSlotTarget> container_key_to_callback_slot(
+        const ContainerKey& ck) {
+        if (!ck.base || !is_local_storage_container_key(ck) ||
+            !is_trackable_callback_decl(ck.base)) {
+            return std::nullopt;
+        }
+        CallbackSlotTarget target;
+        target.base = canonical_value_decl(ck.base);
+        for (const ContainerStep& step : ck.steps) {
+            if (step.kind == ContainerStep::Kind::ConstIndex) {
+                if (step.is_indirect || step.index < 0 ||
+                    static_cast<uint64_t>(step.index) > std::numeric_limits<unsigned>::max()) {
+                    return std::nullopt;
+                }
+                target.path.push_back(static_cast<unsigned>(step.index));
+            } else if (step.kind == ContainerStep::Kind::Field) {
+                const std::optional<unsigned> fidx = field_capture_index(step.field);
+                if (!fidx) return std::nullopt;
+                target.path.push_back(*fidx);
+            } else {
+                return std::nullopt;
+            }
+        }
+        return target;
+    }
+
+    static std::optional<CallbackSlotTarget> alias_target_to_callback_slot(
+        const AliasTarget& at) {
+        if (!at.var || !is_trackable_callback_decl(at.var)) return std::nullopt;
+        CallbackSlotTarget target;
+        target.base = canonical_value_decl(at.var);
+        if (at.tuple_index) target.path.push_back(*at.tuple_index);
+        return target;
+    }
+
+    CaptureStateTree lookup_decl_capture_tree(const ValueDecl* d, const CfgState& st) const {
+        CaptureStateTree tree;
+        if (!d) return tree;
+        const ValueDecl* cvd = canonical_value_decl(d);
+        tree.has_root_ref_lambda = st.ref_lambdas.count(cvd) != 0;
+        tree.has_root_local_borrow = st.local_borrows.count(cvd) != 0;
+        if (const auto it = st.elem_captures.find(cvd); it != st.elem_captures.end()) {
+            tree.join_from(it->second);
+        }
+        return tree;
+    }
+
+    CaptureStateTree lookup_slot_capture_tree(const CallbackSlotTarget& slot,
+                                              const CfgState& st) const {
+        if (!slot.base) return {};
+        return lookup_decl_capture_tree(slot.base, st).slice(slot.path);
+    }
+
+    void store_decl_capture_tree(const ValueDecl* d,
+                                 const CaptureStateTree& tree,
+                                 CfgState& st) const {
+        if (!d) return;
+        const ValueDecl* cvd = canonical_value_decl(d);
+        if (tree.has_root_ref_lambda) st.ref_lambdas.insert(cvd);
+        else st.ref_lambdas.erase(cvd);
+        if (tree.has_root_local_borrow) st.local_borrows.insert(cvd);
+        else st.local_borrows.erase(cvd);
+        if (tree.has_elems()) {
+            CaptureStateTree elems_only;
+            elems_only.elem_ref_lambdas = tree.elem_ref_lambdas;
+            elems_only.elem_local_borrows = tree.elem_local_borrows;
+            st.elem_captures[cvd] = std::move(elems_only);
+        } else {
+            st.elem_captures.erase(cvd);
+        }
+    }
+
+    void overwrite_slot_capture_tree(const CallbackSlotTarget& slot,
+                                     const CaptureStateTree& incoming,
+                                     CfgState& st) const {
+        if (!slot.base) return;
+        CaptureStateTree cur = lookup_decl_capture_tree(slot.base, st);
+        cur.overwrite_prefix(slot.path, incoming);
+        store_decl_capture_tree(slot.base, cur, st);
+    }
+
+    void weak_join_slot_capture_tree(const CallbackSlotTarget& slot,
+                                     const CaptureStateTree& incoming,
+                                     CfgState& st) const {
+        if (!slot.base || incoming.empty()) return;
+        CaptureStateTree cur = lookup_decl_capture_tree(slot.base, st);
+        cur.add_shifted(slot.path, incoming);
+        store_decl_capture_tree(slot.base, cur, st);
+    }
+
+    void extract_tuple_elem_callback_refs(const Expr* e,
+                                          const CfgState& st,
+                                          TupleElementCallbackRefList& out) const {
+        e = strip_transparent(e);
+        if (!e) return;
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            switch (cast->getCastKind()) {
+                case CK_LValueToRValue:
+                case CK_NoOp:
+                case CK_DerivedToBase:
+                case CK_UncheckedDerivedToBase:
+                case CK_BaseToDerived:
+                case CK_UserDefinedConversion:
+                case CK_ConstructorConversion:
+                    extract_tuple_elem_callback_refs(cast->getSubExpr(), st, out);
+                    return;
+                default:
+                    return;
+            }
+        }
+
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            extract_tuple_elem_callback_refs(fcast->getSubExpr(), st, out);
+            return;
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                extract_tuple_elem_callback_refs(*cval ? cond->getTrueExpr() : cond->getFalseExpr(),
+                                                 st, out);
+                return;
+            }
+            TupleElementCallbackRefList t_refs;
+            TupleElementCallbackRefList f_refs;
+            extract_tuple_elem_callback_refs(cond->getTrueExpr(), st, t_refs);
+            extract_tuple_elem_callback_refs(cond->getFalseExpr(), st, f_refs);
+            auto has_idx = [](const TupleElementCallbackRefList& list, unsigned idx) {
+                for (const TupleElementCallbackRef& entry : list) {
+                    if (entry.index == idx) return true;
+                }
+                return false;
+            };
+            for (TupleElementCallbackRef& entry : t_refs) {
+                if (!has_idx(f_refs, entry.index)) entry.targets.may_be_unknown = true;
+                add_tuple_elem_callback_ref(out, entry.index, entry.targets);
+            }
+            for (TupleElementCallbackRef& entry : f_refs) {
+                if (!has_idx(t_refs, entry.index)) entry.targets.may_be_unknown = true;
+                add_tuple_elem_callback_ref(out, entry.index, entry.targets);
+            }
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                extract_tuple_elem_callback_refs(bo->getRHS(), st, out);
+            } else if (bo->getOpcode() == BO_Assign) {
+                extract_tuple_elem_callback_refs(bo->getLHS(), st, out);
+            }
+            return;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
+                extract_tuple_elem_callback_refs(ocall->getArg(0), st, out);
+                return;
+            }
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                extract_tuple_elem_callback_refs(call->getArg(0), st, out);
+                return;
+            }
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "tie" || name == "forward_as_tuple") {
+                        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                            const Expr* arg = call->getArg(i);
+                            if (!arg || !arg->isGLValue() || is_materialized_temporary_expr(arg)) {
+                                continue;
+                            }
+                            const CallbackSlotTargetSet targets = resolve_callback_targets(arg, st);
+                            if (!targets.targets.empty() || targets.may_escape) {
+                                add_tuple_elem_callback_ref(out, i, targets);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+            if (ctor->getNumArgs() == 1) {
+                const QualType elem0_ty = extract_tuple_type_element_type(ctor->getType(), 0);
+                if ((cd && cd->isCopyOrMoveConstructor()) ||
+                    (is_tuple_or_pair_type(ctor->getType()) &&
+                     is_tuple_or_pair_type(ctor->getArg(0)->getType()) &&
+                     !is_tuple_or_pair_type(elem0_ty))) {
+                    TupleElementCallbackRefList inner;
+                    extract_tuple_elem_callback_refs(ctor->getArg(0), st, inner);
+                    for (const TupleElementCallbackRef& entry : inner) {
+                        if (tuple_type_element_is_reference(ctor->getType(), entry.index)) {
+                            add_tuple_elem_callback_ref(out, entry.index, entry.targets);
+                        }
+                    }
+                    return;
+                }
+            }
+            if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                (parent->getName() == "pair" || parent->getName() == "tuple" ||
+                 parent->getName() == "tuple_pair")) {
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const Expr* arg = ctor->getArg(i);
+                    if (!arg || !arg->isGLValue() || is_materialized_temporary_expr(arg)) continue;
+                    if (!tuple_type_element_is_reference(ctor->getType(), i)) continue;
+                    const CallbackSlotTargetSet targets = resolve_callback_targets(arg, st);
+                    if (!targets.targets.empty() || targets.may_escape) {
+                        add_tuple_elem_callback_ref(out, i, targets);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            for (unsigned i = 0; i < ile->getNumInits(); ++i) {
+                const Expr* elem = ile->getInit(i);
+                if (!elem || !elem->isGLValue() || is_materialized_temporary_expr(elem)) continue;
+                if (!tuple_type_element_is_reference(ile->getType(), i)) continue;
+                const CallbackSlotTargetSet targets = resolve_callback_targets(elem, st);
+                if (!targets.targets.empty() || targets.may_escape) {
+                    add_tuple_elem_callback_ref(out, i, targets);
+                }
+            }
+            return;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            const auto inits = plie->getInitExprs();
+            for (unsigned i = 0; i < inits.size(); ++i) {
+                const Expr* elem = inits[i];
+                if (!elem || !elem->isGLValue() || is_materialized_temporary_expr(elem)) continue;
+                if (!tuple_type_element_is_reference(plie->getType(), i)) continue;
+                const CallbackSlotTargetSet targets = resolve_callback_targets(elem, st);
+                if (!targets.targets.empty() || targets.may_escape) {
+                    add_tuple_elem_callback_ref(out, i, targets);
+                }
+            }
+            return;
+        }
+
+        if (isa<DeclRefExpr>(e) || isa<UnaryOperator>(e) || isa<ArraySubscriptExpr>(e)) {
+            const CallbackSlotTargetSet base_targets = resolve_callback_targets(e, st);
+            for (const CallbackSlotTarget& slot : base_targets.targets) {
+                if (!slot.path.empty()) continue;
+                const auto it = st.tuple_elem_callback_refs.find(slot.base);
+                if (it == st.tuple_elem_callback_refs.end()) continue;
+                for (const TupleElementCallbackRef& entry : it->second) {
+                    CallbackSlotTargetSet ts = entry.targets;
+                    if (base_targets.may_be_unknown) ts.may_be_unknown = true;
+                    add_tuple_elem_callback_ref(out, entry.index, ts);
+                }
+            }
+            return;
+        }
+    }
+
+    void extract_tuple_elem_callback_refs_from_base(const Expr* base,
+                                                    bool is_arrow,
+                                                    const CfgState& st,
+                                                    TupleElementCallbackRefList& out) const {
+        if (is_arrow) {
+            const CallbackSlotTargetSet base_targets = resolve_callback_ptr_targets(base, st);
+            for (const CallbackSlotTarget& slot : base_targets.targets) {
+                if (!slot.path.empty()) continue;
+                const auto it = st.tuple_elem_callback_refs.find(slot.base);
+                if (it == st.tuple_elem_callback_refs.end()) continue;
+                for (const TupleElementCallbackRef& entry : it->second) {
+                    CallbackSlotTargetSet ts = entry.targets;
+                    if (base_targets.may_be_unknown) ts.may_be_unknown = true;
+                    add_tuple_elem_callback_ref(out, entry.index, ts);
+                }
+            }
+            return;
+        }
+        extract_tuple_elem_callback_refs(base, st, out);
+    }
+
+    CallbackSlotTargetSet resolve_callback_ptr_targets(const Expr* ptr_expr,
+                                                       const CfgState& st) const {
+        CallbackSlotTargetSet res;
         ptr_expr = strip_place_casts(ptr_expr);
         if (!ptr_expr) {
             res.may_be_unknown = true;
             res.may_escape = true;
             return res;
+        }
+
+        while (const auto* call = dyn_cast_or_null<CallExpr>(ptr_expr)) {
+            if (call->getNumArgs() == 1 &&
+                (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                 is_std_to_address_call(call))) {
+                ptr_expr = strip_place_casts(call->getArg(0));
+                continue;
+            }
+            if (call->getNumArgs() == 1) {
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_addressof =
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addressof) {
+                        return resolve_callback_targets(call->getArg(0), st);
+                    }
+                }
+            }
+            break;
+        }
+        if (!ptr_expr) {
+            res.may_be_unknown = true;
+            res.may_escape = true;
+            return res;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(ptr_expr)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                return resolve_callback_targets(uo->getSubExpr(), st);
+            }
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(ptr_expr)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return resolve_callback_ptr_targets(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), st);
+            }
+            const CallbackSlotTargetSet t = resolve_callback_ptr_targets(cond->getTrueExpr(), st);
+            const CallbackSlotTargetSet f = resolve_callback_ptr_targets(cond->getFalseExpr(), st);
+            res.join_from(t);
+            res.join_from(f);
+            if (t.targets.empty() || f.targets.empty()) res.may_be_unknown = true;
+            return res;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(ptr_expr)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return resolve_callback_ptr_targets(bo->getRHS(), st);
+            }
         }
 
         const QualType ty = ptr_expr->getType().getNonReferenceType().getCanonicalType();
@@ -5870,13 +6556,10 @@ private:
         extract_alias_var_ptr_targets(ptr_expr, st, alias_ptr_info);
         if (!alias_ptr_info.targets.empty()) {
             for (const AliasTarget& target : alias_ptr_info.targets) {
-                if (!target.is_tuple_elem()) {
-                    if (const auto* vd = dyn_cast<VarDecl>(target.var)) {
-                        if (is_trackable_callback_var(vd)) {
-                            add_unique_var(res.vars, canonical_var_decl(vd));
-                            continue;
-                        }
-                    }
+                if (const std::optional<CallbackSlotTarget> slot =
+                        alias_target_to_callback_slot(target)) {
+                    add_unique_callback_slot(res.targets, *slot);
+                    continue;
                 }
                 res.may_be_unknown = true;
                 if (!target.is_tuple_elem()) res.may_escape = true;
@@ -5885,7 +6568,6 @@ private:
                 res.may_be_unknown = true;
                 res.may_escape = true;
             }
-            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
             return res;
         }
 
@@ -5902,13 +6584,10 @@ private:
                 res.may_escape = true;
                 continue;
             }
-            if (ck.is_plain_var()) {
-                if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
-                    if (is_trackable_callback_var(target)) {
-                        add_unique_var(res.vars, canonical_var_decl(target));
-                        continue;
-                    }
-                }
+            if (const std::optional<CallbackSlotTarget> slot =
+                    container_key_to_callback_slot(ck)) {
+                add_unique_callback_slot(res.targets, *slot);
+                continue;
             }
             res.may_be_unknown = true;
         }
@@ -5916,21 +6595,75 @@ private:
             res.may_be_unknown = true;
             res.may_escape = true;
         }
-        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
         return res;
     }
 
-    CallbackVarTargets resolve_callback_targets(const Expr* e, const CfgState& st) const {
-        CallbackVarTargets res;
+    CallbackSlotTargetSet resolve_callback_targets(const Expr* e, const CfgState& st) const {
+        CallbackSlotTargetSet res;
         e = strip_place_casts(e);
         if (!e) {
             res.may_be_unknown = true;
             return res;
         }
 
+        auto append_index_to_targets = [&](CallbackSlotTargetSet base, unsigned idx) {
+            for (CallbackSlotTarget& slot : base.targets) {
+                slot.path.push_back(idx);
+            }
+            if (base.targets.empty()) base.may_be_unknown = true;
+            return base;
+        };
+
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             if (is_lvalue_returning_assignment_op(ocall)) {
                 return resolve_callback_targets(ocall->getArg(0), st);
+            }
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                const CallbackSlotTargetSet base = resolve_callback_targets(ocall->getArg(0), st);
+                if (const std::optional<unsigned> cidx =
+                        extract_const_unsigned_index(ocall->getArg(1))) {
+                    return append_index_to_targets(base, *cidx);
+                }
+                res.may_be_unknown = true;
+                res.may_escape = base.may_escape || is_escaping_assignment_target(ocall->getArg(0));
+                return res;
+            }
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && is_std_array_type(obj->getType())) {
+                std::optional<unsigned> elem_idx;
+                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                    elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                } else if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "at" && mcall->getNumArgs() >= 1) {
+                        elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                    } else if (name == "front" && mcall->getNumArgs() == 0) {
+                        elem_idx = 0u;
+                    } else if (name == "back" && mcall->getNumArgs() == 0) {
+                        if (const std::optional<unsigned> sz =
+                                extract_std_array_size(obj->getType());
+                            sz && *sz > 0) {
+                            elem_idx = *sz - 1u;
+                        }
+                    }
+                }
+                const bool is_arrow =
+                    isa<MemberExpr>(mcall->getCallee()->IgnoreParens()) &&
+                    cast<MemberExpr>(mcall->getCallee()->IgnoreParens())->isArrow();
+                const CallbackSlotTargetSet base =
+                    is_arrow ? resolve_callback_ptr_targets(obj, st)
+                             : resolve_callback_targets(obj, st);
+                if (elem_idx) {
+                    return append_index_to_targets(base, *elem_idx);
+                }
+                res.may_be_unknown = true;
+                res.may_escape = base.may_escape || is_escaping_assignment_target(obj);
+                return res;
             }
         }
 
@@ -5938,8 +6671,60 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return resolve_callback_targets(call->getArg(0), st);
             }
+            if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                if (std_get_element_is_reference(call->getArg(0), *idx)) {
+                    TupleElementCallbackRefList elem_refs;
+                    extract_tuple_elem_callback_refs(call->getArg(0), st, elem_refs);
+                    for (const TupleElementCallbackRef& entry : elem_refs) {
+                        if (entry.index == *idx) return entry.targets;
+                    }
+                    res.may_be_unknown = true;
+                    res.may_escape = true;
+                    return res;
+                }
+                return append_index_to_targets(resolve_callback_targets(call->getArg(0), st), *idx);
+            }
             res.may_be_unknown = true;
             res.may_escape = is_escaping_assignment_target(e);
+            return res;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
+                if (const std::optional<unsigned> fidx = field_capture_index(fd)) {
+                    if (fd->getType()->isReferenceType()) {
+                        TupleElementCallbackRefList elem_refs;
+                        extract_tuple_elem_callback_refs_from_base(me->getBase(), me->isArrow(), st,
+                                                                   elem_refs);
+                        for (const TupleElementCallbackRef& entry : elem_refs) {
+                            if (entry.index == *fidx) return entry.targets;
+                        }
+                        res.may_be_unknown = true;
+                        res.may_escape = true;
+                        return res;
+                    }
+                    CallbackSlotTargetSet base =
+                        me->isArrow() ? resolve_callback_ptr_targets(me->getBase(), st)
+                                      : resolve_callback_targets(me->getBase(), st);
+                    base = append_index_to_targets(std::move(base), *fidx);
+                    if (base.targets.empty() && !base.may_escape) {
+                        base.may_escape = is_escaping_assignment_target(me);
+                    }
+                    return base;
+                }
+            }
+            res.may_be_unknown = true;
+            res.may_escape = is_escaping_assignment_target(me);
+            if (!res.may_escape) {
+                ContainerKeyList cks;
+                extract_container_keys(me, st, cks);
+                for (const ContainerKey& ck : cks) {
+                    if (is_escaping_container_key(ck)) {
+                        res.may_escape = true;
+                        break;
+                    }
+                }
+            }
             return res;
         }
 
@@ -5948,6 +6733,13 @@ private:
             if (!cvd) {
                 res.may_be_unknown = true;
                 return res;
+            }
+            if (is_trackable_callback_decl(cvd)) {
+                res.targets.push_back(CallbackSlotTarget{cvd, {}});
+                return res;
+            }
+            if (const auto crit = st.callback_refs.find(cvd); crit != st.callback_refs.end()) {
+                return crit->second;
             }
             if (const auto* vd = dyn_cast<VarDecl>(cvd)) {
                 if (vd->hasGlobalStorage()) {
@@ -5960,63 +6752,52 @@ private:
                     res.may_escape = true;
                     return res;
                 }
-                if (is_trackable_callback_var(vd)) {
-                    res.vars.push_back(vd);
-                    res.is_must_alias = true;
+            }
+            const bool is_ref_decl =
+                (isa<VarDecl>(cvd) && cvd->getType()->isReferenceType()) || isa<BindingDecl>(cvd);
+            if (is_ref_decl) {
+                const auto ait = st.alias_refs.find(cvd);
+                if (ait != st.alias_refs.end() && !ait->second.targets.empty()) {
+                    for (const AliasTarget& t : ait->second.targets) {
+                        if (const std::optional<CallbackSlotTarget> slot =
+                                alias_target_to_callback_slot(t)) {
+                            add_unique_callback_slot(res.targets, *slot);
+                            continue;
+                        }
+                        res.may_be_unknown = true;
+                        if (!t.is_tuple_elem()) res.may_escape = true;
+                    }
+                    if (ait->second.may_be_unknown) {
+                        res.may_be_unknown = true;
+                        res.may_escape = true;
+                    }
                     return res;
                 }
-                if (vd->getType()->isReferenceType()) {
-                    const auto ait = st.alias_refs.find(cvd);
-                    if (ait != st.alias_refs.end() && !ait->second.targets.empty()) {
-                        for (const AliasTarget& t : ait->second.targets) {
-                            if (!t.is_tuple_elem()) {
-                                if (const auto* target = dyn_cast<VarDecl>(t.var)) {
-                                    if (is_trackable_callback_var(target)) {
-                                        add_unique_var(res.vars, canonical_var_decl(target));
-                                        continue;
-                                    }
-                                }
-                            }
-                            res.may_be_unknown = true;
-                            if (!t.is_tuple_elem()) res.may_escape = true;
-                        }
-                        if (ait->second.may_be_unknown) {
+                const auto rit = st.container_refs.find(cvd);
+                if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
+                    for (const ContainerKey& ck : rit->second.keys) {
+                        if (is_escaping_container_key(ck)) {
                             res.may_be_unknown = true;
                             res.may_escape = true;
+                            continue;
                         }
-                        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
-                        return res;
+                        if (const std::optional<CallbackSlotTarget> slot =
+                                container_key_to_callback_slot(ck)) {
+                            add_unique_callback_slot(res.targets, *slot);
+                            continue;
+                        }
+                        res.may_be_unknown = true;
                     }
-                    const auto rit = st.container_refs.find(cvd);
-                    if (rit != st.container_refs.end() && !rit->second.keys.empty()) {
-                        for (const ContainerKey& ck : rit->second.keys) {
-                            if (is_escaping_container_key(ck)) {
-                                res.may_be_unknown = true;
-                                res.may_escape = true;
-                                continue;
-                            }
-                            if (ck.is_plain_var()) {
-                                if (const auto* target = dyn_cast<VarDecl>(ck.base)) {
-                                    if (is_trackable_callback_var(target)) {
-                                        add_unique_var(res.vars, canonical_var_decl(target));
-                                        continue;
-                                    }
-                                }
-                            }
-                            res.may_be_unknown = true;
-                        }
-                        if (rit->second.may_be_unknown) {
-                            res.may_be_unknown = true;
-                            res.may_escape = true;
-                        }
-                        res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
-                        return res;
+                    if (rit->second.may_be_unknown) {
+                        res.may_be_unknown = true;
+                        res.may_escape = true;
                     }
-                    // Unknown local reference (e.g. `auto& r = get_global_cb();`).
-                    res.may_be_unknown = true;
-                    res.may_escape = !st.ref_lambdas.count(cvd);
                     return res;
                 }
+                // Unknown local reference / reference binding (e.g. `auto& r = get_global_cb();`).
+                res.may_be_unknown = true;
+                res.may_escape = !lookup_decl_capture_tree(cvd, st).any_ref_lambda();
+                return res;
             }
             res.may_be_unknown = true;
             res.may_escape = is_escaping_assignment_target(e);
@@ -6024,14 +6805,15 @@ private:
         }
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
-            const CallbackVarTargets t = resolve_callback_targets(cond->getTrueExpr(), st);
-            const CallbackVarTargets f = resolve_callback_targets(cond->getFalseExpr(), st);
-            for (const VarDecl* v : t.vars) add_unique_var(res.vars, v);
-            for (const VarDecl* v : f.vars) add_unique_var(res.vars, v);
-            res.may_be_unknown =
-                t.may_be_unknown || f.may_be_unknown || t.vars.empty() || f.vars.empty();
-            res.may_escape = t.may_escape || f.may_escape;
-            res.is_must_alias = (!res.may_be_unknown && res.vars.size() == 1);
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return resolve_callback_targets(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), st);
+            }
+            const CallbackSlotTargetSet t = resolve_callback_targets(cond->getTrueExpr(), st);
+            const CallbackSlotTargetSet f = resolve_callback_targets(cond->getFalseExpr(), st);
+            res.join_from(t);
+            res.join_from(f);
+            if (t.targets.empty() || f.targets.empty()) res.may_be_unknown = true;
             return res;
         }
 
@@ -6053,12 +6835,17 @@ private:
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-            if (!unwrap_array_decay(ase->getBase())) {
-                return resolve_callback_ptr_targets(ase->getBase(), st);
+            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
+                const CallbackSlotTargetSet base = resolve_callback_targets(arr_base, st);
+                if (const std::optional<unsigned> cidx =
+                        extract_const_unsigned_index(ase->getIdx())) {
+                    return append_index_to_targets(base, *cidx);
+                }
+                res.may_be_unknown = true;
+                res.may_escape = base.may_escape || is_escaping_assignment_target(arr_base);
+                return res;
             }
-            res.may_be_unknown = true;
-            res.may_escape = is_escaping_assignment_target(ase->getBase());
-            return res;
+            return resolve_callback_ptr_targets(ase->getBase(), st);
         }
 
         res.may_be_unknown = true;
@@ -6111,10 +6898,10 @@ private:
             if (uo->getOpcode() == UO_AddrOf) {
                 if (expr_refers_to_local_storage(uo->getSubExpr(), st, depth + 1)) return true;
             } else if (uo->getOpcode() == UO_Deref) {
-                const CallbackVarTargets targets =
+                const CallbackSlotTargetSet targets =
                     resolve_callback_ptr_targets(uo->getSubExpr(), st);
-                for (const VarDecl* v : targets.vars) {
-                    if (st.local_borrows.count(v)) return true;
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
                 }
                 return false;
             } else {
@@ -6144,7 +6931,7 @@ private:
                 return expr_borrows_local_storage(bo->getRHS(), st, depth + 1);
             }
             if (bo->getOpcode() == BO_Assign) {
-                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias) {
+                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias()) {
                     return expr_borrows_local_storage(bo->getLHS(), st, depth + 1);
                 }
                 return expr_borrows_local_storage(bo->getRHS(), st, depth + 1);
@@ -6157,15 +6944,26 @@ private:
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             if (is_lvalue_returning_assignment_op(ocall)) {
                 if (ocall->getOperator() == OO_Equal &&
-                    !resolve_callback_targets(ocall->getArg(0), st).is_must_alias) {
+                    !resolve_callback_targets(ocall->getArg(0), st).is_must_alias()) {
                     return expr_borrows_local_storage(ocall->getArg(1), st, depth + 1);
                 }
                 return expr_borrows_local_storage(ocall->getArg(0), st, depth + 1);
+            }
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                const CallbackSlotTargetSet targets = resolve_callback_targets(ocall, st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
+                }
             }
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (st.exchange_local_borrows.count(call)) return true;
+            if (const auto ex_it = st.exchange_captures.find(call);
+                ex_it != st.exchange_captures.end() && ex_it->second.has_root_local_borrow) {
+                return true;
+            }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
                     is_std_to_address_call(call)) {
@@ -6185,14 +6983,27 @@ private:
                     }
                 }
             }
+            if (extract_std_get_index(call).has_value() || isa<CXXMemberCallExpr>(call)) {
+                const CallbackSlotTargetSet targets = resolve_callback_targets(call, st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
+                }
+            }
         }
 
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
             const ValueDecl* vd = canonical_value_decl(dre->getDecl());
             if (vd && st.local_borrows.count(vd)) return true;
-            const CallbackVarTargets targets = resolve_callback_targets(dre, st);
-            for (const VarDecl* v : targets.vars) {
-                if (st.local_borrows.count(v)) return true;
+            const CallbackSlotTargetSet targets = resolve_callback_targets(dre, st);
+            for (const CallbackSlotTarget& slot : targets.targets) {
+                if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
+            }
+        }
+
+        if (isa<MemberExpr>(e) || isa<ArraySubscriptExpr>(e)) {
+            const CallbackSlotTargetSet targets = resolve_callback_targets(e, st);
+            for (const CallbackSlotTarget& slot : targets.targets) {
+                if (lookup_slot_capture_tree(slot, st).has_root_local_borrow) return true;
             }
         }
 
@@ -6227,6 +7038,422 @@ private:
         return false;
     }
 
+    CaptureStateTree extract_expr_capture_tree(const Expr* e,
+                                               const CfgState& st,
+                                               unsigned depth = 0) const {
+        CaptureStateTree out;
+        if (!e || depth > 8) return out;
+        e = strip_transparent(e);
+        if (!e) return out;
+
+        if (const auto* aile = dyn_cast<ArrayInitLoopExpr>(e)) {
+            if (const OpaqueValueExpr* common = aile->getCommonExpr()) {
+                if (const Expr* src = common->getSourceExpr()) {
+                    return extract_expr_capture_tree(src, st, depth + 1);
+                }
+            }
+            return out;
+        }
+
+        if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+            if (lambda_captures_ref_or_this(le, st)) {
+                out.has_root_ref_lambda = true;
+            }
+            return out;
+        }
+
+        if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() == CK_ArrayToPointerDecay) {
+                if (expr_borrows_local_storage(e, st)) {
+                    out.has_root_local_borrow = true;
+                }
+                return out;
+            }
+            out = extract_expr_capture_tree(cast->getSubExpr(), st, depth + 1);
+            if (!is_local_borrow_value_type(e->getType())) {
+                out.has_root_local_borrow = false;
+            } else if (!out.has_root_local_borrow && expr_borrows_local_storage(e, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
+            out = extract_expr_capture_tree(fcast->getSubExpr(), st, depth + 1);
+            if (!is_local_borrow_value_type(e->getType())) {
+                out.has_root_local_borrow = false;
+            } else if (!out.has_root_local_borrow && expr_borrows_local_storage(e, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return extract_expr_capture_tree(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), st, depth + 1);
+            }
+            out.join_from(extract_expr_capture_tree(cond->getTrueExpr(), st, depth + 1));
+            out.join_from(extract_expr_capture_tree(cond->getFalseExpr(), st, depth + 1));
+            return out;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma) {
+                return extract_expr_capture_tree(bo->getRHS(), st, depth + 1);
+            }
+            if (bo->getOpcode() == BO_Assign) {
+                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias()) {
+                    return extract_expr_capture_tree(bo->getLHS(), st, depth + 1);
+                }
+                return extract_expr_capture_tree(bo->getRHS(), st, depth + 1);
+            }
+            if (expr_borrows_local_storage(e, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
+            if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
+                if (resolve_callback_targets(ocall->getArg(0), st).is_must_alias()) {
+                    return extract_expr_capture_tree(ocall->getArg(0), st, depth + 1);
+                }
+                return extract_expr_capture_tree(ocall->getArg(1), st, depth + 1);
+            }
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                const CaptureStateTree base_tree =
+                    extract_expr_capture_tree(ocall->getArg(0), st, depth + 1);
+                if (const std::optional<unsigned> cidx =
+                        extract_const_unsigned_index(ocall->getArg(1))) {
+                    out = base_tree.slice(CaptureElemPath{*cidx});
+                } else if (base_tree.any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                }
+                if (!out.has_root_local_borrow && expr_borrows_local_storage(ocall, st)) {
+                    out.has_root_local_borrow = true;
+                }
+                return out;
+            }
+        }
+
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && is_std_array_type(obj->getType())) {
+                std::optional<unsigned> elem_idx;
+                bool is_elem_access = false;
+                if (md->getOverloadedOperator() == OO_Subscript && mcall->getNumArgs() >= 1) {
+                    is_elem_access = true;
+                    elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                } else if (md->getIdentifier()) {
+                    const llvm::StringRef name = md->getName();
+                    if (name == "at" && mcall->getNumArgs() >= 1) {
+                        is_elem_access = true;
+                        elem_idx = extract_const_unsigned_index(mcall->getArg(0));
+                    } else if (name == "front" && mcall->getNumArgs() == 0) {
+                        is_elem_access = true;
+                        elem_idx = 0u;
+                    } else if (name == "back" && mcall->getNumArgs() == 0) {
+                        is_elem_access = true;
+                        if (const std::optional<unsigned> sz =
+                                extract_std_array_size(obj->getType());
+                            sz && *sz > 0) {
+                            elem_idx = *sz - 1u;
+                        }
+                    }
+                }
+                if (is_elem_access) {
+                    const bool is_arrow =
+                        isa<MemberExpr>(mcall->getCallee()->IgnoreParens()) &&
+                        cast<MemberExpr>(mcall->getCallee()->IgnoreParens())->isArrow();
+                    CaptureStateTree base_tree;
+                    if (is_arrow) {
+                        const CallbackSlotTargetSet ptr_targets =
+                            resolve_callback_ptr_targets(obj, st);
+                        for (const CallbackSlotTarget& slot : ptr_targets.targets) {
+                            base_tree.join_from(lookup_slot_capture_tree(slot, st));
+                        }
+                    } else {
+                        base_tree = extract_expr_capture_tree(obj, st, depth + 1);
+                    }
+                    if (elem_idx) {
+                        out = base_tree.slice(CaptureElemPath{*elem_idx});
+                    } else if (base_tree.any_ref_lambda()) {
+                        out.has_root_ref_lambda = true;
+                    }
+                    if (!out.has_root_local_borrow && expr_borrows_local_storage(mcall, st)) {
+                        out.has_root_local_borrow = true;
+                    }
+                    return out;
+                }
+            }
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (is_std_identity_ref_call(call)) {
+                return extract_expr_capture_tree(call->getArg(0), st, depth + 1);
+            }
+            if (const auto ex_it = st.exchange_captures.find(call);
+                ex_it != st.exchange_captures.end()) {
+                out.join_from(ex_it->second);
+            }
+            if (st.exchange_ref_lambdas.count(call)) out.has_root_ref_lambda = true;
+            if (st.exchange_local_borrows.count(call)) out.has_root_local_borrow = true;
+            if (!out.empty()) return out;
+
+            if (const std::optional<unsigned> idx = extract_std_get_index(call)) {
+                if (std_get_element_is_reference(call->getArg(0), *idx)) {
+                    TupleElementCallbackRefList elem_refs;
+                    extract_tuple_elem_callback_refs(call->getArg(0), st, elem_refs);
+                    for (const TupleElementCallbackRef& entry : elem_refs) {
+                        if (entry.index != *idx) continue;
+                        for (const CallbackSlotTarget& slot : entry.targets.targets) {
+                            out.join_from(lookup_slot_capture_tree(slot, st));
+                        }
+                    }
+                }
+                const CaptureStateTree base_tree =
+                    extract_expr_capture_tree(call->getArg(0), st, depth + 1);
+                out.join_from(base_tree.slice(CaptureElemPath{*idx}));
+                if (!out.has_root_local_borrow && expr_borrows_local_storage(call, st)) {
+                    out.has_root_local_borrow = true;
+                }
+                return out;
+            }
+
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "make_pair" || name == "make_tuple" || name == "tie" ||
+                        name == "forward_as_tuple") {
+                        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                            const CaptureStateTree elem =
+                                extract_expr_capture_tree(call->getArg(i), st, depth + 1);
+                            if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                        }
+                        return out;
+                    }
+                }
+            }
+            if (expr_borrows_local_storage(call, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            const CXXRecordDecl* parent = cd ? cd->getParent() : nullptr;
+            if (ctor->getNumArgs() == 1) {
+                const QualType elem0_ty = extract_tuple_type_element_type(ctor->getType(), 0);
+                if ((cd && cd->isCopyOrMoveConstructor()) ||
+                    (is_tuple_or_pair_type(ctor->getType()) &&
+                     is_tuple_or_pair_type(ctor->getArg(0)->getType()) &&
+                     !is_tuple_or_pair_type(elem0_ty))) {
+                    return extract_expr_capture_tree(ctor->getArg(0), st, depth + 1);
+                }
+            }
+            if (parent && parent->isInStdNamespace() && parent->getIdentifier() &&
+                (parent->getName() == "pair" || parent->getName() == "tuple" ||
+                 parent->getName() == "tuple_pair")) {
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    const CaptureStateTree elem =
+                        extract_expr_capture_tree(ctor->getArg(i), st, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            for (const Expr* arg : ctor->arguments()) {
+                if (extract_expr_capture_tree(arg, st, depth + 1).any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    break;
+                }
+            }
+            if (expr_borrows_local_storage(ctor, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const QualType ty = ile->getType().getNonReferenceType().getCanonicalType();
+            if (is_std_array_type(ty) && ile->getNumInits() == 1) {
+                if (const auto* inner_ile =
+                        dyn_cast_or_null<InitListExpr>(strip_transparent(ile->getInit(0)))) {
+                    for (unsigned i = 0; i < inner_ile->getNumInits(); ++i) {
+                        const CaptureStateTree elem =
+                            extract_expr_capture_tree(inner_ile->getInit(i), st, depth + 1);
+                        if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                    }
+                    return out;
+                }
+            }
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            const bool is_decomposable =
+                ty->isArrayType() ||
+                (rd && rd->hasDefinition() && rd->getNumBases() == 0 && !is_std_array_type(ty));
+            if (is_decomposable) {
+                for (unsigned i = 0; i < ile->getNumInits(); ++i) {
+                    const CaptureStateTree elem =
+                        extract_expr_capture_tree(ile->getInit(i), st, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            for (const Expr* init : ile->inits()) {
+                if (extract_expr_capture_tree(init, st, depth + 1).any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    break;
+                }
+            }
+            if (expr_borrows_local_storage(ile, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            const QualType ty = plie->getType().getNonReferenceType().getCanonicalType();
+            const CXXRecordDecl* rd = ty->getAsCXXRecordDecl();
+            const bool is_decomposable =
+                ty->isArrayType() ||
+                (rd && rd->hasDefinition() && rd->getNumBases() == 0 && !is_std_array_type(ty));
+            const auto inits = plie->getInitExprs();
+            if (is_decomposable) {
+                for (unsigned i = 0; i < inits.size(); ++i) {
+                    const CaptureStateTree elem =
+                        extract_expr_capture_tree(inits[i], st, depth + 1);
+                    if (!elem.empty()) out.add_shifted(CaptureElemPath{i}, elem);
+                }
+                return out;
+            }
+            for (const Expr* init : inits) {
+                if (extract_expr_capture_tree(init, st, depth + 1).any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                    break;
+                }
+            }
+            return out;
+        }
+
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
+            if (cvd) {
+                out.join_from(lookup_decl_capture_tree(cvd, st));
+                if (const auto tcit = st.tuple_elem_callback_refs.find(cvd);
+                    tcit != st.tuple_elem_callback_refs.end()) {
+                    for (const TupleElementCallbackRef& entry : tcit->second) {
+                        for (const CallbackSlotTarget& slot : entry.targets.targets) {
+                            const CaptureStateTree slot_tree = lookup_slot_capture_tree(slot, st);
+                            if (!slot_tree.empty()) {
+                                out.add_shifted(CaptureElemPath{entry.index}, slot_tree);
+                            }
+                        }
+                    }
+                }
+            }
+            const CallbackSlotTargetSet targets = resolve_callback_targets(dre, st);
+            for (const CallbackSlotTarget& slot : targets.targets) {
+                out.join_from(lookup_slot_capture_tree(slot, st));
+                if (slot.path.empty()) {
+                    if (const auto tcit = st.tuple_elem_callback_refs.find(slot.base);
+                        tcit != st.tuple_elem_callback_refs.end()) {
+                        for (const TupleElementCallbackRef& entry : tcit->second) {
+                            for (const CallbackSlotTarget& eslot : entry.targets.targets) {
+                                const CaptureStateTree slot_tree =
+                                    lookup_slot_capture_tree(eslot, st);
+                                if (!slot_tree.empty()) {
+                                    out.add_shifted(CaptureElemPath{entry.index}, slot_tree);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!out.has_root_local_borrow && expr_borrows_local_storage(dre, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl())) {
+                if (const std::optional<unsigned> fidx = field_capture_index(fd)) {
+                    if (fd->getType()->isReferenceType()) {
+                        TupleElementCallbackRefList elem_refs;
+                        extract_tuple_elem_callback_refs_from_base(me->getBase(), me->isArrow(), st,
+                                                                   elem_refs);
+                        for (const TupleElementCallbackRef& entry : elem_refs) {
+                            if (entry.index != *fidx) continue;
+                            for (const CallbackSlotTarget& slot : entry.targets.targets) {
+                                out.join_from(lookup_slot_capture_tree(slot, st));
+                            }
+                        }
+                    }
+                    CaptureStateTree base_tree;
+                    if (me->isArrow()) {
+                        const CallbackSlotTargetSet ptr_targets =
+                            resolve_callback_ptr_targets(me->getBase(), st);
+                        for (const CallbackSlotTarget& slot : ptr_targets.targets) {
+                            base_tree.join_from(lookup_slot_capture_tree(slot, st));
+                        }
+                    } else {
+                        base_tree = extract_expr_capture_tree(me->getBase(), st, depth + 1);
+                    }
+                    out.join_from(base_tree.slice(CaptureElemPath{*fidx}));
+                }
+            }
+            if (!out.has_root_local_borrow && expr_borrows_local_storage(me, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            if (const Expr* arr_base = unwrap_array_decay(ase->getBase())) {
+                const CaptureStateTree base_tree =
+                    extract_expr_capture_tree(arr_base, st, depth + 1);
+                if (const std::optional<unsigned> cidx =
+                        extract_const_unsigned_index(ase->getIdx())) {
+                    out = base_tree.slice(CaptureElemPath{*cidx});
+                } else if (base_tree.any_ref_lambda()) {
+                    out.has_root_ref_lambda = true;
+                }
+            } else {
+                const CallbackSlotTargetSet targets =
+                    resolve_callback_ptr_targets(ase->getBase(), st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    out.join_from(lookup_slot_capture_tree(slot, st));
+                }
+            }
+            if (!out.has_root_local_borrow && expr_borrows_local_storage(ase, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_Deref) {
+                const CallbackSlotTargetSet targets =
+                    resolve_callback_ptr_targets(uo->getSubExpr(), st);
+                for (const CallbackSlotTarget& slot : targets.targets) {
+                    out.join_from(lookup_slot_capture_tree(slot, st));
+                }
+            }
+            if (!out.has_root_local_borrow && expr_borrows_local_storage(uo, st)) {
+                out.has_root_local_borrow = true;
+            }
+            return out;
+        }
+
+        if (expr_borrows_local_storage(e, st)) {
+            out.has_root_local_borrow = true;
+        }
+        return out;
+    }
+
     bool lambda_captures_ref_or_this(const LambdaExpr* le, const CfgState& st) const {
         if (!le) return false;
         for (const LambdaCapture& cap : le->captures()) {
@@ -6237,7 +7464,9 @@ private:
                     if (vd->getType()->isReferenceType()) return true;
                     if (const auto* var = dyn_cast<VarDecl>(vd)) {
                         if (const Expr* init = var->getInit()) {
-                            if (find_escaping_lambda(init, st).has_value() ||
+                            const CaptureStateTree init_tree = extract_expr_capture_tree(init, st);
+                            if (init_tree.any_ref_lambda() || init_tree.any_local_borrow() ||
+                                find_escaping_lambda(init, st).has_value() ||
                                 expr_borrows_local_storage(init, st)) {
                                 return true;
                             }
@@ -6246,24 +7475,41 @@ private:
                 }
             } else if (cap.capturesVariable()) {
                 if (const ValueDecl* vd = canonical_value_decl(cap.getCapturedVar())) {
-                    if (st.ref_lambdas.count(vd) || st.local_borrows.count(vd)) return true;
+                    const CaptureStateTree direct = lookup_decl_capture_tree(vd, st);
+                    if (direct.any_ref_lambda() || direct.any_local_borrow()) return true;
+                    if (const auto crit = st.callback_refs.find(vd);
+                        crit != st.callback_refs.end()) {
+                        for (const CallbackSlotTarget& slot : crit->second.targets) {
+                            const CaptureStateTree t = lookup_slot_capture_tree(slot, st);
+                            if (t.any_ref_lambda() || t.any_local_borrow()) return true;
+                        }
+                    }
+                    if (const auto tcit = st.tuple_elem_callback_refs.find(vd);
+                        tcit != st.tuple_elem_callback_refs.end()) {
+                        for (const TupleElementCallbackRef& entry : tcit->second) {
+                            for (const CallbackSlotTarget& slot : entry.targets.targets) {
+                                const CaptureStateTree t = lookup_slot_capture_tree(slot, st);
+                                if (t.any_ref_lambda() || t.any_local_borrow()) return true;
+                            }
+                        }
+                    }
                     const auto rit = st.container_refs.find(vd);
                     if (rit != st.container_refs.end()) {
                         for (const ContainerKey& ck : rit->second.keys) {
-                            if (ck.is_plain_var() && is_local_storage_container_key(ck) &&
-                                (st.ref_lambdas.count(ck.base) ||
-                                 st.local_borrows.count(ck.base))) {
-                                return true;
+                            if (const std::optional<CallbackSlotTarget> slot =
+                                    container_key_to_callback_slot(ck)) {
+                                const CaptureStateTree t = lookup_slot_capture_tree(*slot, st);
+                                if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                             }
                         }
                     }
                     const auto ait = st.alias_refs.find(vd);
                     if (ait != st.alias_refs.end()) {
                         for (const AliasTarget& target : ait->second.targets) {
-                            if (!target.is_tuple_elem() &&
-                                (st.ref_lambdas.count(target.var) ||
-                                 st.local_borrows.count(target.var))) {
-                                return true;
+                            if (const std::optional<CallbackSlotTarget> slot =
+                                    alias_target_to_callback_slot(target)) {
+                                const CaptureStateTree t = lookup_slot_capture_tree(*slot, st);
+                                if (t.any_ref_lambda() || t.any_local_borrow()) return true;
                             }
                             if (const AliasInfo* info = lookup_alias_target(target, st)) {
                                 if (origin_list_has_local_storage(info->origins)) return true;
@@ -6274,9 +7520,11 @@ private:
             }
         }
         for (const Expr* init : le->capture_inits()) {
-            if (init &&
-                (find_escaping_lambda(init, st).has_value() ||
-                 expr_borrows_local_storage(init, st))) {
+            if (!init) continue;
+            const CaptureStateTree init_tree = extract_expr_capture_tree(init, st);
+            if (init_tree.any_ref_lambda() || init_tree.any_local_borrow() ||
+                find_escaping_lambda(init, st).has_value() ||
+                expr_borrows_local_storage(init, st)) {
                 return true;
             }
         }
@@ -6284,7 +7532,7 @@ private:
     }
 
     // Check if an expression directly is or contains an escaping ref/this-capturing lambda
-    // (either inline LambdaExpr or a local variable recorded in `st.ref_lambdas`).
+    // (either inline LambdaExpr or a local variable/binding/subobject tracked in `st`).
     // Returns the best SourceLocation & SourceRange to report on.
     std::optional<std::pair<SourceLocation, SourceRange>> find_escaping_lambda(
         const Expr* e,
@@ -6299,47 +7547,47 @@ private:
             return std::nullopt;
         }
 
+        if (const auto* aile = dyn_cast<ArrayInitLoopExpr>(e)) {
+            if (const OpaqueValueExpr* common = aile->getCommonExpr()) {
+                if (const Expr* src = common->getSourceExpr()) {
+                    return find_escaping_lambda(src, st);
+                }
+            }
+            return std::nullopt;
+        }
+
         if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-            const ValueDecl* vd = canonical_value_decl(dre->getDecl());
-            if (vd && st.ref_lambdas.count(vd)) {
+            if (extract_expr_capture_tree(dre, st).any_ref_lambda()) {
                 return std::make_pair(dre->getLocation(), dre->getSourceRange());
             }
-            const CallbackVarTargets targets = resolve_callback_targets(dre, st);
-            for (const VarDecl* v : targets.vars) {
-                if (st.ref_lambdas.count(v)) {
-                    return std::make_pair(dre->getLocation(), dre->getSourceRange());
-                }
+            return std::nullopt;
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            if (extract_expr_capture_tree(me, st).any_ref_lambda()) {
+                return std::make_pair(me->getMemberLoc(), me->getSourceRange());
             }
             return std::nullopt;
         }
 
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_Deref) {
-                const CallbackVarTargets targets =
-                    resolve_callback_ptr_targets(uo->getSubExpr(), st);
-                for (const VarDecl* v : targets.vars) {
-                    if (st.ref_lambdas.count(v)) {
-                        return std::make_pair(uo->getOperatorLoc(), uo->getSourceRange());
-                    }
+                if (extract_expr_capture_tree(uo, st).any_ref_lambda()) {
+                    return std::make_pair(uo->getOperatorLoc(), uo->getSourceRange());
                 }
             }
             return std::nullopt;
         }
 
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
-            if (!unwrap_array_decay(ase->getBase())) {
-                const CallbackVarTargets targets =
-                    resolve_callback_ptr_targets(ase->getBase(), st);
-                for (const VarDecl* v : targets.vars) {
-                    if (st.ref_lambdas.count(v)) {
-                        return std::make_pair(ase->getExprLoc(), ase->getSourceRange());
-                    }
-                }
+            if (extract_expr_capture_tree(ase, st).any_ref_lambda()) {
+                return std::make_pair(ase->getExprLoc(), ase->getSourceRange());
             }
             return std::nullopt;
         }
 
         if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            if (cast->getCastKind() == CK_ArrayToPointerDecay) return std::nullopt;
             return find_escaping_lambda(cast->getSubExpr(), st);
         }
 
@@ -6361,12 +7609,25 @@ private:
             return std::nullopt;
         }
 
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            for (const Expr* init : plie->getInitExprs()) {
+                if (auto found = find_escaping_lambda(init, st)) return found;
+            }
+            return std::nullopt;
+        }
+
         if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(e)) {
             if (is_lvalue_returning_assignment_op(ocall) && ocall->getOperator() == OO_Equal) {
-                if (resolve_callback_targets(ocall->getArg(0), st).is_must_alias) {
+                if (resolve_callback_targets(ocall->getArg(0), st).is_must_alias()) {
                     return find_escaping_lambda(ocall->getArg(0), st);
                 }
                 return find_escaping_lambda(ocall->getArg(1), st);
+            }
+            if (ocall->getOperator() == OO_Subscript && ocall->getNumArgs() >= 2 &&
+                is_std_array_type(ocall->getArg(0)->getType())) {
+                if (extract_expr_capture_tree(ocall, st).any_ref_lambda()) {
+                    return std::make_pair(ocall->getExprLoc(), ocall->getSourceRange());
+                }
             }
         }
 
@@ -6377,10 +7638,44 @@ private:
             if (st.exchange_ref_lambdas.count(call)) {
                 return std::make_pair(call->getExprLoc(), call->getSourceRange());
             }
+            if (const auto ex_it = st.exchange_captures.find(call);
+                ex_it != st.exchange_captures.end() && ex_it->second.any_ref_lambda()) {
+                return std::make_pair(call->getExprLoc(), call->getSourceRange());
+            }
+            if (extract_std_get_index(call).has_value()) {
+                if (extract_expr_capture_tree(call, st).any_ref_lambda()) {
+                    return std::make_pair(call->getExprLoc(), call->getSourceRange());
+                }
+                return std::nullopt;
+            }
+            if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (obj && is_std_array_type(obj->getType())) {
+                    if (extract_expr_capture_tree(mcall, st).any_ref_lambda()) {
+                        return std::make_pair(mcall->getExprLoc(), mcall->getSourceRange());
+                    }
+                    return std::nullopt;
+                }
+            }
+            if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isInStdNamespace() && callee->getIdentifier()) {
+                    const llvm::StringRef name = callee->getName();
+                    if (name == "make_pair" || name == "make_tuple" || name == "tie" ||
+                        name == "forward_as_tuple") {
+                        for (const Expr* arg : call->arguments()) {
+                            if (auto found = find_escaping_lambda(arg, st)) return found;
+                        }
+                    }
+                }
+            }
             return std::nullopt;
         }
 
         if (const auto* cond = dyn_cast<ConditionalOperator>(e)) {
+            if (const std::optional<bool> cval = try_eval_const_bool(cond->getCond())) {
+                return find_escaping_lambda(
+                    *cval ? cond->getTrueExpr() : cond->getFalseExpr(), st);
+            }
             if (auto found = find_escaping_lambda(cond->getTrueExpr(), st)) return found;
             return find_escaping_lambda(cond->getFalseExpr(), st);
         }
@@ -6390,7 +7685,7 @@ private:
                 return find_escaping_lambda(bo->getRHS(), st);
             }
             if (bo->getOpcode() == BO_Assign) {
-                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias) {
+                if (resolve_callback_targets(bo->getLHS(), st).is_must_alias()) {
                     return find_escaping_lambda(bo->getLHS(), st);
                 }
                 return find_escaping_lambda(bo->getRHS(), st);
@@ -6483,21 +7778,6 @@ private:
         bool is_must_alias = false;
         bool is_direct_or_ref = false;
     };
-
-    static bool is_reference_to_existing_object(const DecompositionDecl* dd) {
-        if (!dd || !dd->getType()->isReferenceType()) return false;
-        const Expr* init = dd->getInit();
-        while (init) {
-            if (const auto* c = dyn_cast<ExprWithCleanups>(init)) {
-                init = c->getSubExpr();
-            } else if (const auto* p = dyn_cast<ParenExpr>(init)) {
-                init = p->getSubExpr();
-            } else {
-                break;
-            }
-        }
-        return init && !isa<MaterializeTemporaryExpr>(init);
-    }
 
     bool is_trackable_alias_decl(const ValueDecl* d, const CfgState& st) const {
         if (!d || d->isImplicit()) return false;
@@ -7907,8 +9187,7 @@ private:
         st.alias_ptrs.erase(cdd);
         st.container_refs.erase(cdd);
         st.ptr_aliases.erase(cdd);
-        st.ref_lambdas.erase(cdd);
-        st.local_borrows.erase(cdd);
+        st.erase_capture_state(cdd);
 
         const bool is_ref_to_obj = is_reference_to_existing_object(dd);
         ContainerKeyList elem_origins;
@@ -7940,8 +9219,7 @@ private:
             st.alias_ptrs.erase(cbd);
             st.container_refs.erase(cbd);
             st.ptr_aliases.erase(cbd);
-            st.ref_lambdas.erase(cbd);
-            st.local_borrows.erase(cbd);
+            st.erase_capture_state(cbd);
 
             const QualType bty = bd->getType();
             const QualType bcanon = bty.getNonReferenceType().getCanonicalType();
@@ -8042,6 +9320,93 @@ private:
         }
     }
 
+    void update_ref_lambda_for_decomposition(const DecompositionDecl* dd,
+                                             const Expr* init,
+                                             CfgState& st) const {
+        if (!dd) return;
+        st.erase_capture_state(canonical_value_decl(dd));
+        for (const BindingDecl* bd : dd->flat_bindings()) {
+            if (bd) st.erase_capture_state(canonical_value_decl(bd));
+        }
+        if (!init) return;
+
+        const bool is_ref_to_obj = is_reference_to_existing_object(dd);
+        CallbackSlotTargetSet init_targets;
+        if (is_ref_to_obj) {
+            init_targets = resolve_callback_targets(init, st);
+        }
+        TupleElementCallbackRefList tuple_cb_refs;
+        extract_tuple_elem_callback_refs(init, st, tuple_cb_refs);
+        const CaptureStateTree init_tree = extract_expr_capture_tree(init, st);
+
+        unsigned idx = 0;
+        for (const BindingDecl* bd : dd->flat_bindings()) {
+            const unsigned cur_idx = idx++;
+            if (!bd) continue;
+            const ValueDecl* cbd = canonical_value_decl(bd);
+            const QualType bty = bd->getType();
+            const bool elem_is_ref =
+                bty->isReferenceType() || tuple_type_element_is_reference(dd->getType(), cur_idx);
+
+            if (elem_is_ref) {
+                bool matched_ref = false;
+                for (const TupleElementCallbackRef& entry : tuple_cb_refs) {
+                    if (entry.index != cur_idx) continue;
+                    if (!entry.targets.targets.empty() || entry.targets.may_escape) {
+                        st.callback_refs[cbd] = entry.targets;
+                        if (entry.targets.may_be_unknown) {
+                            CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                            elem_tree.has_root_local_borrow = false;
+                            store_decl_capture_tree(cbd, elem_tree, st);
+                        }
+                        matched_ref = true;
+                    }
+                    break;
+                }
+                if (matched_ref) continue;
+
+                CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                if (!is_local_borrow_value_type(bty)) {
+                    elem_tree.has_root_local_borrow = false;
+                }
+                store_decl_capture_tree(cbd, elem_tree, st);
+                continue;
+            }
+
+            if (is_ref_to_obj) {
+                if (!init_targets.targets.empty() || init_targets.may_escape) {
+                    CallbackSlotTargetSet elem_targets;
+                    for (CallbackSlotTarget t : init_targets.targets) {
+                        t.path.push_back(cur_idx);
+                        add_unique_callback_slot(elem_targets.targets, t);
+                    }
+                    elem_targets.may_be_unknown = init_targets.may_be_unknown;
+                    elem_targets.may_escape = init_targets.may_escape;
+                    st.callback_refs[cbd] = std::move(elem_targets);
+                    if (init_targets.may_be_unknown) {
+                        CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                        elem_tree.has_root_local_borrow = false;
+                        store_decl_capture_tree(cbd, elem_tree, st);
+                    }
+                    continue;
+                }
+                CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+                if (!is_local_borrow_value_type(bty)) {
+                    elem_tree.has_root_local_borrow = false;
+                }
+                store_decl_capture_tree(cbd, elem_tree, st);
+                continue;
+            }
+
+            // Owning structured binding (`auto [a, b] = ...;` or `auto&& [a, b] = temp;`).
+            CaptureStateTree elem_tree = init_tree.slice(CaptureElemPath{cur_idx});
+            if (!is_local_borrow_value_type(bty)) {
+                elem_tree.has_root_local_borrow = false;
+            }
+            store_decl_capture_tree(cbd, elem_tree, st);
+        }
+    }
+
     void update_move_for_decomposition(const DecompositionDecl* dd, CfgState& st) const {
         if (!dd) return;
         for (const BindingDecl* bd : dd->flat_bindings()) {
@@ -8110,51 +9475,88 @@ private:
     void update_ref_lambda_for_var(const VarDecl* vd, const Expr* rhs, CfgState& st) const {
         if (!vd) return;
         const ValueDecl* cvd = canonical_value_decl(vd);
-        // Local references dynamically tracked in `container_refs` or `alias_refs` delegate
-        // their callback/borrow state to their underlying targets instead of caching a stale
-        // snapshot on the reference decl itself.
-        if (vd->getType()->isReferenceType() &&
-            (st.container_refs.count(cvd) || st.alias_refs.count(cvd))) {
-            st.ref_lambdas.erase(cvd);
-            st.local_borrows.erase(cvd);
+        st.erase_capture_state(cvd);
+        if (!rhs) return;
+
+        if (vd->getType()->isReferenceType()) {
+            if (!is_materialized_temporary_expr(rhs)) {
+                CallbackSlotTargetSet ref_targets = resolve_callback_targets(rhs, st);
+                if (!ref_targets.targets.empty() || ref_targets.may_escape) {
+                    st.callback_refs[cvd] = std::move(ref_targets);
+                    return;
+                }
+            }
+            CaptureStateTree tree = extract_expr_capture_tree(rhs, st);
+            tree.has_root_local_borrow = false;
+            store_decl_capture_tree(cvd, tree, st);
             return;
         }
-        if (rhs && find_escaping_lambda(rhs, st).has_value()) {
-            st.ref_lambdas.insert(cvd);
-        } else {
-            st.ref_lambdas.erase(cvd);
+
+        TupleElementCallbackRefList raw_cb_refs;
+        extract_tuple_elem_callback_refs(rhs, st, raw_cb_refs);
+        TupleElementCallbackRefList filtered_cb_refs;
+        for (TupleElementCallbackRef& entry : raw_cb_refs) {
+            if (tuple_type_element_is_reference(vd->getType(), entry.index)) {
+                filtered_cb_refs.push_back(std::move(entry));
+            }
         }
-        if (!vd->getType()->isReferenceType() && rhs && expr_borrows_local_storage(rhs, st)) {
-            st.local_borrows.insert(cvd);
-        } else {
-            st.local_borrows.erase(cvd);
+        if (!filtered_cb_refs.empty()) {
+            st.tuple_elem_callback_refs[cvd] = filtered_cb_refs;
+        }
+
+        CaptureStateTree tree = extract_expr_capture_tree(rhs, st);
+        // Do not cache a stale capture snapshot for reference tuple elements dynamically tracked
+        // as exact referents in `tuple_elem_callback_refs`.
+        for (const TupleElementCallbackRef& entry : filtered_cb_refs) {
+            if (!entry.targets.may_be_unknown) {
+                tree.overwrite_prefix(CaptureElemPath{entry.index}, CaptureStateTree{});
+            }
+        }
+        tree.has_root_local_borrow =
+            is_local_borrow_value_type(vd->getType()) && expr_borrows_local_storage(rhs, st);
+        store_decl_capture_tree(cvd, tree, st);
+    }
+
+    void update_ref_lambda_for_targets(const CallbackSlotTargetSet& targets,
+                                       const Expr* rhs,
+                                       CfgState& st) const {
+        if (targets.targets.empty()) return;
+        const CaptureStateTree incoming =
+            rhs ? extract_expr_capture_tree(rhs, st) : CaptureStateTree{};
+        if (targets.is_must_alias()) {
+            overwrite_slot_capture_tree(targets.targets[0], incoming, st);
+            return;
+        }
+        // May-alias target set: weak-join so we never clear a slot that may not have been
+        // overwritten.
+        for (const CallbackSlotTarget& slot : targets.targets) {
+            weak_join_slot_capture_tree(slot, incoming, st);
         }
     }
 
-    void update_ref_lambda_for_targets(const CallbackVarTargets& targets,
-                                       const Expr* rhs,
-                                       CfgState& st) const {
-        if (targets.vars.empty()) return;
-        const bool has_ref_lambda = rhs && find_escaping_lambda(rhs, st).has_value();
-        const bool has_local_borrow = rhs && expr_borrows_local_storage(rhs, st);
-        if (targets.is_must_alias && targets.vars.size() == 1) {
-            const ValueDecl* cvd = canonical_value_decl(targets.vars[0]);
-            if (has_ref_lambda) st.ref_lambdas.insert(cvd);
-            else st.ref_lambdas.erase(cvd);
-            if (!targets.vars[0]->getType()->isReferenceType() && has_local_borrow) {
-                st.local_borrows.insert(cvd);
-            } else {
-                st.local_borrows.erase(cvd);
+    void assign_tuple_elem_callback_refs(const TupleElementCallbackRefList& dst_refs,
+                                         const Expr* rhs,
+                                         CfgState& st,
+                                         bool emit_diags) {
+        if (dst_refs.empty() || !rhs) return;
+        const CaptureStateTree rhs_tree = extract_expr_capture_tree(rhs, st);
+        for (const TupleElementCallbackRef& entry : dst_refs) {
+            const CaptureStateTree elem_tree = rhs_tree.slice(CaptureElemPath{entry.index});
+            if (entry.targets.may_escape && elem_tree.any_ref_lambda()) {
+                if (emit_diags) {
+                    emit_diag(rhs->getExprLoc(),
+                              DiagKind::EscapingLambda,
+                              "escaping lambda captures local variable or this by reference",
+                              rhs->getSourceRange());
+                }
             }
-            return;
-        }
-        // May-alias target set: weak-join so we never clear a variable that may not have been
-        // overwritten.
-        for (const VarDecl* vd : targets.vars) {
-            const ValueDecl* cvd = canonical_value_decl(vd);
-            if (has_ref_lambda) st.ref_lambdas.insert(cvd);
-            if (!vd->getType()->isReferenceType() && has_local_borrow) {
-                st.local_borrows.insert(cvd);
+            if (entry.targets.targets.empty()) continue;
+            if (entry.targets.is_must_alias()) {
+                overwrite_slot_capture_tree(entry.targets.targets[0], elem_tree, st);
+            } else {
+                for (const CallbackSlotTarget& slot : entry.targets.targets) {
+                    weak_join_slot_capture_tree(slot, elem_tree, st);
+                }
             }
         }
     }
@@ -8165,32 +9567,33 @@ private:
                                    bool is_arrow_e1,
                                    CfgState& st,
                                    bool emit_diags) {
-        const CallbackVarTargets t0 = is_arrow_e0 ? resolve_callback_ptr_targets(e0, st)
-                                                  : resolve_callback_targets(e0, st);
-        const CallbackVarTargets t1 = is_arrow_e1 ? resolve_callback_ptr_targets(e1, st)
-                                                  : resolve_callback_targets(e1, st);
+        const CallbackSlotTargetSet t0 = is_arrow_e0 ? resolve_callback_ptr_targets(e0, st)
+                                                     : resolve_callback_targets(e0, st);
+        const CallbackSlotTargetSet t1 = is_arrow_e1 ? resolve_callback_ptr_targets(e1, st)
+                                                     : resolve_callback_targets(e1, st);
 
-        auto has_in_set = [](const CallbackVarTargets& targets,
-                             const llvm::DenseSet<const ValueDecl*>& set) {
-            for (const VarDecl* v : targets.vars) {
-                if (set.count(v)) return true;
-            }
-            return false;
-        };
+        CaptureStateTree tree0;
+        for (const CallbackSlotTarget& slot : t0.targets) {
+            tree0.join_from(lookup_slot_capture_tree(slot, st));
+        }
+        if (!is_arrow_e0) {
+            tree0.join_from(extract_expr_capture_tree(e0, st));
+        }
 
-        const bool r0 = has_in_set(t0, st.ref_lambdas) ||
-                        (!is_arrow_e0 && find_escaping_lambda(e0, st).has_value());
-        const bool r1 = has_in_set(t1, st.ref_lambdas) ||
-                        (!is_arrow_e1 && find_escaping_lambda(e1, st).has_value());
-        const bool b0 = has_in_set(t0, st.local_borrows);
-        const bool b1 = has_in_set(t1, st.local_borrows);
+        CaptureStateTree tree1;
+        for (const CallbackSlotTarget& slot : t1.targets) {
+            tree1.join_from(lookup_slot_capture_tree(slot, st));
+        }
+        if (!is_arrow_e1) {
+            tree1.join_from(extract_expr_capture_tree(e1, st));
+        }
 
-        const bool tracks0 = !t0.vars.empty() && !t0.may_be_unknown;
-        const bool tracks1 = !t1.vars.empty() && !t1.may_be_unknown;
+        const bool tracks0 = !t0.targets.empty() && !t0.may_be_unknown;
+        const bool tracks1 = !t1.targets.empty() && !t1.may_be_unknown;
         const bool escapes0 = t0.may_escape || (!tracks0 && is_std_function_expr(e0, is_arrow_e0));
         const bool escapes1 = t1.may_escape || (!tracks1 && is_std_function_expr(e1, is_arrow_e1));
 
-        if (escapes0 && r1) {
+        if (escapes0 && tree1.any_ref_lambda()) {
             if (!is_arrow_e1) {
                 check_escaping_lambda_expr(e1, st, emit_diags);
             } else if (emit_diags && e1) {
@@ -8200,7 +9603,7 @@ private:
                           e1->getSourceRange());
             }
         }
-        if (escapes1 && r0) {
+        if (escapes1 && tree0.any_ref_lambda()) {
             if (!is_arrow_e0) {
                 check_escaping_lambda_expr(e0, st, emit_diags);
             } else if (emit_diags && e0) {
@@ -8211,47 +9614,40 @@ private:
             }
         }
 
-        if (t0.vars.empty() && t1.vars.empty()) return;
+        if (t0.targets.empty() && t1.targets.empty()) return;
 
-        auto apply_bool_set_swap = [&](llvm::DenseSet<const ValueDecl*>& set,
-                                       bool in0,
-                                       bool in1) {
-            if (t0.is_must_alias && t0.vars.size() == 1 &&
-                t1.is_must_alias && t1.vars.size() == 1) {
-                const VarDecl* a = t0.vars[0];
-                const VarDecl* b = t1.vars[0];
-                if (a == b) return;
-                if (in1) set.insert(a);
-                else set.erase(a);
-                if (in0) set.insert(b);
-                else set.erase(b);
-                return;
-            }
-            llvm::SmallDenseMap<const VarDecl*, bool, 4> updates;
-            auto record = [&](const VarDecl* v, bool next) {
-                auto it = updates.find(v);
-                if (it == updates.end()) {
-                    updates[v] = next;
-                } else {
-                    it->second = it->second || next;
+        if (t0.is_must_alias() && t1.is_must_alias()) {
+            if (t0.targets[0] == t1.targets[0]) return;
+            overwrite_slot_capture_tree(t0.targets[0], tree1, st);
+            overwrite_slot_capture_tree(t1.targets[0], tree0, st);
+            return;
+        }
+
+        // May-alias swap: collect per-slot final trees before mutating state so overlapping
+        // target sets never lose state from either side.
+        llvm::SmallVector<std::pair<CallbackSlotTarget, CaptureStateTree>, 4> updates;
+        auto record = [&](const CallbackSlotTarget& slot, const CaptureStateTree& next) {
+            for (auto& entry : updates) {
+                if (entry.first == slot) {
+                    entry.second.join_from(next);
+                    return;
                 }
-            };
-            for (const VarDecl* v : t0.vars) {
-                const bool old_v = set.count(v) != 0;
-                record(v, t0.is_must_alias ? in1 : (old_v || in1));
             }
-            for (const VarDecl* v : t1.vars) {
-                const bool old_v = set.count(v) != 0;
-                record(v, t1.is_must_alias ? in0 : (old_v || in0));
-            }
-            for (const auto& entry : updates) {
-                if (entry.second) set.insert(entry.first);
-                else set.erase(entry.first);
-            }
+            updates.emplace_back(slot, next);
         };
-
-        apply_bool_set_swap(st.ref_lambdas, r0, r1);
-        apply_bool_set_swap(st.local_borrows, b0, b1);
+        for (const CallbackSlotTarget& slot : t0.targets) {
+            CaptureStateTree next = t0.is_must_alias() ? tree1 : lookup_slot_capture_tree(slot, st);
+            if (!t0.is_must_alias()) next.join_from(tree1);
+            record(slot, next);
+        }
+        for (const CallbackSlotTarget& slot : t1.targets) {
+            CaptureStateTree next = t1.is_must_alias() ? tree0 : lookup_slot_capture_tree(slot, st);
+            if (!t1.is_must_alias()) next.join_from(tree0);
+            record(slot, next);
+        }
+        for (const auto& entry : updates) {
+            overwrite_slot_capture_tree(entry.first, entry.second, st);
+        }
     }
 
     struct SwapPtrSlot {
@@ -9730,10 +11126,10 @@ private:
         // std::function target, or SAFECPP_ASYNC_RETAINED operator=.
         // Direct or aliased local std::function / move_only_function / copyable_function
         // variables are tracked flow-sensitively in `st.ref_lambdas` and checked at escape points.
-        const CallbackVarTargets lhs_cb =
+        const CallbackSlotTargetSet lhs_cb =
             is_arrow_lhs ? resolve_callback_ptr_targets(lhs, st)
                          : resolve_callback_targets(lhs, st);
-        const bool tracks_lhs_ref_lambda = !lhs_cb.vars.empty() && !lhs_cb.may_be_unknown;
+        const bool tracks_lhs_ref_lambda = !lhs_cb.targets.empty() && !lhs_cb.may_be_unknown;
         if (lhs_cb.may_escape) {
             check_escaping_lambda_expr(rhs, st, emit_diags);
         }
@@ -9775,8 +11171,34 @@ private:
         if (lhs_movable.is_must_alias && lhs_movable.keys.size() == 1) {
             st.set_move_key(lhs_movable.keys[0], MoveState::Valid);
         }
-        if (!lhs_cb.vars.empty()) {
-            update_ref_lambda_for_targets(lhs_cb, rhs, st);
+        TupleElementCallbackRefList lhs_tuple_cb_refs;
+        if (lhs_alias.targets.empty() && !lhs_tuple_elem) {
+            extract_tuple_elem_callback_refs_from_base(lhs, is_arrow_lhs, st, lhs_tuple_cb_refs);
+        }
+        if (!lhs_tuple_cb_refs.empty()) {
+            assign_tuple_elem_callback_refs(lhs_tuple_cb_refs, rhs, st, emit_diags);
+        }
+        if (!lhs_cb.targets.empty()) {
+            if (!lhs_tuple_cb_refs.empty()) {
+                // Keep non-reference tuple elements updated without caching stale snapshots for
+                // reference elements handled by `assign_tuple_elem_callback_refs`.
+                CaptureStateTree rhs_tree =
+                    rhs ? extract_expr_capture_tree(rhs, st) : CaptureStateTree{};
+                for (const TupleElementCallbackRef& entry : lhs_tuple_cb_refs) {
+                    if (!entry.targets.may_be_unknown) {
+                        rhs_tree.overwrite_prefix(CaptureElemPath{entry.index}, CaptureStateTree{});
+                    }
+                }
+                if (lhs_cb.is_must_alias()) {
+                    overwrite_slot_capture_tree(lhs_cb.targets[0], rhs_tree, st);
+                } else {
+                    for (const CallbackSlotTarget& slot : lhs_cb.targets) {
+                        weak_join_slot_capture_tree(slot, rhs_tree, st);
+                    }
+                }
+            } else {
+                update_ref_lambda_for_targets(lhs_cb, rhs, st);
+            }
         }
         // Whole-tuple assignment into a tuple with reference-valued elements (e.g.
         // `refs = std::make_tuple(b.begin())` or `std::tie(it, ok) = m.emplace(...)`)
@@ -9927,8 +11349,7 @@ private:
                 st.alias_ptrs.erase(ex_vd);
                 st.container_refs.erase(ex_vd);
                 st.ptr_aliases.erase(ex_vd);
-                st.ref_lambdas.erase(ex_vd);
-                st.local_borrows.erase(ex_vd);
+                st.erase_capture_state(ex_vd);
             }
             return;
         }
@@ -10133,6 +11554,7 @@ private:
                     if (init) {
                         update_alias_for_decomposition(dd, init, st);
                     }
+                    update_ref_lambda_for_decomposition(dd, init, st);
                     update_move_for_decomposition(dd, st);
                     continue;
                 }
@@ -10154,8 +11576,7 @@ private:
                     st.alias_ptrs.erase(cvd);
                     st.container_refs.erase(cvd);
                     st.ptr_aliases.erase(cvd);
-                    st.ref_lambdas.erase(cvd);
-                    st.local_borrows.erase(cvd);
+                    st.erase_capture_state(cvd);
                 }
             }
             return;
@@ -10178,6 +11599,16 @@ private:
                                    false);
                 if (!st.halted()) {
                     check_escaping_lambda_expr(rv, st, emit_diags);
+                }
+            }
+            return;
+        }
+
+        if (const auto* aile = dyn_cast<ArrayInitLoopExpr>(s)) {
+            if (const OpaqueValueExpr* common = aile->getCommonExpr()) {
+                if (const Expr* src = common->getSourceExpr()) {
+                    check_and_transfer(src, st, emit_diags, current_fn, cfg_stmts,
+                                       unevaluated_stmts, false);
                 }
             }
             return;
@@ -10206,8 +11637,25 @@ private:
             if (st.halted()) return;
 
             // Check (c): std::thread / std::jthread / std::function / SAFECPP_ASYNC_RETAINED ctor.
+            // Skip synthesized per-element copies inside `ArrayInitLoopExpr` (e.g.
+            // `auto [cb, ok] = c_arr;`) so capture state is tracked per-element on the bindings
+            // rather than firing conservatively on the whole array copy.
+            auto is_array_init_loop_elem_expr = [](const Expr* e) {
+                e = strip_place_casts(e);
+                while (const auto* ase = dyn_cast_or_null<ArraySubscriptExpr>(e)) {
+                    if (isa_and_nonnull<ArrayInitIndexExpr>(strip_place_casts(ase->getIdx()))) {
+                        return true;
+                    }
+                    const Expr* base = unwrap_array_decay(ase->getBase());
+                    e = strip_place_casts(base ? base : ase->getBase());
+                }
+                return false;
+            };
             const bool is_escape_ctor =
-                rd && (is_std_thread_record(rd) || is_std_function_record(rd));
+                rd && (is_std_thread_record(rd) ||
+                       (is_std_function_record(rd) &&
+                        !(ctor->getNumArgs() >= 1 &&
+                          is_array_init_loop_elem_expr(ctor->getArg(0)))));
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* arg = ctor->getArg(i);
                 if (is_escape_ctor || (cd && param_has_async_retained(cd, i))) {
@@ -10745,14 +12193,18 @@ private:
             MoveState exchange_incoming = MoveState::Valid;
             bool exchange_old_ref_lambda = false;
             bool exchange_old_local_borrow = false;
+            CaptureStateTree exchange_old_capture;
             std::optional<ExchangeAliasState> exchange_old_alias;
             TupleElementAliasList exchange_old_tuple_elems;
             TrackedKeySet exchange_old_ptr_keys;
             AliasVarTargetSet exchange_old_alias_ptrs;
             if (is_std_exchange) {
                 const Expr* ex_arg0 = call->getArg(0);
-                exchange_old_ref_lambda = find_escaping_lambda(ex_arg0, st).has_value();
-                exchange_old_local_borrow = expr_borrows_local_storage(ex_arg0, st);
+                exchange_old_capture = extract_expr_capture_tree(ex_arg0, st);
+                exchange_old_ref_lambda = exchange_old_capture.any_ref_lambda() ||
+                                          find_escaping_lambda(ex_arg0, st).has_value();
+                exchange_old_local_borrow = exchange_old_capture.has_root_local_borrow ||
+                                            expr_borrows_local_storage(ex_arg0, st);
 
                 const QualType ex_arg0_ty =
                     ex_arg0->getType().getNonReferenceType().getCanonicalType();
@@ -10854,6 +12306,11 @@ private:
                 } else {
                     st.exchange_local_borrows.erase(call);
                 }
+                if (!exchange_old_capture.empty()) {
+                    st.exchange_captures[call] = std::move(exchange_old_capture);
+                } else {
+                    st.exchange_captures.erase(call);
+                }
                 if (exchange_old_alias) {
                     st.exchange_aliases[call] = std::move(*exchange_old_alias);
                 } else {
@@ -10874,15 +12331,21 @@ private:
                 } else {
                     st.exchange_alias_ptrs.erase(call);
                 }
-                const CallbackVarTargets ex_targets =
+                const CallbackSlotTargetSet ex_targets =
                     resolve_callback_targets(call->getArg(0), st);
                 const bool tracks_ex_target =
-                    !ex_targets.vars.empty() && !ex_targets.may_be_unknown;
+                    !ex_targets.targets.empty() && !ex_targets.may_be_unknown;
                 if (ex_targets.may_escape ||
                     (!tracks_ex_target && is_std_function_expr(call->getArg(0)))) {
                     check_escaping_lambda_expr(call->getArg(1), st, emit_diags);
                 }
-                if (!ex_targets.vars.empty()) {
+                TupleElementCallbackRefList ex_tuple_cb_refs;
+                extract_tuple_elem_callback_refs(call->getArg(0), st, ex_tuple_cb_refs);
+                if (!ex_tuple_cb_refs.empty()) {
+                    assign_tuple_elem_callback_refs(ex_tuple_cb_refs, call->getArg(1), st,
+                                                    emit_diags);
+                }
+                if (!ex_targets.targets.empty()) {
                     update_ref_lambda_for_targets(ex_targets, call->getArg(1), st);
                 }
                 const MovableTargets obj_movable = resolve_movable_targets(call->getArg(0), st);

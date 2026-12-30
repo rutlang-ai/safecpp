@@ -14098,4 +14098,459 @@ int ok_sb_nested_ref_pair_reinit_outer_inner() {
     return *p + inner_tag + outer_tag;
 }
 
+// ============================================================================
+// Round-32 regressions:
+//   Propagate capture/local-borrow state through structured bindings (owning
+//   and reference bindings, nested tuples/pairs, aggregates, C arrays and
+//   std::array, std::tie / std::forward_as_tuple, reassignments, swaps,
+//   std::iter_swap, and std::exchange).
+// ============================================================================
+
+struct Round32CbAgg {
+    std::function<int()> cb;
+    int tag;
+};
+
+template <typename F>
+struct Round32GenAgg {
+    F cb;
+    int tag;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] Round32RefCbAgg {
+    std::function<int()>& cb;
+    int tag;
+};
+
+static int g_round32_int = 11;
+static std::pair<std::function<int()>, int> g_round32_pair;
+
+// --- Positive (MUST warn): owning structured bindings ---
+
+auto bad_sb_cap_pair_return() {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([&x]() { return x; }, 0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_tuple_pair_return() {
+    int x = 1;
+    auto fn = [&x]() { return x; };
+    auto [cb, tag] = std::tuple_pair<decltype(fn), int>{fn, 0};
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_tuple_return() {
+    int x = 1;
+    auto [cb, tag] = std::make_tuple([&x]() { return x; }, 0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_move_return() {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([&x]() { return x; }, 0);
+    (void)tag;
+    return std::move(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_generic_aggregate_return() {
+    int x = 1;
+    auto fn = [&x]() { return x; };
+    auto [cb, tag] = Round32GenAgg<decltype(fn)>{fn, 0};
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_std_function_aggregate_copy_return() {
+    int x = 1;
+    Round32CbAgg agg;
+    agg.cb = [&x]() { return x; };
+    agg.tag = 0;
+    auto [cb, tag] = agg;
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_c_array_return() {
+    int x = 1;
+    std::function<int()> arr[2];
+    arr[0] = [&x]() { return x; };
+    arr[1] = []() { return 1; };
+    auto [cb, ok] = arr;
+    (void)ok;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_std_array_return() {
+    int x = 1;
+    std::array<std::function<int()>, 2> arr;
+    arr[0] = [&x]() { return x; };
+    arr[1] = []() { return 1; };
+    auto [cb, ok] = arr;
+    (void)ok;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_nested_pair_return() {
+    int x = 1;
+    auto [inner, outer_tag] = std::make_pair(std::make_pair([&x]() { return x; }, 0), 1);
+    auto [cb, inner_tag] = inner;
+    (void)outer_tag;
+    (void)inner_tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_rvalue_temp_lifetime_ext() {
+    int x = 1;
+    auto&& [cb, tag] = std::make_pair([&x]() { return x; }, 0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_const_ref_temp_lifetime_ext() {
+    int x = 1;
+    const auto& [cb, tag] = std::make_tuple([&x]() { return x; }, 0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_sb_cap_escape_sinks(std::function<int()>& out_cb) {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([&x]() { return x; }, 0);
+    (void)tag;
+    g_int_cb = cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    out_cb = cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    store_global_int_cb(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    schedule_async(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    std::thread t(cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    t.join();
+    static auto saved = cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    (void)saved;
+}
+
+auto bad_sb_cap_wrapped_by_val_in_lambda() {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([&x]() { return x; }, 0);
+    (void)tag;
+    return [cb]() { return cb(); }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_local_borrow_ptr_in_pair() {
+    int x = 1;
+    auto [ptr, tag] = std::make_pair(&x, 0);
+    (void)tag;
+    return [ptr]() { return *ptr; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Positive (MUST warn): reference structured bindings, tie, forward_as_tuple ---
+
+auto bad_sb_cap_ref_pair_return() {
+    int x = 1;
+    auto p = std::make_pair([&x]() { return x; }, 0);
+    auto& [cb, tag] = p;
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_ref_binding_assign_updates_pair() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    auto& [cb, tag] = p;
+    cb = [&x]() { return x; };
+    (void)tag;
+    return p.first; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_ref_nested_binding_assign_updates_outer() {
+    int x = 1;
+    std::pair<std::pair<std::function<int()>, int>, int> nested;
+    auto& [inner, outer_tag] = nested;
+    auto& [cb, inner_tag] = inner;
+    cb = [&x]() { return x; };
+    (void)outer_tag;
+    (void)inner_tag;
+    return nested.first.first; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_ref_pair_field_assign_observed_by_binding() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    auto& [cb, tag] = p;
+    p.first = [&x]() { return x; };
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_tie_return() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x]() { return x; };
+    int tag0 = 0;
+    auto [cb, tag] = std::tie(f, tag0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_tie_assign_through_binding() {
+    int x = 1;
+    std::function<int()> f;
+    int tag0 = 0;
+    auto [cb, tag] = std::tie(f, tag0);
+    cb = [&x]() { return x; };
+    (void)tag;
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_forward_as_tuple_lvalue() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x]() { return x; };
+    int tag0 = 0;
+    auto [cb, tag] = std::forward_as_tuple(f, tag0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_sb_cap_forward_as_tuple_temp() {
+    int x = 1;
+    auto [cb, tag] = std::forward_as_tuple([&x]() { return x; }, 0);
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_ref_agg_binding() {
+    int x = 1;
+    std::function<int()> f;
+    f = [&x]() { return x; };
+    auto [cb, tag] = Round32RefCbAgg{f, 0};
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_sb_cap_ref_global_pair_assign() {
+    int x = 1;
+    auto& [cb, tag] = g_round32_pair;
+    (void)tag;
+    cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_sb_cap_tie_global_cb_assign() {
+    int x = 1;
+    int tag0 = 0;
+    auto [cb, tag] = std::tie(g_int_cb, tag0);
+    (void)tag;
+    cb = [&x]() { return x; }; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Positive (MUST warn): swap, iter_swap, exchange, conditional merge ---
+
+std::function<int()> bad_sb_cap_owning_swap_transfers() {
+    int x = 1;
+    auto [cb1, cb2] = std::pair<std::function<int()>, std::function<int()>>{};
+    cb1 = [&x]() { return x; };
+    cb2 = []() { return 1; };
+    std::swap(cb1, cb2);
+    return cb2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_owning_iter_swap_transfers() {
+    int x = 1;
+    auto [cb1, cb2] = std::pair<std::function<int()>, std::function<int()>>{};
+    cb1 = [&x]() { return x; };
+    cb2 = []() { return 1; };
+    std::iter_swap(&cb1, &cb2);
+    return cb2; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_ref_swap_transfers_to_other() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x]() { return x; };
+    std::function<int()> other;
+    other = []() { return 1; };
+    auto& [cb, tag] = p;
+    (void)tag;
+    std::swap(cb, other);
+    return other; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+void bad_sb_cap_swap_to_global() {
+    int x = 1;
+    auto [cb, tag] = std::pair<std::function<int()>, int>{};
+    cb = [&x]() { return x; };
+    (void)tag;
+    std::swap(cb, g_int_cb); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_exchange_pair_structured_binding() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x]() { return x; };
+    std::pair<std::function<int()>, int> safe_p;
+    safe_p.first = []() { return 1; };
+    auto [old_cb, old_tag] = std::exchange(p, safe_p);
+    (void)old_tag;
+    return old_cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_sb_cap_conditional_branch(bool cond) {
+    int x = 1;
+    auto [cb, tag] = std::pair<std::function<int()>, int>{};
+    if (cond) {
+        cb = [&x]() { return x; };
+    }
+    (void)tag;
+    return cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// --- Negative (MUST NOT warn): value capture, global/static/param, safe sibling, cleared ---
+
+auto ok_sb_cap_by_value_return() {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([x]() { return x; }, 0);
+    (void)tag;
+    return cb;
+}
+
+auto ok_sb_cap_static_global_param(int* ext_ptr, int param_val) {
+    static int s_local = 7;
+    auto [cb_g, cb_s, cb_p, cb_v] = std::make_tuple(
+        [&]() { return g_round32_int; },
+        [&]() { return s_local; },
+        [ext_ptr]() { return *ext_ptr; },
+        [param_val]() { return param_val; });
+    return std::make_tuple(cb_g, cb_s, cb_p, cb_v);
+}
+
+int ok_sb_cap_return_safe_sibling_from_pair() {
+    int x = 1;
+    auto [cb, tag] = std::make_pair([&x]() { return x; }, 42);
+    use_int(cb());
+    return tag;
+}
+
+int ok_sb_cap_return_safe_siblings_from_nested() {
+    int x = 1;
+    auto [inner, outer_tag] = std::make_pair(std::make_pair([&x]() { return x; }, 10), 20);
+    auto [cb, inner_tag] = inner;
+    use_int(cb());
+    return inner_tag + outer_tag;
+}
+
+std::function<int()> ok_sb_cap_return_safe_sibling_c_array_and_std_array() {
+    int x = 1;
+    std::function<int()> carr[2];
+    carr[0] = [&x]() { return x; };
+    carr[1] = []() { return 1; };
+    auto [bad_c, good_c] = carr;
+    use_int(bad_c());
+
+    std::array<std::function<int()>, 2> sarr;
+    sarr[0] = [&x]() { return x; };
+    sarr[1] = []() { return 2; };
+    auto [bad_s, good_s] = sarr;
+    use_int(bad_s());
+    (void)good_c;
+    return good_s;
+}
+
+int ok_sb_cap_return_safe_sibling_from_forward_as_tuple() {
+    int x = 1;
+    auto [cb, tag] = std::forward_as_tuple([&x]() { return x; }, 5);
+    use_int(cb());
+    return tag;
+}
+
+std::function<int()> ok_sb_cap_owning_reassigned_clears() {
+    int x = 1;
+    auto [cb, tag] = std::pair<std::function<int()>, int>{};
+    cb = [&x]() { return x; };
+    cb = []() { return 1; };
+    (void)tag;
+    return cb;
+}
+
+std::function<int()> ok_sb_cap_ref_binding_reassign_clears_pair() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x]() { return x; };
+    auto& [cb, tag] = p;
+    cb = []() { return 1; };
+    (void)tag;
+    return p.first;
+}
+
+std::function<int()> ok_sb_cap_ref_pair_field_reassign_clears_binding() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x]() { return x; };
+    auto& [cb, tag] = p;
+    p.first = []() { return 1; };
+    (void)tag;
+    return cb;
+}
+
+std::function<int()> ok_sb_cap_tie_reassign_clears_both_directions() {
+    int x = 1;
+    std::function<int()> f1;
+    f1 = [&x]() { return x; };
+    int t1 = 0;
+    auto [cb1, tag1] = std::tie(f1, t1);
+    cb1 = []() { return 1; };
+    (void)tag1;
+
+    std::function<int()> f2;
+    f2 = [&x]() { return x; };
+    int t2 = 0;
+    auto [cb2, tag2] = std::tie(f2, t2);
+    f2 = []() { return 2; };
+    (void)tag2;
+    (void)f1;
+    return cb2;
+}
+
+std::function<int()> ok_sb_cap_swap_and_iter_swap_clear() {
+    int x = 1;
+    auto [cb1, cb2] = std::pair<std::function<int()>, std::function<int()>>{};
+    cb1 = [&x]() { return x; };
+    cb2 = []() { return 1; };
+    std::swap(cb1, cb2);
+    // Now cb1 is safe, cb2 is dangling.
+    std::function<int()> safe;
+    safe = []() { return 2; };
+    std::iter_swap(&cb2, &safe);
+    // Now cb2 is safe, safe is dangling.
+    (void)cb1;
+    return cb2;
+}
+
+std::function<int()> ok_sb_cap_exchange_clears_pair_and_binding() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x]() { return x; };
+    std::pair<std::function<int()>, int> safe_p;
+    safe_p.first = []() { return 1; };
+    auto [old_cb, old_tag] = std::exchange(p, safe_p);
+    use_int(old_cb() + old_tag);
+    return p.first;
+}
+
+auto ok_sb_local_borrow_reassigned_to_external_ptr(int* ext_ptr) {
+    int x = 1;
+    auto p = std::make_pair(&x, 0);
+    auto& [ptr, tag] = p;
+    ptr = ext_ptr;
+    return [ptr, tag]() { return *ptr + tag; };
+}
+
+auto ok_sb_local_borrow_return_safe_sibling() {
+    int x = 1;
+    auto [ptr, tag] = std::make_pair(&x, 99);
+    use_int(*ptr);
+    return [tag]() { return tag; };
+}
+
 }  // namespace lifetime_ext_tests

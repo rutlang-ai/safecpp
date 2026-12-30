@@ -1101,6 +1101,252 @@ int ok_sb_tie_reinit() {
                 self.assertIn('lifetime-ext=1', out)
                 self.assertIn('use of object after std::move', out)
 
+    def test_lifetime_ext_stdlib_structured_binding_captures(self):
+        src = self.root / 'lifetime_ext_sb_captures.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <functional>
+#include <tuple>
+#include <utility>
+
+struct CbAgg {
+    std::function<int()> cb;
+    int tag;
+};
+
+template <class F>
+struct GenAgg {
+    F cb;
+    int tag;
+};
+
+static int g_sb_cap_val = 7;
+
+#ifdef TEST_SB_PAIR_BAD
+auto bad_sb_pair() {
+    int x = 1;
+    auto [cb, tag] = std::pair{[&x] { return x; }, 0};
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_TUPLE_BAD
+auto bad_sb_tuple() {
+    int x = 1;
+    auto [cb, tag] = std::tuple{[&x] { return x; }, 0};
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_GEN_AGG_BAD
+auto bad_sb_gen_agg() {
+    int x = 1;
+    auto fn = [&x] { return x; };
+    auto [cb, tag] = GenAgg<decltype(fn)>{fn, 0};
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_NESTED_BAD
+auto bad_sb_nested() {
+    int x = 1;
+    auto [inner, outer_tag] = std::pair{std::pair{[&x] { return x; }, 0}, 1};
+    auto [cb, inner_tag] = inner;
+    (void)outer_tag;
+    (void)inner_tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_RVALUE_TEMP_BAD
+auto bad_sb_rvalue_temp() {
+    int x = 1;
+    auto&& [cb, tag] = std::make_pair([&x] { return x; }, 0);
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_STD_ARRAY_BAD
+std::function<int()> bad_sb_std_array() {
+    int x = 1;
+    std::array<std::function<int()>, 2> arr;
+    arr[0] = [&x] { return x; };
+    arr[1] = [] { return 1; };
+    auto [cb, ok] = arr;
+    (void)ok;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_C_ARRAY_BAD
+std::function<int()> bad_sb_c_array() {
+    int x = 1;
+    std::function<int()> arr[2];
+    arr[0] = [&x] { return x; };
+    arr[1] = [] { return 1; };
+    auto [cb, ok] = arr;
+    (void)ok;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_REF_PAIR_BAD
+auto bad_sb_ref_pair() {
+    int x = 1;
+    auto p = std::pair{[&x] { return x; }, 0};
+    auto& [cb, tag] = p;
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_REF_REBIND_UPDATES_PAIR_BAD
+std::function<int()> bad_sb_ref_rebind_updates_pair() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    auto& [cb, tag] = p;
+    cb = [&x] { return x; };
+    (void)tag;
+    return p.first;
+}
+#endif
+
+#ifdef TEST_SB_TIE_WHOLE_ASSIGN_BAD
+std::function<int()> bad_sb_tie_whole_assign() {
+    int x = 1;
+    std::function<int()> cb;
+    int tag = 0;
+    std::tie(cb, tag) = std::pair{[&x] { return x; }, 1};
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_FORWARD_AS_TUPLE_BAD
+auto bad_sb_forward_as_tuple() {
+    int x = 1;
+    auto [cb, tag] = std::forward_as_tuple([&x] { return x; }, 0);
+    (void)tag;
+    return cb;
+}
+#endif
+
+#ifdef TEST_SB_SWAP_BAD
+std::function<int()> bad_sb_swap() {
+    int x = 1;
+    auto [cb1, cb2] = std::pair<std::function<int()>, std::function<int()>>{};
+    cb1 = [&x] { return x; };
+    cb2 = [] { return 1; };
+    std::swap(cb1, cb2);
+    return cb2;
+}
+#endif
+
+#ifdef TEST_SB_ITER_SWAP_BAD
+std::function<int()> bad_sb_iter_swap() {
+    int x = 1;
+    auto [cb1, cb2] = std::pair<std::function<int()>, std::function<int()>>{};
+    cb1 = [&x] { return x; };
+    cb2 = [] { return 1; };
+    std::iter_swap(&cb1, &cb2);
+    return cb2;
+}
+#endif
+
+auto ok_sb_value_static_global_param(int* ext_ptr, int param_val) {
+    static int s_val = 3;
+    int local_v = 5;
+    auto [a, b, c, d, e] = std::tuple{
+        [local_v] { return local_v; },
+        [&] { return g_sb_cap_val; },
+        [&] { return s_val; },
+        [ext_ptr] { return *ext_ptr; },
+        [param_val] { return param_val; },
+    };
+    return std::tuple{a, b, c, d, e};
+}
+
+int ok_sb_safe_sibling_and_nested() {
+    int x = 1;
+    auto [cb, tag] = std::pair{[&x] { return x; }, 42};
+    int sum = cb() + tag;
+
+    auto [inner, outer_tag] = std::pair{std::pair{[&x] { return x; }, 10}, 20};
+    auto [cb2, inner_tag] = inner;
+    sum += cb2() + inner_tag + outer_tag;
+    return sum;
+}
+
+std::function<int()> ok_sb_ref_clear_tie_and_swap() {
+    int x = 1;
+    std::pair<std::function<int()>, int> p;
+    p.first = [&x] { return x; };
+    auto& [cb, tag] = p;
+    cb = [] { return 1; };
+    (void)tag;
+
+    std::function<int()> f;
+    f = [&x] { return x; };
+    int t = 0;
+    std::tie(f, t) = std::pair{[] { return 2; }, 3};
+
+    auto [s1, s2] = std::pair<std::function<int()>, std::function<int()>>{};
+    s1 = [&x] { return x; };
+    s2 = [] { return 3; };
+    std::swap(s1, s2);
+
+    std::function<int()> s3;
+    s3 = [] { return 4; };
+    std::iter_swap(&s2, &s3);
+
+    CbAgg agg;
+    agg.cb = [&x] { return x; };
+    agg.tag = 5;
+    auto [acb, atag] = agg;
+    acb = [] { return 6; };
+    (void)atag;
+
+    std::function<int()> carr[2];
+    carr[0] = [&x] { return x; };
+    carr[1] = [] { return 7; };
+    auto [cbad, cgood] = carr;
+    (void)cbad;
+    (void)cgood;
+
+    (void)p.first;
+    (void)f;
+    (void)s1;
+    (void)s2;
+    return acb;
+}
+''')
+        # Negative cases pass cleanly with no false positives.
+        self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20')
+
+        for define in [
+            '-DTEST_SB_PAIR_BAD',
+            '-DTEST_SB_TUPLE_BAD',
+            '-DTEST_SB_GEN_AGG_BAD',
+            '-DTEST_SB_NESTED_BAD',
+            '-DTEST_SB_RVALUE_TEMP_BAD',
+            '-DTEST_SB_STD_ARRAY_BAD',
+            '-DTEST_SB_C_ARRAY_BAD',
+            '-DTEST_SB_REF_PAIR_BAD',
+            '-DTEST_SB_REF_REBIND_UPDATES_PAIR_BAD',
+            '-DTEST_SB_TIE_WHOLE_ASSIGN_BAD',
+            '-DTEST_SB_FORWARD_AS_TUPLE_BAD',
+            '-DTEST_SB_SWAP_BAD',
+            '-DTEST_SB_ITER_SWAP_BAD',
+        ]:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', define)
+                self.assertIn('lifetime-ext=1', out)
+                self.assertIn('escaping lambda captures local variable or this by reference', out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

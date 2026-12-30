@@ -147,6 +147,10 @@ bool is_std_record_named(const CXXRecordDecl* rd, llvm::StringRef name) {
     return rd->getName() == name && is_in_std_namespace(rd->getDeclContext());
 }
 
+bool is_std_array_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "array");
+}
+
 bool is_std_lock_guard_record(const CXXRecordDecl* rd) {
     if (!rd || !rd->getIdentifier()) return false;
     if (!is_in_std_namespace(rd->getDeclContext())) return false;
@@ -1149,12 +1153,22 @@ struct StackProvContext {
     const StackProvState* state = nullptr;
 };
 
+bool expr_is_local_stack_lvalue(const Expr* e,
+                                const ASTContext& ctx,
+                                unsigned depth = 0,
+                                const StackProvContext* prov = nullptr);
 bool expr_points_to_local_stack(const Expr* e,
+                                const ASTContext& ctx,
                                 unsigned depth = 0,
                                 const StackProvContext* prov = nullptr);
 bool expr_ref_wrapper_targets_local_stack(const Expr* e,
+                                          const ASTContext& ctx,
                                           unsigned depth = 0,
                                           const StackProvContext* prov = nullptr);
+AggTaintSet eval_agg_taint(const Expr* e,
+                           const ASTContext& ctx,
+                           unsigned depth = 0,
+                           const StackProvContext* prov = nullptr);
 TrackedSlot resolve_tracked_slot(const Expr* e,
                                  const StackProvState& state,
                                  bool& via_unknown_deref,
@@ -1163,10 +1177,168 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
                                          const StackProvState& state,
                                          unsigned depth = 0);
 
+bool is_std_array_or_view_ptr_accessor_name(llvm::StringRef name) {
+    return name == "data" || name == "begin" || name == "end" || name == "cbegin" ||
+           name == "cend";
+}
+
+bool is_std_array_or_view_elem_accessor_method(const CXXMethodDecl* md, unsigned num_args) {
+    if (!md) return false;
+    if (md->getOverloadedOperator() == OO_Subscript && num_args == 1) return true;
+    if (!md->getIdentifier()) return false;
+    const llvm::StringRef name = md->getName();
+    if ((name == "front" || name == "back") && num_args == 0) return true;
+    if (name == "at" && num_args == 1) return true;
+    return false;
+}
+
+const Expr* get_std_array_elem_accessor_receiver(const Expr* e) {
+    if (!e) return nullptr;
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if (op->getOperator() == OO_Subscript && op->getNumArgs() == 2) {
+            const CXXRecordDecl* rd =
+                op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (is_std_array_record(rd)) return op->getArg(0);
+        }
+        return nullptr;
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_array_record(md->getParent()) &&
+            is_std_array_or_view_elem_accessor_method(md, mce->getNumArgs())) {
+            return mce->getImplicitObjectArgument();
+        }
+        return nullptr;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && fn->getName() == "get" &&
+            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+            const CXXRecordDecl* rd =
+                call->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (is_std_array_record(rd)) return call->getArg(0);
+        }
+    }
+    return nullptr;
+}
+
+const Expr* get_tracked_view_elem_accessor_receiver(const Expr* e) {
+    if (!e) return nullptr;
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if (op->getOperator() == OO_Subscript && op->getNumArgs() == 2 &&
+            is_tracked_view_type(op->getArg(0)->getType())) {
+            return op->getArg(0);
+        }
+        return nullptr;
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && md->getParent() &&
+            (is_std_record_named(md->getParent(), "span") ||
+             is_std_record_named(md->getParent(), "basic_string_view")) &&
+            is_std_array_or_view_elem_accessor_method(md, mce->getNumArgs())) {
+            return mce->getImplicitObjectArgument();
+        }
+    }
+    return nullptr;
+}
+
+bool receiver_is_local_stack_storage(const Expr* obj,
+                                     const ASTContext& ctx,
+                                     unsigned depth,
+                                     const StackProvContext* prov) {
+    if (!obj || depth > 8) return false;
+    const Expr* raw = strip_wrappers_keep_mte(obj);
+    if (!raw) return false;
+    if (raw->getType()->isPointerType()) {
+        return expr_points_to_local_stack(obj, ctx, depth + 1, prov);
+    }
+    return expr_is_local_stack_lvalue(obj, ctx, depth + 1, prov);
+}
+
+bool agg_receiver_carries_local_stack(const Expr* obj,
+                                      const ASTContext& ctx,
+                                      unsigned depth,
+                                      const StackProvContext* prov) {
+    if (!obj || depth > 8) return false;
+    const Expr* stripped = strip_wrappers(obj);
+    if (!stripped) return false;
+    if (stripped->getType()->isPointerType()) {
+        if (prov && prov->state) {
+            if (TrackedSlot slot = resolve_addr_of_tracked_slot(obj, *prov->state);
+                slot.valid()) {
+                return prov->state->slot_is_tainted(slot);
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
+            uo && uo->getOpcode() == UO_AddrOf) {
+            return !eval_agg_taint(uo->getSubExpr(), ctx, depth + 1, prov).empty();
+        }
+        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                return !eval_agg_taint(call->getArg(0), ctx, depth + 1, prov).empty();
+            }
+        }
+        return false;
+    }
+    return !eval_agg_taint(obj, ctx, depth + 1, prov).empty();
+}
+
+// Recognize `std::array` and tracked view (`std::span` / `std::basic_string_view`)
+// storage-pointer/iterator accessors (`data`, `begin`, `end`, `cbegin`, `cend`)
+// and their free `std::` helper counterparts, deriving stack provenance from the
+// receiver/argument.
+bool eval_std_storage_accessor_call(const CallExpr* call,
+                                    const ASTContext& ctx,
+                                    unsigned depth,
+                                    const StackProvContext* prov,
+                                    bool& matched) {
+    matched = false;
+    if (!call || depth > 8) return false;
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && md->getParent() && md->getIdentifier() && mce->getNumArgs() == 0 &&
+            is_std_array_or_view_ptr_accessor_name(md->getName())) {
+            if (is_std_array_record(md->getParent())) {
+                matched = true;
+                return receiver_is_local_stack_storage(mce->getImplicitObjectArgument(), ctx,
+                                                       depth + 1, prov);
+            }
+            if (is_std_record_named(md->getParent(), "span") ||
+                is_std_record_named(md->getParent(), "basic_string_view")) {
+                matched = true;
+                return agg_receiver_carries_local_stack(mce->getImplicitObjectArgument(), ctx,
+                                                        depth + 1, prov);
+            }
+        }
+        return false;
+    }
+    if (const FunctionDecl* fn = call->getDirectCallee();
+        fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+        call->getNumArgs() == 1 && is_std_array_or_view_ptr_accessor_name(fn->getName())) {
+        const Expr* arg0 = call->getArg(0);
+        const Expr* raw0 = strip_wrappers_keep_mte(arg0);
+        if (!raw0) return false;
+        const QualType aty = raw0->getType().getNonReferenceType();
+        if (aty->isArrayType() || is_std_array_record(aty->getAsCXXRecordDecl())) {
+            matched = true;
+            return expr_is_local_stack_lvalue(arg0, ctx, depth + 1, prov);
+        }
+        if (is_tracked_view_type(aty)) {
+            matched = true;
+            return !eval_agg_taint(arg0, ctx, depth + 1, prov).empty();
+        }
+    }
+    return false;
+}
+
 // Check if an expression refers to an lvalue residing in local stack storage.
 bool expr_is_local_stack_lvalue(const Expr* e,
-                                unsigned depth = 0,
-                                const StackProvContext* prov = nullptr) {
+                                const ASTContext& ctx,
+                                unsigned depth,
+                                const StackProvContext* prov) {
     if (!e || depth > 8) return false;
     e = strip_wrappers_keep_mte(e);
     if (!e) return false;
@@ -1175,15 +1347,15 @@ bool expr_is_local_stack_lvalue(const Expr* e,
     }
     if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
         if (ece->isGLValue()) {
-            return expr_is_local_stack_lvalue(ece->getSubExpr(), depth + 1, prov);
+            return expr_is_local_stack_lvalue(ece->getSubExpr(), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
-        return expr_is_local_stack_lvalue(die->getExpr(), depth + 1, prov);
+        return expr_is_local_stack_lvalue(die->getExpr(), ctx, depth + 1, prov);
     }
     if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(e)) {
-        return expr_is_local_stack_lvalue(dae->getExpr(), depth + 1, prov);
+        return expr_is_local_stack_lvalue(dae->getExpr(), ctx, depth + 1, prov);
     }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (is_local_stack_var(dre->getDecl())) return true;
@@ -1201,16 +1373,22 @@ bool expr_is_local_stack_lvalue(const Expr* e,
             }
             if (!isa<ParmVarDecl>(vd) && (vd->isInitCapture() || vd->hasLocalStorage()) &&
                 vd->hasInit()) {
-                return expr_is_local_stack_lvalue(vd->getInit(), depth + 1, prov);
+                return expr_is_local_stack_lvalue(vd->getInit(), ctx, depth + 1, prov);
             }
         }
         return false;
+    }
+    if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(e)) {
+        return receiver_is_local_stack_storage(arr_recv, ctx, depth + 1, prov);
+    }
+    if (const Expr* view_recv = get_tracked_view_elem_accessor_receiver(e)) {
+        return agg_receiver_carries_local_stack(view_recv, ctx, depth + 1, prov);
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
         const CXXMethodDecl* md = mce->getMethodDecl();
         if (md && is_std_record_named(md->getParent(), "reference_wrapper")) {
             if ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md)) {
-                return expr_ref_wrapper_targets_local_stack(mce->getImplicitObjectArgument(),
+                return expr_ref_wrapper_targets_local_stack(mce->getImplicitObjectArgument(), ctx,
                                                             depth + 1, prov);
             }
         }
@@ -1222,7 +1400,7 @@ bool expr_is_local_stack_lvalue(const Expr* e,
             (fn->getName() == "move" || fn->getName() == "forward" ||
              fn->getName() == "as_const") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-            return expr_is_local_stack_lvalue(call->getArg(0), depth + 1, prov);
+            return expr_is_local_stack_lvalue(call->getArg(0), ctx, depth + 1, prov);
         }
         return false;
     }
@@ -1246,33 +1424,33 @@ bool expr_is_local_stack_lvalue(const Expr* e,
             return false;
         }
         if (!me->isArrow()) {
-            return expr_is_local_stack_lvalue(me->getBase(), depth + 1, prov);
+            return expr_is_local_stack_lvalue(me->getBase(), ctx, depth + 1, prov);
         }
-        return expr_points_to_local_stack(me->getBase(), depth + 1, prov);
+        return expr_points_to_local_stack(me->getBase(), ctx, depth + 1, prov);
     }
     if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
         const Expr* base = strip_wrappers_keep_mte(ase->getBase());
         if (!base) return false;
         if (base->getType()->isArrayType()) {
-            return expr_is_local_stack_lvalue(base, depth + 1, prov);
+            return expr_is_local_stack_lvalue(base, ctx, depth + 1, prov);
         }
-        return expr_points_to_local_stack(base, depth + 1, prov);
+        return expr_points_to_local_stack(base, ctx, depth + 1, prov);
     }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_Deref) {
-            return expr_points_to_local_stack(uo->getSubExpr(), depth + 1, prov);
+            return expr_points_to_local_stack(uo->getSubExpr(), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Comma) {
-            return expr_is_local_stack_lvalue(bo->getRHS(), depth + 1, prov);
+            return expr_is_local_stack_lvalue(bo->getRHS(), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
-        return expr_is_local_stack_lvalue(co->getTrueExpr(), depth + 1, prov) ||
-               expr_is_local_stack_lvalue(co->getFalseExpr(), depth + 1, prov);
+        return expr_is_local_stack_lvalue(co->getTrueExpr(), ctx, depth + 1, prov) ||
+               expr_is_local_stack_lvalue(co->getFalseExpr(), ctx, depth + 1, prov);
     }
     return false;
 }
@@ -1280,6 +1458,7 @@ bool expr_is_local_stack_lvalue(const Expr* e,
 // Check if a pointer expression points to a local stack variable (e.g. &local,
 // decayed local array, or a pointer holding a local stack address).
 bool expr_points_to_local_stack(const Expr* e,
+                                const ASTContext& ctx,
                                 unsigned depth,
                                 const StackProvContext* prov) {
     if (!e || depth > 8) return false;
@@ -1289,13 +1468,13 @@ bool expr_points_to_local_stack(const Expr* e,
         if (mte->getType()->isArrayType()) {
             return is_local_materialized_temporary(mte);
         }
-        return expr_points_to_local_stack(mte->getSubExpr(), depth + 1, prov);
+        return expr_points_to_local_stack(mte->getSubExpr(), ctx, depth + 1, prov);
     }
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
-        return expr_points_to_local_stack(die->getExpr(), depth + 1, prov);
+        return expr_points_to_local_stack(die->getExpr(), ctx, depth + 1, prov);
     }
     if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(e)) {
-        return expr_points_to_local_stack(dae->getExpr(), depth + 1, prov);
+        return expr_points_to_local_stack(dae->getExpr(), ctx, depth + 1, prov);
     }
 
     if (prov && prov->state) {
@@ -1307,30 +1486,39 @@ bool expr_points_to_local_stack(const Expr* e,
     // An array expression (before array-to-pointer decay) points to local stack
     // storage iff the array lvalue itself resides on the local stack.
     if (e->getType()->isArrayType()) {
-        return expr_is_local_stack_lvalue(e, depth + 1, prov);
+        return expr_is_local_stack_lvalue(e, ctx, depth + 1, prov);
     }
 
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf) {
-            return expr_is_local_stack_lvalue(uo->getSubExpr(), depth + 1, prov);
+            return expr_is_local_stack_lvalue(uo->getSubExpr(), ctx, depth + 1, prov);
         }
         if ((uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PreDec ||
              uo->getOpcode() == UO_PostInc || uo->getOpcode() == UO_PostDec) &&
             e->getType()->isPointerType()) {
-            return expr_points_to_local_stack(uo->getSubExpr(), depth + 1, prov);
+            return expr_points_to_local_stack(uo->getSubExpr(), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
+        bool matched_accessor = false;
+        const bool accessor_local =
+            eval_std_storage_accessor_call(call, ctx, depth, prov, matched_accessor);
+        if (matched_accessor) {
+            return accessor_local;
+        }
+        if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(call)) {
+            return agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov);
+        }
         if (const FunctionDecl* fn = call->getDirectCallee()) {
             if (fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
                 call->getNumArgs() == 1) {
                 const llvm::StringRef name = fn->getName();
                 if (name == "addressof") {
-                    return expr_is_local_stack_lvalue(call->getArg(0), depth + 1, prov);
+                    return expr_is_local_stack_lvalue(call->getArg(0), ctx, depth + 1, prov);
                 }
                 if (name == "move" || name == "forward") {
-                    return expr_points_to_local_stack(call->getArg(0), depth + 1, prov);
+                    return expr_points_to_local_stack(call->getArg(0), ctx, depth + 1, prov);
                 }
             }
         }
@@ -1338,32 +1526,32 @@ bool expr_points_to_local_stack(const Expr* e,
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Add && e->getType()->isPointerType()) {
-            const Expr* lhs = strip_wrappers(bo->getLHS());
-            const Expr* rhs = strip_wrappers(bo->getRHS());
+            const Expr* lhs = strip_wrappers_keep_mte(bo->getLHS());
+            const Expr* rhs = strip_wrappers_keep_mte(bo->getRHS());
             if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
-                return expr_points_to_local_stack(lhs, depth + 1, prov);
+                return expr_points_to_local_stack(lhs, ctx, depth + 1, prov);
             }
             if (rhs && (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())) {
-                return expr_points_to_local_stack(rhs, depth + 1, prov);
+                return expr_points_to_local_stack(rhs, ctx, depth + 1, prov);
             }
         } else if (bo->getOpcode() == BO_Sub && e->getType()->isPointerType()) {
-            const Expr* lhs = strip_wrappers(bo->getLHS());
+            const Expr* lhs = strip_wrappers_keep_mte(bo->getLHS());
             if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
-                return expr_points_to_local_stack(lhs, depth + 1, prov);
+                return expr_points_to_local_stack(lhs, ctx, depth + 1, prov);
             }
         } else if ((bo->getOpcode() == BO_AddAssign || bo->getOpcode() == BO_SubAssign) &&
                    e->getType()->isPointerType()) {
-            return expr_points_to_local_stack(bo->getLHS(), depth + 1, prov);
+            return expr_points_to_local_stack(bo->getLHS(), ctx, depth + 1, prov);
         } else if (bo->getOpcode() == BO_Assign && e->getType()->isPointerType()) {
-            return expr_points_to_local_stack(bo->getRHS(), depth + 1, prov);
+            return expr_points_to_local_stack(bo->getRHS(), ctx, depth + 1, prov);
         } else if (bo->getOpcode() == BO_Comma) {
-            return expr_points_to_local_stack(bo->getRHS(), depth + 1, prov);
+            return expr_points_to_local_stack(bo->getRHS(), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
-        return expr_points_to_local_stack(co->getTrueExpr(), depth + 1, prov) ||
-               expr_points_to_local_stack(co->getFalseExpr(), depth + 1, prov);
+        return expr_points_to_local_stack(co->getTrueExpr(), ctx, depth + 1, prov) ||
+               expr_points_to_local_stack(co->getFalseExpr(), ctx, depth + 1, prov);
     }
     if (isa<MemberExpr>(e) || isa<ArraySubscriptExpr>(e)) {
         if (prov && prov->state) {
@@ -1405,7 +1593,7 @@ bool expr_points_to_local_stack(const Expr* e,
         if ((vd->isInitCapture() || vd->hasLocalStorage()) &&
             is_tracked_ptr_type(vd->getType())) {
             if (const Expr* init = vd->getInit()) {
-                return expr_points_to_local_stack(init, depth + 1, prov);
+                return expr_points_to_local_stack(init, ctx, depth + 1, prov);
             }
         }
         return false;
@@ -1429,16 +1617,17 @@ bool is_std_ref_or_cref_call(const Expr* e, const Expr*& inner_arg) {
 
 // Check if a std::reference_wrapper<T> expression targets a local stack lvalue.
 bool expr_ref_wrapper_targets_local_stack(const Expr* e,
+                                          const ASTContext& ctx,
                                           unsigned depth,
                                           const StackProvContext* prov) {
     if (!e || depth > 8) return false;
     e = strip_wrappers(e);
     if (!e) return false;
     if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
-        return expr_ref_wrapper_targets_local_stack(die->getExpr(), depth + 1, prov);
+        return expr_ref_wrapper_targets_local_stack(die->getExpr(), ctx, depth + 1, prov);
     }
     if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(e)) {
-        return expr_ref_wrapper_targets_local_stack(dae->getExpr(), depth + 1, prov);
+        return expr_ref_wrapper_targets_local_stack(dae->getExpr(), ctx, depth + 1, prov);
     }
 
     if (prov && prov->state) {
@@ -1451,12 +1640,12 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
     if (is_std_ref_or_cref_call(e, ref_inner)) {
         if (!ref_inner || ref_inner->isTypeDependent()) return false;
         if (get_std_template_first_type_arg(ref_inner->getType(), "reference_wrapper")) {
-            return expr_ref_wrapper_targets_local_stack(ref_inner, depth + 1, prov);
+            return expr_ref_wrapper_targets_local_stack(ref_inner, ctx, depth + 1, prov);
         }
-        return expr_is_local_stack_lvalue(ref_inner, depth + 1, prov);
+        return expr_is_local_stack_lvalue(ref_inner, ctx, depth + 1, prov);
     }
     if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
-        return expr_ref_wrapper_targets_local_stack(fce->getSubExpr(), depth + 1, prov);
+        return expr_ref_wrapper_targets_local_stack(fce->getSubExpr(), ctx, depth + 1, prov);
     }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         const CXXConstructorDecl* cd = ctor->getConstructor();
@@ -1467,9 +1656,9 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
         const Expr* arg0 = ctor->getArg(0);
         if (!arg0 || arg0->isTypeDependent()) return false;
         if (get_std_template_first_type_arg(arg0->getType(), "reference_wrapper")) {
-            return expr_ref_wrapper_targets_local_stack(arg0, depth + 1, prov);
+            return expr_ref_wrapper_targets_local_stack(arg0, ctx, depth + 1, prov);
         }
-        return expr_is_local_stack_lvalue(arg0, depth + 1, prov);
+        return expr_is_local_stack_lvalue(arg0, ctx, depth + 1, prov);
     }
     if (const auto* ile = dyn_cast<InitListExpr>(e)) {
         if (get_std_template_first_type_arg(ile->getType(), "reference_wrapper") &&
@@ -1477,35 +1666,41 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
             const Expr* arg0 = ile->getInit(0);
             if (!arg0 || arg0->isTypeDependent()) return false;
             if (get_std_template_first_type_arg(arg0->getType(), "reference_wrapper")) {
-                return expr_ref_wrapper_targets_local_stack(arg0, depth + 1, prov);
+                return expr_ref_wrapper_targets_local_stack(arg0, ctx, depth + 1, prov);
             }
-            return expr_is_local_stack_lvalue(arg0, depth + 1, prov);
+            return expr_is_local_stack_lvalue(arg0, ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
         if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
             is_tracked_rw_type(op->getArg(0)->getType())) {
-            return expr_ref_wrapper_targets_local_stack(op->getArg(1), depth + 1, prov);
+            return expr_ref_wrapper_targets_local_stack(op->getArg(1), ctx, depth + 1, prov);
+        }
+        if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(op)) {
+            return agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(call)) {
+            return agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov);
+        }
         if (const FunctionDecl* fn = call->getDirectCallee();
             fn && fn->getIdentifier() &&
             (fn->getName() == "move" || fn->getName() == "forward") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-            return expr_ref_wrapper_targets_local_stack(call->getArg(0), depth + 1, prov);
+            return expr_ref_wrapper_targets_local_stack(call->getArg(0), ctx, depth + 1, prov);
         }
         return false;
     }
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
-        return expr_ref_wrapper_targets_local_stack(co->getTrueExpr(), depth + 1, prov) ||
-               expr_ref_wrapper_targets_local_stack(co->getFalseExpr(), depth + 1, prov);
+        return expr_ref_wrapper_targets_local_stack(co->getTrueExpr(), ctx, depth + 1, prov) ||
+               expr_ref_wrapper_targets_local_stack(co->getFalseExpr(), ctx, depth + 1, prov);
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Comma) {
-            return expr_ref_wrapper_targets_local_stack(bo->getRHS(), depth + 1, prov);
+            return expr_ref_wrapper_targets_local_stack(bo->getRHS(), ctx, depth + 1, prov);
         }
         return false;
     }
@@ -1548,7 +1743,7 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
         if ((vd->isInitCapture() || vd->hasLocalStorage()) &&
             is_tracked_rw_type(vd->getType())) {
             if (const Expr* init = vd->getInit()) {
-                return expr_ref_wrapper_targets_local_stack(init, depth + 1, prov);
+                return expr_ref_wrapper_targets_local_stack(init, ctx, depth + 1, prov);
             }
         }
         return false;
@@ -1560,8 +1755,8 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
 // may carry local-stack provenance.
 AggTaintSet eval_agg_taint(const Expr* e,
                            const ASTContext& ctx,
-                           unsigned depth = 0,
-                           const StackProvContext* prov = nullptr) {
+                           unsigned depth,
+                           const StackProvContext* prov) {
     AggTaintSet result;
     if (!e || depth > 8 || e->isTypeDependent() || e->isValueDependent()) return result;
     e = strip_wrappers(e);
@@ -1584,13 +1779,13 @@ AggTaintSet eval_agg_taint(const Expr* e,
     if (!type_can_hold_stack_prov(ctx, ty)) return result;
 
     if (ty->isPointerType()) {
-        if (expr_points_to_local_stack(e, depth + 1, prov)) {
+        if (expr_points_to_local_stack(e, ctx, depth + 1, prov)) {
             result.insert(FieldPath{});
         }
         return result;
     }
     if (is_tracked_rw_type(ty)) {
-        if (expr_ref_wrapper_targets_local_stack(e, depth + 1, prov)) {
+        if (expr_ref_wrapper_targets_local_stack(e, ctx, depth + 1, prov)) {
             result.insert(FieldPath{});
         }
         return result;
@@ -1614,6 +1809,12 @@ AggTaintSet eval_agg_taint(const Expr* e,
         if (op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
             return eval_agg_taint(op->getArg(1), ctx, depth + 1, prov);
         }
+        if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(op)) {
+            if (agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov)) {
+                return collect_trackable_leaf_paths(ctx, ty);
+            }
+            return result;
+        }
         return result;
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -1623,18 +1824,35 @@ AggTaintSet eval_agg_taint(const Expr* e,
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
             return eval_agg_taint(call->getArg(0), ctx, depth + 1, prov);
         }
+        bool matched_accessor = false;
+        const bool accessor_local =
+            eval_std_storage_accessor_call(call, ctx, depth, prov, matched_accessor);
+        if (matched_accessor) {
+            if (accessor_local) {
+                return collect_trackable_leaf_paths(ctx, ty);
+            }
+            return result;
+        }
+        if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(call)) {
+            if (agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov)) {
+                return collect_trackable_leaf_paths(ctx, ty);
+            }
+            return result;
+        }
         if (is_tracked_view_type(ty)) {
             if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
                 const Expr* raw_obj = mce->getImplicitObjectArgument();
                 const Expr* obj = strip_wrappers(raw_obj);
                 if (obj) {
-                    const QualType obj_ty = obj->getType().getNonReferenceType();
+                    QualType obj_ty = obj->getType().getNonReferenceType();
+                    const bool is_ptr = obj_ty->isPointerType();
+                    if (is_ptr) obj_ty = obj_ty->getPointeeType().getNonReferenceType();
                     if (is_tracked_view_type(obj_ty)) {
-                        if (!eval_agg_taint(obj, ctx, depth + 1, prov).empty()) {
+                        if (agg_receiver_carries_local_stack(raw_obj, ctx, depth + 1, prov)) {
                             result.insert(FieldPath{});
                         }
                     } else if (obj_ty->isRecordType() &&
-                               expr_is_local_stack_lvalue(raw_obj, depth + 1, prov)) {
+                               receiver_is_local_stack_storage(raw_obj, ctx, depth + 1, prov)) {
                         result.insert(FieldPath{});
                     }
                 }
@@ -1653,12 +1871,12 @@ AggTaintSet eval_agg_taint(const Expr* e,
                 if (!se) continue;
                 const QualType ety = se->getType().getNonReferenceType();
                 if ((ety->isPointerType() || ety->isArrayType()) &&
-                    expr_points_to_local_stack(elem, depth + 1, prov)) {
+                    expr_points_to_local_stack(elem, ctx, depth + 1, prov)) {
                     out.insert(FieldPath{});
                     return out;
                 }
                 if (is_tracked_rw_type(ety) &&
-                    expr_ref_wrapper_targets_local_stack(elem, depth + 1, prov)) {
+                    expr_ref_wrapper_targets_local_stack(elem, ctx, depth + 1, prov)) {
                     out.insert(FieldPath{});
                     return out;
                 }
@@ -1688,11 +1906,11 @@ AggTaintSet eval_agg_taint(const Expr* e,
                 const FieldDecl* fcanon = fd->getCanonicalDecl();
                 if (fty->isReferenceType()) {
                     const QualType inner_ty = fty.getNonReferenceType();
-                    bool tainted = expr_is_local_stack_lvalue(elem, depth + 1, prov);
+                    bool tainted = expr_is_local_stack_lvalue(elem, ctx, depth + 1, prov);
                     if (!tainted && inner_ty->isPointerType()) {
-                        tainted = expr_points_to_local_stack(elem, depth + 1, prov);
+                        tainted = expr_points_to_local_stack(elem, ctx, depth + 1, prov);
                     } else if (!tainted && is_tracked_rw_type(inner_ty)) {
-                        tainted = expr_ref_wrapper_targets_local_stack(elem, depth + 1, prov);
+                        tainted = expr_ref_wrapper_targets_local_stack(elem, ctx, depth + 1, prov);
                     } else if (!tainted && type_can_hold_stack_prov(ctx, inner_ty)) {
                         tainted = !eval_agg_taint(elem, ctx, depth + 1, prov).empty();
                     }
@@ -1700,11 +1918,11 @@ AggTaintSet eval_agg_taint(const Expr* e,
                         out.insert(FieldPath{fcanon});
                     }
                 } else if (fty->isPointerType()) {
-                    if (expr_points_to_local_stack(elem, depth + 1, prov)) {
+                    if (expr_points_to_local_stack(elem, ctx, depth + 1, prov)) {
                         out.insert(FieldPath{fcanon});
                     }
                 } else if (is_tracked_rw_type(fty)) {
-                    if (expr_ref_wrapper_targets_local_stack(elem, depth + 1, prov)) {
+                    if (expr_ref_wrapper_targets_local_stack(elem, ctx, depth + 1, prov)) {
                         out.insert(FieldPath{fcanon});
                     }
                 } else if (is_tracked_view_type(fty)) {
@@ -1724,16 +1942,16 @@ AggTaintSet eval_agg_taint(const Expr* e,
         const bool union_ref = union_field && union_field->getType()->isReferenceType();
         auto check_elem = [&](const Expr* elem) -> bool {
             if (!elem || elem->isTypeDependent()) return false;
-            if (union_ref && expr_is_local_stack_lvalue(elem, depth + 1, prov)) return true;
+            if (union_ref && expr_is_local_stack_lvalue(elem, ctx, depth + 1, prov)) return true;
             const Expr* se = strip_wrappers(elem);
             if (!se) return false;
             const QualType ety = se->getType().getNonReferenceType();
             if ((ety->isPointerType() || ety->isArrayType()) &&
-                expr_points_to_local_stack(elem, depth + 1, prov)) {
+                expr_points_to_local_stack(elem, ctx, depth + 1, prov)) {
                 return true;
             }
             if (is_tracked_rw_type(ety) &&
-                expr_ref_wrapper_targets_local_stack(elem, depth + 1, prov)) {
+                expr_ref_wrapper_targets_local_stack(elem, ctx, depth + 1, prov)) {
                 return true;
             }
             if (type_can_hold_stack_prov(ctx, ety) &&
@@ -1785,12 +2003,12 @@ AggTaintSet eval_agg_taint(const Expr* e,
             if (!sa || sa->isTypeDependent()) continue;
             const QualType aty = sa->getType().getNonReferenceType();
             if (aty->isPointerType() || aty->isArrayType()) {
-                if (expr_points_to_local_stack(a, depth + 1, prov)) {
+                if (expr_points_to_local_stack(a, ctx, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
             } else if (is_tracked_rw_type(aty)) {
-                if (expr_ref_wrapper_targets_local_stack(a, depth + 1, prov)) {
+                if (expr_ref_wrapper_targets_local_stack(a, ctx, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
@@ -1799,14 +2017,19 @@ AggTaintSet eval_agg_taint(const Expr* e,
                     any_arg_local = true;
                     break;
                 }
+                if (is_view && aty->isRecordType() && !is_tracked_view_type(aty) &&
+                    expr_is_local_stack_lvalue(a, ctx, depth + 1, prov)) {
+                    any_arg_local = true;
+                    break;
+                }
             } else if (is_view && aty->isRecordType()) {
-                if (expr_is_local_stack_lvalue(a, depth + 1, prov)) {
+                if (expr_is_local_stack_lvalue(a, ctx, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
             } else if (has_ref_field && cd && i < cd->getNumParams() &&
                        cd->getParamDecl(i)->getType()->isLValueReferenceType()) {
-                if (expr_is_local_stack_lvalue(a, depth + 1, prov)) {
+                if (expr_is_local_stack_lvalue(a, ctx, depth + 1, prov)) {
                     any_arg_local = true;
                     break;
                 }
@@ -1939,6 +2162,22 @@ TrackedSlot resolve_tracked_slot(const Expr* e,
         via_unknown_deref = true;
         return {};
     }
+    if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(e)) {
+        const Expr* raw = strip_wrappers(arr_recv);
+        if (!raw) return {};
+        TrackedSlot base =
+            raw->getType()->isPointerType()
+                ? resolve_addr_of_tracked_slot(arr_recv, state, depth + 1)
+                : resolve_tracked_slot(arr_recv, state, via_unknown_deref, depth + 1);
+        if (base.valid()) {
+            base.is_weak = true;
+            return base;
+        }
+        if (raw->getType()->isPointerType()) {
+            via_unknown_deref = true;
+        }
+        return {};
+    }
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
         if (!vd) return {};
@@ -1968,12 +2207,50 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
         }
         return {};
     }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = mce->getMethodDecl();
+        if (md && is_std_array_record(md->getParent()) && md->getIdentifier() &&
+            mce->getNumArgs() == 0 && is_std_array_or_view_ptr_accessor_name(md->getName())) {
+            const Expr* obj = mce->getImplicitObjectArgument();
+            const Expr* raw = strip_wrappers(obj);
+            if (!raw) return {};
+            bool unknown_deref = false;
+            TrackedSlot base =
+                raw->getType()->isPointerType()
+                    ? resolve_addr_of_tracked_slot(obj, state, depth + 1)
+                    : resolve_tracked_slot(obj, state, unknown_deref, depth + 1);
+            if (base.valid()) {
+                base.is_weak = true;
+                return base;
+            }
+        }
+        return {};
+    }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         if (const FunctionDecl* fn = call->getDirectCallee();
-            fn && fn->getIdentifier() && fn->getName() == "addressof" &&
-            is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-            bool unknown_deref = false;
-            return resolve_tracked_slot(call->getArg(0), state, unknown_deref, depth + 1);
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+            call->getNumArgs() == 1) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "addressof") {
+                bool unknown_deref = false;
+                return resolve_tracked_slot(call->getArg(0), state, unknown_deref, depth + 1);
+            }
+            if (is_std_array_or_view_ptr_accessor_name(name)) {
+                const Expr* arg0 = call->getArg(0);
+                const Expr* raw0 = strip_wrappers(arg0);
+                if (raw0) {
+                    const QualType aty = raw0->getType().getNonReferenceType();
+                    if (aty->isArrayType() || is_std_array_record(aty->getAsCXXRecordDecl())) {
+                        bool unknown_deref = false;
+                        TrackedSlot base =
+                            resolve_tracked_slot(arg0, state, unknown_deref, depth + 1);
+                        if (base.valid()) {
+                            base.is_weak = true;
+                            return base;
+                        }
+                    }
+                }
+            }
         }
         return {};
     }
@@ -2805,11 +3082,6 @@ struct MutexKey {
         return path < other.path;
     }
 };
-
-bool is_std_array_record(const CXXRecordDecl* rd) {
-    if (!rd || !rd->getIdentifier()) return false;
-    return is_in_std_namespace(rd->getDeclContext()) && rd->getName() == "array";
-}
 
 bool get_std_array_extent(QualType ty, int64_t& out) {
     if (ty.isNull()) return false;
@@ -4107,6 +4379,14 @@ const VarDecl* extract_guard_var(const Expr* e,
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
                 e = uo->getSubExpr();
+                continue;
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                e = call->getArg(0);
                 continue;
             }
         }
@@ -5857,7 +6137,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (const auto* var = dyn_cast<VarDecl>(vd);
                                    var && !isa<ParmVarDecl>(var) &&
                                    (var->isInitCapture() || var->hasLocalStorage()) &&
-                                   expr_points_to_local_stack(var->getInit())) {
+                                   expr_points_to_local_stack(var->getInit(), context)) {
                             report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
                     }
@@ -5873,7 +6153,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (const auto* var = dyn_cast<VarDecl>(vd);
                                    var && !isa<ParmVarDecl>(var) &&
                                    (var->isInitCapture() || var->hasLocalStorage()) &&
-                                   expr_ref_wrapper_targets_local_stack(var->getInit())) {
+                                   expr_ref_wrapper_targets_local_stack(var->getInit(), context)) {
                             report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
                     }
@@ -5922,7 +6202,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                var && !isa<ParmVarDecl>(var) &&
                                (var->isInitCapture() || var->hasLocalStorage()) &&
                                var->getType()->isReferenceType() &&
-                               expr_is_local_stack_lvalue(var->getInit())) {
+                               expr_is_local_stack_lvalue(var->getInit(), context)) {
                         report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                     }
                 }
@@ -6046,7 +6326,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
-                              : (expr_is_local_stack_lvalue(arg) ||
+                              : (expr_is_local_stack_lvalue(arg, context) ||
                                  expr_agg_carries_local_stack(stripped, context)))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
@@ -6065,7 +6345,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 if (check_stack &&
                     (has_cfg_prov ? cfg_it->second.rw_local
-                                  : expr_ref_wrapper_targets_local_stack(arg))) {
+                                  : expr_ref_wrapper_targets_local_stack(arg, context))) {
                     report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                 }
             }
@@ -6086,7 +6366,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 (has_cfg_prov ? cfg_it->second.rw_local
-                              : expr_ref_wrapper_targets_local_stack(stripped))) {
+                              : expr_ref_wrapper_targets_local_stack(stripped, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
             return;
@@ -6119,7 +6399,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 (has_cfg_prov ? cfg_it->second.ptr_local
-                              : expr_points_to_local_stack(arg))) {
+                              : expr_points_to_local_stack(arg, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
             }
             return;
@@ -7600,6 +7880,199 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    void apply_lambda_call_op_summary(
+        const CXXMethodDecl* md,
+        const Expr* receiver,
+        MutexCfgState& state,
+        llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs) {
+        if (!md || md->isConst() || !md->getParent() || !md->getParent()->isLambda()) return;
+        if (md->getOverloadedOperator() != OO_Call) return;
+        if (!receiver) return;
+        const Expr* raw_receiver = receiver;
+        while (receiver) {
+            receiver = strip_wrappers(receiver);
+            if (!receiver) return;
+            if (const auto* ece = dyn_cast<ExplicitCastExpr>(receiver); ece && ece->isGLValue()) {
+                receiver = ece->getSubExpr();
+                raw_receiver = receiver;
+                continue;
+            }
+            if (const auto* call = dyn_cast<CallExpr>(receiver)) {
+                if (const FunctionDecl* fn = call->getDirectCallee();
+                    fn && fn->getIdentifier() &&
+                    (fn->getName() == "move" || fn->getName() == "forward") &&
+                    is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                    receiver = call->getArg(0);
+                    raw_receiver = receiver;
+                    continue;
+                }
+            }
+            break;
+        }
+        const LambdaCallOpSummary& summary = get_lambda_call_op_summary(md);
+        if (!summary.exit_reachable || summary.field_exit_bits.empty()) return;
+
+        auto aggregate_lock_exit_bits = [&]() -> std::optional<uint8_t> {
+            if (summary.lock_capture_fields.empty()) return std::nullopt;
+            uint8_t exit_bits = 0;
+            for (const FieldDecl* lf : summary.lock_capture_fields) {
+                auto fit = summary.field_exit_bits.find(lf);
+                exit_bits |= (fit != summary.field_exit_bits.end())
+                                 ? fit->second
+                                 : LambdaCallOpSummary::MayOwn;
+            }
+            return exit_bits;
+        };
+
+        auto apply_to_adopted_guard = [&](AdoptedGuard& guard,
+                                          const FieldDecl* filter_owner_field,
+                                          bool use_aggregate_bits) {
+            AdoptedGuard to_unlock;
+            for (auto tit = guard.targets.begin(); tit != guard.targets.end();) {
+                AdoptedTarget& target = tit->second;
+                if (filter_owner_field && target.owner_field != filter_owner_field) {
+                    ++tit;
+                    continue;
+                }
+                if (!(target.bits & AdoptedGuard::Owns)) {
+                    ++tit;
+                    continue;
+                }
+                uint8_t exit_bits = LambdaCallOpSummary::MayOwn;
+                if (!use_aggregate_bits && target.owner_field) {
+                    auto fit = summary.field_exit_bits.find(target.owner_field);
+                    if (fit == summary.field_exit_bits.end()) {
+                        ++tit;
+                        continue;
+                    }
+                    exit_bits = fit->second;
+                } else if (std::optional<uint8_t> agg = aggregate_lock_exit_bits()) {
+                    exit_bits = *agg;
+                } else {
+                    ++tit;
+                    continue;
+                }
+
+                const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
+                const bool may_unlocked = (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
+                const bool may_released = (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
+
+                if (!may_own && !may_released && may_unlocked) {
+                    to_unlock.targets.emplace(tit->first, target);
+                    tit = guard.targets.erase(tit);
+                } else if (!may_own && may_released) {
+                    tit = guard.targets.erase(tit);
+                } else if (may_own && may_released) {
+                    target.bits = static_cast<uint8_t>(
+                        (target.bits & ~AdoptedGuard::UnlockedByGuard) |
+                        AdoptedGuard::Released);
+                    target.has_branch_vals = false;
+                    ++tit;
+                } else {
+                    ++tit;
+                }
+            }
+            if (!to_unlock.targets.empty()) {
+                apply_guard_unlock(state, expr_guards, to_unlock);
+            }
+        };
+
+        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
+            if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
+                apply_to_adopted_guard(it->second, /*filter_owner_field=*/nullptr,
+                                       /*use_aggregate_bits=*/false);
+                if (it->second.targets.empty()) {
+                    state.adopted_guards.erase(it);
+                }
+            }
+            return;
+        }
+        if (const MemberGuardRef mref = extract_member_guard(receiver, &mutated_ptrs);
+            mref.owner_var) {
+            if (auto it = state.adopted_guards.find(mref.owner_var);
+                it != state.adopted_guards.end()) {
+                apply_to_adopted_guard(it->second, mref.top_field, /*use_aggregate_bits=*/true);
+                if (it->second.targets.empty()) {
+                    state.adopted_guards.erase(it);
+                }
+            }
+            return;
+        }
+        if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
+            if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
+                apply_to_adopted_guard(it->second.adopted_guard, /*filter_owner_field=*/nullptr,
+                                       /*use_aggregate_bits=*/true);
+                if (std::optional<uint8_t> agg = aggregate_lock_exit_bits()) {
+                    const uint8_t exit_bits = *agg;
+                    const bool may_own = (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
+                    const bool may_unlocked = (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
+                    const bool may_released = (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
+                    if (may_released) {
+                        for (const auto& [key, target] : it->second.acquired_guard.targets) {
+                            if (!(target.bits & AdoptedGuard::Owns)) continue;
+                            LockVal lv = get_lock_val(state, key, target.is_recursive);
+                            for (uint8_t i = 0; i < target.own_count; ++i) {
+                                lv = lv.on_lock(target.is_shared);
+                            }
+                            mark_unlocked_guards_released(state, key);
+                            invalidate_guards_for_mutex(state, expr_guards, key);
+                            state.locks[key] = lv;
+                            if (!target.wrapped_guards.empty()) {
+                                mark_wrapped_guards_acquired(
+                                    state, key, target.wrapped_guards,
+                                    (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
+                            }
+                        }
+                        if (!may_own) {
+                            it->second.acquired_guard.targets.clear();
+                        }
+                    } else if (!may_own && may_unlocked) {
+                        it->second.acquired_guard.targets.clear();
+                    }
+                }
+                if (it->second.adopted_guard.targets.empty() &&
+                    it->second.acquired_guard.targets.empty()) {
+                    state.temp_guards.erase(it);
+                }
+            }
+        }
+    }
+
+    static void apply_rvalue_ref_guard_args(
+        const CallExpr* call,
+        const FunctionDecl* callee,
+        unsigned start_arg_idx,
+        MutexCfgState& state,
+        llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs) {
+        if (!call || !callee) return;
+        const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
+        const unsigned first_idx = std::max(arg_offset, start_arg_idx);
+        for (unsigned i = first_idx; i < call->getNumArgs(); ++i) {
+            const unsigned param_idx = i - arg_offset;
+            if (param_idx >= callee->getNumParams()) break;
+            const QualType pty = callee->getParamDecl(param_idx)->getType();
+            if (!pty->isRValueReferenceType() ||
+                pty.getNonReferenceType().isConstQualified()) {
+                continue;
+            }
+            if (const VarDecl* moved_vd =
+                    extract_moved_guard_var(call->getArg(i), &mutated_ptrs)) {
+                const CXXRecordDecl* mrd =
+                    moved_vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (!is_std_lock_guard_record(mrd)) {
+                    invalidate_temp_moved_from(state, moved_vd);
+                    if (auto it = state.adopted_guards.find(moved_vd);
+                        it != state.adopted_guards.end()) {
+                        apply_guard_unlock(state, expr_guards, it->second);
+                        state.adopted_guards.erase(it);
+                    }
+                }
+            }
+        }
+    }
+
     static void eval_mutex_dtor(
         const VarDecl* vd,
         MutexCfgState& state,
@@ -8893,6 +9366,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return;
             }
+            if (md) {
+                apply_lambda_call_op_summary(md, mce->getImplicitObjectArgument(), state,
+                                             expr_guards, mutated_ptrs);
+                apply_rvalue_ref_guard_args(mce, md, /*start_arg_idx=*/0, state, expr_guards,
+                                            mutated_ptrs);
+            }
             invalidate_call_mutated_ptrs(mce, state);
             return;
         }
@@ -9221,104 +9700,79 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         invalidate_escaped_bool_guards(state);
                     }
                     return;
+                } else if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 1) {
+                    auto unwrap_invoke_recv = [](const Expr* arg) -> const Expr* {
+                        while (arg) {
+                            arg = strip_wrappers(arg);
+                            if (!arg) return nullptr;
+                            if (const auto* call_arg = dyn_cast<CallExpr>(arg)) {
+                                if (const FunctionDecl* fn = call_arg->getDirectCallee();
+                                    fn && fn->getIdentifier() &&
+                                    is_in_std_namespace(fn->getDeclContext()) &&
+                                    call_arg->getNumArgs() == 1) {
+                                    const llvm::StringRef n = fn->getName();
+                                    if (n == "ref" || n == "move" || n == "forward") {
+                                        arg = call_arg->getArg(0);
+                                        continue;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        return arg;
+                    };
+                    const CXXMethodDecl* invoked_md = nullptr;
+                    const Expr* invoked_recv = nullptr;
+                    unsigned consumed_args = 0;
+                    const Expr* a0 = strip_wrappers(call->getArg(0));
+                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(a0);
+                        uo && uo->getOpcode() == UO_AddrOf && call->getNumArgs() >= 2) {
+                        if (const auto* dre =
+                                dyn_cast_or_null<DeclRefExpr>(strip_wrappers(uo->getSubExpr()))) {
+                            if (const auto* md = dyn_cast<CXXMethodDecl>(dre->getDecl());
+                                md && md->getParent() && md->getParent()->isLambda() &&
+                                md->getOverloadedOperator() == OO_Call) {
+                                invoked_md = md;
+                                invoked_recv = unwrap_invoke_recv(call->getArg(1));
+                                consumed_args = 2;
+                            }
+                        }
+                    }
+                    if (!invoked_md) {
+                        const Expr* recv = unwrap_invoke_recv(call->getArg(0));
+                        if (recv) {
+                            const QualType rty = recv->getType().getNonReferenceType();
+                            if (const CXXRecordDecl* rd = rty->getAsCXXRecordDecl();
+                                rd && rd->isLambda()) {
+                                consumed_args = 1;
+                                if (!rd->isGenericLambda()) {
+                                    invoked_md = rd->getLambdaCallOperator();
+                                    invoked_recv = recv;
+                                }
+                            }
+                        }
+                    }
+                    if (consumed_args > 0) {
+                        if (invoked_md && invoked_recv) {
+                            apply_lambda_call_op_summary(invoked_md, invoked_recv, state,
+                                                         expr_guards, mutated_ptrs);
+                        }
+                        apply_rvalue_ref_guard_args(call, callee, consumed_args, state, expr_guards,
+                                                    mutated_ptrs);
+                        invalidate_call_mutated_ptrs(call, state);
+                        return;
+                    }
                 }
             }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
                 op && op->getOperator() == OO_Call && op->getNumArgs() >= 1) {
-                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
-                    md && !md->isConst() && md->getParent() && md->getParent()->isLambda()) {
-                    if (const VarDecl* vd = extract_guard_var(op->getArg(0), &mutated_ptrs)) {
-                        if (auto it = state.adopted_guards.find(vd);
-                            it != state.adopted_guards.end()) {
-                            const LambdaCallOpSummary& summary = get_lambda_call_op_summary(md);
-                            if (summary.exit_reachable && !summary.field_exit_bits.empty()) {
-                                AdoptedGuard to_unlock;
-                                for (auto tit = it->second.targets.begin();
-                                     tit != it->second.targets.end();) {
-                                    AdoptedTarget& target = tit->second;
-                                    if (!(target.bits & AdoptedGuard::Owns)) {
-                                        ++tit;
-                                        continue;
-                                    }
-                                    uint8_t exit_bits = LambdaCallOpSummary::MayOwn;
-                                    if (target.owner_field) {
-                                        auto fit = summary.field_exit_bits.find(target.owner_field);
-                                        if (fit == summary.field_exit_bits.end()) {
-                                            ++tit;
-                                            continue;
-                                        }
-                                        exit_bits = fit->second;
-                                    } else if (!summary.lock_capture_fields.empty()) {
-                                        exit_bits = 0;
-                                        for (const FieldDecl* lf : summary.lock_capture_fields) {
-                                            auto fit = summary.field_exit_bits.find(lf);
-                                            exit_bits |= (fit != summary.field_exit_bits.end())
-                                                             ? fit->second
-                                                             : LambdaCallOpSummary::MayOwn;
-                                        }
-                                    } else {
-                                        ++tit;
-                                        continue;
-                                    }
-
-                                    const bool may_own =
-                                        (exit_bits & LambdaCallOpSummary::MayOwn) != 0;
-                                    const bool may_unlocked =
-                                        (exit_bits & LambdaCallOpSummary::MayUnlocked) != 0;
-                                    const bool may_released =
-                                        (exit_bits & LambdaCallOpSummary::MayReleased) != 0;
-
-                                    if (!may_own && !may_released && may_unlocked) {
-                                        to_unlock.targets.emplace(tit->first, target);
-                                        tit = it->second.targets.erase(tit);
-                                    } else if (!may_own && may_released) {
-                                        tit = it->second.targets.erase(tit);
-                                    } else if (may_own && may_released) {
-                                        target.bits = static_cast<uint8_t>(
-                                            (target.bits & ~AdoptedGuard::UnlockedByGuard) |
-                                            AdoptedGuard::Released);
-                                        target.has_branch_vals = false;
-                                        ++tit;
-                                    } else {
-                                        ++tit;
-                                    }
-                                }
-                                if (!to_unlock.targets.empty()) {
-                                    apply_guard_unlock(state, expr_guards, to_unlock);
-                                }
-                                if (it->second.targets.empty()) {
-                                    state.adopted_guards.erase(it);
-                                }
-                            }
-                        }
-                    }
+                if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee)) {
+                    apply_lambda_call_op_summary(md, op->getArg(0), state, expr_guards,
+                                                 mutated_ptrs);
                 }
             }
-            if (callee) {
-                const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
-                for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
-                    const unsigned param_idx = i - arg_offset;
-                    if (param_idx >= callee->getNumParams()) break;
-                    const QualType pty = callee->getParamDecl(param_idx)->getType();
-                    if (!pty->isRValueReferenceType() ||
-                        pty.getNonReferenceType().isConstQualified()) {
-                        continue;
-                    }
-                    if (const VarDecl* moved_vd =
-                            extract_moved_guard_var(call->getArg(i), &mutated_ptrs)) {
-                        const CXXRecordDecl* mrd =
-                            moved_vd->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                        if (!is_std_lock_guard_record(mrd)) {
-                            invalidate_temp_moved_from(state, moved_vd);
-                            if (auto it = state.adopted_guards.find(moved_vd);
-                                it != state.adopted_guards.end()) {
-                                apply_guard_unlock(state, expr_guards, it->second);
-                                state.adopted_guards.erase(it);
-                            }
-                        }
-                    }
-                }
-            }
+            apply_rvalue_ref_guard_args(call, callee, /*start_arg_idx=*/0, state, expr_guards,
+                                        mutated_ptrs);
             invalidate_call_mutated_ptrs(call, state);
             return;
         }
@@ -10592,11 +11046,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!stripped || stripped->isTypeDependent()) return;
 
         ArgStackProv& dst = cfg_arg_prov[arg];
-        dst.lval_local |= expr_is_local_stack_lvalue(arg, 0, &prov_ctx);
-        dst.ptr_local |= expr_points_to_local_stack(arg, 0, &prov_ctx);
+        dst.lval_local |= expr_is_local_stack_lvalue(arg, context, 0, &prov_ctx);
+        dst.ptr_local |= expr_points_to_local_stack(arg, context, 0, &prov_ctx);
         const Expr* ref_inner = nullptr;
         const Expr* rw_expr = is_std_ref_or_cref_call(arg, ref_inner) ? arg : stripped;
-        dst.rw_local |= expr_ref_wrapper_targets_local_stack(rw_expr, 0, &prov_ctx);
+        dst.rw_local |= expr_ref_wrapper_targets_local_stack(rw_expr, context, 0, &prov_ctx);
         dst.agg_local |= expr_agg_carries_local_stack(stripped, context, 0, &prov_ctx);
 
         const Expr* init_expr = stripped;
@@ -10628,11 +11082,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!stripped || stripped->isTypeDependent()) return false;
         const QualType ty = stripped->getType().getNonReferenceType();
         if (ty->isPointerType() || ty->isArrayType()) {
-            return expr_points_to_local_stack(arg, 0, &prov_ctx);
+            return expr_points_to_local_stack(arg, ctx, 0, &prov_ctx);
         }
         const Expr* ref_inner = nullptr;
         if (is_std_ref_or_cref_call(arg, ref_inner) || is_tracked_rw_type(ty)) {
-            return expr_ref_wrapper_targets_local_stack(arg, 0, &prov_ctx);
+            return expr_ref_wrapper_targets_local_stack(arg, ctx, 0, &prov_ctx);
         }
         if (type_can_hold_stack_prov(ctx, ty) &&
             expr_agg_carries_local_stack(stripped, ctx, 0, &prov_ctx)) {
@@ -10641,7 +11095,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (has_param && callee && param_idx < callee->getNumParams()) {
             const QualType pty = callee->getParamDecl(param_idx)->getType();
             if (pty->isReferenceType()) {
-                return expr_is_local_stack_lvalue(arg, 0, &prov_ctx);
+                return expr_is_local_stack_lvalue(arg, ctx, 0, &prov_ctx);
             }
         }
         return false;
@@ -10845,7 +11299,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             if (vty->isPointerType()) {
                                 bool escapes = false;
                                 if (eval_init) {
-                                    escapes = expr_points_to_local_stack(eval_init, 0, &prov_ctx);
+                                    escapes =
+                                        expr_points_to_local_stack(eval_init, context, 0, &prov_ctx);
                                 } else if (var && (var->isInitCapture() || var->hasLocalStorage())) {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto pit = state.ptr_prov.find(vcanon);
@@ -10853,8 +11308,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         escapes = pit->second;
                                     } else if (var->getDeclContext() != current_fn &&
                                                var->getInit()) {
-                                        escapes = expr_points_to_local_stack(var->getInit(), 0,
-                                                                             &prov_ctx);
+                                        escapes = expr_points_to_local_stack(
+                                            var->getInit(), context, 0, &prov_ctx);
                                     }
                                 }
                                 if (escapes) {
@@ -10863,8 +11318,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             } else if (is_tracked_rw_type(vty)) {
                                 bool escapes = false;
                                 if (eval_init) {
-                                    escapes = expr_ref_wrapper_targets_local_stack(eval_init, 0,
-                                                                                   &prov_ctx);
+                                    escapes = expr_ref_wrapper_targets_local_stack(
+                                        eval_init, context, 0, &prov_ctx);
                                 } else if (var && (var->isInitCapture() || var->hasLocalStorage())) {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto wit = state.rw_prov.find(vcanon);
@@ -10873,7 +11328,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     } else if (var->getDeclContext() != current_fn &&
                                                var->getInit()) {
                                         escapes = expr_ref_wrapper_targets_local_stack(
-                                            var->getInit(), 0, &prov_ctx);
+                                            var->getInit(), context, 0, &prov_ctx);
                                     }
                                 }
                                 if (escapes) {
@@ -10905,7 +11360,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             } else if (var && var->getType()->isReferenceType()) {
                                 bool escapes = false;
                                 if (eval_init) {
-                                    escapes = expr_is_local_stack_lvalue(eval_init, 0, &prov_ctx);
+                                    escapes =
+                                        expr_is_local_stack_lvalue(eval_init, context, 0, &prov_ctx);
                                 } else {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto rit = state.ref_prov.find(vcanon);
@@ -10915,8 +11371,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                (var->isInitCapture() || var->hasLocalStorage()) &&
                                                var->getDeclContext() != current_fn &&
                                                var->getInit()) {
-                                        escapes = expr_is_local_stack_lvalue(var->getInit(), 0,
-                                                                             &prov_ctx);
+                                        escapes = expr_is_local_stack_lvalue(
+                                            var->getInit(), context, 0, &prov_ctx);
                                     }
                                 }
                                 if (escapes) {
@@ -10943,7 +11399,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const QualType ty = vd->getType();
                 if (ty->isReferenceType()) {
                     state.ref_prov[canon] =
-                        init ? expr_is_local_stack_lvalue(init, 0, &prov_ctx) : false;
+                        init ? expr_is_local_stack_lvalue(init, context, 0, &prov_ctx) : false;
                     if (init && is_tracked_slot_type(context, ty)) {
                         bool unknown_deref = false;
                         TrackedSlot target = resolve_tracked_slot(init, state, unknown_deref);
@@ -10957,7 +11413,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (ty->isPointerType()) {
                     state.ptr_prov[canon] =
-                        init ? expr_points_to_local_stack(init, 0, &prov_ctx) : false;
+                        init ? expr_points_to_local_stack(init, context, 0, &prov_ctx) : false;
                     if (init) {
                         if (TrackedSlot addr_target = resolve_addr_of_tracked_slot(init, state);
                             addr_target.valid()) {
@@ -10971,7 +11427,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 } else if (is_tracked_rw_type(ty)) {
                     state.rw_prov[canon] =
-                        init ? expr_ref_wrapper_targets_local_stack(init, 0, &prov_ctx) : false;
+                        init ? expr_ref_wrapper_targets_local_stack(init, context, 0, &prov_ctx)
+                             : false;
                 } else if (type_can_hold_stack_prov(context, ty)) {
                     if (init) {
                         AggTaintSet taint = eval_agg_taint(init, context, 0, &prov_ctx);
@@ -11010,7 +11467,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 unevaluated_stmts, false, default_depth);
                 const QualType lhs_ty = bo->getLHS()->getType().getNonReferenceType();
                 if (is_tracked_ptr_type(lhs_ty)) {
-                    const bool rhs_local = expr_points_to_local_stack(bo->getRHS(), 0, &prov_ctx);
+                    const bool rhs_local =
+                        expr_points_to_local_stack(bo->getRHS(), context, 0, &prov_ctx);
                     state.expr_prov[bo] = rhs_local;
                     bool unknown_deref = false;
                     TrackedSlot target = resolve_tracked_slot(bo->getLHS(), state, unknown_deref);
@@ -11073,7 +11531,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_stack_stmt(op->getArg(0), current_fn, state, collect, cfg_stmts,
                                 unevaluated_stmts, false, default_depth);
                 const bool rhs_local =
-                    expr_ref_wrapper_targets_local_stack(op->getArg(1), 0, &prov_ctx);
+                    expr_ref_wrapper_targets_local_stack(op->getArg(1), context, 0, &prov_ctx);
                 state.expr_prov[op] = rhs_local;
                 bool unknown_deref = false;
                 TrackedSlot target = resolve_tracked_slot(op->getArg(0), state, unknown_deref);
@@ -11169,6 +11627,41 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
 
+            bool matched_accessor = false;
+            const bool accessor_local = eval_std_storage_accessor_call(
+                call, context, /*depth=*/0, &prov_ctx, matched_accessor);
+            if (matched_accessor) {
+                const QualType rty = call->getType().getNonReferenceType();
+                if (rty->isPointerType()) {
+                    state.expr_prov[call] = accessor_local;
+                } else if (type_can_hold_stack_prov(context, rty)) {
+                    if (accessor_local) {
+                        state.expr_agg_prov[call] = collect_trackable_leaf_paths(context, rty);
+                    } else {
+                        state.expr_agg_prov.erase(call);
+                    }
+                }
+                return;
+            }
+            if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(call)) {
+                const QualType rty = call->getType().getNonReferenceType();
+                if (rty->isPointerType() || is_tracked_rw_type(rty)) {
+                    state.expr_prov[call] =
+                        agg_receiver_carries_local_stack(arr_recv, context, /*depth=*/0, &prov_ctx);
+                } else if (type_can_hold_stack_prov(context, rty)) {
+                    if (agg_receiver_carries_local_stack(arr_recv, context, /*depth=*/0,
+                                                         &prov_ctx)) {
+                        state.expr_agg_prov[call] = collect_trackable_leaf_paths(context, rty);
+                    } else {
+                        state.expr_agg_prov.erase(call);
+                    }
+                }
+                return;
+            }
+            if (get_tracked_view_elem_accessor_receiver(call)) {
+                return;
+            }
+
             if (callee && callee->getIdentifier() &&
                 is_in_std_namespace(callee->getDeclContext())) {
                 const llvm::StringRef name = callee->getName();
@@ -11189,8 +11682,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const Expr* a1 = call->getArg(1);
                     if (is_tracked_ptr_type(a0->getType()) &&
                         is_tracked_ptr_type(a1->getType())) {
-                        const bool v0 = expr_points_to_local_stack(a0, 0, &prov_ctx);
-                        const bool v1 = expr_points_to_local_stack(a1, 0, &prov_ctx);
+                        const bool v0 = expr_points_to_local_stack(a0, context, 0, &prov_ctx);
+                        const bool v1 = expr_points_to_local_stack(a1, context, 0, &prov_ctx);
                         bool u0 = false;
                         bool u1 = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, u0);
@@ -11226,8 +11719,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         return;
                     }
                     if (is_tracked_rw_type(a0->getType()) && is_tracked_rw_type(a1->getType())) {
-                        const bool v0 = expr_ref_wrapper_targets_local_stack(a0, 0, &prov_ctx);
-                        const bool v1 = expr_ref_wrapper_targets_local_stack(a1, 0, &prov_ctx);
+                        const bool v0 =
+                            expr_ref_wrapper_targets_local_stack(a0, context, 0, &prov_ctx);
+                        const bool v1 =
+                            expr_ref_wrapper_targets_local_stack(a1, context, 0, &prov_ctx);
                         bool u0 = false;
                         bool u1 = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, u0);
@@ -11267,8 +11762,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const Expr* a0 = call->getArg(0);
                     const Expr* a1 = call->getArg(1);
                     if (is_tracked_ptr_type(a0->getType())) {
-                        const bool old_val = expr_points_to_local_stack(a0, 0, &prov_ctx);
-                        const bool new_val = expr_points_to_local_stack(a1, 0, &prov_ctx);
+                        const bool old_val = expr_points_to_local_stack(a0, context, 0, &prov_ctx);
+                        const bool new_val = expr_points_to_local_stack(a1, context, 0, &prov_ctx);
                         state.expr_prov[call] = old_val;
                         bool unknown_deref = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, unknown_deref);
@@ -11300,8 +11795,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         return;
                     }
                     if (is_tracked_rw_type(a0->getType())) {
-                        const bool old_val = expr_ref_wrapper_targets_local_stack(a0, 0, &prov_ctx);
-                        const bool new_val = expr_ref_wrapper_targets_local_stack(a1, 0, &prov_ctx);
+                        const bool old_val =
+                            expr_ref_wrapper_targets_local_stack(a0, context, 0, &prov_ctx);
+                        const bool new_val =
+                            expr_ref_wrapper_targets_local_stack(a1, context, 0, &prov_ctx);
                         state.expr_prov[call] = old_val;
                         bool unknown_deref = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, unknown_deref);

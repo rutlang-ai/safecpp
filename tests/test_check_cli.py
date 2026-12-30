@@ -2409,6 +2409,198 @@ void test_r29_real_bad(bool cond) {
         self.assertIn('stack address or local reference passed across thread boundary',
                       out_r29_bad)
 
+        # 16) Real <array>/<span>/<string_view>/<mutex>/<functional>: round-30
+        #     regressions for std::array/view stack provenance and explicit
+        #     closure `.operator()()` / `std::invoke` guard summaries.
+        r30_src = self.root / 'round30_real.cc'
+        r30_src.write_text('''#include "safecpp/concurrency.h"
+#include <array>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string_view>
+
+int g_r30_int = 0;
+std::array<int, 2> g_r30_arr{};
+std::array<char, 4> g_r30_chars{'a', 'b', 'c', 'd'};
+
+SAFECPP_SPAWN_THREAD void r30_spawn_ptr(int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_cptr(const int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_cchar(const char* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_ref(int& r) { (void)r; }
+SAFECPP_SPAWN_THREAD void r30_spawn_span(std::span<int> sp) { (void)sp; }
+SAFECPP_SPAWN_THREAD void r30_spawn_ptr_span(std::span<int*> sp) { (void)sp; }
+SAFECPP_SPAWN_THREAD void r30_spawn_sv(std::string_view sv) { (void)sv; }
+template <typename It>
+SAFECPP_SPAWN_THREAD void r30_spawn_iter(It it) { (void)it; }
+
+void test_r30_real_ok() {
+    static std::array<int, 2> s_arr{};
+    r30_spawn_ptr(s_arr.data());
+    r30_spawn_ptr(s_arr.begin());
+    r30_spawn_ptr(s_arr.end());
+    r30_spawn_cptr(s_arr.cbegin());
+    r30_spawn_cptr(s_arr.cend());
+    r30_spawn_ptr(std::data(s_arr));
+    r30_spawn_ptr(std::begin(s_arr));
+    r30_spawn_ptr(&s_arr[0]);
+    r30_spawn_ptr(&s_arr.at(0));
+    r30_spawn_ptr(&s_arr.front());
+    r30_spawn_ptr(&std::get<0>(s_arr));
+    r30_spawn_ref(s_arr.front());
+
+    auto heap_arr = std::make_unique<std::array<int, 2>>();
+    r30_spawn_ptr(heap_arr->data());
+    r30_spawn_ptr(&heap_arr->front());
+
+    auto* p_static = &s_arr;
+    r30_spawn_ptr(p_static->data());
+
+    std::span<int> gsp{g_r30_arr};
+    r30_spawn_span(gsp);
+    r30_spawn_ptr(gsp.data());
+    r30_spawn_iter(gsp.begin());
+
+    std::string_view gsv{g_r30_chars.data(), g_r30_chars.size()};
+    r30_spawn_sv(gsv);
+    r30_spawn_cchar(gsv.data());
+
+    std::array<int, 2> local{};
+    int* p = local.data();
+    p = g_r30_arr.data();
+    r30_spawn_ptr(p);
+
+    std::array<int*, 2> clean_ptrs{&g_r30_int, &g_r30_int};
+    r30_spawn_ptr(clean_ptrs[0]);
+    r30_spawn_ptr(std::get<0>(clean_ptrs));
+
+    // Closure explicit `.operator()()` and `std::invoke` safe unlock-then-relock.
+    std::mutex m1;
+    auto task1 = [g = std::unique_lock<std::mutex>(m1)]() mutable { g.unlock(); };
+    task1.operator()();
+    m1.lock();
+    m1.unlock();
+
+    std::mutex m2;
+    auto task2 = [g = std::unique_lock<std::mutex>(m2)]() mutable { g.unlock(); };
+    (&task2)->operator()();
+    m2.lock();
+    m2.unlock();
+
+    std::mutex m3;
+    auto task3 = [g = std::unique_lock<std::mutex>(m3)]() mutable { g.unlock(); };
+    auto& ref3 = task3;
+    ref3.operator()();
+    m3.lock();
+    m3.unlock();
+
+    std::mutex m4;
+    auto task4 = [g = std::unique_lock<std::mutex>(m4)]() mutable { g.unlock(); };
+    std::invoke(task4);
+    m4.lock();
+    m4.unlock();
+
+    std::mutex m5;
+    auto task5 = [g = std::unique_lock<std::mutex>(m5)]() mutable { g.unlock(); };
+    std::invoke(std::ref(task5));
+    m5.lock();
+    m5.unlock();
+
+    std::mutex m6;
+    auto task6 = [g = std::unique_lock<std::mutex>(m6)]() mutable { g.unlock(); };
+    std::invoke(&decltype(task6)::operator(), task6);
+    m6.lock();
+    m6.unlock();
+}
+
+#ifdef TEST_BAD_R30_ARRAY_STACK
+void test_r30_real_array_bad() {
+    std::array<int, 2> local{};
+    r30_spawn_ptr(local.data());
+    r30_spawn_ptr(local.begin());
+    r30_spawn_ptr(local.data() + 1);
+    r30_spawn_ptr(std::data(local));
+    r30_spawn_ptr(std::begin(local));
+    r30_spawn_ptr(&local[0]);
+    r30_spawn_ptr(&local.at(0));
+    r30_spawn_ptr(&local.front());
+    r30_spawn_ptr(&std::get<0>(local));
+    r30_spawn_ref(local.back());
+
+    std::span<int> sp{local};
+    r30_spawn_span(sp);
+    r30_spawn_ptr(sp.data());
+    r30_spawn_iter(sp.begin());
+
+    std::array<int*, 2> local_ptrs{&g_r30_int, &g_r30_int};
+    std::span<int*> psp{local_ptrs};
+    r30_spawn_ptr_span(psp);
+
+    std::array<char, 4> local_chars{'x', 'y', 'z', 'w'};
+    std::string_view sv{local_chars.data(), local_chars.size()};
+    r30_spawn_sv(sv);
+    r30_spawn_cchar(sv.data());
+}
+#endif
+
+#ifdef TEST_BAD_R30_CLOSURE_EXPLICIT
+void test_r30_real_closure_double_bad(bool cond) {
+    std::mutex m1;
+    auto task1 = [g = std::unique_lock<std::mutex>(m1)](bool c) mutable {
+        if (c) g.unlock();
+    };
+    task1.operator()(cond);
+    m1.lock();
+    m1.unlock();
+
+    std::mutex m2;
+    auto task2 = [g = std::unique_lock<std::mutex>(m2)](bool c) mutable {
+        if (c) g.unlock();
+    };
+    std::invoke(task2, cond);
+    m2.lock();
+    m2.unlock();
+}
+
+void test_r30_real_closure_leak_explicit() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    task.operator()();
+}
+
+void test_r30_real_closure_leak_arrow() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    (&task)->operator()();
+}
+
+void test_r30_real_closure_leak_ref() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    auto& ref = task;
+    ref.operator()();
+}
+
+void test_r30_real_closure_leak_invoke() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    std::invoke(task);
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r30_src)
+        out_r30_arr = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r30_src, '--', '-DTEST_BAD_R30_ARRAY_STACK')
+        self.assertIn('concurrency=16', out_r30_arr)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r30_arr)
+        out_r30_cls = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r30_src, '--', '-DTEST_BAD_R30_CLOSURE_EXPLICIT')
+        self.assertIn('concurrency=6', out_r30_cls)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r30_cls)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r30_cls)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

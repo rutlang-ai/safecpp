@@ -229,7 +229,58 @@ struct array {
     const T& back() const noexcept { return _M_elems[N - 1]; }
     T* data() noexcept { return _M_elems; }
     const T* data() const noexcept { return _M_elems; }
+    T* begin() noexcept { return _M_elems; }
+    const T* begin() const noexcept { return _M_elems; }
+    T* end() noexcept { return _M_elems + N; }
+    const T* end() const noexcept { return _M_elems + N; }
+    const T* cbegin() const noexcept { return _M_elems; }
+    const T* cend() const noexcept { return _M_elems + N; }
 };
+
+template <typename C>
+constexpr auto data(C& c) noexcept -> decltype(c.data()) {
+    return c.data();
+}
+template <typename C>
+constexpr auto data(const C& c) noexcept -> decltype(c.data()) {
+    return c.data();
+}
+template <typename T, size_t N>
+constexpr T* data(T (&a)[N]) noexcept {
+    return a;
+}
+template <typename C>
+constexpr auto begin(C& c) noexcept -> decltype(c.begin()) {
+    return c.begin();
+}
+template <typename C>
+constexpr auto begin(const C& c) noexcept -> decltype(c.begin()) {
+    return c.begin();
+}
+template <typename T, size_t N>
+constexpr T* begin(T (&a)[N]) noexcept {
+    return a;
+}
+template <typename C>
+constexpr auto end(C& c) noexcept -> decltype(c.end()) {
+    return c.end();
+}
+template <typename C>
+constexpr auto end(const C& c) noexcept -> decltype(c.end()) {
+    return c.end();
+}
+template <typename T, size_t N>
+constexpr T* end(T (&a)[N]) noexcept {
+    return a + N;
+}
+template <typename C>
+constexpr auto cbegin(const C& c) noexcept -> decltype(c.begin()) {
+    return c.begin();
+}
+template <typename C>
+constexpr auto cend(const C& c) noexcept -> decltype(c.end()) {
+    return c.end();
+}
 
 template <size_t I, typename T, size_t N>
 T& get(array<T, N>& a) noexcept {
@@ -292,12 +343,28 @@ template <typename T, size_t Extent = static_cast<size_t>(-1)>
 struct span {
     T* _M_ptr = nullptr;
     size_t _M_len = 0;
+    T* data() const noexcept { return _M_ptr; }
+    T* begin() const noexcept { return _M_ptr; }
+    T* end() const noexcept { return _M_ptr + _M_len; }
+    const T* cbegin() const noexcept { return _M_ptr; }
+    const T* cend() const noexcept { return _M_ptr + _M_len; }
+    T& operator[](size_t i) const noexcept { return _M_ptr[i]; }
+    T& front() const noexcept { return _M_ptr[0]; }
+    T& back() const noexcept { return _M_ptr[_M_len - 1]; }
 };
 
 template <typename CharT, typename Traits = char_traits<CharT>>
 struct basic_string_view {
     const CharT* _M_str = nullptr;
     size_t _M_len = 0;
+    const CharT* data() const noexcept { return _M_str; }
+    const CharT* begin() const noexcept { return _M_str; }
+    const CharT* end() const noexcept { return _M_str + _M_len; }
+    const CharT* cbegin() const noexcept { return _M_str; }
+    const CharT* cend() const noexcept { return _M_str + _M_len; }
+    const CharT& operator[](size_t i) const noexcept { return _M_str[i]; }
+    const CharT& front() const noexcept { return _M_str[0]; }
+    const CharT& back() const noexcept { return _M_str[_M_len - 1]; }
 };
 
 template <typename T>
@@ -9930,5 +9997,358 @@ void test_r29_indirect_spawn_ok(int runtime_idx) {
     p3 = &r29_global_int;
     pc(&tid, nullptr, r29_pthread_worker, p3);
 }
+
+// ===========================================================================
+// Round 30 regressions:
+//   (1) Stack provenance through std::array & view accessors (syntactic + CFG)
+//   (2) Closure guard summaries for explicit `.operator()()` & `std::invoke`
+// ===========================================================================
+
+int r30_global_int = 0;
+std::array<int, 2> r30_global_arr{};
+std::array<char, 4> r30_global_chars{};
+
+SAFECPP_SPAWN_THREAD void r30_spawn_ptr(int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_cptr(const int* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_cchar(const char* p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_pptr(int** p) { (void)p; }
+SAFECPP_SPAWN_THREAD void r30_spawn_ref(int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r30_spawn_cref(const int& x) { (void)x; }
+SAFECPP_SPAWN_THREAD void r30_spawn_rw(std::reference_wrapper<int> rw) { (void)rw; }
+SAFECPP_SPAWN_THREAD void r30_spawn_span(std::span<int> sp) { (void)sp; }
+SAFECPP_SPAWN_THREAD void r30_spawn_sv(std::basic_string_view<char> sv) { (void)sv; }
+template <typename F>
+SAFECPP_SPAWN_THREAD void r30_spawn_tpl(F f) {
+    (void)f;
+}
+void* r30_pthread_worker(void* p) { return p; }
+
+// --- Issue 1: Positive (bad) cases ---
+
+void test_r30_std_array_stack_bad() {
+    std::array<int, 2> local{};
+    r30_spawn_ptr(local.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(local.begin()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(local.end()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cptr(local.cbegin()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cptr(local.cend()); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Pointer arithmetic on std::array::data / begin / end.
+    r30_spawn_ptr(local.data() + 0); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(local.data() + 1); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(local.begin() + 1); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(local.end() - 1); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Element-reference accessors (address, ref param, std::ref).
+    r30_spawn_ptr(&local[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&local.operator[](0)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&local.at(0)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&local.front()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&local.back()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&std::get<0>(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ref(local[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ref(local.at(0)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ref(local.front()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ref(local.back()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ref(std::get<0>(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_rw(std::ref(local[0])); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_rw(std::ref(local.front())); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_rw(std::ref(std::get<0>(local))); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Free std:: helpers on std::array and C-array.
+    r30_spawn_ptr(std::data(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::begin(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::end(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cptr(std::cbegin(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cptr(std::cend(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int local_c_arr[2]{};
+    r30_spawn_ptr(std::data(local_c_arr)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::begin(local_c_arr)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::end(local_c_arr)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Temporary std::array.
+    r30_spawn_cptr(std::array<int, 2>{}.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Flow-sensitive CFG transfer through pointers, references, views, and lambdas.
+    int* p = r30_global_arr.data();
+    p = local.data();
+    r30_spawn_ptr(p); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    int* p2 = r30_global_arr.data();
+    p2 = std::data(local);
+    r30_spawn_ptr(p2); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::array<int, 2>* ap = &r30_global_arr;
+    ap = &local;
+    r30_spawn_ptr(ap->data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&ap->front()); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::array<int, 2>& ar = local;
+    r30_spawn_ptr(ar.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&ar.at(0)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Sequenced subexpression evaluation in CFG before ap3 is overwritten.
+    std::array<int, 2>* ap3 = &local;
+    int* p_seq = nullptr;
+    r30_spawn_ptr((p_seq = ap3->data(), ap3 = &r30_global_arr, p_seq)); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Lambda init-capture of local.data().
+    auto lam = [dp = local.data()]() { (void)dp; };
+    r30_spawn_tpl(lam); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // pthread_create with local.data().
+    pthread_t tid{};
+    pthread_create(&tid, nullptr, r30_pthread_worker, local.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // Views (span / string_view) built from local std::array.
+    std::span<int> sp{local.data(), 2};
+    r30_spawn_span(sp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(sp.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::data(sp)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(&sp[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    std::array<char, 4> local_chars{};
+    std::basic_string_view<char> sv{local_chars.data(), 4};
+    r30_spawn_sv(sv); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cchar(sv.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_cchar(&sv[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+
+    // std::array<int*, 2>: data() is local stack storage, and element stores propagate taint.
+    std::array<int*, 2> ptrs{&r30_global_int, &r30_global_int};
+    r30_spawn_pptr(ptrs.data()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    int local_int = 0;
+    ptrs[0] = &local_int;
+    r30_spawn_ptr(ptrs[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(ptrs.front()); // expected-warning {{stack address or local reference passed across thread boundary}}
+    r30_spawn_ptr(std::get<0>(ptrs)); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// --- Issue 1: Negative (clean) cases ---
+
+void test_r30_std_array_stack_ok() {
+    static std::array<int, 2> s_arr{};
+    r30_spawn_ptr(s_arr.data());
+    r30_spawn_ptr(s_arr.begin());
+    r30_spawn_ptr(s_arr.end());
+    r30_spawn_cptr(s_arr.cbegin());
+    r30_spawn_cptr(s_arr.cend());
+    r30_spawn_ptr(s_arr.data() + 1);
+    r30_spawn_ptr(&s_arr[0]);
+    r30_spawn_ptr(&s_arr.operator[](0));
+    r30_spawn_ptr(&s_arr.at(0));
+    r30_spawn_ptr(&s_arr.front());
+    r30_spawn_ptr(&s_arr.back());
+    r30_spawn_ptr(&std::get<0>(s_arr));
+    r30_spawn_ref(s_arr[0]);
+    r30_spawn_ref(s_arr.front());
+    r30_spawn_rw(std::ref(s_arr.front()));
+    r30_spawn_ptr(std::data(s_arr));
+    r30_spawn_ptr(std::begin(s_arr));
+    r30_spawn_ptr(std::end(s_arr));
+    r30_spawn_cptr(std::cbegin(s_arr));
+    r30_spawn_cptr(std::cend(s_arr));
+
+    // Global & heap std::array and local pointer/reference to non-stack std::array.
+    r30_spawn_ptr(r30_global_arr.data());
+    auto* p_static = &s_arr;
+    r30_spawn_ptr(p_static->data());
+    r30_spawn_ptr(&p_static->front());
+    auto& ref_static = s_arr;
+    r30_spawn_ptr(ref_static.data());
+    std::unique_ptr<std::array<int, 2>> heap_arr(new std::array<int, 2>());
+    r30_spawn_ptr(heap_arr->data());
+    r30_spawn_ptr(heap_arr->begin());
+    r30_spawn_ptr(&heap_arr->front());
+
+    // Flow-sensitive overwrite from local to non-stack.
+    std::array<int, 2> local{};
+    int* p = local.data();
+    p = r30_global_arr.data();
+    r30_spawn_ptr(p);
+
+    std::array<int, 2>* ap = &local;
+    ap = &r30_global_arr;
+    r30_spawn_ptr(ap->data());
+
+    // Views pointing to non-stack storage.
+    std::span<int> sp{local.data(), 2};
+    sp = std::span<int>{r30_global_arr.data(), 2};
+    r30_spawn_span(sp);
+    r30_spawn_ptr(sp.data());
+    r30_spawn_ptr(std::data(sp));
+    r30_spawn_ptr(&sp[0]);
+
+    std::basic_string_view<char> sv{r30_global_chars.data(), 4};
+    r30_spawn_sv(sv);
+    r30_spawn_cchar(sv.data());
+    r30_spawn_cchar(&sv[0]);
+
+    // Local std::array<int*, 2> holding non-stack pointers: element value is non-stack.
+    std::array<int*, 2> clean_ptrs{&r30_global_int, &r30_global_int};
+    r30_spawn_ptr(clean_ptrs[0]);
+    r30_spawn_ptr(clean_ptrs.front());
+    r30_spawn_ptr(std::get<0>(clean_ptrs));
+
+    static int g_c_arr[2]{};
+    r30_spawn_ptr(std::data(g_c_arr));
+    r30_spawn_ptr(std::begin(g_c_arr));
+}
+
+// --- Issue 2: Closure guard summaries on explicit `.operator()()` & `std::invoke` ---
+
+void test_r30_closure_explicit_op_call_ok() {
+    std::mutex m1;
+    auto task1 = [g = std::unique_lock<std::mutex>(m1)]() mutable { g.unlock(); };
+    task1.operator()();
+    m1.lock();
+    m1.unlock();
+
+    std::mutex m2;
+    auto task2 = [g = std::unique_lock<std::mutex>(m2)]() mutable { g.unlock(); };
+    (&task2)->operator()();
+    m2.lock();
+    m2.unlock();
+
+    std::mutex m3;
+    auto task3 = [g = std::unique_lock<std::mutex>(m3)]() mutable { g.unlock(); };
+    auto* p3 = &task3;
+    p3->operator()();
+    m3.lock();
+    m3.unlock();
+
+    std::mutex m4;
+    auto task4 = [g = std::unique_lock<std::mutex>(m4)]() mutable { g.unlock(); };
+    auto& ref4 = task4;
+    ref4.operator()();
+    m4.lock();
+    m4.unlock();
+
+    std::mutex m5;
+    auto task5 = [g = std::unique_lock<std::mutex>(m5)]() mutable { g.unlock(); };
+    std::addressof(task5)->operator()();
+    m5.lock();
+    m5.unlock();
+
+    std::mutex m6;
+    auto task6 = [g = std::unique_lock<std::mutex>(m6)](auto x) mutable {
+        (void)x;
+        g.unlock();
+    };
+    task6.operator()(1);
+    m6.lock();
+    m6.unlock();
+
+    std::mutex m7;
+    auto task7 = [g = std::unique_lock<std::mutex>(m7)]() mutable { (void)g.release(); };
+    task7.operator()();
+    m7.unlock();
+
+    std::mutex m8;
+    auto task8 = [g = std::unique_lock<std::mutex>(m8)]() mutable { g.unlock(); };
+    std::invoke(task8);
+    m8.lock();
+    m8.unlock();
+
+    std::mutex m9;
+    auto task9 = [g = std::unique_lock<std::mutex>(m9)]() mutable { g.unlock(); };
+    std::invoke(std::ref(task9));
+    m9.lock();
+    m9.unlock();
+
+    std::mutex m10;
+    auto task10 = [g = std::unique_lock<std::mutex>(m10)]() mutable { g.unlock(); };
+    std::invoke(&decltype(task10)::operator(), task10);
+    m10.lock();
+    m10.unlock();
+
+    std::mutex m11;
+    auto task11 = [g = std::unique_lock<std::mutex>(m11)]() mutable { g.unlock(); };
+    std::invoke_r<void>(task11);
+    m11.lock();
+    m11.unlock();
+
+    std::mutex m12;
+    auto task12 = [g = std::unique_lock<std::mutex>(m12)]() mutable { g.unlock(); };
+    std::move(task12).operator()();
+    m12.lock();
+    m12.unlock();
+}
+
+void test_r30_closure_explicit_double_lock_bad(bool cond) {
+    std::mutex m1;
+    auto task1 = [g = std::unique_lock<std::mutex>(m1)](bool c) mutable {
+        if (c) g.unlock();
+    };
+    task1.operator()(cond);
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    std::mutex m2;
+    auto task2 = [g = std::unique_lock<std::mutex>(m2)]() mutable {
+        g.unlock();
+        g.lock();
+    };
+    (&task2)->operator()();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    std::mutex m3;
+    auto task3 = [g = std::unique_lock<std::mutex>(m3)](bool c) mutable {
+        if (c) g.unlock();
+    };
+    std::invoke(task3, cond);
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+}
+
+void test_r30_closure_explicit_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    task.operator()();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_arrow_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    (&task)->operator()();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_ref_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    auto& ref = task;
+    ref.operator()();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_cond_release_leak_bad(bool cond) {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)](bool c) mutable {
+        if (c) (void)g.release();
+    };
+    task.operator()(cond);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_invoke_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    std::invoke(task);
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_invoke_move_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    std::invoke(std::move(task));
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_temp_explicit_release_leak_bad() {
+    std::mutex m;
+    [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); }.operator()();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r30_closure_move_explicit_release_leak_bad() {
+    std::mutex m;
+    auto task = [g = std::unique_lock<std::mutex>(m)]() mutable { (void)g.release(); };
+    std::move(task).operator()();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
 
 #pragma clang diagnostic pop

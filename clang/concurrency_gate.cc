@@ -1341,6 +1341,18 @@ const Expr* get_tracked_view_elem_accessor_receiver(const Expr* e) {
     return nullptr;
 }
 
+struct ResolvedAssignCall {
+    const CallExpr* call = nullptr;
+    const CXXMethodDecl* method = nullptr;
+    const Expr* lhs = nullptr;
+    const Expr* rhs = nullptr;
+    const CXXRecordDecl* lhs_record = nullptr;
+    bool is_member_call = false;
+    bool is_invoke = false;
+};
+
+ResolvedAssignCall resolve_overloaded_assign_call(const ASTContext* ctx, const Stmt* s);
+
 bool receiver_is_local_stack_storage(const Expr* obj,
                                      const ASTContext& ctx,
                                      unsigned depth,
@@ -1837,11 +1849,11 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
         }
         return false;
     }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && is_std_record_named(assign.lhs_record, "reference_wrapper")) {
+        return expr_ref_wrapper_targets_local_stack(assign.rhs, ctx, depth + 1, prov);
+    }
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
-        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_tracked_rw_type(op->getArg(0)->getType())) {
-            return expr_ref_wrapper_targets_local_stack(op->getArg(1), ctx, depth + 1, prov);
-        }
         if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(op)) {
             return agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov);
         }
@@ -2020,10 +2032,10 @@ AggTaintSet eval_agg_taint(const Expr* e,
         result.insert(f.begin(), f.end());
         return result;
     }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e); assign.call) {
+        return eval_agg_taint(assign.rhs, ctx, depth + 1, prov);
+    }
     if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
-        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-            return eval_agg_taint(op->getArg(1), ctx, depth + 1, prov);
-        }
         if (const Expr* arr_recv = get_std_array_elem_accessor_receiver(op)) {
             if (agg_receiver_carries_local_stack(arr_recv, ctx, depth + 1, prov)) {
                 return collect_trackable_leaf_paths(ctx, ty);
@@ -3074,7 +3086,7 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
     ThreadSlotKey key;
     if (!expr || depth > 16) return key;
 
-    auto unwrap_keep_decay = [](const Expr* e) -> const Expr* {
+    auto unwrap_keep_decay = [&ctx](const Expr* e) -> const Expr* {
         while (e) {
             const Expr* ref_inner = nullptr;
             if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
@@ -3123,13 +3135,13 @@ ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
                     continue;
                 }
             }
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.lhs && is_std_thread_record(assign.lhs_record)) {
+                e = assign.lhs;
+                continue;
+            }
             if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
                 if (op->getOperator() == OO_Star && op->getNumArgs() == 1) {
-                    e = op->getArg(0);
-                    continue;
-                }
-                if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-                    is_std_thread_type(op->getArg(0)->getType())) {
                     e = op->getArg(0);
                     continue;
                 }
@@ -3637,19 +3649,6 @@ public:
         return true;
     }
 
-    bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* op) {
-        if (!op || op->getOperator() != OO_Equal || op->getNumArgs() != 2 ||
-            !is_std_thread_type(op->getArg(0)->getType())) {
-            return true;
-        }
-        ThreadSlotKey lhs_key = extract_thread_key(ctx, op->getArg(0));
-        if (!lhs_key.is_valid()) return true;
-        if (const CXXConstructExpr* ctor = find_thread_ctor(op->getArg(1))) {
-            var_ctors[lhs_key].push_back(ctor);
-        }
-        return true;
-    }
-
     void mark_detached_receiver(const Expr* e,
                                 llvm::SmallPtrSetImpl<const VarDecl*>& visited,
                                 unsigned depth = 0) {
@@ -3724,6 +3723,16 @@ public:
     }
 
     bool VisitCallExpr(const CallExpr* call) {
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, call);
+            assign.call && is_std_thread_record(assign.lhs_record)) {
+            ThreadSlotKey lhs_key = extract_thread_key(ctx, assign.lhs);
+            if (lhs_key.is_valid()) {
+                if (const CXXConstructExpr* ctor = find_thread_ctor(assign.rhs)) {
+                    var_ctors[lhs_key].push_back(ctor);
+                }
+            }
+            return true;
+        }
         const ResolvedThreadMemberCall resolved = resolve_std_thread_member_call(ctx, call);
         if (!resolved.method || resolved.method->getName() != "detach" || !resolved.receiver) {
             return true;
@@ -4513,6 +4522,98 @@ const CXXMethodDecl* resolve_definite_member_call_method(const ASTContext& ctx,
     if (!call) return nullptr;
     if (const CXXMethodDecl* direct = call->getMethodDecl()) return direct;
     return resolve_definite_const_method(ctx, call->getCallee());
+}
+
+const Expr* unwrap_invoke_raw_arg(const Expr* arg) {
+    while (arg) {
+        const Expr* stripped = strip_wrappers(arg);
+        if (!stripped) return arg;
+        if (const auto* call_arg = dyn_cast<CallExpr>(stripped)) {
+            if (const FunctionDecl* fn = call_arg->getDirectCallee();
+                fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                call_arg->getNumArgs() == 1) {
+                const llvm::StringRef n = fn->getName();
+                if (n == "ref" || n == "move" || n == "forward") {
+                    arg = call_arg->getArg(0);
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    return arg;
+}
+
+ResolvedAssignCall resolve_overloaded_assign_call(const ASTContext* ctx, const Stmt* s) {
+    if (!s) return {};
+    auto resolve_lhs_record = [](const Expr* lhs, const CXXMethodDecl* md,
+                                 bool allow_pointer) -> const CXXRecordDecl* {
+        if (lhs) {
+            QualType lhs_ty = lhs->getType().getNonReferenceType();
+            if (allow_pointer && lhs_ty->isPointerType()) {
+                lhs_ty = lhs_ty->getPointeeType().getNonReferenceType();
+            }
+            if (!lhs_ty.isNull()) {
+                if (const CXXRecordDecl* rec = lhs_ty->getAsCXXRecordDecl()) {
+                    if (!md || !md->getParent() || rec == md->getParent() ||
+                        rec->isDerivedFrom(md->getParent())) {
+                        return rec;
+                    }
+                }
+            }
+        }
+        return md ? md->getParent() : nullptr;
+    };
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s)) {
+        if (op->getOperator() != OO_Equal || op->getNumArgs() != 2) return {};
+        const Expr* lhs = op->getArg(0);
+        const Expr* rhs = op->getArg(1);
+        const auto* md = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
+        const CXXRecordDecl* rd = resolve_lhs_record(lhs, md, /*allow_pointer=*/false);
+        return ResolvedAssignCall{op, md, lhs, rhs, rd, /*is_member_call=*/false,
+                                  /*is_invoke=*/false};
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(s)) {
+        const CXXMethodDecl* md =
+            ctx ? resolve_definite_member_call_method(*ctx, mce) : mce->getMethodDecl();
+        if (!md || md->getOverloadedOperator() != OO_Equal || mce->getNumArgs() != 1) {
+            return {};
+        }
+        const Expr* lhs = get_member_call_receiver(mce);
+        const Expr* rhs = mce->getArg(0);
+        if (!lhs || !rhs) return {};
+        const CXXRecordDecl* rd = resolve_lhs_record(lhs, md, /*allow_pointer=*/true);
+        return ResolvedAssignCall{mce, md, lhs, rhs, rd, /*is_member_call=*/true,
+                                  /*is_invoke=*/false};
+    }
+    if (const auto* call = dyn_cast<CallExpr>(s)) {
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (callee && callee->getIdentifier() &&
+            is_in_std_namespace(callee->getDeclContext()) &&
+            (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+            call->getNumArgs() == 3) {
+            const CXXMethodDecl* md = nullptr;
+            if (ctx) {
+                md = resolve_definite_const_method(*ctx, call->getArg(0));
+            } else if (const auto* uo =
+                           dyn_cast_or_null<UnaryOperator>(strip_wrappers(call->getArg(0)));
+                       uo && uo->getOpcode() == UO_AddrOf) {
+                if (const auto* dre =
+                        dyn_cast_or_null<DeclRefExpr>(strip_wrappers(uo->getSubExpr()))) {
+                    md = dyn_cast<CXXMethodDecl>(dre->getDecl());
+                }
+            }
+            if (md && md->getOverloadedOperator() == OO_Equal) {
+                const Expr* lhs = unwrap_invoke_raw_arg(call->getArg(1));
+                const Expr* rhs = call->getArg(2);
+                if (!lhs || !rhs) return {};
+                const CXXRecordDecl* rd = resolve_lhs_record(lhs, md, /*allow_pointer=*/true);
+                return ResolvedAssignCall{call, md, lhs, rhs, rd, /*is_member_call=*/true,
+                                          /*is_invoke=*/true};
+            }
+        }
+    }
+    return {};
 }
 
 ResolvedThreadMemberCall resolve_std_thread_member_call(const ASTContext& ctx,
@@ -6094,7 +6195,8 @@ bool extract_mutex_ptr(
 
 const VarDecl* extract_guard_var(const Expr* e,
                                  const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
-                                 unsigned depth = 0) {
+                                 unsigned depth = 0,
+                                 const ASTContext* ctx = nullptr) {
     if (!e || depth > 16) return nullptr;
     while (e) {
         e = strip_wrappers(e);
@@ -6102,6 +6204,18 @@ const VarDecl* extract_guard_var(const Expr* e,
         if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
             if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
                 e = uo->getSubExpr();
+                continue;
+            }
+        }
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(ctx, e);
+            assign.call && assign.lhs && assign.call->isLValue() &&
+            (is_unique_or_shared_lock_record(assign.lhs_record) ||
+             (assign.method && assign.method->isMoveAssignmentOperator()))) {
+            const CXXRecordDecl* ret_rd =
+                assign.call->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (ret_rd && assign.lhs_record &&
+                ret_rd->getCanonicalDecl() == assign.lhs_record->getCanonicalDecl()) {
+                e = assign.lhs;
                 continue;
             }
         }
@@ -6128,7 +6242,7 @@ const VarDecl* extract_guard_var(const Expr* e,
                          (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
                     if (is_ref_alias || is_ptr_alias) {
                         if (const VarDecl* resolved =
-                                extract_guard_var(init, mutated_ptrs, depth + 1)) {
+                                extract_guard_var(init, mutated_ptrs, depth + 1, ctx)) {
                             return resolved;
                         }
                         if (is_ref_alias) return nullptr;
@@ -6144,7 +6258,8 @@ const VarDecl* extract_guard_var(const Expr* e,
 
 const VarDecl* extract_moved_guard_var(
     const Expr* e,
-    const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr) {
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
+    const ASTContext* ctx = nullptr) {
     while (e) {
         e = strip_wrappers(e);
         if (!e) return nullptr;
@@ -6160,7 +6275,7 @@ const VarDecl* extract_moved_guard_var(
                 continue;
             }
         }
-        if (const VarDecl* vd = extract_guard_var(e, mutated_ptrs)) {
+        if (const VarDecl* vd = extract_guard_var(e, mutated_ptrs, /*depth=*/0, ctx)) {
             return vd;
         }
         break;
@@ -6181,7 +6296,7 @@ const VarDecl* extract_member_guard_impl(
     bool& saw_dynamic_index) {
     if (!expr || depth > 16) return nullptr;
 
-    auto unwrap_keep_decay = [unwrap_move](const Expr* e) -> const Expr* {
+    auto unwrap_keep_decay = [&ctx, unwrap_move](const Expr* e) -> const Expr* {
         while (e) {
             if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
                 e = ewc->getSubExpr();
@@ -6228,6 +6343,18 @@ const VarDecl* extract_member_guard_impl(
                 bo && bo->getOpcode() == BO_Comma) {
                 e = bo->getRHS();
                 continue;
+            }
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.lhs && assign.call->isLValue() &&
+                (is_unique_or_shared_lock_record(assign.lhs_record) ||
+                 (assign.method && assign.method->isMoveAssignmentOperator()))) {
+                const CXXRecordDecl* ret_rd =
+                    assign.call->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (ret_rd && assign.lhs_record &&
+                    ret_rd->getCanonicalDecl() == assign.lhs_record->getCanonicalDecl()) {
+                    e = assign.lhs;
+                    continue;
+                }
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
@@ -7134,39 +7261,38 @@ struct ThreadRhsInfo {
     llvm::SmallVector<ThreadSlotKey, 2> definite_keys;
 };
 
-void record_thread_rhs_ctors(const Expr* e,
+void record_thread_rhs_ctors(const ASTContext& ctx,
+                             const Expr* e,
                              llvm::DenseSet<const CXXConstructExpr*>& out,
                              unsigned depth = 0) {
     if (!e || depth > 16) return;
     const Expr* ref_inner = nullptr;
     if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
-        record_thread_rhs_ctors(ref_inner, out, depth + 1);
+        record_thread_rhs_ctors(ctx, ref_inner, out, depth + 1);
         return;
     }
     e = strip_wrappers(e);
     if (!e) return;
     if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
-        record_thread_rhs_ctors(fce->getSubExpr(), out, depth + 1);
+        record_thread_rhs_ctors(ctx, fce->getSubExpr(), out, depth + 1);
         return;
     }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
-            record_thread_rhs_ctors(uo->getSubExpr(), out, depth + 1);
+            record_thread_rhs_ctors(ctx, uo->getSubExpr(), out, depth + 1);
         }
         return;
     }
-    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
-        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_std_thread_type(op->getArg(0)->getType())) {
-            record_thread_rhs_ctors(op->getArg(1), out, depth + 1);
-        }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && is_std_thread_record(assign.lhs_record)) {
+        record_thread_rhs_ctors(ctx, assign.rhs, out, depth + 1);
         return;
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
         const CXXMethodDecl* md = mce->getMethodDecl();
         if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
             ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
-            record_thread_rhs_ctors(mce->getImplicitObjectArgument(), out, depth + 1);
+            record_thread_rhs_ctors(ctx, mce->getImplicitObjectArgument(), out, depth + 1);
             return;
         }
     }
@@ -7176,25 +7302,25 @@ void record_thread_rhs_ctors(const Expr* e,
             (fn->getName() == "move" || fn->getName() == "forward" ||
              fn->getName() == "addressof") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-            record_thread_rhs_ctors(call->getArg(0), out, depth + 1);
+            record_thread_rhs_ctors(ctx, call->getArg(0), out, depth + 1);
         }
         return;
     }
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
-        record_thread_rhs_ctors(co->getTrueExpr(), out, depth + 1);
-        record_thread_rhs_ctors(co->getFalseExpr(), out, depth + 1);
+        record_thread_rhs_ctors(ctx, co->getTrueExpr(), out, depth + 1);
+        record_thread_rhs_ctors(ctx, co->getFalseExpr(), out, depth + 1);
         return;
     }
     if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
         if (bo->getOpcode() == BO_Comma) {
-            record_thread_rhs_ctors(bo->getRHS(), out, depth + 1);
+            record_thread_rhs_ctors(ctx, bo->getRHS(), out, depth + 1);
         }
         return;
     }
     if (const auto* ile = dyn_cast<InitListExpr>(e)) {
         const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
         if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
-            record_thread_rhs_ctors(sem->getInit(0), out, depth + 1);
+            record_thread_rhs_ctors(ctx, sem->getInit(0), out, depth + 1);
         }
         return;
     }
@@ -7202,13 +7328,13 @@ void record_thread_rhs_ctors(const Expr* e,
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (!cd) return;
         if (is_std_record_named(cd->getParent(), "reference_wrapper") && ctor->getNumArgs() >= 1) {
-            record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
+            record_thread_rhs_ctors(ctx, ctor->getArg(0), out, depth + 1);
             return;
         }
         if (!is_std_thread_record(cd->getParent())) return;
         out.insert(ctor);
         if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
-            record_thread_rhs_ctors(ctor->getArg(0), out, depth + 1);
+            record_thread_rhs_ctors(ctx, ctor->getArg(0), out, depth + 1);
         }
     }
 }
@@ -7232,10 +7358,9 @@ void extract_thread_rhs(const ASTContext& ctx,
         extract_thread_rhs(ctx, fce->getSubExpr(), state, out, is_conditional, depth + 1);
         return;
     }
-    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e);
-        op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-        is_std_thread_type(op->getArg(0)->getType())) {
-        extract_thread_rhs(ctx, op->getArg(0), state, out, is_conditional, depth + 1);
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.lhs && is_std_thread_record(assign.lhs_record)) {
+        extract_thread_rhs(ctx, assign.lhs, state, out, is_conditional, depth + 1);
         return;
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
@@ -7355,11 +7480,9 @@ ThreadSlotKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsig
             return extract_thread_lhs_key(ctx, bo->getRHS(), depth + 1);
         }
     }
-    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
-        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_std_thread_type(op->getArg(0)->getType())) {
-            return extract_thread_lhs_key(ctx, op->getArg(0), depth + 1);
-        }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.lhs && is_std_thread_record(assign.lhs_record)) {
+        return extract_thread_lhs_key(ctx, assign.lhs, depth + 1);
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
         const CXXMethodDecl* md = mce->getMethodDecl();
@@ -7587,6 +7710,10 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                 if (returns_bool) has_guard_op = true;
                 return;
             }
+            if (md->getOverloadedOperator() == OO_Equal) {
+                has_guard_op = true;
+                return;
+            }
             if (!md->getIdentifier()) return;
             const llvm::StringRef name = md->getName();
             if (name == "owns_lock") {
@@ -7753,6 +7880,12 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
         while (e) {
             e = strip_wrappers(e);
             if (!e) return nullptr;
+            if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+                assign.call && assign.lhs && assign.call->isLValue() &&
+                is_unique_or_shared_lock_record(assign.lhs_record)) {
+                e = assign.lhs;
+                continue;
+            }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
                     fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
@@ -8159,6 +8292,18 @@ LambdaCallOpSummary analyze_lambda_call_op_guard_effects(ASTContext& ctx,
                     expr_guards[call_node] =
                         LambdaBoolGuard{{field_to_idx.lookup(fd)}, /*true_means_owns=*/true,
                                         /*is_int_result=*/false};
+                }
+                return true;
+            }
+            if (md->getOverloadedOperator() == OO_Equal && swap_arg) {
+                bool sub_rhs = false;
+                const FieldDecl* fd_rhs =
+                    resolve_capture_field(resolve_capture_field, swap_arg, true, sub_rhs, 0);
+                if (fd && !sub && fd != fd_rhs) {
+                    transition_unlock(st, expr_guards, fd, /*may_also_release=*/false);
+                }
+                if (!fd && fd_rhs && !sub_rhs) {
+                    transition_unlock(st, expr_guards, fd_rhs, pre.has_non_capture_release);
                 }
                 return true;
             }
@@ -11528,17 +11673,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             (!is_bool_conv && md->getIdentifier()) ? md->getName() : llvm::StringRef();
 
         if (gname == "swap" && swap_arg) {
-            const VarDecl* lhs = extract_guard_var(receiver, &mutated_ptrs);
+            const VarDecl* lhs = extract_guard_var(receiver, &mutated_ptrs, 0, &context);
             const MemberGuardRef lhs_mref =
                 lhs ? MemberGuardRef{} : extract_member_guard(context, receiver, &mutated_ptrs);
-            const VarDecl* rhs = extract_guard_var(swap_arg, &mutated_ptrs);
+            const VarDecl* rhs = extract_guard_var(swap_arg, &mutated_ptrs, 0, &context);
             const MemberGuardRef rhs_mref =
                 rhs ? MemberGuardRef{} : extract_member_guard(context, swap_arg, &mutated_ptrs);
             swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
             return;
         }
 
-        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
+        if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs, 0, &context)) {
             auto it = state.adopted_guards.find(vd);
             if (it != state.adopted_guards.end()) {
                 if (is_bool_conv || gname == "owns_lock") {
@@ -12807,23 +12952,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        // Handle move-assignment of std::unique_lock / std::shared_lock (`ul2 = std::move(ul1);`
+        // Handle move-assignment of std::unique_lock / std::shared_lock (`ul2 = std::move(ul1);`,
+        // `ul2.operator=(std::move(ul1));`, `std::invoke(&unique_lock::operator=, ul2, ...)`,
         // or temporary) and move-assignment of guard-owning local aggregates (`h2 = std::move(h1);`).
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-            const CXXRecordDecl* lhs_rd =
-                op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
+            assign.call) {
+            auto eval_assign_children = [&]() {
+                if (assign.is_invoke) {
+                    eval_child(assign.call->getCallee());
+                    for (const Expr* a : assign.call->arguments()) {
+                        eval_child(a);
+                    }
+                } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(assign.call)) {
+                    eval_child(assign.lhs);
+                    if (!mce->getMethodDecl()) {
+                        if (const auto* bo =
+                                dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
+                            bo && (bo->getOpcode() == BO_PtrMemD ||
+                                   bo->getOpcode() == BO_PtrMemI)) {
+                            eval_child(bo->getRHS());
+                        }
+                    }
+                    eval_child(assign.rhs);
+                } else {
+                    eval_child(assign.rhs);
+                    eval_child(assign.lhs);
+                }
+            };
+            const CXXRecordDecl* lhs_rd = assign.lhs_record;
             if (is_unique_or_shared_lock_record(lhs_rd)) {
-                eval_child(op->getArg(1));
-                eval_child(op->getArg(0));
-                const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
+                eval_assign_children();
+                const VarDecl* lhs = extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context);
                 const MemberGuardRef lhs_mref =
                     lhs ? MemberGuardRef{}
-                        : extract_member_guard(context, op->getArg(0), &mutated_ptrs);
-                const VarDecl* src = extract_moved_guard_var(op->getArg(1), &mutated_ptrs);
+                        : extract_member_guard(context, assign.lhs, &mutated_ptrs);
+                const VarDecl* src = extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context);
                 const MemberGuardRef src_mref =
                     src ? MemberGuardRef{}
-                        : extract_member_guard(context, op->getArg(1), &mutated_ptrs,
+                        : extract_member_guard(context, assign.rhs, &mutated_ptrs,
                                                /*unwrap_move=*/true);
                 if (lhs && src && src == lhs) return;
                 if (lhs_mref.is_exact() && src_mref.is_exact() &&
@@ -12867,7 +13033,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         }
                     } else if (const CXXConstructExpr* rhs_ctor =
-                                   unwrap_lock_guard_init_ctor(op->getArg(1))) {
+                                   unwrap_lock_guard_init_ctor(assign.rhs)) {
                         llvm::SmallVector<ClassifiedGuardTarget, 2> targets;
                         const GuardCtorKind kind = classify_lock_guard_ctor(
                             context, rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, targets);
@@ -12950,7 +13116,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         }
                     } else if (const CXXConstructExpr* rhs_ctor =
-                                   unwrap_lock_guard_init_ctor(op->getArg(1))) {
+                                   unwrap_lock_guard_init_ctor(assign.rhs)) {
                         llvm::SmallVector<ClassifiedGuardTarget, 2> targets;
                         const GuardCtorKind kind = classify_lock_guard_ctor(
                             context, rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, targets);
@@ -13001,26 +13167,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return;
             }
-            if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(op->getDirectCallee());
-                md && md->isMoveAssignmentOperator()) {
-                eval_child(op->getArg(1));
-                eval_child(op->getArg(0));
-                const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
+            if (assign.method && assign.method->isMoveAssignmentOperator()) {
+                eval_assign_children();
+                const VarDecl* lhs = extract_guard_var(assign.lhs, &mutated_ptrs, 0, &context);
                 const MemberGuardRef lhs_mref =
                     lhs ? MemberGuardRef{}
-                        : extract_member_guard(context, op->getArg(0), &mutated_ptrs);
-                const VarDecl* src = extract_moved_guard_var(op->getArg(1), &mutated_ptrs);
+                        : extract_member_guard(context, assign.lhs, &mutated_ptrs);
+                const VarDecl* src = extract_moved_guard_var(assign.rhs, &mutated_ptrs, &context);
                 const MemberGuardRef src_mref =
                     src ? MemberGuardRef{}
-                        : extract_member_guard(context, op->getArg(1), &mutated_ptrs,
+                        : extract_member_guard(context, assign.rhs, &mutated_ptrs,
                                                /*unwrap_move=*/true);
                 const CXXBindTemporaryExpr* rhs_bte =
-                    (src || src_mref.owner_var) ? nullptr : extract_temp_guard_bte(op->getArg(1));
+                    (src || src_mref.owner_var) ? nullptr : extract_temp_guard_bte(assign.rhs);
                 if ((lhs && src && lhs == src) ||
                     (lhs_mref.is_exact() && src_mref.is_exact() &&
                      lhs_mref.owner_var == src_mref.owner_var &&
                      lhs_mref.path == src_mref.path)) {
-                    invalidate_call_mutated_ptrs(op, state);
+                    invalidate_call_mutated_ptrs(assign.call, state);
                     return;
                 }
                 invalidate_temp_moved_from(state, lhs);
@@ -13159,7 +13323,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.temp_guards.erase(it);
                     }
                 }
-                invalidate_call_mutated_ptrs(op, state);
+                invalidate_call_mutated_ptrs(assign.call, state);
                 return;
             }
         }
@@ -14344,13 +14508,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 unwrap_lock_guard_init_ctor(vd->getInit(), &var_init_ctors);
                             }
                         }
-                    } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(st);
-                               op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-                        const CXXRecordDecl* lhs_rd =
-                            op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                        if (is_unique_or_shared_lock_record(lhs_rd)) {
-                            unwrap_lock_guard_init_ctor(op->getArg(1), &var_init_ctors);
-                        }
+                    } else if (const ResolvedAssignCall assign =
+                                   resolve_overloaded_assign_call(&context, st);
+                               assign.call &&
+                               is_unique_or_shared_lock_record(assign.lhs_record)) {
+                        unwrap_lock_guard_init_ctor(assign.rhs, &var_init_ctors);
                     }
                 } else if (const auto tdtor = elem.getAs<CFGTemporaryDtor>()) {
                     if (const CXXBindTemporaryExpr* bte = tdtor->getBindTemporaryExpr()) {
@@ -14806,16 +14968,37 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_std_thread_type(op->getArg(0)->getType())) {
-            eval_thread_stmt(op->getArg(1), state, handled_ctors, collect, cfg_stmts,
-                             unevaluated_stmts, false);
-            eval_thread_stmt(op->getArg(0), state, handled_ctors, collect, cfg_stmts,
-                             unevaluated_stmts, false);
-            ThreadSlotKey lhs_key = extract_thread_lhs_key(context, op->getArg(0));
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
+            assign.call && is_std_thread_record(assign.lhs_record)) {
+            if (assign.is_invoke) {
+                eval_thread_stmt(assign.call->getCallee(), state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                for (const Expr* a : assign.call->arguments()) {
+                    eval_thread_stmt(a, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                     false);
+                }
+            } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(assign.call)) {
+                eval_thread_stmt(assign.lhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                if (!mce->getMethodDecl()) {
+                    if (const auto* bo =
+                            dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
+                        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                        eval_thread_stmt(bo->getRHS(), state, handled_ctors, collect, cfg_stmts,
+                                         unevaluated_stmts, false);
+                    }
+                }
+                eval_thread_stmt(assign.rhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+            } else {
+                eval_thread_stmt(assign.rhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+                eval_thread_stmt(assign.lhs, state, handled_ctors, collect, cfg_stmts,
+                                 unevaluated_stmts, false);
+            }
+            ThreadSlotKey lhs_key = extract_thread_lhs_key(context, assign.lhs);
             ThreadRhsInfo rhs;
-            extract_thread_rhs(context, op->getArg(1), state, rhs);
+            extract_thread_rhs(context, assign.rhs, state, rhs);
             for (const ThreadSlotKey& moved : rhs.definite_keys) {
                 state.var_ctors.erase(moved);
             }
@@ -15084,27 +15267,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             const auto* vd = dyn_cast<VarDecl>(d);
                             if (!vd || !vd->getInit() || vd->getType()->isReferenceType()) continue;
                             if (is_std_thread_type(vd->getType())) {
-                                record_thread_rhs_ctors(vd->getInit(), handled_ctors);
+                                record_thread_rhs_ctors(context, vd->getInit(), handled_ctors);
                             } else {
                                 llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
                                 for_each_thread_subobject_init(
                                     vd->getInit(), root_path,
                                     [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>&,
                                         const Expr* elem_init) {
-                                        record_thread_rhs_ctors(elem_init, handled_ctors);
+                                        record_thread_rhs_ctors(context, elem_init, handled_ctors);
                                     });
                             }
                         }
-                    } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(st);
-                               op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-                               is_std_thread_type(op->getArg(0)->getType())) {
-                        record_thread_rhs_ctors(op->getArg(1), handled_ctors);
+                    } else if (const ResolvedAssignCall assign =
+                                   resolve_overloaded_assign_call(&context, st);
+                               assign.call && is_std_thread_record(assign.lhs_record)) {
+                        record_thread_rhs_ctors(context, assign.rhs, handled_ctors);
                     } else if (const auto* call = dyn_cast<CallExpr>(st)) {
                         const ResolvedThreadMemberCall resolved =
                             resolve_std_thread_member_call(context, call);
                         if (resolved.method && resolved.method->getName() == "detach" &&
                             resolved.receiver) {
-                            record_thread_rhs_ctors(resolved.receiver, handled_ctors);
+                            record_thread_rhs_ctors(context, resolved.receiver, handled_ctors);
                         }
                     }
                 } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
@@ -15112,14 +15295,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (const FieldDecl* fd = ci->getMember();
                             fd && ci->getInit() && !fd->getType()->isReferenceType()) {
                             if (is_std_thread_type(fd->getType())) {
-                                record_thread_rhs_ctors(ci->getInit(), handled_ctors);
+                                record_thread_rhs_ctors(context, ci->getInit(), handled_ctors);
                             } else {
                                 llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
                                 for_each_thread_subobject_init(
                                     ci->getInit(), root_path,
                                     [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>&,
                                         const Expr* elem_init) {
-                                        record_thread_rhs_ctors(elem_init, handled_ctors);
+                                        record_thread_rhs_ctors(context, elem_init, handled_ctors);
                                     });
                             }
                         }
@@ -15729,19 +15912,58 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
-        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(s);
-            op && op->getOperator() == OO_Equal && op->getNumArgs() == 2) {
-            const QualType lhs_ty = op->getArg(0)->getType().getNonReferenceType();
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
+            assign.call) {
+            auto eval_stack_assign_children = [&]() {
+                if (assign.is_invoke) {
+                    eval_stack_stmt(assign.call->getCallee(), current_fn, state, collect, cfg_stmts,
+                                    unevaluated_stmts, false, default_depth);
+                    for (const Expr* a : assign.call->arguments()) {
+                        eval_stack_stmt(a, current_fn, state, collect, cfg_stmts, unevaluated_stmts,
+                                        false, default_depth);
+                    }
+                } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(assign.call)) {
+                    eval_stack_stmt(assign.lhs, current_fn, state, collect, cfg_stmts,
+                                    unevaluated_stmts, false, default_depth);
+                    if (!mce->getMethodDecl()) {
+                        if (const auto* bo =
+                                dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
+                            bo && (bo->getOpcode() == BO_PtrMemD ||
+                                   bo->getOpcode() == BO_PtrMemI)) {
+                            eval_stack_stmt(bo->getRHS(), current_fn, state, collect, cfg_stmts,
+                                            unevaluated_stmts, false, default_depth);
+                        }
+                    }
+                    eval_stack_stmt(assign.rhs, current_fn, state, collect, cfg_stmts,
+                                    unevaluated_stmts, false, default_depth);
+                } else {
+                    eval_stack_stmt(assign.rhs, current_fn, state, collect, cfg_stmts,
+                                    unevaluated_stmts, false, default_depth);
+                    eval_stack_stmt(assign.lhs, current_fn, state, collect, cfg_stmts,
+                                    unevaluated_stmts, false, default_depth);
+                }
+            };
+            const bool lhs_is_ptr =
+                assign.is_member_call && assign.lhs->getType().getNonReferenceType()->isPointerType();
+            QualType lhs_ty = assign.lhs->getType().getNonReferenceType();
+            if (lhs_is_ptr) {
+                lhs_ty = lhs_ty->getPointeeType().getNonReferenceType();
+            }
+            auto resolve_lhs_target = [&](bool& unknown_deref) -> TrackedSlot {
+                if (lhs_is_ptr) {
+                    TrackedSlot slot = resolve_addr_of_tracked_slot(assign.lhs, state);
+                    if (!slot.valid()) unknown_deref = true;
+                    return slot;
+                }
+                return resolve_tracked_slot(assign.lhs, state, unknown_deref);
+            };
             if (is_tracked_rw_type(lhs_ty)) {
-                eval_stack_stmt(op->getArg(1), current_fn, state, collect, cfg_stmts,
-                                unevaluated_stmts, false, default_depth);
-                eval_stack_stmt(op->getArg(0), current_fn, state, collect, cfg_stmts,
-                                unevaluated_stmts, false, default_depth);
+                eval_stack_assign_children();
                 const bool rhs_local =
-                    expr_ref_wrapper_targets_local_stack(op->getArg(1), context, 0, &prov_ctx);
-                state.expr_prov[op] = rhs_local;
+                    expr_ref_wrapper_targets_local_stack(assign.rhs, context, 0, &prov_ctx);
+                state.expr_prov[assign.call] = rhs_local;
                 bool unknown_deref = false;
-                TrackedSlot target = resolve_tracked_slot(op->getArg(0), state, unknown_deref);
+                TrackedSlot target = resolve_lhs_target(unknown_deref);
                 if (target.valid()) {
                     if (target.fields.empty() && is_tracked_rw_type(target.var->getType())) {
                         if (!target.is_weak) {
@@ -15765,14 +15987,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return;
             }
             if (type_can_hold_stack_prov(context, lhs_ty)) {
-                eval_stack_stmt(op->getArg(1), current_fn, state, collect, cfg_stmts,
-                                unevaluated_stmts, false, default_depth);
-                eval_stack_stmt(op->getArg(0), current_fn, state, collect, cfg_stmts,
-                                unevaluated_stmts, false, default_depth);
-                AggTaintSet rhs_taint = eval_agg_taint(op->getArg(1), context, 0, &prov_ctx);
-                state.expr_agg_prov[op] = rhs_taint;
+                eval_stack_assign_children();
+                AggTaintSet rhs_taint = eval_agg_taint(assign.rhs, context, 0, &prov_ctx);
+                state.expr_agg_prov[assign.call] = rhs_taint;
                 bool unknown_deref = false;
-                TrackedSlot target = resolve_tracked_slot(op->getArg(0), state, unknown_deref);
+                TrackedSlot target = resolve_lhs_target(unknown_deref);
                 if (target.valid()) {
                     state.update_agg_slot(target, rhs_taint);
                 } else if (unknown_deref && !rhs_taint.empty()) {

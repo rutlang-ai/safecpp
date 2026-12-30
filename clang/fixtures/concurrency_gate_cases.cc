@@ -7,6 +7,8 @@ using size_t = decltype(sizeof(0));
 
 namespace std {
 
+enum class align_val_t : size_t {};
+
 class type_info {
 public:
     virtual ~type_info();
@@ -13010,6 +13012,12 @@ struct destroying_delete_t {
 inline constexpr destroying_delete_t destroying_delete{};
 } // namespace std
 
+void* operator new(size_t, std::align_val_t);
+void* operator new[](size_t, std::align_val_t);
+void operator delete(void*, std::align_val_t) noexcept;
+void operator delete[](void*, std::align_val_t) noexcept;
+void operator delete(void*, size_t, std::align_val_t) noexcept;
+void operator delete[](void*, size_t, std::align_val_t) noexcept;
 void* operator new(size_t, const std::nothrow_t&) noexcept;
 void* operator new[](size_t, const std::nothrow_t&) noexcept;
 void* operator new(size_t, std::align_val_t, const std::nothrow_t&) noexcept;
@@ -13168,6 +13176,255 @@ SAFECPP_SIGNAL_HANDLER void test_r37_signal_reserved_placement_ok(int) {
         void* pc = ::operator new(16);
         ::operator delete(pc);
     }
+}
+
+// ===========================================================================
+// Round 38 regressions:
+//   Track explicit `.operator=()` (CXXMemberCallExpr) and `std::invoke`
+//   assignment calls identically to `=` (CXXOperatorCallExpr) for
+//   std::unique_lock, std::shared_lock, guard-owning aggregates, std::thread,
+//   std::jthread, and std::reference_wrapper.
+// ===========================================================================
+
+void test_r38_unique_lock_explicit_move_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    b.operator=(std::move(a));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_shared_lock_explicit_move_assign_leak_bad(std::shared_mutex& m) {
+    std::shared_lock<std::shared_mutex> a(m), b;
+    b.operator=(std::move(a));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_explicit_move_assign_double_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    b.operator=(std::move(a));
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+}
+
+void test_r38_unique_lock_explicit_move_assign_ok(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1), b;
+    b.operator=(std::move(a));
+    // b owns m1 and unlocks it at scope exit; a is empty.
+
+    // Overwriting an already-locked guard unlocks the previously held mutex m2.
+    std::unique_lock<std::mutex> c(m2);
+    c.operator=(std::move(b));
+    m2.lock();
+    m2.unlock();
+}
+
+void test_r38_shared_lock_explicit_move_assign_ok(std::shared_mutex& m1, std::shared_mutex& m2) {
+    std::shared_lock<std::shared_mutex> a(m1), b(m2);
+    b.operator=(std::move(a));
+    // m2 was unlocked by b.operator=, m1 is unlocked by ~b().
+    m2.lock();
+    m2.unlock();
+}
+
+void test_r38_unique_lock_explicit_self_move_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    a.operator=(std::move(a));
+}
+
+void test_r38_unique_lock_explicit_self_move_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    a.operator=(std::move(a));
+    (void)a.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_explicit_chain_rhs_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b, c;
+    c.operator=(std::move(b.operator=(std::move(a))));
+    (void)c.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_explicit_chain_rhs_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b, c;
+    c.operator=(std::move(b.operator=(std::move(a))));
+}
+
+void test_r38_unique_lock_explicit_chain_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    (void)b.operator=(std::move(a)).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_operator_chain_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    (void)(b = std::move(a)).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_explicit_chain_lhs_ok(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> a(m1), b, c(m2);
+    (b.operator=(std::move(a))).operator=(std::move(c));
+    // m1 was unlocked when b was overwritten by c; m2 is unlocked by ~b().
+    m1.lock();
+    m1.unlock();
+}
+
+void test_r38_unique_lock_explicit_temp_assign_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> b;
+    b.operator=(std::unique_lock<std::mutex>(m));
+}
+
+void test_r38_unique_lock_explicit_temp_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> b;
+    b.operator=(std::unique_lock<std::mutex>(m));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+using R38UniqueLockMoveAssign =
+    std::unique_lock<std::mutex>& (std::unique_lock<std::mutex>::*)(
+        std::unique_lock<std::mutex>&&) noexcept;
+
+void test_r38_unique_lock_ptr_explicit_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    auto* pb = &b;
+    pb->operator=(std::move(a));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_pmf_explicit_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    constexpr auto pmf =
+        static_cast<R38UniqueLockMoveAssign>(&std::unique_lock<std::mutex>::operator=);
+    (b.*pmf)(std::move(a));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_invoke_explicit_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    constexpr auto pmf =
+        static_cast<R38UniqueLockMoveAssign>(&std::unique_lock<std::mutex>::operator=);
+    std::invoke(pmf, b, std::move(a));
+    (void)b.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_invoke_explicit_assign_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    constexpr auto pmf =
+        static_cast<R38UniqueLockMoveAssign>(&std::unique_lock<std::mutex>::operator=);
+    std::invoke(pmf, b, std::move(a));
+}
+
+void test_r38_unique_lock_pmf_chain_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    constexpr auto pmf =
+        static_cast<R38UniqueLockMoveAssign>(&std::unique_lock<std::mutex>::operator=);
+    (void)(b.*pmf)(std::move(a)).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_invoke_chain_release_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m), b;
+    constexpr auto pmf =
+        static_cast<R38UniqueLockMoveAssign>(&std::unique_lock<std::mutex>::operator=);
+    (void)std::invoke(pmf, b, std::move(a)).release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_unique_lock_try_to_lock_explicit_move_assign_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m, std::try_to_lock), b;
+    b.operator=(std::move(a));
+    if (b) {
+        b.unlock();
+    }
+}
+
+void test_r38_unique_lock_try_to_lock_explicit_move_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m, std::try_to_lock), b;
+    b.operator=(std::move(a));
+    if (b) {
+        (void)b.release();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_shared_lock_explicit_chain_and_temp(std::shared_mutex& m1, std::shared_mutex& m2) {
+    std::shared_lock<std::shared_mutex> a(m1), b, c;
+    c.operator=(std::move(b.operator=(std::move(a))));
+
+    std::shared_lock<std::shared_mutex> d;
+    d.operator=(std::shared_lock<std::shared_mutex>(m2));
+}
+
+struct R38GuardHolder {
+    std::unique_lock<std::mutex> lk;
+};
+
+void test_r38_member_explicit_move_assign_leak_bad(std::mutex& m) {
+    R38GuardHolder h1{std::unique_lock<std::mutex>(m)}, h2{};
+    h2.lk.operator=(std::move(h1.lk));
+    (void)h2.lk.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_holder_explicit_move_assign_leak_bad(std::mutex& m) {
+    R38GuardHolder h1{std::unique_lock<std::mutex>(m)}, h2{};
+    h2.operator=(std::move(h1));
+    (void)h2.lk.release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_member_and_holder_explicit_move_assign_ok(std::mutex& m1, std::mutex& m2) {
+    R38GuardHolder h1{std::unique_lock<std::mutex>(m1)}, h2{};
+    h2.lk.operator=(std::move(h1.lk));
+
+    R38GuardHolder h3{std::unique_lock<std::mutex>(m2)}, h4{};
+    h4.operator=(std::move(h3));
+}
+
+void test_r38_lambda_explicit_move_assign_leak_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto lam = [g = std::move(a)]() mutable {
+        std::unique_lock<std::mutex> local;
+        local.operator=(std::move(g));
+        (void)local.release();
+    };
+    lam();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r38_lambda_explicit_move_assign_ok(std::mutex& m) {
+    std::unique_lock<std::mutex> a(m);
+    auto lam = [g = std::move(a)]() mutable {
+        std::unique_lock<std::mutex> local;
+        local.operator=(std::move(g));
+    };
+    lam();
+    m.lock();
+    m.unlock();
+}
+
+void test_r38_thread_explicit_move_assign_bad() {
+    int local = 42;
+    std::thread t1([&local]() { (void)local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t2;
+    t2.operator=(std::move(t1));
+    t2.detach();
+
+    int local2 = 7;
+    std::thread t3([&local2]() { (void)local2; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::thread t4;
+    t4.operator=(std::move(t3)).detach();
+
+    int local3 = 9;
+    std::jthread jt1([&local3]() { (void)local3; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::jthread jt2;
+    jt2.operator=(std::move(jt1));
+    jt2.detach();
+}
+
+void test_r38_thread_explicit_move_assign_ok() {
+    int local = 42;
+    std::thread t1([&local]() { (void)local; });
+    std::thread t2;
+    t2.operator=(std::move(t1));
+    t2.join();
+}
+
+void test_r38_ref_wrapper_explicit_assign_bad() {
+    static int g_val = 1;
+    int local = 2;
+    auto rw = std::ref(g_val);
+    rw.operator=(std::ref(local));
+    std::thread([rw]() { (void)rw.get(); }).detach(); // expected-warning {{stack address or local reference passed across thread boundary}}
 }
 
 #pragma clang diagnostic pop

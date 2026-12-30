@@ -12683,4 +12683,308 @@ void test_r35_indirect_join_and_mutable_pmf_ok(void (std::thread::*param_op)(), 
     }
 }
 
+// =========================================================================
+// Round 36 regressions:
+// 1. Preserve pointer provenance through tracked dereferences (*pp, **ppp,
+//    pp[0], (*pp) + 0, pp->field, *p_view, *p_rw) in both CFG and syntactic paths.
+// 2. Track std::thread / std::jthread constructors in local C-array, multi-D,
+//    C++20 paren-init, std::array, and struct-containing-array initializers.
+// =========================================================================
+
+static int g_r36_int = 42;
+static int g_r36_arr[4] = {1, 2, 3, 4};
+
+struct R36PtrHolder {
+    int* ptr;
+};
+
+struct R36ThreadPool {
+    std::thread workers[2];
+};
+
+struct R36StdArrayPool {
+    std::array<std::thread, 2> workers;
+};
+
+SAFECPP_SPAWN_THREAD void r36_spawn_ptr(int*);
+SAFECPP_SPAWN_THREAD void r36_spawn_sv(std::basic_string_view<char>);
+SAFECPP_SPAWN_THREAD void r36_spawn_span(std::span<int>);
+SAFECPP_SPAWN_THREAD void r36_spawn_rw(std::reference_wrapper<int>);
+
+void test_r36_tracked_deref_bad() {
+    int local = 0;
+    {
+        int* p = &local;
+        int** pp = &p;
+        r36_spawn_ptr(*pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+        r36_spawn_ptr(pp[0]); // expected-warning {{stack address or local reference passed across thread boundary}}
+        r36_spawn_ptr(0[pp]); // expected-warning {{stack address or local reference passed across thread boundary}}
+        r36_spawn_ptr((*pp) + 0); // expected-warning {{stack address or local reference passed across thread boundary}}
+        r36_spawn_ptr(*(pp + 0)); // expected-warning {{stack address or local reference passed across thread boundary}}
+        int* q = *pp;
+        r36_spawn_ptr(q); // expected-warning {{stack address or local reference passed across thread boundary}}
+        int*** ppp = &pp;
+        r36_spawn_ptr(**ppp); // expected-warning {{stack address or local reference passed across thread boundary}}
+        int** qq = *ppp;
+        r36_spawn_ptr(*qq); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        int* p = &g_r36_int;
+        int** pp = &p;
+        *pp = &local;
+        r36_spawn_ptr(*pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        int* p = &g_r36_int;
+        int** pp = &p;
+        int*** ppp = &pp;
+        **ppp = &local;
+        r36_spawn_ptr(**ppp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R36PtrHolder h{&local};
+        R36PtrHolder* hp = &h;
+        r36_spawn_ptr(hp->ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+        R36PtrHolder** hpp = &hp;
+        r36_spawn_ptr((*hpp)->ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+        int** field_pp = &h.ptr;
+        r36_spawn_ptr(*field_pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        R36PtrHolder h{&g_r36_int};
+        R36PtrHolder* hp = &h;
+        hp->ptr = &local;
+        r36_spawn_ptr(hp->ptr); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        char buf[8] = "hi";
+        std::basic_string_view<char> sv{buf, 2};
+        std::basic_string_view<char>* p_sv = &sv;
+        r36_spawn_sv(*p_sv); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        int arr[4] = {1, 2, 3, 4};
+        std::span<int> sp(arr, 4);
+        std::span<int>* p_sp = &sp;
+        r36_spawn_span(*p_sp); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        auto rw = std::ref(local);
+        auto* p_rw = &rw;
+        r36_spawn_rw(*p_rw); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        int* p = &local;
+        int** pp = &p;
+        std::thread t([q = *pp] { (void)q; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        t.detach();
+    }
+    {
+        int* p = &local;
+        int** pp = &p;
+        auto outer_deref = [pp]() {
+            r36_spawn_ptr(*pp); // expected-warning {{stack address or local reference passed across thread boundary}}
+        };
+        outer_deref();
+    }
+}
+
+void test_r36_tracked_deref_ok(int** unknown_pp,
+                               std::basic_string_view<char>* unknown_sv,
+                               std::span<int>* unknown_sp,
+                               std::reference_wrapper<int>* unknown_rw) {
+    int local = 0;
+    {
+        int* p = &local;
+        int** pp = &p;
+        *pp = &g_r36_int;
+        r36_spawn_ptr(*pp);
+        r36_spawn_ptr(pp[0]);
+    }
+    {
+        int* p = &local;
+        int** pp = &p;
+        pp[0] = &g_r36_int;
+        r36_spawn_ptr(*pp);
+    }
+    {
+        int* p = &g_r36_int;
+        int** pp = &p;
+        r36_spawn_ptr(*pp);
+        int*** ppp = &pp;
+        r36_spawn_ptr(**ppp);
+    }
+    {
+        int* p = &local;
+        int** pp = &p;
+        pp = unknown_pp;
+        r36_spawn_ptr(*pp);
+    }
+    {
+        R36PtrHolder h{&local};
+        R36PtrHolder* hp = &h;
+        hp->ptr = &g_r36_int;
+        r36_spawn_ptr(hp->ptr);
+        int** field_pp = &h.ptr;
+        r36_spawn_ptr(*field_pp);
+    }
+    {
+        char buf[8] = "hi";
+        std::basic_string_view<char> sv{buf, 2};
+        std::basic_string_view<char>* p_sv = &sv;
+        *p_sv = std::basic_string_view<char>{"literal", 7};
+        r36_spawn_sv(*p_sv);
+    }
+    {
+        int arr[4] = {1, 2, 3, 4};
+        std::span<int> sp(arr, 4);
+        std::span<int>* p_sp = &sp;
+        *p_sp = std::span<int>(g_r36_arr, 4);
+        r36_spawn_span(*p_sp);
+    }
+    {
+        auto rw = std::ref(local);
+        auto* p_rw = &rw;
+        *p_rw = std::ref(g_r36_int);
+        r36_spawn_rw(*p_rw);
+    }
+    r36_spawn_ptr(*unknown_pp);
+    r36_spawn_sv(*unknown_sv);
+    r36_spawn_span(*unknown_sp);
+    r36_spawn_rw(*unknown_rw);
+}
+
+void test_r36_thread_array_init_bad(size_t idx) {
+    int local = 0;
+    {
+        std::thread workers[] = {std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+    }
+    {
+        std::thread workers[2] = {std::thread([&local] { ++local; }), std::thread([] {})}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+        workers[1].join();
+    }
+    {
+        std::thread workers[2][1] = {{std::thread([&local] { ++local; })}, {std::thread([] {})}}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0][0].detach();
+        workers[1][0].join();
+    }
+    {
+        std::thread workers[2](std::thread{[&local] { ++local; }}, std::thread{[] {}}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+        workers[1].join();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers.at(0).detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers.front().detach();
+    }
+    {
+        std::array<std::thread, 2> workers{std::thread([] {}), std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers.back().detach();
+        workers.front().join();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::get<0>(workers).detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::invoke(&std::thread::detach, workers[0]);
+    }
+    {
+        R36ThreadPool pool{{std::thread([&local] { ++local; }), std::thread([] {})}}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        pool.workers[0].detach();
+        pool.workers[1].join();
+    }
+    {
+        R36StdArrayPool pool{{{std::thread([&local] { ++local; }), std::thread([] {})}}}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        pool.workers[0].detach();
+        pool.workers[1].join();
+    }
+    {
+        std::thread t([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::thread workers[] = {std::move(t)};
+        workers[0].detach();
+    }
+    {
+        std::thread workers[2] = {std::thread([&local] { ++local; }), std::thread([] {})}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[idx].detach();
+    }
+    {
+        std::array<std::thread, 2> workers{std::thread([&local] { ++local; }), std::thread([] {})}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers.at(idx).detach();
+    }
+    {
+        std::thread workers[2];
+        workers[idx] = std::thread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+    }
+    {
+        std::thread workers[] = {std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        for (auto& w : workers) {
+            w.detach();
+        }
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        for (auto& w : workers) {
+            w.detach();
+        }
+    }
+    {
+        std::jthread workers[] = {std::jthread([&local] { ++local; })}; // expected-warning {{stack address or local reference passed across thread boundary}}
+        workers[0].detach();
+    }
+}
+
+void test_r36_thread_array_init_ok(size_t idx) {
+    int local = 0;
+    {
+        std::thread workers[2] = {std::thread([&local] { ++local; }), std::thread([] {})};
+        workers[1].detach();
+        workers[0].join();
+    }
+    {
+        std::thread workers[] = {std::thread([&local] { ++local; })};
+        workers[0].join();
+    }
+    {
+        std::array<std::thread, 2> workers{std::thread([&local] { ++local; }), std::thread([] {})};
+        workers[1].detach();
+        workers[0].join();
+    }
+    {
+        std::thread workers[2][1] = {{std::thread([&local] { ++local; })}, {std::thread([] {})}};
+        workers[1][0].detach();
+        workers[0][0].join();
+    }
+    {
+        R36ThreadPool pool{{std::thread([&local] { ++local; }), std::thread([] {})}};
+        pool.workers[1].detach();
+        pool.workers[0].join();
+    }
+    {
+        R36StdArrayPool pool{{{std::thread([&local] { ++local; }), std::thread([] {})}}};
+        pool.workers[1].detach();
+        pool.workers[0].join();
+    }
+    {
+        std::thread workers[2] = {std::thread([] {}), std::thread([] {})};
+        workers[idx].detach();
+    }
+    {
+        std::array<std::thread, 2> workers{std::thread([] {}), std::thread([] {})};
+        workers.at(idx).detach();
+    }
+}
+
 #pragma clang diagnostic pop

@@ -3674,6 +3674,181 @@ void test_r35_real_indirect_detach_pmf_ptr_bad() {
         self.assertIn('stack address or local reference passed across thread boundary',
                       out_r35_det)
 
+        # Round 36 regressions against real STL headers:
+        # 1. Pointer provenance through tracked dereferences (*pp, **ppp, pp[0],
+        #    (*pp) + 0, hp->ptr, *p_sv, *p_sp) with flow-sensitive overwrite.
+        # 2. Local std::thread array & std::array initializers (exact & dynamic indices)
+        # (GCC 14 libstdc++ and libc++ compatible).
+        r36_src = self.root / 'conc_r36_real_deref_and_array.cc'
+        r36_src.write_text('''#include "safecpp/concurrency.h"
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+struct R36RealHolder {
+    int* ptr;
+};
+
+struct R36RealPool {
+    std::thread workers[2];
+};
+
+SAFECPP_SPAWN_THREAD void r36_real_spawn_ptr(int*);
+SAFECPP_SPAWN_THREAD void r36_real_spawn_sv(std::string_view);
+SAFECPP_SPAWN_THREAD void r36_real_spawn_span(std::span<int>);
+
+static int g_r36_real_int = 11;
+static int g_r36_real_arr[4] = {1, 2, 3, 4};
+
+void test_r36_real_ok(int** unknown_pp,
+                      std::string_view* unknown_sv,
+                      std::span<int>* unknown_sp,
+                      std::size_t idx) {
+    int local = 0;
+    {
+        int* p = &local;
+        int** pp = &p;
+        *pp = &g_r36_real_int;
+        r36_real_spawn_ptr(*pp);
+    }
+    {
+        int* p = &g_r36_real_int;
+        int** pp = &p;
+        r36_real_spawn_ptr(*pp);
+    }
+    {
+        R36RealHolder h{&local};
+        R36RealHolder* hp = &h;
+        hp->ptr = &g_r36_real_int;
+        r36_real_spawn_ptr(hp->ptr);
+    }
+    {
+        char buf[8] = "hi";
+        std::string_view sv(buf, 2);
+        std::string_view* p_sv = &sv;
+        *p_sv = std::string_view("literal");
+        r36_real_spawn_sv(*p_sv);
+    }
+    r36_real_spawn_ptr(*unknown_pp);
+    r36_real_spawn_sv(*unknown_sv);
+    r36_real_spawn_span(*unknown_sp);
+
+    {
+        std::thread workers[2] = {std::thread([&local] { ++local; }), std::thread([] {})};
+        workers[1].detach();
+        workers[0].join();
+    }
+    {
+        std::thread workers[] = {std::thread([&local] { ++local; })};
+        workers[0].join();
+    }
+    {
+        std::array<std::thread, 2> workers{std::thread([&local] { ++local; }), std::thread([] {})};
+        workers[1].detach();
+        workers[0].join();
+    }
+    {
+        std::thread workers[2] = {std::thread([] {}), std::thread([] {})};
+        workers[idx].detach();
+    }
+}
+
+#ifdef TEST_BAD_R36_DEREF
+void test_r36_real_deref_bad() {
+    int local = 0;
+    {
+        int* p = &local;
+        int** pp = &p;
+        r36_real_spawn_ptr(*pp);
+        int*** ppp = &pp;
+        r36_real_spawn_ptr(**ppp);
+        int* q = *pp;
+        r36_real_spawn_ptr(q);
+        r36_real_spawn_ptr(pp[0]);
+        r36_real_spawn_ptr((*pp) + 0);
+    }
+    {
+        int* p = &g_r36_real_int;
+        int** pp = &p;
+        *pp = &local;
+        r36_real_spawn_ptr(*pp);
+    }
+    {
+        R36RealHolder h{&local};
+        R36RealHolder* hp = &h;
+        r36_real_spawn_ptr(hp->ptr);
+    }
+    {
+        char buf[8] = "hi";
+        std::string_view sv(buf, 2);
+        std::string_view* p_sv = &sv;
+        r36_real_spawn_sv(*p_sv);
+    }
+    {
+        int arr[4] = {1, 2, 3, 4};
+        std::span<int> sp(arr);
+        std::span<int>* p_sp = &sp;
+        r36_real_spawn_span(*p_sp);
+    }
+    (void)g_r36_real_arr;
+}
+#endif
+
+#ifdef TEST_BAD_R36_THREAD_ARRAY
+void test_r36_real_thread_array_bad(std::size_t idx) {
+    int local = 0;
+    {
+        std::thread workers[] = {std::thread([&local] { ++local; })};
+        workers[0].detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })};
+        workers[0].detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })};
+        workers.at(0).detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })};
+        workers.front().detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })};
+        std::get<0>(workers).detach();
+    }
+    {
+        std::array<std::thread, 1> workers{std::thread([&local] { ++local; })};
+        std::invoke(&std::thread::detach, workers[0]);
+    }
+    {
+        std::thread workers[2] = {std::thread([&local] { ++local; }), std::thread([] {})};
+        workers[idx].detach();
+    }
+    {
+        R36RealPool pool{{std::thread([&local] { ++local; }), std::thread([] {})}};
+        pool.workers[0].detach();
+        pool.workers[1].join();
+    }
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++20', '--checks', 'concurrency', r36_src)
+        out_r36_deref = self.run_cli(1, '--std', 'c++20', '--checks', 'concurrency',
+                                     r36_src, '--', '-DTEST_BAD_R36_DEREF')
+        self.assertIn('concurrency=9', out_r36_deref)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r36_deref)
+        out_r36_arr = self.run_cli(1, '--std', 'c++20', '--checks', 'concurrency',
+                                   r36_src, '--', '-DTEST_BAD_R36_THREAD_ARRAY')
+        self.assertIn('concurrency=8', out_r36_arr)
+        self.assertIn('stack address or local reference passed across thread boundary',
+                      out_r36_arr)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

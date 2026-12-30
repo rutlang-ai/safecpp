@@ -1177,6 +1177,104 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
                                          const StackProvState& state,
                                          unsigned depth = 0);
 
+// Syntactically resolve the lvalue target of a pointer expression (`*ptr` ->
+// target) when CFG state is unavailable or refers to an outer-scope variable.
+// When CFG state (`prov->state`) is active, never fall back to `vd->getInit()`
+// for local variables in `prov->current_fn` or non-local variables, since the
+// flow-sensitive CFG state is authoritative for them.
+const Expr* resolve_syntactic_deref_target(const Expr* ptr_expr,
+                                           const StackProvContext* prov,
+                                           unsigned depth = 0) {
+    if (!ptr_expr || depth > 16) return nullptr;
+    ptr_expr = strip_void_ptr_casts_keep_mte(ptr_expr);
+    if (!ptr_expr) return nullptr;
+    if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(ptr_expr)) {
+        if (mte->getType()->isArrayType()) return mte;
+        return resolve_syntactic_deref_target(mte->getSubExpr(), prov, depth + 1);
+    }
+    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(ptr_expr)) {
+        return resolve_syntactic_deref_target(die->getExpr(), prov, depth + 1);
+    }
+    if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(ptr_expr)) {
+        return resolve_syntactic_deref_target(dae->getExpr(), prov, depth + 1);
+    }
+    if (ptr_expr->getType()->isArrayType()) {
+        return ptr_expr;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(ptr_expr)) {
+        if (uo->getOpcode() == UO_AddrOf) {
+            return uo->getSubExpr();
+        }
+        if (uo->getOpcode() == UO_Deref) {
+            if (const Expr* inner =
+                    resolve_syntactic_deref_target(uo->getSubExpr(), prov, depth + 1)) {
+                if (inner->getType()->isArrayType()) return nullptr;
+                return resolve_syntactic_deref_target(inner, prov, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(ptr_expr)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+            call->getNumArgs() == 1) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "addressof") {
+                return call->getArg(0);
+            }
+            if (name == "move" || name == "forward") {
+                return resolve_syntactic_deref_target(call->getArg(0), prov, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(ptr_expr)) {
+        if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_Assign) {
+            return resolve_syntactic_deref_target(bo->getRHS(), prov, depth + 1);
+        }
+        if (bo->getOpcode() == BO_Add && ptr_expr->getType()->isPointerType()) {
+            const Expr* lhs = strip_wrappers_keep_mte(bo->getLHS());
+            const Expr* rhs = strip_wrappers_keep_mte(bo->getRHS());
+            if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
+                return resolve_syntactic_deref_target(lhs, prov, depth + 1);
+            }
+            if (rhs && (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())) {
+                return resolve_syntactic_deref_target(rhs, prov, depth + 1);
+            }
+        } else if (bo->getOpcode() == BO_Sub && ptr_expr->getType()->isPointerType()) {
+            const Expr* lhs = strip_wrappers_keep_mte(bo->getLHS());
+            if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
+                return resolve_syntactic_deref_target(lhs, prov, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(ptr_expr)) {
+        const Expr* base = strip_wrappers_keep_mte(ase->getBase());
+        if (!base) return nullptr;
+        if (base->getType()->isPointerType()) {
+            if (const Expr* inner = resolve_syntactic_deref_target(base, prov, depth + 1)) {
+                if (inner->getType()->isArrayType()) return nullptr;
+                return resolve_syntactic_deref_target(inner, prov, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(ptr_expr)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd || isa<ParmVarDecl>(vd)) return nullptr;
+        if (prov && prov->state &&
+            (!vd->hasLocalStorage() || vd->getDeclContext() == prov->current_fn)) {
+            return nullptr;
+        }
+        if ((vd->isInitCapture() || vd->hasLocalStorage()) && vd->hasInit() &&
+            (is_tracked_ptr_type(vd->getType()) || vd->getType()->isReferenceType())) {
+            return resolve_syntactic_deref_target(vd->getInit(), prov, depth + 1);
+        }
+    }
+    return nullptr;
+}
+
 bool is_std_array_or_view_ptr_accessor_name(llvm::StringRef name) {
     return name == "data" || name == "begin" || name == "end" || name == "cbegin" ||
            name == "cend";
@@ -1267,19 +1365,15 @@ bool agg_receiver_carries_local_stack(const Expr* obj,
         if (prov && prov->state) {
             if (TrackedSlot slot = resolve_addr_of_tracked_slot(obj, *prov->state);
                 slot.valid()) {
-                return prov->state->slot_is_tainted(slot);
+                if (prov->state->slot_is_tainted(slot)) return true;
+                if (!slot.var->hasLocalStorage() ||
+                    slot.var->getDeclContext() == prov->current_fn) {
+                    return false;
+                }
             }
         }
-        if (const auto* uo = dyn_cast<UnaryOperator>(stripped);
-            uo && uo->getOpcode() == UO_AddrOf) {
-            return !eval_agg_taint(uo->getSubExpr(), ctx, depth + 1, prov).empty();
-        }
-        if (const auto* call = dyn_cast<CallExpr>(stripped)) {
-            if (const FunctionDecl* fn = call->getDirectCallee();
-                fn && fn->getIdentifier() && fn->getName() == "addressof" &&
-                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-                return !eval_agg_taint(call->getArg(0), ctx, depth + 1, prov).empty();
-            }
+        if (const Expr* target = resolve_syntactic_deref_target(obj, prov, depth + 1)) {
+            return !eval_agg_taint(target, ctx, depth + 1, prov).empty();
         }
         return false;
     }
@@ -1498,6 +1592,38 @@ bool expr_points_to_local_stack(const Expr* e,
             e->getType()->isPointerType()) {
             return expr_points_to_local_stack(uo->getSubExpr(), ctx, depth + 1, prov);
         }
+        if (uo->getOpcode() == UO_Deref) {
+            if (prov && prov->state) {
+                bool unknown_deref = false;
+                const TrackedSlot slot = resolve_tracked_slot(e, *prov->state, unknown_deref);
+                if (slot.valid()) {
+                    if (slot.fields.empty() && is_tracked_ptr_type(slot.var->getType())) {
+                        if (auto pit = prov->state->ptr_prov.find(slot.var);
+                            pit != prov->state->ptr_prov.end()) {
+                            return pit->second;
+                        }
+                        if (!slot.var->hasLocalStorage() ||
+                            slot.var->getDeclContext() == prov->current_fn) {
+                            return false;
+                        }
+                    } else {
+                        if (prov->state->slot_is_tainted(slot)) return true;
+                        if (!slot.var->hasLocalStorage() ||
+                            slot.var->getDeclContext() == prov->current_fn) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (const Expr* target =
+                    resolve_syntactic_deref_target(uo->getSubExpr(), prov, depth + 1)) {
+                if (target->getType()->isArrayType()) {
+                    return !eval_agg_taint(target, ctx, depth + 1, prov).empty();
+                }
+                return expr_points_to_local_stack(target, ctx, depth + 1, prov);
+            }
+            return false;
+        }
         return false;
     }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -1558,11 +1684,51 @@ bool expr_points_to_local_stack(const Expr* e,
             bool unknown_deref = false;
             const TrackedSlot slot = resolve_tracked_slot(e, *prov->state, unknown_deref);
             if (slot.valid()) {
-                if (slot.fields.empty() && !slot.is_weak &&
-                    is_tracked_ptr_type(slot.var->getType())) {
-                    return prov->state->ptr_prov.lookup(slot.var);
+                if (slot.fields.empty() && is_tracked_ptr_type(slot.var->getType())) {
+                    if (auto pit = prov->state->ptr_prov.find(slot.var);
+                        pit != prov->state->ptr_prov.end()) {
+                        return pit->second;
+                    }
+                    if (!slot.var->hasLocalStorage() ||
+                        slot.var->getDeclContext() == prov->current_fn) {
+                        return false;
+                    }
+                } else {
+                    if (prov->state->slot_is_tainted(slot)) return true;
+                    if (!slot.var->hasLocalStorage() ||
+                        slot.var->getDeclContext() == prov->current_fn) {
+                        return false;
+                    }
                 }
-                return prov->state->slot_is_tainted(slot);
+            }
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const Expr* base = strip_wrappers_keep_mte(ase->getBase());
+            if (!base) return false;
+            if (base->getType()->isArrayType()) {
+                return !eval_agg_taint(base, ctx, depth + 1, prov).empty();
+            }
+            if (const Expr* target = resolve_syntactic_deref_target(base, prov, depth + 1)) {
+                if (target->getType()->isArrayType()) {
+                    return !eval_agg_taint(target, ctx, depth + 1, prov).empty();
+                }
+                return expr_points_to_local_stack(target, ctx, depth + 1, prov);
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return false;
+            const Expr* base_obj =
+                me->isArrow() ? resolve_syntactic_deref_target(me->getBase(), prov, depth + 1)
+                              : me->getBase();
+            if (!base_obj) return false;
+            const FieldPath fpath{fd->getCanonicalDecl()};
+            AggTaintSet base_taint = eval_agg_taint(base_obj, ctx, depth + 1, prov);
+            for (const FieldPath& fp : base_taint) {
+                if (is_field_path_prefix(fp, fpath) || is_field_path_prefix(fpath, fp)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1575,8 +1741,7 @@ bool expr_points_to_local_stack(const Expr* e,
             if (auto rit = prov->state->ref_alias.find(canon);
                 rit != prov->state->ref_alias.end()) {
                 const TrackedSlot& target = rit->second;
-                if (target.fields.empty() && !target.is_weak &&
-                    is_tracked_ptr_type(target.var->getType())) {
+                if (target.fields.empty() && is_tracked_ptr_type(target.var->getType())) {
                     return prov->state->ptr_prov.lookup(target.var);
                 }
                 return prov->state->slot_is_tainted(target);
@@ -1704,16 +1869,67 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
         }
         return false;
     }
-    if (isa<MemberExpr>(e) || isa<ArraySubscriptExpr>(e)) {
+    if (isa<MemberExpr>(e) || isa<ArraySubscriptExpr>(e) ||
+        (isa<UnaryOperator>(e) && cast<UnaryOperator>(e)->getOpcode() == UO_Deref)) {
         if (prov && prov->state) {
             bool unknown_deref = false;
             const TrackedSlot slot = resolve_tracked_slot(e, *prov->state, unknown_deref);
             if (slot.valid()) {
-                if (slot.fields.empty() && !slot.is_weak &&
-                    is_tracked_rw_type(slot.var->getType())) {
-                    return prov->state->rw_prov.lookup(slot.var);
+                if (slot.fields.empty() && is_tracked_rw_type(slot.var->getType())) {
+                    if (auto wit = prov->state->rw_prov.find(slot.var);
+                        wit != prov->state->rw_prov.end()) {
+                        return wit->second;
+                    }
+                    if (!slot.var->hasLocalStorage() ||
+                        slot.var->getDeclContext() == prov->current_fn) {
+                        return false;
+                    }
+                } else {
+                    if (prov->state->slot_is_tainted(slot)) return true;
+                    if (!slot.var->hasLocalStorage() ||
+                        slot.var->getDeclContext() == prov->current_fn) {
+                        return false;
+                    }
                 }
-                return prov->state->slot_is_tainted(slot);
+            }
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (const Expr* target =
+                    resolve_syntactic_deref_target(uo->getSubExpr(), prov, depth + 1)) {
+                if (target->getType()->isArrayType()) {
+                    return !eval_agg_taint(target, ctx, depth + 1, prov).empty();
+                }
+                return expr_ref_wrapper_targets_local_stack(target, ctx, depth + 1, prov);
+            }
+            return false;
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+            const Expr* base = strip_wrappers_keep_mte(ase->getBase());
+            if (!base) return false;
+            if (base->getType()->isArrayType()) {
+                return !eval_agg_taint(base, ctx, depth + 1, prov).empty();
+            }
+            if (const Expr* target = resolve_syntactic_deref_target(base, prov, depth + 1)) {
+                if (target->getType()->isArrayType()) {
+                    return !eval_agg_taint(target, ctx, depth + 1, prov).empty();
+                }
+                return expr_ref_wrapper_targets_local_stack(target, ctx, depth + 1, prov);
+            }
+            return false;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(e)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return false;
+            const Expr* base_obj =
+                me->isArrow() ? resolve_syntactic_deref_target(me->getBase(), prov, depth + 1)
+                              : me->getBase();
+            if (!base_obj) return false;
+            const FieldPath fpath{fd->getCanonicalDecl()};
+            AggTaintSet base_taint = eval_agg_taint(base_obj, ctx, depth + 1, prov);
+            for (const FieldPath& fp : base_taint) {
+                if (is_field_path_prefix(fp, fpath) || is_field_path_prefix(fpath, fp)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1726,8 +1942,7 @@ bool expr_ref_wrapper_targets_local_stack(const Expr* e,
             if (auto rit = prov->state->ref_alias.find(canon);
                 rit != prov->state->ref_alias.end()) {
                 const TrackedSlot& target = rit->second;
-                if (target.fields.empty() && !target.is_weak &&
-                    is_tracked_rw_type(target.var->getType())) {
+                if (target.fields.empty() && is_tracked_rw_type(target.var->getType())) {
                     return prov->state->rw_prov.lookup(target.var);
                 }
                 return prov->state->slot_is_tainted(target);
@@ -2057,13 +2272,50 @@ AggTaintSet eval_agg_taint(const Expr* e,
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
         if (!vd || isa<ParmVarDecl>(vd)) return result;
+        if (prov && prov->state &&
+            (!vd->hasLocalStorage() || vd->getDeclContext() == prov->current_fn)) {
+            return result;
+        }
         if ((vd->isInitCapture() || vd->hasLocalStorage()) && vd->hasInit()) {
             return eval_agg_taint(vd->getInit(), ctx, depth + 1, prov);
         }
-    } else if (const auto* me = dyn_cast<MemberExpr>(e); me && !me->isArrow()) {
+    } else if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_Deref) {
+        if (const Expr* target =
+                resolve_syntactic_deref_target(uo->getSubExpr(), prov, depth + 1)) {
+            if (target->getType()->isArrayType()) {
+                if (!eval_agg_taint(target, ctx, depth + 1, prov).empty()) {
+                    return collect_trackable_leaf_paths(ctx, ty);
+                }
+                return result;
+            }
+            return eval_agg_taint(target, ctx, depth + 1, prov);
+        }
+    } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        const Expr* base = strip_wrappers_keep_mte(ase->getBase());
+        if (!base) return result;
+        if (base->getType()->isArrayType()) {
+            if (!eval_agg_taint(base, ctx, depth + 1, prov).empty()) {
+                return collect_trackable_leaf_paths(ctx, ty);
+            }
+            return result;
+        }
+        if (const Expr* target = resolve_syntactic_deref_target(base, prov, depth + 1)) {
+            if (target->getType()->isArrayType()) {
+                if (!eval_agg_taint(target, ctx, depth + 1, prov).empty()) {
+                    return collect_trackable_leaf_paths(ctx, ty);
+                }
+                return result;
+            }
+            return eval_agg_taint(target, ctx, depth + 1, prov);
+        }
+    } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
         if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+            const Expr* base_obj =
+                me->isArrow() ? resolve_syntactic_deref_target(me->getBase(), prov, depth + 1)
+                              : me->getBase();
+            if (!base_obj) return result;
             const FieldPath fpath{fd->getCanonicalDecl()};
-            AggTaintSet base_taint = eval_agg_taint(me->getBase(), ctx, depth + 1, prov);
+            AggTaintSet base_taint = eval_agg_taint(base_obj, ctx, depth + 1, prov);
             for (const FieldPath& fp : base_taint) {
                 if (is_field_path_prefix(fp, fpath)) {
                     return collect_trackable_leaf_paths(ctx, ty);
@@ -2096,32 +2348,16 @@ TrackedSlot resolve_tracked_slot(const Expr* e,
         if (bo->getOpcode() == BO_Comma) {
             return resolve_tracked_slot(bo->getRHS(), state, via_unknown_deref, depth + 1);
         }
+        if (bo->getOpcode() == BO_Assign) {
+            return resolve_tracked_slot(bo->getLHS(), state, via_unknown_deref, depth + 1);
+        }
         return {};
     }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_Deref) {
-            const Expr* sub = strip_wrappers(uo->getSubExpr());
-            if (const auto* sub_uo = dyn_cast_or_null<UnaryOperator>(sub);
-                sub_uo && sub_uo->getOpcode() == UO_AddrOf) {
-                return resolve_tracked_slot(sub_uo->getSubExpr(), state, via_unknown_deref,
-                                            depth + 1);
-            }
-            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(sub)) {
-                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-                    const VarDecl* canon = vd->getCanonicalDecl();
-                    if (auto rit = state.ref_alias.find(canon); rit != state.ref_alias.end()) {
-                        if (rit->second.fields.empty() && !rit->second.is_weak) {
-                            canon = rit->second.var;
-                        } else {
-                            via_unknown_deref = true;
-                            return {};
-                        }
-                    }
-                    if (auto pit = state.ptr_to_var.find(canon); pit != state.ptr_to_var.end()) {
-                        return pit->second;
-                    }
-                }
-            }
+            TrackedSlot target =
+                resolve_addr_of_tracked_slot(uo->getSubExpr(), state, depth + 1);
+            if (target.valid()) return target;
             via_unknown_deref = true;
             return {};
         }
@@ -2156,6 +2392,18 @@ TrackedSlot resolve_tracked_slot(const Expr* e,
                 resolve_tracked_slot(base_expr, state, via_unknown_deref, depth + 1);
             if (base.valid()) {
                 base.is_weak = true;
+                return base;
+            }
+            return {};
+        }
+        if (base_expr->getType()->isPointerType()) {
+            TrackedSlot base = resolve_addr_of_tracked_slot(base_expr, state, depth + 1);
+            if (base.valid()) {
+                const Expr* idx_expr = strip_wrappers(ase->getIdx());
+                const auto* il = dyn_cast_or_null<IntegerLiteral>(idx_expr);
+                if (!il || il->getValue() != 0) {
+                    base.is_weak = true;
+                }
                 return base;
             }
         }
@@ -2197,13 +2445,62 @@ TrackedSlot resolve_tracked_slot(const Expr* e,
 TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
                                          const StackProvState& state,
                                          unsigned depth) {
-    if (!e || depth > 8) return {};
+    if (!e || depth > 16) return {};
     e = strip_void_ptr_casts(e);
     if (!e) return {};
+    if (e->getType()->isArrayType()) {
+        bool unknown_deref = false;
+        TrackedSlot base = resolve_tracked_slot(e, state, unknown_deref, depth + 1);
+        if (base.valid()) {
+            base.is_weak = true;
+            return base;
+        }
+        return {};
+    }
     if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf) {
             bool unknown_deref = false;
             return resolve_tracked_slot(uo->getSubExpr(), state, unknown_deref, depth + 1);
+        }
+        if (uo->getOpcode() == UO_Deref) {
+            bool unknown_deref = false;
+            TrackedSlot slot = resolve_tracked_slot(e, state, unknown_deref, depth + 1);
+            if (slot.valid() && slot.fields.empty() && !slot.is_weak) {
+                if (auto pit = state.ptr_to_var.find(slot.var); pit != state.ptr_to_var.end()) {
+                    return pit->second;
+                }
+            }
+        }
+        return {};
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_Assign) {
+            return resolve_addr_of_tracked_slot(bo->getRHS(), state, depth + 1);
+        }
+        if ((bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) &&
+            e->getType()->isPointerType()) {
+            const Expr* ptr_side = nullptr;
+            const Expr* int_side = nullptr;
+            const Expr* lhs = strip_wrappers(bo->getLHS());
+            const Expr* rhs = strip_wrappers(bo->getRHS());
+            if (lhs && (lhs->getType()->isPointerType() || lhs->getType()->isArrayType())) {
+                ptr_side = bo->getLHS();
+                int_side = rhs;
+            } else if (bo->getOpcode() == BO_Add && rhs &&
+                       (rhs->getType()->isPointerType() || rhs->getType()->isArrayType())) {
+                ptr_side = bo->getRHS();
+                int_side = lhs;
+            }
+            if (ptr_side) {
+                TrackedSlot base = resolve_addr_of_tracked_slot(ptr_side, state, depth + 1);
+                if (base.valid()) {
+                    const auto* il = dyn_cast_or_null<IntegerLiteral>(int_side);
+                    if (!il || il->getValue() != 0) {
+                        base.is_weak = true;
+                    }
+                    return base;
+                }
+            }
         }
         return {};
     }
@@ -2235,6 +2532,9 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
                 bool unknown_deref = false;
                 return resolve_tracked_slot(call->getArg(0), state, unknown_deref, depth + 1);
             }
+            if (name == "move" || name == "forward") {
+                return resolve_addr_of_tracked_slot(call->getArg(0), state, depth + 1);
+            }
             if (is_std_array_or_view_ptr_accessor_name(name)) {
                 const Expr* arg0 = call->getArg(0);
                 const Expr* raw0 = strip_wrappers(arg0);
@@ -2254,17 +2554,11 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
         }
         return {};
     }
-    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-            const VarDecl* canon = vd->getCanonicalDecl();
-            if (auto rit = state.ref_alias.find(canon); rit != state.ref_alias.end()) {
-                if (rit->second.fields.empty() && !rit->second.is_weak) {
-                    canon = rit->second.var;
-                } else {
-                    return {};
-                }
-            }
-            if (auto pit = state.ptr_to_var.find(canon); pit != state.ptr_to_var.end()) {
+    if (isa<DeclRefExpr>(e) || isa<ArraySubscriptExpr>(e)) {
+        bool unknown_deref = false;
+        TrackedSlot slot = resolve_tracked_slot(e, state, unknown_deref, depth + 1);
+        if (slot.valid() && slot.fields.empty() && !slot.is_weak) {
+            if (auto pit = state.ptr_to_var.find(slot.var); pit != state.ptr_to_var.end()) {
                 return pit->second;
             }
         }
@@ -2601,12 +2895,613 @@ public:
     bool has_boundary() const { return found; }
 };
 
+bool get_std_array_extent(QualType ty, int64_t& out) {
+    if (ty.isNull()) return false;
+    ty = ty.getNonReferenceType();
+    if (ty->isPointerType()) ty = ty->getPointeeType();
+    const auto* ctsd = dyn_cast_or_null<ClassTemplateSpecializationDecl>(ty->getAsCXXRecordDecl());
+    if (!ctsd || !is_std_array_record(ctsd)) return false;
+    const TemplateArgumentList& args = ctsd->getTemplateArgs();
+    if (args.size() < 2 || args[1].getKind() != TemplateArgument::Integral) return false;
+    const llvm::APSInt val = args[1].getAsIntegral();
+    if (val.isNegative() || !val.isIntN(63)) return false;
+    out = static_cast<int64_t>(val.getZExtValue());
+    return true;
+}
+
+bool extract_constant_index(const ASTContext& ctx, const Expr* e, int64_t& out) {
+    if (!e || e->isTypeDependent() || e->isValueDependent()) return false;
+    std::optional<llvm::APSInt> val = e->getIntegerConstantExpr(ctx);
+    if (!val) return false;
+    if (val->isSigned()) {
+        if (!val->isSignedIntN(64)) return false;
+        out = val->getExtValue();
+        return true;
+    }
+    if (!val->isIntN(63)) return false;
+    out = static_cast<int64_t>(val->getZExtValue());
+    return true;
+}
+
+struct ThreadSlotKey {
+    struct PathStep {
+        const FieldDecl* field = nullptr;
+        int64_t index = 0;
+        bool is_wildcard = false;
+
+        static PathStep make_field(const FieldDecl* fd) { return PathStep{fd, 0, false}; }
+        static PathStep make_index(int64_t idx) { return PathStep{nullptr, idx, false}; }
+        static PathStep make_wildcard() { return PathStep{nullptr, 0, true}; }
+
+        bool operator==(const PathStep& o) const {
+            return field == o.field && index == o.index && is_wildcard == o.is_wildcard;
+        }
+        bool operator!=(const PathStep& o) const { return !(*this == o); }
+        bool operator<(const PathStep& o) const {
+            if (field != o.field) return field < o.field;
+            if (is_wildcard != o.is_wildcard) return is_wildcard < o.is_wildcard;
+            return index < o.index;
+        }
+    };
+
+    const VarDecl* base_var = nullptr;
+    bool base_this = false;
+    llvm::SmallVector<PathStep, 4> path;  // leaf-first (outermost access at index 0)
+    bool has_wildcard = false;
+
+    bool is_valid() const { return base_var != nullptr || base_this; }
+    bool is_exact() const { return is_valid() && !has_wildcard; }
+
+    bool unifies_with(const ThreadSlotKey& other) const {
+        if (base_var != other.base_var || base_this != other.base_this) return false;
+        if (path.size() != other.path.size()) return false;
+        for (size_t i = 0; i < path.size(); ++i) {
+            const PathStep& a = path[i];
+            const PathStep& b = other.path[i];
+            if (a.field != nullptr || b.field != nullptr) {
+                if (a.field != b.field) return false;
+            } else if (!a.is_wildcard && !b.is_wildcard && a.index != b.index) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool operator==(const ThreadSlotKey& other) const {
+        return base_var == other.base_var && base_this == other.base_this &&
+               has_wildcard == other.has_wildcard && path == other.path;
+    }
+    bool operator!=(const ThreadSlotKey& other) const { return !(*this == other); }
+    bool operator<(const ThreadSlotKey& other) const {
+        if (base_this != other.base_this) return base_this < other.base_this;
+        if (base_var != other.base_var) return base_var < other.base_var;
+        if (has_wildcard != other.has_wildcard) return has_wildcard < other.has_wildcard;
+        return path < other.path;
+    }
+};
+
+template <typename Fn>
+void for_each_thread_subobject_init(const Expr* init,
+                                    llvm::SmallVectorImpl<ThreadSlotKey::PathStep>& root_path,
+                                    const Fn& callback,
+                                    unsigned depth = 0) {
+    if (!init || depth > 16 || init->isTypeDependent() || init->isValueDependent()) return;
+    const Expr* stripped = strip_wrappers(init);
+    if (!stripped) return;
+    if (const auto* die = dyn_cast<CXXDefaultInitExpr>(stripped)) {
+        for_each_thread_subobject_init(die->getExpr(), root_path, callback, depth + 1);
+        return;
+    }
+    const QualType ty = stripped->getType().getNonReferenceType();
+    if (is_std_thread_type(ty)) {
+        callback(root_path, init);
+        return;
+    }
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(stripped)) {
+        for_each_thread_subobject_init(fce->getSubExpr(), root_path, callback, depth + 1);
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(stripped)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+            for_each_thread_subobject_init(ctor->getArg(0), root_path, callback, depth + 1);
+        }
+        return;
+    }
+    llvm::ArrayRef<const Expr*> inits;
+    QualType init_ty;
+    if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (!sem) return;
+        inits = sem->inits();
+        init_ty = sem->getType().getNonReferenceType();
+    } else if (const auto* plie = dyn_cast<CXXParenListInitExpr>(stripped)) {
+        inits = plie->getInitExprs();
+        init_ty = plie->getType().getNonReferenceType();
+    } else {
+        return;
+    }
+
+    if (init_ty->isArrayType()) {
+        for (size_t i = 0; i < inits.size(); ++i) {
+            root_path.push_back(ThreadSlotKey::PathStep::make_index(static_cast<int64_t>(i)));
+            for_each_thread_subobject_init(inits[i], root_path, callback, depth + 1);
+            root_path.pop_back();
+        }
+        return;
+    }
+    if (is_std_array_record(init_ty->getAsCXXRecordDecl())) {
+        // Unwrap std::array's single internal C-array member (_M_elems / __elems_)
+        // without pushing a field step so paths match operator[]/at/front/back/std::get.
+        if (inits.size() == 1 && inits[0]) {
+            const Expr* s0 = strip_wrappers(inits[0]);
+            if (s0 && s0->getType().getNonReferenceType()->isArrayType()) {
+                for_each_thread_subobject_init(inits[0], root_path, callback, depth + 1);
+                return;
+            }
+        }
+        for (size_t i = 0; i < inits.size(); ++i) {
+            root_path.push_back(ThreadSlotKey::PathStep::make_index(static_cast<int64_t>(i)));
+            for_each_thread_subobject_init(inits[i], root_path, callback, depth + 1);
+            root_path.pop_back();
+        }
+        return;
+    }
+    if (const RecordDecl* rd = init_ty->getAsRecordDecl(); rd && !rd->isUnion()) {
+        size_t idx = 0;
+        if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+            for (unsigned b = 0; b < cxx_rd->getNumBases() && idx < inits.size(); ++b, ++idx) {
+                for_each_thread_subobject_init(inits[idx], root_path, callback, depth + 1);
+            }
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (fd->isUnnamedBitField()) continue;
+            if (idx >= inits.size()) break;
+            const Expr* elem = inits[idx++];
+            if (!fd->getType()->isReferenceType()) {
+                root_path.push_back(ThreadSlotKey::PathStep::make_field(fd->getCanonicalDecl()));
+                for_each_thread_subobject_init(elem, root_path, callback, depth + 1);
+                root_path.pop_back();
+            }
+        }
+    }
+}
+
+ThreadSlotKey extract_thread_key_impl(const ASTContext& ctx,
+                                      const Expr* expr,
+                                      llvm::SmallPtrSetImpl<const VarDecl*>& visited,
+                                      unsigned depth) {
+    ThreadSlotKey key;
+    if (!expr || depth > 16) return key;
+
+    auto unwrap_keep_decay = [](const Expr* e) -> const Expr* {
+        while (e) {
+            const Expr* ref_inner = nullptr;
+            if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+                e = ref_inner;
+                continue;
+            }
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+                continue;
+            }
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = bte->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                if (ice->getCastKind() == CK_ArrayToPointerDecay) break;
+                e = ice->getSubExpr();
+                continue;
+            }
+            if (const auto* cc = dyn_cast<CXXConstCastExpr>(e)) {
+                e = cc->getSubExpr();
+                continue;
+            }
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+                e = fce->getSubExpr();
+                continue;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+                    e = uo->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+                if (bo->getOpcode() == BO_Comma ||
+                    (bo->getOpcode() == BO_Assign && bo->getType()->isPointerType())) {
+                    e = bo->getRHS();
+                    continue;
+                }
+            }
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+                if (op->getOperator() == OO_Star && op->getNumArgs() == 1) {
+                    e = op->getArg(0);
+                    continue;
+                }
+                if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+                    is_std_thread_type(op->getArg(0)->getType())) {
+                    e = op->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+                const CXXMethodDecl* md = mce->getMethodDecl();
+                if (md && is_std_record_named(md->getParent(), "reference_wrapper") &&
+                    ((md->getIdentifier() && md->getName() == "get") ||
+                     isa<CXXConversionDecl>(md))) {
+                    e = mce->getImplicitObjectArgument();
+                    continue;
+                }
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (const FunctionDecl* fn = call->getDirectCallee();
+                    fn && fn->getIdentifier() &&
+                    (fn->getName() == "addressof" || fn->getName() == "move" ||
+                     fn->getName() == "forward") &&
+                    is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                    e = call->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() >= 1) {
+                    e = ctor->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+                if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                    e = sem->getInit(0);
+                    continue;
+                }
+            }
+            break;
+        }
+        return e;
+    };
+
+    int64_t ptr_offset = 0;
+    bool has_unknown_ptr_offset = false;
+    auto push_index_or_wildcard = [&](int64_t idx, bool unknown) {
+        if (unknown || has_unknown_ptr_offset) {
+            key.path.push_back(ThreadSlotKey::PathStep::make_wildcard());
+            key.has_wildcard = true;
+        } else {
+            key.path.push_back(ThreadSlotKey::PathStep::make_index(idx));
+        }
+        ptr_offset = 0;
+        has_unknown_ptr_offset = false;
+    };
+    auto flush_ptr_offset = [&]() {
+        if (has_unknown_ptr_offset) {
+            key.path.push_back(ThreadSlotKey::PathStep::make_wildcard());
+            key.has_wildcard = true;
+            ptr_offset = 0;
+            has_unknown_ptr_offset = false;
+        } else if (ptr_offset != 0) {
+            key.path.push_back(ThreadSlotKey::PathStep::make_index(ptr_offset));
+            ptr_offset = 0;
+        }
+    };
+    auto merge_resolved = [&](ThreadSlotKey resolved) -> bool {
+        if (!resolved.is_valid()) return false;
+        if (has_unknown_ptr_offset) {
+            if (!resolved.path.empty() && resolved.path.front().field == nullptr) {
+                resolved.path.front() = ThreadSlotKey::PathStep::make_wildcard();
+                resolved.has_wildcard = true;
+            } else {
+                key.path.push_back(ThreadSlotKey::PathStep::make_wildcard());
+                key.has_wildcard = true;
+            }
+            ptr_offset = 0;
+            has_unknown_ptr_offset = false;
+        } else if (ptr_offset != 0) {
+            if (!resolved.path.empty() && resolved.path.front().field == nullptr) {
+                if (!resolved.path.front().is_wildcard) {
+                    int64_t sum = 0;
+                    if (__builtin_add_overflow(resolved.path.front().index, ptr_offset, &sum)) {
+                        return false;
+                    }
+                    resolved.path.front().index = sum;
+                    if (sum == 0 && resolved.path.size() == 1 && resolved.base_var &&
+                        resolved.base_var->getType()->isPointerType()) {
+                        resolved.path.clear();
+                    }
+                }
+            } else {
+                key.path.push_back(ThreadSlotKey::PathStep::make_index(ptr_offset));
+            }
+            ptr_offset = 0;
+        }
+        for (const ThreadSlotKey::PathStep& step : resolved.path) {
+            key.path.push_back(step);
+        }
+        key.has_wildcard |= resolved.has_wildcard;
+        key.base_var = resolved.base_var;
+        key.base_this = resolved.base_this;
+        return true;
+    };
+
+    while (expr) {
+        expr = unwrap_keep_decay(expr);
+        if (!expr) return {};
+
+        if (const auto* ice = dyn_cast<ImplicitCastExpr>(expr);
+            ice && ice->getCastKind() == CK_ArrayToPointerDecay) {
+            push_index_or_wildcard(ptr_offset, /*unknown=*/false);
+            expr = ice->getSubExpr();
+            continue;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(expr)) {
+            int64_t idx = 0;
+            const bool is_const = extract_constant_index(ctx, ase->getIdx(), idx);
+            const Expr* base = unwrap_keep_decay(ase->getBase());
+            if (!base) return {};
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(base);
+                ice && ice->getCastKind() == CK_ArrayToPointerDecay) {
+                if (is_const && !has_unknown_ptr_offset) {
+                    int64_t total = 0;
+                    if (__builtin_add_overflow(idx, ptr_offset, &total)) return {};
+                    push_index_or_wildcard(total, /*unknown=*/false);
+                } else {
+                    push_index_or_wildcard(0, /*unknown=*/true);
+                }
+                expr = ice->getSubExpr();
+                continue;
+            }
+            if (is_const && !has_unknown_ptr_offset) {
+                int64_t next_off = 0;
+                if (__builtin_add_overflow(ptr_offset, idx, &next_off)) return {};
+                ptr_offset = next_off;
+            } else {
+                has_unknown_ptr_offset = true;
+                ptr_offset = 0;
+            }
+            expr = base;
+            continue;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(expr);
+            bo && bo->getType()->isPointerType()) {
+            if (bo->getOpcode() == BO_Add) {
+                const Expr* ptr_side = nullptr;
+                const Expr* int_side = nullptr;
+                if (bo->getLHS()->getType()->isPointerType() &&
+                    bo->getRHS()->getType()->isIntegerType()) {
+                    ptr_side = bo->getLHS();
+                    int_side = bo->getRHS();
+                } else if (bo->getRHS()->getType()->isPointerType() &&
+                           bo->getLHS()->getType()->isIntegerType()) {
+                    ptr_side = bo->getRHS();
+                    int_side = bo->getLHS();
+                }
+                if (ptr_side && int_side) {
+                    int64_t delta = 0;
+                    if (!has_unknown_ptr_offset && extract_constant_index(ctx, int_side, delta)) {
+                        int64_t next_off = 0;
+                        if (__builtin_add_overflow(ptr_offset, delta, &next_off)) return {};
+                        ptr_offset = next_off;
+                    } else {
+                        has_unknown_ptr_offset = true;
+                        ptr_offset = 0;
+                    }
+                    expr = ptr_side;
+                    continue;
+                }
+            } else if (bo->getOpcode() == BO_Sub &&
+                       bo->getLHS()->getType()->isPointerType() &&
+                       bo->getRHS()->getType()->isIntegerType()) {
+                int64_t delta = 0;
+                if (!has_unknown_ptr_offset && extract_constant_index(ctx, bo->getRHS(), delta)) {
+                    int64_t next_off = 0;
+                    if (__builtin_sub_overflow(ptr_offset, delta, &next_off)) return {};
+                    ptr_offset = next_off;
+                } else {
+                    has_unknown_ptr_offset = true;
+                    ptr_offset = 0;
+                }
+                expr = bo->getLHS();
+                continue;
+            }
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return {};
+            flush_ptr_offset();
+            key.path.push_back(ThreadSlotKey::PathStep::make_field(fd->getCanonicalDecl()));
+            expr = me->getBase();
+            continue;
+        }
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Subscript && op->getNumArgs() == 2) {
+            const CXXRecordDecl* rd =
+                op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (is_std_array_record(rd)) {
+                int64_t idx = 0;
+                if (!has_unknown_ptr_offset && extract_constant_index(ctx, op->getArg(1), idx)) {
+                    int64_t total = 0;
+                    if (__builtin_add_overflow(idx, ptr_offset, &total)) return {};
+                    push_index_or_wildcard(total, /*unknown=*/false);
+                } else {
+                    push_index_or_wildcard(0, /*unknown=*/true);
+                }
+                expr = op->getArg(0);
+                continue;
+            }
+        }
+
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const CXXMethodDecl* md = mce->getMethodDecl();
+            if (md && is_std_array_record(md->getParent())) {
+                const Expr* obj = mce->getImplicitObjectArgument();
+                if ((md->getOverloadedOperator() == OO_Subscript ||
+                     (md->getIdentifier() && md->getName() == "at")) &&
+                    mce->getNumArgs() == 1) {
+                    int64_t idx = 0;
+                    if (!has_unknown_ptr_offset &&
+                        extract_constant_index(ctx, mce->getArg(0), idx)) {
+                        int64_t total = 0;
+                        if (__builtin_add_overflow(idx, ptr_offset, &total)) return {};
+                        push_index_or_wildcard(total, /*unknown=*/false);
+                    } else {
+                        push_index_or_wildcard(0, /*unknown=*/true);
+                    }
+                    expr = obj;
+                    continue;
+                }
+                if (md->getIdentifier() &&
+                    (md->getName() == "front" || md->getName() == "data" ||
+                     md->getName() == "begin" || md->getName() == "cbegin") &&
+                    mce->getNumArgs() == 0) {
+                    push_index_or_wildcard(ptr_offset, /*unknown=*/false);
+                    expr = obj;
+                    continue;
+                }
+                if (md->getIdentifier() && md->getName() == "back" && mce->getNumArgs() == 0) {
+                    int64_t extent = 0;
+                    if (!obj || !get_std_array_extent(obj->getType(), extent) || extent <= 0) {
+                        return {};
+                    }
+                    if (!has_unknown_ptr_offset) {
+                        int64_t total = 0;
+                        if (__builtin_add_overflow(extent - 1, ptr_offset, &total)) return {};
+                        push_index_or_wildcard(total, /*unknown=*/false);
+                    } else {
+                        push_index_or_wildcard(0, /*unknown=*/true);
+                    }
+                    expr = obj;
+                    continue;
+                }
+                if (md->getIdentifier() &&
+                    (md->getName() == "end" || md->getName() == "cend") &&
+                    mce->getNumArgs() == 0) {
+                    push_index_or_wildcard(0, /*unknown=*/true);
+                    expr = obj;
+                    continue;
+                }
+            }
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                call->getNumArgs() == 1) {
+                const llvm::StringRef name = fn->getName();
+                if (name == "get") {
+                    const CXXRecordDecl* rd =
+                        call->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                    if (is_std_array_record(rd)) {
+                        const TemplateArgumentList* targs = fn->getTemplateSpecializationArgs();
+                        if (!targs || targs->size() < 1 ||
+                            (*targs)[0].getKind() != TemplateArgument::Integral) {
+                            return {};
+                        }
+                        const llvm::APSInt val = (*targs)[0].getAsIntegral();
+                        int64_t idx = 0;
+                        if (val.isSigned()) {
+                            if (!val.isSignedIntN(64)) return {};
+                            idx = val.getExtValue();
+                        } else {
+                            if (!val.isIntN(63)) return {};
+                            idx = static_cast<int64_t>(val.getZExtValue());
+                        }
+                        if (!has_unknown_ptr_offset) {
+                            int64_t total = 0;
+                            if (__builtin_add_overflow(idx, ptr_offset, &total)) return {};
+                            push_index_or_wildcard(total, /*unknown=*/false);
+                        } else {
+                            push_index_or_wildcard(0, /*unknown=*/true);
+                        }
+                        expr = call->getArg(0);
+                        continue;
+                    }
+                }
+                if (name == "data" || name == "begin" || name == "cbegin") {
+                    const QualType aty = call->getArg(0)->getType().getNonReferenceType();
+                    if (aty->isArrayType() || is_std_array_record(aty->getAsCXXRecordDecl())) {
+                        push_index_or_wildcard(ptr_offset, /*unknown=*/false);
+                        expr = call->getArg(0);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        break;
+    }
+
+    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(expr)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (!isa<ParmVarDecl>(vd)) {
+                if (const Expr* init = vd->getAnyInitializer()) {
+                    const QualType vty = vd->getType();
+                    const bool is_ref_alias = vty->isReferenceType();
+                    const bool is_const_ptr_alias =
+                        vty->isPointerType() && vty.isConstQualified();
+                    const bool is_const_rw_alias =
+                        (vd->isConstexpr() || vty.isConstQualified()) &&
+                        !vty.isVolatileQualified() && is_tracked_rw_type(vty);
+                    const bool is_implicit_range_iter =
+                        vd->isImplicit() && !is_ref_alias && !is_const_ptr_alias;
+                    if ((is_ref_alias || is_const_ptr_alias || is_const_rw_alias ||
+                         is_implicit_range_iter) &&
+                        visited.insert(canon).second) {
+                        if (is_implicit_range_iter) {
+                            has_unknown_ptr_offset = true;
+                            ptr_offset = 0;
+                        }
+                        ThreadSlotKey resolved =
+                            extract_thread_key_impl(ctx, init, visited, depth + 1);
+                        visited.erase(canon);
+                        if (resolved.is_valid()) {
+                            if (merge_resolved(std::move(resolved))) return key;
+                            return {};
+                        }
+                    }
+                }
+            }
+            flush_ptr_offset();
+            key.base_var = canon;
+            return key;
+        }
+        return {};
+    }
+    if (isa_and_nonnull<CXXThisExpr>(expr)) {
+        flush_ptr_offset();
+        key.base_this = true;
+        return key;
+    }
+    return {};
+}
+
+ThreadSlotKey extract_thread_key(const ASTContext& ctx, const Expr* expr) {
+    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+    return extract_thread_key_impl(ctx, expr, visited, /*depth=*/0);
+}
+
 // Fallback collector used only if CFG construction fails or exceeds the block cap.
 class DetachedThreadFallbackCollector : public RecursiveASTVisitor<DetachedThreadFallbackCollector> {
     const ASTContext& ctx;
-    llvm::SmallPtrSet<const VarDecl*, 8> detached_vars;
+    std::set<ThreadSlotKey> detached_keys;
     llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors;
-    llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXConstructExpr*, 2>> var_ctors;
+    std::map<ThreadSlotKey, llvm::SmallVector<const CXXConstructExpr*, 2>> var_ctors;
     llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
     llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
 
@@ -2700,23 +3595,57 @@ public:
         return RecursiveASTVisitor<DetachedThreadFallbackCollector>::TraverseIfStmt(s);
     }
 
+    void record_member_init(const FieldDecl* fd, const Expr* init) {
+        if (!fd || !init || fd->getType()->isReferenceType()) return;
+        llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+        root_path.push_back(ThreadSlotKey::PathStep::make_field(fd->getCanonicalDecl()));
+        for_each_thread_subobject_init(
+            init, root_path,
+            [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>& rpath,
+                const Expr* elem_init) {
+                if (const CXXConstructExpr* ctor = find_thread_ctor(elem_init)) {
+                    ThreadSlotKey fkey;
+                    fkey.base_this = true;
+                    fkey.path.assign(rpath.rbegin(), rpath.rend());
+                    var_ctors[fkey].push_back(ctor);
+                }
+            });
+    }
+
     bool VisitVarDecl(const VarDecl* vd) {
-        if (!vd || !vd->hasInit()) return true;
-        if (const CXXConstructExpr* ctor = find_thread_ctor(vd->getInit())) {
-            var_ctors[vd->getCanonicalDecl()].push_back(ctor);
+        if (!vd || !vd->hasInit() || vd->getType()->isReferenceType()) return true;
+        if (is_std_thread_type(vd->getType())) {
+            if (const CXXConstructExpr* ctor = find_thread_ctor(vd->getInit())) {
+                ThreadSlotKey key;
+                key.base_var = vd->getCanonicalDecl();
+                var_ctors[key].push_back(ctor);
+            }
+            return true;
         }
+        llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+        for_each_thread_subobject_init(
+            vd->getInit(), root_path,
+            [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>& rpath,
+                const Expr* elem_init) {
+                if (const CXXConstructExpr* ctor = find_thread_ctor(elem_init)) {
+                    ThreadSlotKey fkey;
+                    fkey.base_var = vd->getCanonicalDecl();
+                    fkey.path.assign(rpath.rbegin(), rpath.rend());
+                    var_ctors[fkey].push_back(ctor);
+                }
+            });
         return true;
     }
 
     bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* op) {
-        if (!op || op->getOperator() != OO_Equal || op->getNumArgs() != 2) return true;
-        const Expr* lhs = strip_wrappers(op->getArg(0));
-        const auto* dre = dyn_cast_or_null<DeclRefExpr>(lhs);
-        if (!dre) return true;
-        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
-        if (!vd) return true;
+        if (!op || op->getOperator() != OO_Equal || op->getNumArgs() != 2 ||
+            !is_std_thread_type(op->getArg(0)->getType())) {
+            return true;
+        }
+        ThreadSlotKey lhs_key = extract_thread_key(ctx, op->getArg(0));
+        if (!lhs_key.is_valid()) return true;
         if (const CXXConstructExpr* ctor = find_thread_ctor(op->getArg(1))) {
-            var_ctors[vd->getCanonicalDecl()].push_back(ctor);
+            var_ctors[lhs_key].push_back(ctor);
         }
         return true;
     }
@@ -2725,22 +3654,16 @@ public:
                                 llvm::SmallPtrSetImpl<const VarDecl*>& visited,
                                 unsigned depth = 0) {
         if (!e || depth > 16) return;
+        const Expr* orig_e = e;
+        const Expr* ref_inner = nullptr;
+        if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+            mark_detached_receiver(ref_inner, visited, depth + 1);
+            return;
+        }
         e = strip_wrappers(e);
         if (!e) return;
         if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
             mark_detached_receiver(fce->getSubExpr(), visited, depth + 1);
-            return;
-        }
-        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
-                mark_detached_receiver(uo->getSubExpr(), visited, depth + 1);
-            }
-            return;
-        }
-        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-            if (bo->getOpcode() == BO_Comma) {
-                mark_detached_receiver(bo->getRHS(), visited, depth + 1);
-            }
             return;
         }
         if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
@@ -2748,9 +3671,8 @@ public:
             mark_detached_receiver(co->getFalseExpr(), visited, depth + 1);
             return;
         }
-        const Expr* ref_inner = nullptr;
-        if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
-            mark_detached_receiver(ref_inner, visited, depth + 1);
+        if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+            mark_detached_receiver(bo->getRHS(), visited, depth + 1);
             return;
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
@@ -2787,23 +3709,13 @@ public:
                 return;
             }
         }
-        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
-                const VarDecl* canon = vd->getCanonicalDecl();
-                const QualType vty = vd->getType();
-                const bool is_alias_var =
-                    !isa<ParmVarDecl>(vd) && vd->getAnyInitializer() &&
-                    (vty->isReferenceType() ||
-                     (vty->isPointerType() && vty.isConstQualified()) ||
-                     (is_tracked_rw_type(vty) &&
-                      (vd->isConstexpr() || vty.isConstQualified())));
-                if (is_alias_var && visited.insert(canon).second) {
-                    mark_detached_receiver(vd->getAnyInitializer(), visited, depth + 1);
-                    visited.erase(canon);
-                    return;
-                }
-                detached_vars.insert(canon);
-            }
+        if (ThreadSlotKey key = extract_thread_key(ctx, orig_e); key.is_valid()) {
+            detached_keys.insert(std::move(key));
+            return;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e);
+            uo && (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref)) {
+            mark_detached_receiver(uo->getSubExpr(), visited, depth + 1);
             return;
         }
         if (const CXXConstructExpr* ctor = find_thread_ctor(e)) {
@@ -2822,11 +3734,13 @@ public:
     }
 
     void finalize() {
-        for (const VarDecl* vd : detached_vars) {
-            auto it = var_ctors.find(vd);
-            if (it == var_ctors.end()) continue;
-            for (const CXXConstructExpr* ctor : it->second) {
-                detached_ctors.insert(ctor);
+        for (const ThreadSlotKey& dk : detached_keys) {
+            for (const auto& [k, ctors] : var_ctors) {
+                if (dk.unifies_with(k)) {
+                    for (const CXXConstructExpr* ctor : ctors) {
+                        detached_ctors.insert(ctor);
+                    }
+                }
             }
         }
     }
@@ -3833,34 +4747,6 @@ struct MutexKey {
         return path < other.path;
     }
 };
-
-bool get_std_array_extent(QualType ty, int64_t& out) {
-    if (ty.isNull()) return false;
-    ty = ty.getNonReferenceType();
-    if (ty->isPointerType()) ty = ty->getPointeeType();
-    const auto* ctsd = dyn_cast_or_null<ClassTemplateSpecializationDecl>(ty->getAsCXXRecordDecl());
-    if (!ctsd || !is_std_array_record(ctsd)) return false;
-    const TemplateArgumentList& args = ctsd->getTemplateArgs();
-    if (args.size() < 2 || args[1].getKind() != TemplateArgument::Integral) return false;
-    const llvm::APSInt val = args[1].getAsIntegral();
-    if (val.isNegative() || !val.isIntN(63)) return false;
-    out = static_cast<int64_t>(val.getZExtValue());
-    return true;
-}
-
-bool extract_constant_index(const ASTContext& ctx, const Expr* e, int64_t& out) {
-    if (!e || e->isTypeDependent() || e->isValueDependent()) return false;
-    std::optional<llvm::APSInt> val = e->getIntegerConstantExpr(ctx);
-    if (!val) return false;
-    if (val->isSigned()) {
-        if (!val->isSignedIntN(64)) return false;
-        out = val->getExtValue();
-        return true;
-    }
-    if (!val->isIntN(63)) return false;
-    out = static_cast<int64_t>(val->getZExtValue());
-    return true;
-}
 
 struct LockVal {
     static constexpr uint8_t MaxExactDepth = 62;
@@ -6206,7 +7092,7 @@ bool extract_try_lock_guard(
 
 struct ThreadCfgState {
     bool initialized = false;
-    std::map<MutexKey, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> var_ctors;
+    std::map<ThreadSlotKey, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> var_ctors;
 
     bool join_from(const ThreadCfgState& other) {
         if (!other.initialized) return false;
@@ -6230,7 +7116,7 @@ struct ThreadCfgState {
 
 struct ThreadRhsInfo {
     llvm::SmallPtrSet<const CXXConstructExpr*, 4> ctors;
-    llvm::SmallVector<MutexKey, 2> definite_keys;
+    llvm::SmallVector<ThreadSlotKey, 2> definite_keys;
 };
 
 void record_thread_rhs_ctors(const Expr* e,
@@ -6319,6 +7205,7 @@ void extract_thread_rhs(const ASTContext& ctx,
                         bool is_conditional = false,
                         unsigned depth = 0) {
     if (!e || depth > 16) return;
+    const Expr* orig_e = e;
     const Expr* ref_inner = nullptr;
     if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
         extract_thread_rhs(ctx, ref_inner, state, out, is_conditional, depth + 1);
@@ -6330,17 +7217,10 @@ void extract_thread_rhs(const ASTContext& ctx,
         extract_thread_rhs(ctx, fce->getSubExpr(), state, out, is_conditional, depth + 1);
         return;
     }
-    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
-        if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
-            extract_thread_rhs(ctx, uo->getSubExpr(), state, out, is_conditional, depth + 1);
-        }
-        return;
-    }
-    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
-        if (op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
-            is_std_thread_type(op->getArg(0)->getType())) {
-            extract_thread_rhs(ctx, op->getArg(0), state, out, is_conditional, depth + 1);
-        }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e);
+        op && op->getOperator() == OO_Equal && op->getNumArgs() == 2 &&
+        is_std_thread_type(op->getArg(0)->getType())) {
+        extract_thread_rhs(ctx, op->getArg(0), state, out, is_conditional, depth + 1);
         return;
     }
     if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
@@ -6359,18 +7239,16 @@ void extract_thread_rhs(const ASTContext& ctx,
              fn->getName() == "addressof") &&
             is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
             extract_thread_rhs(ctx, call->getArg(0), state, out, is_conditional, depth + 1);
+            return;
         }
-        return;
     }
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
         extract_thread_rhs(ctx, co->getTrueExpr(), state, out, /*is_conditional=*/true, depth + 1);
         extract_thread_rhs(ctx, co->getFalseExpr(), state, out, /*is_conditional=*/true, depth + 1);
         return;
     }
-    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
-        if (bo->getOpcode() == BO_Comma) {
-            extract_thread_rhs(ctx, bo->getRHS(), state, out, is_conditional, depth + 1);
-        }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        extract_thread_rhs(ctx, bo->getRHS(), state, out, is_conditional, depth + 1);
         return;
     }
     if (const auto* ile = dyn_cast<InitListExpr>(e)) {
@@ -6410,21 +7288,44 @@ void extract_thread_rhs(const ASTContext& ctx,
             }
         }
     }
-    MutexKey key = extract_mutex_key(ctx, e);
+    ThreadSlotKey key = extract_thread_key(ctx, orig_e);
     if (key.is_valid()) {
-        if (auto it = state.var_ctors.find(key); it != state.var_ctors.end()) {
-            for (const CXXConstructExpr* c : it->second) {
-                out.ctors.insert(c);
+        if (key.is_exact()) {
+            if (auto it = state.var_ctors.find(key); it != state.var_ctors.end()) {
+                for (const CXXConstructExpr* c : it->second) {
+                    out.ctors.insert(c);
+                }
+            }
+            for (const auto& [k, ctors] : state.var_ctors) {
+                if (k.has_wildcard && key.unifies_with(k)) {
+                    for (const CXXConstructExpr* c : ctors) {
+                        out.ctors.insert(c);
+                    }
+                }
+            }
+            if (!is_conditional) {
+                out.definite_keys.push_back(std::move(key));
+            }
+        } else {
+            for (const auto& [k, ctors] : state.var_ctors) {
+                if (key.unifies_with(k)) {
+                    for (const CXXConstructExpr* c : ctors) {
+                        out.ctors.insert(c);
+                    }
+                }
             }
         }
-        if (!is_conditional) {
-            out.definite_keys.push_back(std::move(key));
-        }
+        return;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e);
+        uo && (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref)) {
+        extract_thread_rhs(ctx, uo->getSubExpr(), state, out, is_conditional, depth + 1);
     }
 }
 
-MutexKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned depth = 0) {
+ThreadSlotKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned depth = 0) {
     if (!e || depth > 16) return {};
+    const Expr* orig_e = e;
     const Expr* ref_inner = nullptr;
     if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
         return extract_thread_lhs_key(ctx, ref_inner, depth + 1);
@@ -6478,7 +7379,7 @@ MutexKey extract_thread_lhs_key(const ASTContext& ctx, const Expr* e, unsigned d
             }
         }
     }
-    return extract_mutex_key(ctx, e);
+    return extract_thread_key(ctx, orig_e);
 }
 
 void collect_sub_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
@@ -6511,26 +7412,38 @@ void collect_unevaluated_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) 
     }
 }
 
-void swap_thread_keys(ThreadCfgState& state, const MutexKey& k1, const MutexKey& k2) {
-    if (k1.is_valid() && k2.is_valid()) {
+void swap_thread_keys(ThreadCfgState& state, const ThreadSlotKey& k1, const ThreadSlotKey& k2) {
+    auto collect_matching = [&](const ThreadSlotKey& pat) {
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> out;
+        for (const auto& [k, ctors] : state.var_ctors) {
+            if (pat.unifies_with(k)) {
+                for (const CXXConstructExpr* c : ctors) out.insert(c);
+            }
+        }
+        return out;
+    };
+    if (k1.is_exact() && k2.is_exact()) {
         if (k1 == k2) return;
-        auto it1 = state.var_ctors.find(k1);
-        auto it2 = state.var_ctors.find(k2);
-        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v1;
-        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v2;
-        if (it1 != state.var_ctors.end()) {
-            v1 = std::move(it1->second);
-            state.var_ctors.erase(it1);
-        }
-        if (it2 != state.var_ctors.end()) {
-            v2 = std::move(it2->second);
-            state.var_ctors.erase(it2);
-        }
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v1 = collect_matching(k1);
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v2 = collect_matching(k2);
+        state.var_ctors.erase(k1);
+        state.var_ctors.erase(k2);
         if (!v2.empty()) state.var_ctors[k1] = std::move(v2);
         if (!v1.empty()) state.var_ctors[k2] = std::move(v1);
-    } else if (k1.is_valid()) {
+    } else if (k1.is_valid() && k2.is_valid()) {
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v1 = collect_matching(k1);
+        llvm::SmallPtrSet<const CXXConstructExpr*, 4> v2 = collect_matching(k2);
+        if (!v2.empty()) {
+            auto& dst1 = state.var_ctors[k1];
+            for (const CXXConstructExpr* c : v2) dst1.insert(c);
+        }
+        if (!v1.empty()) {
+            auto& dst2 = state.var_ctors[k2];
+            for (const CXXConstructExpr* c : v1) dst2.insert(c);
+        }
+    } else if (k1.is_exact()) {
         state.var_ctors.erase(k1);
-    } else if (k2.is_valid()) {
+    } else if (k2.is_exact()) {
         state.var_ctors.erase(k2);
     }
 }
@@ -13820,7 +14733,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 if (vd->getType()->isReferenceType()) continue;
                 if (is_std_thread_type(vd->getType())) {
-                    MutexKey key;
+                    ThreadSlotKey key;
                     key.base_var = vd->getCanonicalDecl();
                     if (!init) {
                         state.var_ctors.erase(key);
@@ -13828,7 +14741,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     ThreadRhsInfo rhs;
                     extract_thread_rhs(context, init, state, rhs);
-                    for (const MutexKey& moved : rhs.definite_keys) {
+                    for (const ThreadSlotKey& moved : rhs.definite_keys) {
                         state.var_ctors.erase(moved);
                     }
                     if (!rhs.ctors.empty()) {
@@ -13837,43 +14750,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.var_ctors.erase(key);
                     }
                 } else if (init) {
-                    // Handle aggregate initialization of structs containing std::thread fields.
-                    const Expr* stripped = strip_wrappers(init);
-                    if (const auto* ile = dyn_cast_or_null<InitListExpr>(stripped)) {
-                        const InitListExpr* sem =
-                            ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                        if (sem) {
-                            if (const RecordDecl* rd = sem->getType()->getAsRecordDecl();
-                                rd && !rd->isUnion()) {
-                                unsigned idx = 0;
-                                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
-                                    idx += cxx_rd->getNumBases();
-                                }
-                                for (const FieldDecl* fd : rd->fields()) {
-                                    if (fd->isUnnamedBitField()) continue;
-                                    if (idx >= sem->getNumInits()) break;
-                                    if (is_std_thread_type(fd->getType()) &&
-                                        !fd->getType()->isReferenceType()) {
-                                        MutexKey fkey;
-                                        fkey.base_var = vd->getCanonicalDecl();
-                                        fkey.path.push_back(
-                                            MutexKey::PathStep::make_field(fd->getCanonicalDecl()));
-                                        ThreadRhsInfo rhs;
-                                        extract_thread_rhs(context, sem->getInit(idx), state, rhs);
-                                        for (const MutexKey& moved : rhs.definite_keys) {
-                                            state.var_ctors.erase(moved);
-                                        }
-                                        if (!rhs.ctors.empty()) {
-                                            state.var_ctors[fkey] = std::move(rhs.ctors);
-                                        } else {
-                                            state.var_ctors.erase(fkey);
-                                        }
-                                    }
-                                    ++idx;
-                                }
+                    // Handle aggregate, C-array, and std::array initialization of
+                    // objects containing std::thread / std::jthread subobjects.
+                    llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+                    for_each_thread_subobject_init(
+                        init, root_path,
+                        [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>& rpath,
+                            const Expr* elem_init) {
+                            ThreadSlotKey fkey;
+                            fkey.base_var = vd->getCanonicalDecl();
+                            fkey.path.assign(rpath.rbegin(), rpath.rend());
+                            ThreadRhsInfo rhs;
+                            extract_thread_rhs(context, elem_init, state, rhs);
+                            for (const ThreadSlotKey& moved : rhs.definite_keys) {
+                                state.var_ctors.erase(moved);
                             }
-                        }
-                    }
+                            if (!rhs.ctors.empty()) {
+                                state.var_ctors[fkey] = std::move(rhs.ctors);
+                            } else {
+                                state.var_ctors.erase(fkey);
+                            }
+                        });
                 }
             }
             return;
@@ -13886,17 +14783,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                              unevaluated_stmts, false);
             eval_thread_stmt(op->getArg(0), state, handled_ctors, collect, cfg_stmts,
                              unevaluated_stmts, false);
-            MutexKey lhs_key = extract_thread_lhs_key(context, op->getArg(0));
+            ThreadSlotKey lhs_key = extract_thread_lhs_key(context, op->getArg(0));
             ThreadRhsInfo rhs;
             extract_thread_rhs(context, op->getArg(1), state, rhs);
-            for (const MutexKey& moved : rhs.definite_keys) {
+            for (const ThreadSlotKey& moved : rhs.definite_keys) {
                 state.var_ctors.erase(moved);
             }
             if (lhs_key.is_valid()) {
-                if (!rhs.ctors.empty()) {
-                    state.var_ctors[lhs_key] = std::move(rhs.ctors);
-                } else {
-                    state.var_ctors.erase(lhs_key);
+                if (lhs_key.is_exact()) {
+                    if (!rhs.ctors.empty()) {
+                        state.var_ctors[lhs_key] = std::move(rhs.ctors);
+                    } else {
+                        state.var_ctors.erase(lhs_key);
+                    }
+                } else if (!rhs.ctors.empty()) {
+                    auto& dst = state.var_ctors[lhs_key];
+                    for (const CXXConstructExpr* c : rhs.ctors) {
+                        dst.insert(c);
+                    }
                 }
             }
             return;
@@ -13913,7 +14817,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 is_std_thread_record(cd->getParent()) && ctor->getNumArgs() == 1) {
                 ThreadRhsInfo rhs;
                 extract_thread_rhs(context, ctor->getArg(0), state, rhs);
-                for (const MutexKey& moved : rhs.definite_keys) {
+                for (const ThreadSlotKey& moved : rhs.definite_keys) {
                     state.var_ctors.erase(moved);
                 }
             }
@@ -13952,18 +14856,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             detached_thread_ctors.insert(c);
                         }
                     }
-                    for (const MutexKey& k : obj.definite_keys) {
+                    for (const ThreadSlotKey& k : obj.definite_keys) {
                         state.var_ctors.erase(k);
                     }
                 } else if (name == "join") {
                     ThreadRhsInfo obj;
                     extract_thread_rhs(context, resolved.receiver, state, obj);
-                    for (const MutexKey& k : obj.definite_keys) {
+                    for (const ThreadSlotKey& k : obj.definite_keys) {
                         state.var_ctors.erase(k);
                     }
                 } else if (name == "swap" && resolved.swap_arg) {
-                    MutexKey k1 = extract_thread_lhs_key(context, resolved.receiver);
-                    MutexKey k2 = extract_thread_lhs_key(context, resolved.swap_arg);
+                    ThreadSlotKey k1 = extract_thread_lhs_key(context, resolved.receiver);
+                    ThreadSlotKey k2 = extract_thread_lhs_key(context, resolved.swap_arg);
                     swap_thread_keys(state, k1, k2);
                 }
                 return;
@@ -13973,8 +14877,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() == 2 &&
                 is_std_thread_type(call->getArg(0)->getType()) &&
                 is_std_thread_type(call->getArg(1)->getType())) {
-                MutexKey k1 = extract_thread_lhs_key(context, call->getArg(0));
-                MutexKey k2 = extract_thread_lhs_key(context, call->getArg(1));
+                ThreadSlotKey k1 = extract_thread_lhs_key(context, call->getArg(0));
+                ThreadSlotKey k2 = extract_thread_lhs_key(context, call->getArg(1));
                 swap_thread_keys(state, k1, k2);
             }
             return;
@@ -14003,21 +14907,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     eval_thread_stmt(init_expr, cur, handled_ctors, collect, cfg_stmts,
                                      unevaluated_stmts, false);
                     if (const FieldDecl* fd = ci->getMember();
-                        fd && is_std_thread_type(fd->getType()) &&
-                        !fd->getType()->isReferenceType()) {
-                        MutexKey fkey;
-                        fkey.base_this = true;
-                        fkey.path.push_back(
-                            MutexKey::PathStep::make_field(fd->getCanonicalDecl()));
-                        ThreadRhsInfo rhs;
-                        extract_thread_rhs(context, init_expr, cur, rhs);
-                        for (const MutexKey& moved : rhs.definite_keys) {
-                            cur.var_ctors.erase(moved);
-                        }
-                        if (!rhs.ctors.empty()) {
-                            cur.var_ctors[fkey] = std::move(rhs.ctors);
+                        fd && !fd->getType()->isReferenceType()) {
+                        if (is_std_thread_type(fd->getType())) {
+                            ThreadSlotKey fkey;
+                            fkey.base_this = true;
+                            fkey.path.push_back(
+                                ThreadSlotKey::PathStep::make_field(fd->getCanonicalDecl()));
+                            ThreadRhsInfo rhs;
+                            extract_thread_rhs(context, init_expr, cur, rhs);
+                            for (const ThreadSlotKey& moved : rhs.definite_keys) {
+                                cur.var_ctors.erase(moved);
+                            }
+                            if (!rhs.ctors.empty()) {
+                                cur.var_ctors[fkey] = std::move(rhs.ctors);
+                            } else {
+                                cur.var_ctors.erase(fkey);
+                            }
                         } else {
-                            cur.var_ctors.erase(fkey);
+                            llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+                            root_path.push_back(
+                                ThreadSlotKey::PathStep::make_field(fd->getCanonicalDecl()));
+                            for_each_thread_subobject_init(
+                                init_expr, root_path,
+                                [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>& rpath,
+                                    const Expr* elem_init) {
+                                    ThreadSlotKey fkey;
+                                    fkey.base_this = true;
+                                    fkey.path.assign(rpath.rbegin(), rpath.rend());
+                                    ThreadRhsInfo rhs;
+                                    extract_thread_rhs(context, elem_init, cur, rhs);
+                                    for (const ThreadSlotKey& moved : rhs.definite_keys) {
+                                        cur.var_ctors.erase(moved);
+                                    }
+                                    if (!rhs.ctors.empty()) {
+                                        cur.var_ctors[fkey] = std::move(rhs.ctors);
+                                    } else {
+                                        cur.var_ctors.erase(fkey);
+                                    }
+                                });
                         }
                     }
                 }
@@ -14066,6 +14993,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
                 for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
                     if (ci && ci->getInit()) {
+                        fallback.record_member_init(ci->getMember(), ci->getInit());
                         fallback.TraverseStmt(const_cast<Expr*>(ci->getInit()));
                     }
                 }
@@ -14127,29 +15055,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             if (!vd || !vd->getInit() || vd->getType()->isReferenceType()) continue;
                             if (is_std_thread_type(vd->getType())) {
                                 record_thread_rhs_ctors(vd->getInit(), handled_ctors);
-                            } else if (const auto* ile = dyn_cast_or_null<InitListExpr>(
-                                           strip_wrappers(vd->getInit()))) {
-                                const InitListExpr* sem =
-                                    ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                                if (sem) {
-                                    if (const RecordDecl* rd = sem->getType()->getAsRecordDecl();
-                                        rd && !rd->isUnion()) {
-                                        unsigned idx = 0;
-                                        if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
-                                            idx += cxx_rd->getNumBases();
-                                        }
-                                        for (const FieldDecl* fd : rd->fields()) {
-                                            if (fd->isUnnamedBitField()) continue;
-                                            if (idx >= sem->getNumInits()) break;
-                                            if (is_std_thread_type(fd->getType()) &&
-                                                !fd->getType()->isReferenceType()) {
-                                                record_thread_rhs_ctors(sem->getInit(idx),
-                                                                        handled_ctors);
-                                            }
-                                            ++idx;
-                                        }
-                                    }
-                                }
+                            } else {
+                                llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+                                for_each_thread_subobject_init(
+                                    vd->getInit(), root_path,
+                                    [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>&,
+                                        const Expr* elem_init) {
+                                        record_thread_rhs_ctors(elem_init, handled_ctors);
+                                    });
                             }
                         }
                     } else if (const auto* op = dyn_cast<CXXOperatorCallExpr>(st);
@@ -14167,9 +15080,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
                     if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
                         if (const FieldDecl* fd = ci->getMember();
-                            fd && ci->getInit() && is_std_thread_type(fd->getType()) &&
-                            !fd->getType()->isReferenceType()) {
-                            record_thread_rhs_ctors(ci->getInit(), handled_ctors);
+                            fd && ci->getInit() && !fd->getType()->isReferenceType()) {
+                            if (is_std_thread_type(fd->getType())) {
+                                record_thread_rhs_ctors(ci->getInit(), handled_ctors);
+                            } else {
+                                llvm::SmallVector<ThreadSlotKey::PathStep, 4> root_path;
+                                for_each_thread_subobject_init(
+                                    ci->getInit(), root_path,
+                                    [&](const llvm::SmallVectorImpl<ThreadSlotKey::PathStep>&,
+                                        const Expr* elem_init) {
+                                        record_thread_rhs_ctors(elem_init, handled_ctors);
+                                    });
+                            }
                         }
                     }
                 }
@@ -14361,12 +15283,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!slot.valid()) return;
         const QualType ty = slot_ty.isNull() ? slot.var->getType().getNonReferenceType()
                                              : slot_ty.getNonReferenceType();
-        if (slot.fields.empty() && !slot.is_weak && is_tracked_ptr_type(slot.var->getType())) {
+        if (slot.fields.empty() && is_tracked_ptr_type(slot.var->getType())) {
             state.ptr_prov[slot.var] = state.ptr_prov.lookup(slot.var) || add_local;
             state.ptr_to_var.erase(slot.var);
             return;
         }
-        if (slot.fields.empty() && !slot.is_weak && is_tracked_rw_type(slot.var->getType())) {
+        if (slot.fields.empty() && is_tracked_rw_type(slot.var->getType())) {
             state.rw_prov[slot.var] = state.rw_prov.lookup(slot.var) || add_local;
             return;
         }
@@ -14724,15 +15646,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     bool unknown_deref = false;
                     TrackedSlot target = resolve_tracked_slot(bo->getLHS(), state, unknown_deref);
                     if (target.valid()) {
-                        if (target.fields.empty() && !target.is_weak &&
-                            is_tracked_ptr_type(target.var->getType())) {
-                            state.ptr_prov[target.var] = rhs_local;
-                            if (TrackedSlot addr_target =
-                                    resolve_addr_of_tracked_slot(bo->getRHS(), state);
-                                addr_target.valid()) {
-                                state.addr_taken.insert(addr_target.var);
-                                state.ptr_to_var[target.var] = std::move(addr_target);
+                        if (target.fields.empty() && is_tracked_ptr_type(target.var->getType())) {
+                            if (!target.is_weak) {
+                                state.ptr_prov[target.var] = rhs_local;
+                                if (TrackedSlot addr_target =
+                                        resolve_addr_of_tracked_slot(bo->getRHS(), state);
+                                    addr_target.valid()) {
+                                    state.addr_taken.insert(addr_target.var);
+                                    state.ptr_to_var[target.var] = std::move(addr_target);
+                                } else {
+                                    state.ptr_to_var.erase(target.var);
+                                }
                             } else {
+                                if (rhs_local) state.ptr_prov[target.var] = true;
                                 state.ptr_to_var.erase(target.var);
                             }
                         } else {
@@ -14787,9 +15713,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 bool unknown_deref = false;
                 TrackedSlot target = resolve_tracked_slot(op->getArg(0), state, unknown_deref);
                 if (target.valid()) {
-                    if (target.fields.empty() && !target.is_weak &&
-                        is_tracked_rw_type(target.var->getType())) {
-                        state.rw_prov[target.var] = rhs_local;
+                    if (target.fields.empty() && is_tracked_rw_type(target.var->getType())) {
+                        if (!target.is_weak) {
+                            state.rw_prov[target.var] = rhs_local;
+                        } else if (rhs_local) {
+                            state.rw_prov[target.var] = true;
+                        }
                     } else {
                         state.update_agg_field_bool(target, rhs_local);
                     }
@@ -14957,6 +15886,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.ptr_prov[t0.var] = v1;
                                 if (p1.valid()) state.ptr_to_var[t0.var] = p1;
                                 else state.ptr_to_var.erase(t0.var);
+                            } else if (t0.fields.empty() && is_tracked_ptr_type(t0.var->getType())) {
+                                if (v1) state.ptr_prov[t0.var] = true;
+                                state.ptr_to_var.erase(t0.var);
                             } else {
                                 state.update_agg_field_bool(t0, v1);
                             }
@@ -14966,6 +15898,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.ptr_prov[t1.var] = v0;
                                 if (p0.valid()) state.ptr_to_var[t1.var] = p0;
                                 else state.ptr_to_var.erase(t1.var);
+                            } else if (t1.fields.empty() && is_tracked_ptr_type(t1.var->getType())) {
+                                if (v0) state.ptr_prov[t1.var] = true;
+                                state.ptr_to_var.erase(t1.var);
                             } else {
                                 state.update_agg_field_bool(t1, v0);
                             }
@@ -14982,17 +15917,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, u0);
                         TrackedSlot t1 = resolve_tracked_slot(a1, state, u1);
                         if (t0.valid()) {
-                            if (t0.fields.empty() && !t0.is_weak &&
-                                is_tracked_rw_type(t0.var->getType())) {
-                                state.rw_prov[t0.var] = v1;
+                            if (t0.fields.empty() && is_tracked_rw_type(t0.var->getType())) {
+                                if (!t0.is_weak) state.rw_prov[t0.var] = v1;
+                                else if (v1) state.rw_prov[t0.var] = true;
                             } else {
                                 state.update_agg_field_bool(t0, v1);
                             }
                         }
                         if (t1.valid()) {
-                            if (t1.fields.empty() && !t1.is_weak &&
-                                is_tracked_rw_type(t1.var->getType())) {
-                                state.rw_prov[t1.var] = v0;
+                            if (t1.fields.empty() && is_tracked_rw_type(t1.var->getType())) {
+                                if (!t1.is_weak) state.rw_prov[t1.var] = v0;
+                                else if (v0) state.rw_prov[t1.var] = true;
                             } else {
                                 state.update_agg_field_bool(t1, v0);
                             }
@@ -15022,15 +15957,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         bool unknown_deref = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, unknown_deref);
                         if (t0.valid()) {
-                            if (t0.fields.empty() && !t0.is_weak &&
-                                is_tracked_ptr_type(t0.var->getType())) {
-                                state.ptr_prov[t0.var] = new_val;
-                                if (TrackedSlot addr_target =
-                                        resolve_addr_of_tracked_slot(a1, state);
-                                    addr_target.valid()) {
-                                    state.addr_taken.insert(addr_target.var);
-                                    state.ptr_to_var[t0.var] = std::move(addr_target);
+                            if (t0.fields.empty() && is_tracked_ptr_type(t0.var->getType())) {
+                                if (!t0.is_weak) {
+                                    state.ptr_prov[t0.var] = new_val;
+                                    if (TrackedSlot addr_target =
+                                            resolve_addr_of_tracked_slot(a1, state);
+                                        addr_target.valid()) {
+                                        state.addr_taken.insert(addr_target.var);
+                                        state.ptr_to_var[t0.var] = std::move(addr_target);
+                                    } else {
+                                        state.ptr_to_var.erase(t0.var);
+                                    }
                                 } else {
+                                    if (new_val) state.ptr_prov[t0.var] = true;
                                     state.ptr_to_var.erase(t0.var);
                                 }
                             } else {
@@ -15057,9 +15996,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         bool unknown_deref = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, unknown_deref);
                         if (t0.valid()) {
-                            if (t0.fields.empty() && !t0.is_weak &&
-                                is_tracked_rw_type(t0.var->getType())) {
-                                state.rw_prov[t0.var] = new_val;
+                            if (t0.fields.empty() && is_tracked_rw_type(t0.var->getType())) {
+                                if (!t0.is_weak) state.rw_prov[t0.var] = new_val;
+                                else if (new_val) state.rw_prov[t0.var] = true;
                             } else {
                                 state.update_agg_field_bool(t0, new_val);
                             }

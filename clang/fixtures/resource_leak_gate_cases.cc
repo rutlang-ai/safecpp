@@ -6201,3 +6201,441 @@ void bad_ctor_arg_body_effects() {
         }
     }
 }
+
+// ============================================================================
+// Round 18: Locally stored lambda results & sibling-field member initializers
+// ============================================================================
+
+void ok_lambda_local_result_alias(bool cond) {
+    {
+        // Exact Codex repro: reference-capturing lambda result stored in local variable.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            int copy = get();
+            close(copy);
+        }
+    }
+    {
+        // Closing original fd after copying through lambda also satisfies copy.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            int copy = get();
+            close(fd);
+            (void)copy;
+        }
+    }
+    {
+        // Default by-reference capture `[&]` and init-capture by reference `[&r = fd]`.
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            auto get1 = [&] { return fd1; };
+            int copy1 = get1();
+            close(copy1);
+        }
+        int fd2 = open("b", 0);
+        if (fd2 >= 0) {
+            auto get2 = [&r = fd2] { return r; };
+            int copy2 = get2();
+            close(copy2);
+        }
+    }
+    {
+        // Field-path return `[&p] { return p.a; }` stored locally.
+        FdPair p{open("a", 0), open("b", 0)};
+        auto get_a = [&p] { return p.a; };
+        int copy_a = get_a();
+        if (copy_a >= 0) close(copy_a);
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        // Reassignment to existing local variable and aggregate field initialization.
+        int fd1 = open("a", 0);
+        auto get1 = [&fd1] { return fd1; };
+        int copy1 = -1;
+        copy1 = get1();
+        if (fd1 >= 0) close(copy1);
+
+        int fd2 = open("b", 0);
+        auto get2 = [&fd2] { return fd2; };
+        FdHolder h{get2()};
+        if (h.fd >= 0) close(h.fd);
+    }
+    {
+        // Immediately invoked lambda, explicit operator()(), chained wrapper lambda, direct close.
+        int fd1 = open("a", 0);
+        if (fd1 >= 0) {
+            int copy1 = [&fd1] { return fd1; }();
+            close(copy1);
+        }
+        int fd2 = open("b", 0);
+        if (fd2 >= 0) {
+            auto get2 = [&fd2] { return fd2; };
+            int copy2 = get2.operator()();
+            close(copy2);
+        }
+        int fd3 = open("c", 0);
+        if (fd3 >= 0) {
+            auto inner = [&fd3] { return fd3; };
+            auto outer = [&inner] { return inner(); };
+            int copy3 = outer();
+            close(copy3);
+        }
+        int fd4 = open("d", 0);
+        auto get4 = [&fd4] { return fd4; };
+        if (get4() >= 0) close(get4());
+    }
+    {
+        // Multi-return and conditional-or-sentinel lambdas closed via original owners.
+        int fd1 = open("a", 0);
+        int fd2 = open("b", 0);
+        auto pick = [&fd1, &fd2, cond] { return cond ? fd1 : fd2; };
+        int chosen = pick();
+        (void)chosen;
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+
+        int fd3 = open("c", 0);
+        auto maybe = [&fd3, cond] { return cond ? fd3 : -1; };
+        int m = maybe();
+        (void)m;
+        if (fd3 >= 0) close(fd3);
+    }
+    {
+        // Lambda returning a tracked aggregate by reference capture.
+        FdPair p{open("a", 0), open("b", 0)};
+        auto get_pair = [&p] { return p; };
+        FdPair p2 = get_pair();
+        if (p2.a >= 0) close(p2.a);
+        if (p2.b >= 0) close(p2.b);
+    }
+}
+
+void bad_lambda_local_result_alias(bool cond) {
+    {
+        // Exact Codex repro: double close via copy then original fd.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            int copy = get();
+            close(copy);
+            close(fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Reverse double close via original fd then copy.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            int copy = get();
+            close(fd);
+            close(copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Leak when neither copy nor fd is closed.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            int copy = get();
+            (void)copy;
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Use-after-close and double-close when fd was closed before calling get().
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            close(fd);
+            auto get = [&fd] { return fd; };
+            int copy = get();  // expected-warning {{use of resource handle after close/release}}
+            close(copy);       // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Field-path double close and sibling leak.
+        FdPair p{open("a", 0), open("b", 0)};
+        auto get_a = [&p] { return p.a; };
+        int copy_a = get_a();
+        if (copy_a >= 0) {
+            close(copy_a);
+            close(p.a);  // expected-warning {{double release/close of resource handle}}
+        }
+        if (p.b >= 0) close(p.b);
+    }
+    {
+        FdPair p{open("a", 0), open("b", 0)};
+        auto get_a = [&p] { return p.a; };
+        int copy_a = get_a();
+        if (copy_a >= 0) close(copy_a);
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Storing into aggregate field then double-closing original fd.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto get = [&fd] { return fd; };
+            FdHolder h{get()};
+            close(h.fd);
+            close(fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Multi-return lambda: closing only `chosen` still leaks the unselected handle.
+        int fd1 = open("a", 0);
+        int fd2 = open("b", 0);
+        if (fd1 >= 0 && fd2 >= 0) {
+            auto pick = [&fd1, &fd2, cond] { return cond ? fd1 : fd2; };
+            int chosen = pick();
+            close(chosen);
+        }
+    }  // expected-warning 2 {{resource handle leaked without release}}
+    {
+        // Conditional-or-sentinel lambda: when cond is false, copy is -1 and fd leaks.
+        int fd = open("a", 0);
+        if (fd >= 0) {
+            auto maybe = [&fd, cond] { return cond ? fd : -1; };
+            int copy = maybe();
+            if (copy >= 0) close(copy);
+        }
+    }  // expected-warning {{resource handle leaked without release}}
+}
+
+struct SiblingDmi {
+    int fd = open("a", 0);
+    int copy = fd;
+};
+
+struct SiblingDmiChain {
+    int fd = open("a", 0);
+    int copy1 = this->fd;
+    int copy2 = copy1;
+};
+
+struct SiblingCtor {
+    int fd;
+    int copy;
+    SiblingCtor() : fd(open("a", 0)), copy(fd) {}
+};
+
+struct SiblingParamCtor {
+    int fd;
+    int copy;
+    explicit SiblingParamCtor(int x) : fd(x), copy(fd) {}
+};
+
+struct SiblingParamDmi {
+    int fd;
+    int copy = fd;
+    explicit SiblingParamDmi(int x) : fd(x) {}
+};
+
+struct OuterSibling {
+    SiblingDmi in;
+};
+
+struct OuterSiblingRef {
+    SiblingDmi in;
+    int outer_copy = in.fd;
+};
+
+struct BaseSibling {
+    int fd = open("a", 0);
+};
+
+struct DerivedSibling : BaseSibling {
+    int copy = fd;
+};
+
+struct InnerFdDmi {
+    int fd = open("a", 0);
+};
+
+struct OuterAggSibling {
+    InnerFdDmi a;
+    InnerFdDmi b = a;
+};
+
+struct SiblingMethodHost {
+    int fd = open("a", 0);
+    int copy = fd;
+    void ok_explicit_this_member_init() {
+        // Explicit `this->fd` in caller context must not alias `other.fd` to itself.
+        SiblingMethodHost other{this->fd, -1};
+        (void)other;
+    }
+};
+
+void ok_sibling_field_init_aliases(bool cond) {
+    {
+        // Exact Codex repro: default member initializer copies sibling `fd`.
+        SiblingDmi h{};
+        if (h.fd >= 0) close(h.copy);
+    }
+    {
+        // Conditional aggregate initialization preserves sibling alias in nested struct.
+        OuterSibling o{cond ? SiblingDmi{} : SiblingDmi{}};
+        if (o.in.fd >= 0) close(o.in.copy);
+    }
+    {
+        // Default initialization without braces.
+        SiblingDmi h;
+        if (h.fd >= 0) close(h.copy);
+    }
+    {
+        // Validating copy and closing fd.
+        SiblingDmi h{};
+        if (h.copy >= 0) close(h.fd);
+    }
+    {
+        // Explicit first field + default member initializer for second field.
+        SiblingDmi h{open("a", 0)};
+        if (h.fd >= 0) close(h.copy);
+    }
+    {
+        // Explicit first field from local variable + default sibling copy.
+        int fd = open("a", 0);
+        SiblingDmi h{fd};
+        if (fd >= 0) close(h.copy);
+    }
+    {
+        // Chained sibling alias with explicit `this->fd`.
+        SiblingDmiChain h{};
+        if (h.fd >= 0) close(h.copy2);
+    }
+    {
+        // Constructor member-initializer sibling alias.
+        SiblingCtor h;
+        if (h.fd >= 0) close(h.copy);
+    }
+    {
+        // Parameterized constructor sibling aliases (mem-init and DMI).
+        SiblingParamCtor h1(open("a", 0));
+        if (h1.fd >= 0) close(h1.copy);
+
+        SiblingParamDmi h2(open("b", 0));
+        if (h2.fd >= 0) close(h2.copy);
+    }
+    {
+        // Nested structs and outer reference to inner field.
+        OuterSibling o1{};
+        if (o1.in.fd >= 0) close(o1.in.copy);
+
+        OuterSiblingRef o2{};
+        if (o2.in.fd >= 0) close(o2.outer_copy);
+    }
+    {
+        // Inherited base field aliased in derived default member initializer.
+        DerivedSibling d{};
+        if (d.fd >= 0) close(d.copy);
+    }
+    {
+        // Aggregate sibling copied into another sibling field.
+        OuterAggSibling o{};
+        if (o.a.fd >= 0) close(o.b.fd);
+    }
+    {
+        // Re-assignment after closing prior handle.
+        SiblingDmi h{};
+        if (h.fd >= 0) close(h.copy);
+        h = SiblingDmi{};
+        if (h.fd >= 0) close(h.copy);
+    }
+}
+
+void bad_sibling_field_init_aliases() {
+    {
+        // Exact Codex double-close case: closing both h.fd and h.copy.
+        SiblingDmi h{};
+        if (h.fd >= 0) {
+            close(h.fd);
+            close(h.copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Reverse double close: closing h.copy then h.fd.
+        SiblingDmi h{};
+        if (h.fd >= 0) {
+            close(h.copy);
+            close(h.fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Neither closed: still diagnoses leak.
+        SiblingDmi h{};
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Constructor mem-init double close and leak.
+        SiblingCtor h;
+        if (h.fd >= 0) {
+            close(h.fd);
+            close(h.copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        SiblingCtor h;
+        (void)h;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Parameterized constructor sibling double close and leak.
+        SiblingParamCtor h1(open("a", 0));
+        if (h1.fd >= 0) {
+            close(h1.fd);
+            close(h1.copy);  // expected-warning {{double release/close of resource handle}}
+        }
+        SiblingParamDmi h2(open("b", 0));
+        (void)h2;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Nested struct double close and leak.
+        OuterSibling o1{};
+        if (o1.in.fd >= 0) {
+            close(o1.in.fd);
+            close(o1.in.copy);  // expected-warning {{double release/close of resource handle}}
+        }
+        OuterSiblingRef o2{};
+        if (o2.in.fd >= 0) {
+            close(o2.in.copy);
+            close(o2.outer_copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        OuterSibling o{};
+        (void)o;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Inherited sibling double close and leak.
+        DerivedSibling d{};
+        if (d.fd >= 0) {
+            close(d.fd);
+            close(d.copy);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        DerivedSibling d{};
+        (void)d;
+    }  // expected-warning {{resource handle leaked without release}}
+    {
+        // Aggregate sibling copy double close.
+        OuterAggSibling o{};
+        if (o.a.fd >= 0) {
+            close(o.a.fd);
+            close(o.b.fd);  // expected-warning {{double release/close of resource handle}}
+        }
+    }
+    {
+        // Overwrite leak when reassigning unclosed SiblingDmi.
+        SiblingDmi h{};
+        h = SiblingDmi{};  // expected-warning {{overwriting open resource handle leaks previous resource}}
+        if (h.fd >= 0) close(h.copy);
+    }
+    {
+        // Use-after-close via sibling after closing original field.
+        SiblingDmi h{};
+        if (h.fd >= 0) {
+            close(h.fd);
+            char buf = 0;
+            (void)read(h.copy, &buf, 1);  // expected-warning {{use of resource handle after close/release}}
+        }
+    }
+}

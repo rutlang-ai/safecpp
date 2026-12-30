@@ -12077,4 +12077,255 @@ void bad_r28_const_ternary_misc_leaks(bool runtime_flag) {
         }
     }  // expected-warning {{resource handle leaked without release}}
 }
+
+// =========================================================================
+// Round 29: GNU BinaryConditionalOperator (`a ?: b`) CFG edge refinement,
+// fallback ownership transfer, escaping, and OpaqueValueExpr unwrapping.
+// =========================================================================
+struct HolderR29 {
+    FILE* f;
+};
+
+struct FileGuardR29 {
+    FILE* f;
+    explicit FileGuardR29(FILE* p) : f(p) {}
+    ~FileGuardR29() {
+        if (f) fclose(f);
+    }
+};
+
+static FILE* g_file_r29 = nullptr;
+
+void ok_r29_bco_fallback_cases() {
+    // Exact Codex P2 case: false edge proves `p` is null, so fallback assignment is safe.
+    {
+        FILE* p = fopen("a", "r");
+        p ?: (p = fopen("b", "r"));
+        if (p) fclose(p);
+    }
+    // Already non-null guarded pointer before BCO.
+    {
+        FILE* p = fopen("a", "r");
+        if (!p) return;
+        p ?: (p = fopen("b", "r"));
+        fclose(p);
+    }
+    // Fallback initialization transfers `p`'s conditional open ownership to `q`.
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = p ?: fopen("b", "r");
+        if (q) fclose(q);
+    }
+    // Same-slot fallback initialization must-aliases `q` and `p`.
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = p ?: (p = fopen("b", "r"));
+        if (q) fclose(q);
+    }
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = p ?: (p = fopen("b", "r"));
+        if (p) fclose(p);
+        (void)q;
+    }
+    // Self-reassignment via BCO preserves open ownership on true path.
+    {
+        FILE* p = fopen("a", "r");
+        p = p ?: fopen("b", "r");
+        if (p) fclose(p);
+    }
+    // Direct acquirers on both sides of BCO.
+    {
+        FILE* q = fopen("a", "r") ?: fopen("b", "r");
+        if (q) fclose(q);
+    }
+    // Assignment inside BCO common expression.
+    {
+        FILE* p = nullptr;
+        (p = fopen("a", "r")) ?: (p = fopen("b", "r"));
+        if (p) fclose(p);
+    }
+    // `freopen` in BCO common closes `p` on failure, so fallback assignment does not leak.
+    {
+        FILE* p = fopen("a", "r");
+        if (p) {
+            freopen("b", "r", p) ?: (p = fopen("c", "r"));
+            if (p) fclose(p);
+        }
+    }
+    // `std::exchange` in BCO common transfers extracted handle cleanly.
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = std::exchange(p, nullptr) ?: fopen("b", "r");
+        if (q) fclose(q);
+    }
+    // Boolean guard variable in BCO common refines guarded fd on false edge.
+    {
+        int fd = open("a", 0);
+        bool ok = (fd >= 0);
+        (void)(ok ?: (fd = open("b", 0), true));
+        if (fd >= 0) close(fd);
+    }
+    // Tracked aggregate field BCO fallback.
+    {
+        HolderR29 h{fopen("a", "r")};
+        h.f ?: (h.f = fopen("b", "r"));
+        if (h.f) fclose(h.f);
+    }
+    // Escaping assignment with BCO fallback.
+    {
+        FILE* p = fopen("a", "r");
+        g_file_r29 = p ?: fopen("b", "r");
+    }
+    // RAII wrapper constructor taking BCO fallback.
+    {
+        FILE* p = fopen("a", "r");
+        FileGuardR29 g(p ?: fopen("b", "r"));
+        (void)g;
+    }
+    // Constant-condition BCO prunes dead false branch.
+    {
+        int fd = 1 ?: open("b", 0);
+        (void)fd;
+    }
+    {
+        int fd = open("a", 0);
+        (void)(1 ?: (fd = open("b", 0)));
+        if (fd >= 0) close(fd);
+    }
+    {
+        FILE* q = static_cast<FILE*>(nullptr) ?: fopen("b", "r");
+        if (q) fclose(q);
+    }
+    // Ternary equivalents with guarded slot transfer.
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = p ? p : fopen("b", "r");
+        if (q) fclose(q);
+    }
+    {
+        FILE* p = fopen("a", "r");
+        FILE* q = !p ? fopen("b", "r") : p;
+        if (q) fclose(q);
+    }
+}
+
+FILE* ok_r29_bco_return_fallback() {
+    FILE* p = fopen("a", "r");
+    return p ?: fopen("b", "r");
+}
+
+FILE* ok_r29_bco_return_exchange_fallback() {
+    FILE* p = fopen("a", "r");
+    return std::exchange(p, nullptr) ?: fopen("b", "r");
+}
+
+void bad_r29_bco_fallback_missing_close() {
+    FILE* p = fopen("a", "r");
+    p ?: (p = fopen("b", "r"));
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_overwrite_other_var() {
+    FILE* p = fopen("a", "r");
+    FILE* q = fopen("b", "r");
+    p ?: (q = fopen("c", "r"));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (p) fclose(p);
+    if (q) fclose(q);
+}
+
+void bad_r29_bco_fd_zero_overwrite() {
+    int fd = open("a", 0);
+    if (fd < 0) return;
+    // `fd == 0` (stdin) is valid and falsy, so the false edge overwrites an open fd.
+    fd ?: (fd = open("b", 0));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd >= 0) close(fd);
+}
+
+void bad_r29_bco_fd_zero_fallback_init() {
+    int fd = open("a", 0);
+    int q = fd ?: open("b", 0);
+    if (q >= 0) close(q);
+}  // expected-warning {{resource handle leaked without release}}
+
+int bad_r29_bco_fd_zero_return() {
+    int fd = open("a", 0);
+    return fd ?: open("b", 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+int bad_r29_bco_fd_zero_nested_return(bool cond) {
+    int fd = open("a", 0);
+    return (cond ? fd : 0) ?: open("b", 0);  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r29_bco_fallback_init_leak() {
+    FILE* p = fopen("a", "r");
+    FILE* q = p ?: fopen("b", "r");
+    (void)q;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_fallback_init_close_only_p() {
+    FILE* p = fopen("a", "r");
+    FILE* q = p ?: fopen("b", "r");
+    if (p) fclose(p);
+    (void)q;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_two_open_vars() {
+    FILE* p = fopen("a", "r");
+    FILE* r = fopen("b", "r");
+    FILE* q = p ?: r;
+    if (q) fclose(q);
+}  // expected-warning {{resource handle leaked without release}}
+
+FILE* bad_r29_bco_return_two_open() {
+    FILE* p = fopen("a", "r");
+    FILE* r = fopen("b", "r");
+    return p ?: r;  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r29_bco_reopen_in_false_branch() {
+    FILE* p = fopen("a", "r");
+    FILE* q = p ?: (p = fopen("b", "r"), fopen("c", "r"));
+    if (q) fclose(q);
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_nested_cond_init(bool cond) {
+    FILE* p = fopen("a", "r");
+    FILE* q = (cond ? p : nullptr) ?: fopen("b", "r");
+    if (q) fclose(q);
+}  // expected-warning {{resource handle leaked without release}}
+
+FILE* bad_r29_bco_nested_cond_return(bool cond) {
+    FILE* p = fopen("a", "r");
+    return (cond ? p : nullptr) ?: fopen("b", "r");  // expected-warning {{resource handle leaked without release}}
+}
+
+void bad_r29_bco_direct_acquirers_unclosed() {
+    FILE* q = fopen("a", "r") ?: fopen("b", "r");
+    (void)q;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_direct_acquirers_discarded() {
+    fopen("a", "r") ?: fopen("b", "r");  // expected-warning 2 {{resource handle leaked without release}}
+}
+
+void bad_r29_bco_const_false_overwrite() {
+    int fd = open("a", 0);
+    (void)(0 ?: (fd = open("b", 0)));  // expected-warning {{overwriting open resource handle leaks previous resource}}
+    if (fd >= 0) close(fd);
+}
+
+void bad_r29_bco_const_null_ptr_leak() {
+    FILE* q = static_cast<FILE*>(nullptr) ?: fopen("b", "r");
+    (void)q;
+}  // expected-warning {{resource handle leaked without release}}
+
+void bad_r29_bco_same_slot_double_close() {
+    FILE* p = fopen("a", "r");
+    FILE* q = p ?: (p = fopen("b", "r"));
+    if (q) {
+        fclose(q);
+        fclose(p);  // expected-warning {{double release/close of resource handle}}
+    }
+}
 }  // namespace

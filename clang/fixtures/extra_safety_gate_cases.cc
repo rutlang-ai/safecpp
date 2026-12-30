@@ -5,6 +5,7 @@
 #include "safecpp/linear_type.h"
 #include "safecpp/trap.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <bitset>
@@ -18843,6 +18844,756 @@ int good_r51_std_optional_and_expected_clean(std::optional<int> opt,
         sum += *exp;
     }
     return sum + (opt.has_value() ? *opt : 0);
+}
+
+// ============================================================================
+// Round-52: Custom optional member mutation invalidation (PRRT_kwDOWaTJHM7Ki3Dq)
+//           & constant-index array element places (PRRT_kwDOWaTJHM7Ki3D0)
+// ============================================================================
+
+struct R52PtrProbe {
+    int* ptr = nullptr;
+    int fallback = 0;
+
+    bool has_value() const { return ptr != nullptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+    int operator*() const { return *ptr; }
+
+    int bad_this_member_write() {
+        if (has_value()) {
+            ptr = nullptr;
+            return **this;  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+        return 0;
+    }
+};
+
+struct R52FlagProbe {
+    bool engaged = false;
+    int val = 0;
+
+    bool has_value() const { return engaged; }
+    int operator*() const { return val; }
+};
+
+struct R52CountProbe {
+    int count = 0;
+    int val = 0;
+
+    bool has_value() const { return count > 0; }
+    int operator*() const { return val; }
+};
+
+struct R52InnerState {
+    struct Deep {
+        struct Deeper {
+            bool flag = false;
+        } deeper;
+    } deep;
+    bool flag = false;
+    void clear() { flag = false; }
+};
+
+struct R52NestedProbe {
+    R52InnerState inner;
+    int flags[2] = {0, 0};
+    std::array<int, 2> std_flags = {0, 0};
+    std::optional<int> inner_opt;
+    int val = 0;
+
+    bool has_value() const { return inner.flag; }
+    int operator*() const { return val; }
+};
+
+struct R52Payload {
+    int x = 0;
+};
+
+struct R52ProbePair {
+    R52PtrProbe a;
+    R52PtrProbe b;
+};
+
+void r52_clear_ptr(int** pp);
+void r52_clear_ref(int*& p);
+void r52_clear_opt_ptr(std::optional<int>* p);
+void r52_clear_opt_arr_ref(std::optional<int> (&a)[2]);
+
+// --- Part A: Custom optional member write invalidation (positive cases: MUST warn) ---
+
+int bad_r52_custom_opt_ptr_member_assign_null(R52PtrProbe probe) {
+    if (probe.has_value()) {
+        probe.ptr = nullptr;
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r52_custom_opt_ptr_member_inc_and_compound(R52PtrProbe p1, R52PtrProbe p2) {
+    int sum = 0;
+    if (p1.has_value()) {
+        ++p1.ptr;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        p2.ptr += 1;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_bool_member_assign(R52FlagProbe probe) {
+    if (probe.has_value()) {
+        probe.engaged = false;
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r52_custom_opt_scalar_member_assign_and_dec(R52CountProbe p1, R52CountProbe p2) {
+    int sum = 0;
+    if (p1.has_value()) {
+        p1.count = 0;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        --p2.count;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_nested_member_assign(R52NestedProbe p1, R52NestedProbe p2) {
+    int sum = 0;
+    if (p1.has_value()) {
+        p1.inner.flag = false;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        p2.inner.deep.deeper.flag = false;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_array_member_assign(R52NestedProbe p1,
+                                           R52NestedProbe p2,
+                                           R52NestedProbe p3,
+                                           int i) {
+    int sum = 0;
+    if (p1.has_value()) {
+        p1.flags[0] = 0;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        p2.flags[i] = 0;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p3.has_value()) {
+        p3.std_flags[0] = 0;
+        sum += *p3;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_member_nonconst_method_and_std_opt_reset(R52NestedProbe p1,
+                                                                R52NestedProbe p2) {
+    int sum = 0;
+    if (p1.has_value()) {
+        p1.inner.clear();
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        p2.inner_opt.reset();
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_member_passed_nonconst_and_swap(R52PtrProbe p1,
+                                                       R52PtrProbe p2,
+                                                       R52PtrProbe p3,
+                                                       R52PtrProbe p4) {
+    int sum = 0;
+    int* other = nullptr;
+    if (p1.has_value()) {
+        r52_clear_ptr(&p1.ptr);
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        r52_clear_ref(p2.ptr);
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p3.has_value()) {
+        std::swap(p3.ptr, other);
+        sum += *p3;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p4.has_value()) {
+        (void)std::exchange(p4.ptr, nullptr);
+        sum += *p4;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_member_escaped_ptr_and_ref(R52PtrProbe p1,
+                                                  R52PtrProbe p2,
+                                                  R52CountProbe p3) {
+    int sum = 0;
+    int** pp = &p1.ptr;
+    if (p1.has_value()) {
+        *pp = nullptr;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    int*& rp = p2.ptr;
+    if (p2.has_value()) {
+        rp = nullptr;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    int& rc = p3.count;
+    if (p3.has_value()) {
+        rc = 0;
+        sum += *p3;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_cached_bool_invalidated_on_member_write(R52PtrProbe probe) {
+    bool ok = probe.has_value();
+    probe.ptr = nullptr;
+    if (ok) {
+        return *probe;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r52_custom_opt_ptr_arrow_and_aliased_ref_member_write(R52PtrProbe* p,
+                                                              R52PtrProbe& a,
+                                                              R52PtrProbe& b) {
+    int sum = 0;
+    if (p->has_value()) {
+        p->ptr = nullptr;
+        sum += **p;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a.has_value()) {
+        b.ptr = nullptr;
+        sum += *a;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_ternary_and_binding_member_write(R52PtrProbe p1,
+                                                        R52PtrProbe p2,
+                                                        bool cond) {
+    int sum = 0;
+    int* other = nullptr;
+    if (p1.has_value()) {
+        (cond ? p1.ptr : other) = nullptr;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    auto& [bp, bval] = p2;
+    (void)bval;
+    if (p2.has_value()) {
+        bp = nullptr;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_custom_opt_array_member_write(R52PtrProbe (&arr)[2], int i) {
+    int sum = 0;
+    if (arr[0].has_value()) {
+        arr[0].ptr = nullptr;
+        sum += *arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (arr[0].has_value()) {
+        arr[i].ptr = nullptr;
+        sum += *arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// --- Part A: Negative cases (MUST NOT warn) ---
+
+int good_r52_std_optional_payload_member_mutation_preserves_engagement(
+    std::optional<R52Payload> o) {
+    if (o.has_value()) {
+        o->x = 1;
+        (*o).x = 2;
+        o.value().x = 3;
+        return o->x + (*o).x;
+    }
+    return 0;
+}
+
+int good_r52_custom_opt_unrelated_and_sibling_writes_preserve_engagement(
+    R52PtrProbe probe,
+    R52ProbePair pair,
+    R52PtrProbe (&arr)[2]) {
+    int sum = 0;
+    if (probe.has_value()) {
+        int local = 0;
+        local = 1;
+        sum += *probe + local;
+    }
+    if (pair.a.has_value()) {
+        pair.b.ptr = nullptr;
+        sum += *pair.a;
+    }
+    if (arr[0].has_value()) {
+        arr[1].ptr = nullptr;
+        sum += *arr[0];
+    }
+    if (probe.has_value()) {
+        probe.ptr = nullptr;
+        if (probe.has_value()) {
+            sum += *probe;
+        }
+    }
+    return sum;
+}
+
+// --- Part B: Constant-index array element places (negative cases: MUST NOT warn) ---
+
+struct R52OptArrHolder {
+    std::optional<int> arr[2];
+    std::array<std::optional<int>, 2> std_arr;
+};
+
+struct R52OptItem {
+    std::optional<int> opt;
+};
+
+struct R52OptItemArrHolder {
+    R52OptItem items[2];
+};
+
+int good_r52_builtin_array_ref_const_index(std::optional<int> (&a)[2]) {
+    int sum = 0;
+    if (a[0].has_value()) {
+        sum += *a[0];
+    }
+    if (a[1]) {
+        sum += a[1].value();
+    }
+    if (0[a].has_value()) {
+        sum += *a[0];
+    }
+    if (a[0] != std::nullopt) {
+        sum += *a[0];
+    }
+    return sum;
+}
+
+int good_r52_builtin_array_distinct_index_reset_and_cached_bool(std::optional<int> (&a)[2]) {
+    int sum = 0;
+    if (a[0].has_value()) {
+        a[1].reset();
+        sum += *a[0];
+    }
+    bool ok = a[0].has_value();
+    a[1] = std::nullopt;
+    if (ok) {
+        sum += *a[0];
+    }
+    return sum;
+}
+
+int good_r52_builtin_array_2d_const_index(std::optional<int> (&a)[2][2], int i) {
+    if (a[0][1].has_value()) {
+        a[0][0].reset();
+        a[1][i].reset();
+        return *a[0][1];
+    }
+    return 0;
+}
+
+int good_r52_struct_array_and_array_of_struct_const_index(R52OptArrHolder& h,
+                                                          R52OptItem (&items)[2],
+                                                          R52OptItemArrHolder& ih) {
+    int sum = 0;
+    if (h.arr[0].has_value()) {
+        h.arr[1].reset();
+        sum += *h.arr[0];
+    }
+    if (items[0].opt.has_value()) {
+        items[1].opt.reset();
+        sum += *items[0].opt;
+    }
+    if (ih.items[0].opt.has_value()) {
+        ih.items[1].opt.reset();
+        sum += *ih.items[0].opt;
+    }
+    return sum;
+}
+
+int good_r52_ptr_subscript_const_index(std::optional<int>* p) {
+    if (p[0].has_value()) {
+        p[1].reset();
+        return *p[0];
+    }
+    return 0;
+}
+
+int good_r52_std_array_const_index_accessors(std::array<std::optional<int>, 2>& a) {
+    int sum = 0;
+    if (a[0].has_value()) {
+        a[1].reset();
+        sum += *a[0];
+    }
+    if (a.at(0).has_value()) {
+        sum += *a.at(0);
+    }
+    if (a.front().has_value()) {
+        sum += *a[0];
+    }
+    if (a.back().has_value()) {
+        sum += *a[1];
+    }
+    if (std::get<0>(a).has_value()) {
+        sum += *std::get<0>(a);
+    }
+    if (a.data()[0].has_value()) {
+        sum += *a[0];
+    }
+    return sum;
+}
+
+int good_r52_init_list_and_ref_alias_arrays() {
+    std::optional<int> a[2] = {1, std::nullopt};
+    std::array<std::optional<int>, 2> sa = {2, std::nullopt};
+    auto& ar = a;
+    int sum = *a[0] + *ar[0] + *sa[0];
+    auto& [x, y] = a;
+    (void)y;
+    if (x.has_value()) {
+        sum += *x;
+    }
+    return sum;
+}
+
+// --- Part B: Constant-index array element places (positive cases: MUST warn) ---
+
+int bad_r52_builtin_array_wrong_const_index(std::optional<int> (&a)[2]) {
+    if (a[0].has_value()) {
+        return *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r52_builtin_array_same_and_dynamic_index_mutations(std::optional<int> (&a1)[2],
+                                                           std::optional<int> (&a2)[2],
+                                                           std::optional<int> (&a3)[2],
+                                                           std::optional<int> (&a4)[2],
+                                                           int i) {
+    int sum = 0;
+    if (a1[0].has_value()) {
+        a1[0].reset();
+        sum += *a1[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a2[0].has_value()) {
+        a2[i].reset();
+        sum += *a2[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a3[0].has_value()) {
+        a3[i] = std::nullopt;
+        sum += *a3[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a4[0].has_value()) {
+        std::swap(a4[i], a4[1]);
+        sum += *a4[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_builtin_array_cached_bool_invalidated(std::optional<int> (&a)[2], int i) {
+    int sum = 0;
+    bool ok1 = a[0].has_value();
+    a[0].reset();
+    if (ok1) {
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    bool ok2 = a[0].has_value();
+    a[i].reset();
+    if (ok2) {
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_builtin_array_opaque_call_escaped_ptr_and_lambda() {
+    int sum = 0;
+    {
+        std::optional<int> a[2] = {1, 2};
+        r52_clear_opt_ptr(a);
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        r52_clear_opt_arr_ref(a);
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        std::optional<int>* p = a;
+        p[0].reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        std::optional<int>* p = &a[0];
+        p[1].reset();
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        auto clear = [&] { a[0].reset(); };
+        clear();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_builtin_array_2d_dynamic_invalidation(std::optional<int> (&a)[2][2], int i) {
+    int sum = 0;
+    if (a[0][1].has_value()) {
+        a[0][i].reset();
+        sum += *a[0][1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a[0][1].has_value()) {
+        a[i][1].reset();
+        sum += *a[0][1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_ptr_subscript_rebind_dynamic_and_alias(std::optional<int>* p,
+                                                   std::optional<int>* q,
+                                                   int i) {
+    int sum = 0;
+    if (p[0].has_value()) {
+        ++p;
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[0].has_value()) {
+        p[i].reset();
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[0].has_value()) {
+        p->reset();
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p[0].has_value()) {
+        q[1].reset();
+        sum += *p[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_array_of_ptrs_aliasing_and_rebind(std::optional<int>* (&arr)[2],
+                                              std::optional<int>* other) {
+    int sum = 0;
+    if (*arr[0]) {
+        arr[1]->reset();
+        sum += **arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (*arr[0]) {
+        arr[0] = other;
+        sum += **arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_std_array_wrong_index_dynamic_and_fill(std::array<std::optional<int>, 2>& a, int i) {
+    int sum = 0;
+    if (a[0].has_value()) {
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a[0].has_value()) {
+        a[i].reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a[0].has_value()) {
+        a.fill(std::nullopt);
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (a[0].has_value()) {
+        a[0] = std::nullopt;
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+int bad_r52_init_list_empty_and_struct_array_escape() {
+    int sum = 0;
+    {
+        std::optional<int> a[2] = {1, std::nullopt};
+        sum += *a[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> sa = {1, std::nullopt};
+        sum += *sa[1];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        R52OptArrHolder h;
+        R52OptArrHolder* hp = &h;
+        if (h.arr[0].has_value()) {
+            hp->arr[0].reset();
+            sum += *h.arr[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+        }
+    }
+    return sum;
+}
+
+// --- Part C: Non-const iterator/data handle invalidation & const negative controls ---
+
+struct R52VecProbe {
+    std::vector<int> v;
+    bool has_value() const { return !v.empty() && v[0] != 0; }
+    int operator*() const { return v[0]; }
+};
+
+struct R52StrProbe {
+    std::string s;
+    bool has_value() const { return !s.empty() && s[0] != '\0'; }
+    char operator*() const { return s[0]; }
+};
+
+void r52_opaque_side_effect();
+
+// Positive cases (MUST warn): local std::array mutated via begin()/end()/rbegin()/rend()/data()
+int bad_r52_local_std_array_iterator_and_range_for_mutations() {
+    int sum = 0;
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        for (auto& x : a) {
+            x.reset();
+        }
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        std::fill(a.begin(), a.end(), std::nullopt);
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        a.begin()->reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        auto it = a.begin();
+        it->reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        auto rit = a.rbegin();
+        rit->reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        auto* p = a.data();
+        p[0].reset();
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    {
+        std::optional<int> a[2] = {1, 2};
+        for (auto& x : a) {
+            x.reset();
+        }
+        sum += *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// Positive cases (MUST warn): custom optional container member mutated via non-const data()/begin()
+int bad_r52_custom_opt_container_data_and_begin_writes(R52VecProbe p1,
+                                                       R52VecProbe p2,
+                                                       R52VecProbe p3,
+                                                       R52VecProbe p4,
+                                                       R52VecProbe p5,
+                                                       R52StrProbe s1) {
+    int sum = 0;
+    if (p1.has_value()) {
+        p1.v.data()[0] = 0;
+        sum += *p1;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p2.has_value()) {
+        *p2.v.begin() = 0;
+        sum += *p2;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p3.has_value()) {
+        *p3.v.rbegin() = 0;
+        sum += *p3;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (p4.has_value()) {
+        std::fill(p4.v.begin(), p4.v.end(), 0);
+        sum += *p4;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    int* pre_dp = p5.v.data();
+    if (p5.has_value()) {
+        pre_dp[0] = 0;
+        sum += *p5;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    if (s1.has_value()) {
+        s1.s.data()[0] = '\0';
+        sum += static_cast<int>(*s1);  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return sum;
+}
+
+// Negative cases (MUST NOT warn): const std::array / std::as_const range-for & read-only iteration
+int good_r52_const_std_array_and_as_const_range_for() {
+    int sum = 0;
+    {
+        const std::array<std::optional<int>, 2> ca = {1, 2};
+        for (const auto& x : ca) {
+            r52_opaque_side_effect();
+            if (x.has_value()) {
+                sum += *x;
+            }
+        }
+        sum += *ca[0];
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        for (const auto& x : std::as_const(a)) {
+            r52_opaque_side_effect();
+            if (x.has_value()) {
+                sum += *x;
+            }
+        }
+        sum += *a[0];
+    }
+    {
+        std::array<std::optional<int>, 2> a = {1, 2};
+        std::optional<int> unrelated = 3;
+        for (auto& x : a) {
+            x.reset();
+        }
+        sum += *unrelated;
+    }
+    return sum;
+}
+
+int good_r52_const_custom_opt_container_readonly_iteration(const R52VecProbe cp, R52VecProbe p) {
+    int sum = 0;
+    if (cp.has_value()) {
+        for (int x : cp.v) {
+            sum += x;
+        }
+        sum += *cp;
+    }
+    if (p.has_value()) {
+        for (int x : std::as_const(p.v)) {
+            r52_opaque_side_effect();
+            sum += x;
+        }
+        sum += *p;
+    }
+    return sum;
 }
 
 

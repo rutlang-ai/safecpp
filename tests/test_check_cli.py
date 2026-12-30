@@ -3160,6 +3160,415 @@ int ok_aliasing_and_container_smart_ptrs_safe() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_real_stl_shared_ptr_casts_and_scope_exit(self):
+        src = self.root / 'real_stl_shared_ptr_casts_scope_exit.cc'
+        src.write_text(r'''
+#include <array>
+#include <deque>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+struct Base {
+    virtual ~Base() = default;
+    std::vector<int> v{42};
+};
+
+struct Derived : Base {};
+
+struct Box {
+    std::vector<int> v{42};
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] RefPtrViewBox {
+    std::vector<int>* vp;
+    std::vector<int>& vr;
+    std::span<int> sp;
+};
+
+struct SmartPtrBox {
+    std::unique_ptr<std::vector<int>> u;
+    std::vector<int> v{42};
+};
+
+extern std::span<int> get_ext_span();
+extern std::vector<int>* get_ext_vec_ptr();
+extern RefPtrViewBox get_ext_ref_ptr_view_box();
+extern std::vector<std::string_view> get_ext_svs();
+
+#ifdef TEST_STATIC_CAST_LVALUE_A_CLEAR_BAD
+int test_case() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto b = std::static_pointer_cast<std::vector<int>>(a);
+    auto it = b->begin();
+    a->clear();
+    return *it;
+}
+#elif defined(TEST_STATIC_CAST_LVALUE_B_CLEAR_BAD)
+int test_case() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto b = std::static_pointer_cast<std::vector<int>>(a);
+    auto it = a->begin();
+    b->clear();
+    return *it;
+}
+#elif defined(TEST_CONST_CAST_LVALUE_BAD)
+int test_case() {
+    std::shared_ptr<const std::vector<int>> a = std::make_shared<std::vector<int>>(1, 42);
+    auto b = std::const_pointer_cast<std::vector<int>>(a);
+    auto it = a->begin();
+    b->clear();
+    return *it;
+}
+#elif defined(TEST_DYNAMIC_CAST_LVALUE_BAD)
+int test_case() {
+    auto a = std::make_shared<Derived>();
+    std::shared_ptr<Base> base = a;
+    auto b = std::dynamic_pointer_cast<Derived>(base);
+    auto it = b->v.begin();
+    a->v.clear();
+    return *it;
+}
+#elif defined(TEST_REINTERPRET_CAST_LVALUE_BAD)
+int test_case() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto b = std::reinterpret_pointer_cast<std::vector<int>>(a);
+    auto it = b->begin();
+    a->clear();
+    return *it;
+}
+#elif defined(TEST_STATIC_CAST_RVALUE_RESET_BAD)
+int test_case() {
+    auto a = std::make_shared<std::vector<int>>(1, 42);
+    auto b = std::static_pointer_cast<std::vector<int>>(std::move(a));
+    auto it = b->begin();
+    b.reset();
+    return *it;
+}
+#elif defined(TEST_DYNAMIC_CAST_RVALUE_RESET_BAD)
+int test_case() {
+    auto a = std::make_shared<Derived>();
+    std::shared_ptr<Base> base = std::move(a);
+    auto b = std::dynamic_pointer_cast<Derived>(std::move(base));
+    auto it = b->v.begin();
+    b.reset();
+    return *it;
+}
+#elif defined(TEST_ALIASING_CONST_CAST_CLEAR_BAD)
+int test_case() {
+    std::vector<int> v{42};
+    auto it = v.begin();
+    auto owner = std::make_shared<int>(0);
+    std::shared_ptr<const std::vector<int>> alias(owner, &v);
+    auto mut = std::const_pointer_cast<std::vector<int>>(alias);
+    mut->clear();
+    return *it;
+}
+#elif defined(TEST_ALIASING_CONST_CAST_RVALUE_RESET_BAD)
+int test_case() {
+    auto box = std::make_shared<Box>();
+    auto it = box->v.begin();
+    std::shared_ptr<const std::vector<int>> alias(box, &box->v);
+    auto mut = std::const_pointer_cast<std::vector<int>>(std::move(alias));
+    box.reset();
+    mut.reset();
+    return *it;
+}
+#elif defined(TEST_SCOPE_EXIT_VECTOR_DATA_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        std::vector<int> v{42};
+        p = v.data();
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_VECTOR_ITER_BAD)
+int test_case() {
+    std::vector<int>::iterator it;
+    {
+        std::vector<int> v{42};
+        it = v.begin();
+    }
+    return *it;
+}
+#elif defined(TEST_SCOPE_EXIT_SPAN_BAD)
+int test_case() {
+    std::span<int> sp;
+    {
+        std::vector<int> v{42};
+        sp = v;
+    }
+    return sp[0];
+}
+#elif defined(TEST_SCOPE_EXIT_STRING_VIEW_BAD)
+int test_case() {
+    std::string_view sv;
+    {
+        std::string s = "hello world 1234567890";
+        sv = s;
+    }
+    return static_cast<int>(sv[0]);
+}
+#elif defined(TEST_SCOPE_EXIT_STRUCT_MEMBER_VEC_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        Box b;
+        p = b.v.data();
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_OPTIONAL_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        std::optional<int> o{42};
+        p = &*o;
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_VARIANT_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        std::variant<int, double> var{42};
+        p = std::get_if<int>(&var);
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_DEQUE_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        std::deque<int> d{42};
+        p = &d.front();
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_MAP_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        std::map<int, int> m{{1, 42}};
+        p = &m.at(1);
+    }
+    return *p;
+}
+#elif defined(TEST_SCOPE_EXIT_STRUCTURED_BINDING_BAD)
+int test_case() {
+    int* p = nullptr;
+    {
+        auto [v, n] = std::make_pair(std::vector<int>{42}, 1);
+        p = v.data();
+        (void)n;
+    }
+    return *p;
+}
+#endif
+
+int ok_safe_cases() {
+    int acc = 0;
+
+    // Shared ownership preserved across lvalue static_pointer_cast.
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    auto b1 = std::static_pointer_cast<std::vector<int>>(a1);
+    auto it1 = b1->begin();
+    a1.reset();
+    acc += *it1;
+
+    // C++20 rvalue static_pointer_cast: resetting moved-from a does NOT invalidate b.
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    auto b2 = std::static_pointer_cast<std::vector<int>>(std::move(a2));
+    auto it2 = b2->begin();
+    a2.reset();
+    acc += *it2;
+
+    // C++20 rvalue dynamic_pointer_cast leaving inner scope while outer b lives.
+    std::shared_ptr<Derived> b3;
+    int* p3 = nullptr;
+    {
+        auto a3 = std::make_shared<Derived>();
+        p3 = a3->v.data();
+        b3 = std::dynamic_pointer_cast<Derived>(std::move(a3));
+    }
+    if (b3) acc += *p3;
+
+    // Aliasing shared_ptr to live local vector passed through const_pointer_cast.
+    std::vector<int> v4{42};
+    auto it4 = v4.begin();
+    {
+        auto owner4 = std::make_shared<int>(0);
+        std::shared_ptr<const std::vector<int>> alias4(owner4, &v4);
+        auto mut4 = std::const_pointer_cast<std::vector<int>>(std::move(alias4));
+        mut4.reset();
+    }
+    acc += *it4;
+
+    // Scope exit exclusions: references, views, pointers, ref/ptr/view structs, moved smart ptrs.
+    std::vector<int> outer{42};
+    int* p_ref = nullptr;
+    {
+        std::vector<int>& r = outer;
+        p_ref = r.data();
+    }
+    acc += *p_ref;
+
+    const int* p_cref = nullptr;
+    {
+        const int& cr = outer[0];
+        p_cref = &cr;
+    }
+    acc += *p_cref;
+
+    int* p_span = nullptr;
+    {
+        std::span<int> sp = outer;
+        p_span = sp.data();
+    }
+    acc += *p_span;
+
+    int* p_ext_span = nullptr;
+    {
+        std::span<int> sp = get_ext_span();
+        p_ext_span = sp.data();
+    }
+    acc += *p_ext_span;
+
+    int* p_ext_ptr = nullptr;
+    {
+        std::vector<int>* q = get_ext_vec_ptr();
+        p_ext_ptr = q->data();
+    }
+    acc += *p_ext_ptr;
+
+    int* p_box_ptr = nullptr;
+    int* p_box_ref = nullptr;
+    int* p_box_span = nullptr;
+    {
+        RefPtrViewBox box = get_ext_ref_ptr_view_box();
+        p_box_ptr = box.vp->data();
+        p_box_ref = box.vr.data();
+        p_box_span = box.sp.data();
+    }
+    acc += *p_box_ptr + *p_box_ref + *p_box_span;
+
+    const char* p_svs = nullptr;
+    {
+        std::vector<std::string_view> svs = get_ext_svs();
+        p_svs = svs[0].data();
+    }
+    acc += static_cast<int>(*p_svs);
+
+    int* p_up = nullptr;
+    std::unique_ptr<int> keep_up;
+    {
+        auto u = std::make_unique<int>(42);
+        p_up = u.get();
+        keep_up = std::move(u);
+    }
+    acc += *p_up;
+
+    int* p_box_up = nullptr;
+    std::unique_ptr<std::vector<int>> keep_box_up;
+    {
+        SmartPtrBox sb;
+        sb.u = std::make_unique<std::vector<int>>(1, 42);
+        p_box_up = sb.u->data();
+        keep_box_up = std::move(sb.u);
+    }
+    acc += *p_box_up;
+
+    auto sp_keep = std::make_shared<int>(42);
+    int* p_sp = sp_keep.get();
+    {
+        auto sp_copy = sp_keep;
+    }
+    acc += *p_sp;
+
+    int x_tie = 1;
+    int* p_tie = nullptr;
+    {
+        auto [r_tie, rx_tie] = std::tie(outer, x_tie);
+        p_tie = r_tie.data();
+        (void)rx_tie;
+    }
+    acc += *p_tie;
+
+    std::list<int> outer_list;
+    int* p_splice = nullptr;
+    {
+        std::list<int> inner_list{42};
+        p_splice = &inner_list.front();
+        outer_list.splice(outer_list.end(), inner_list);
+    }
+    acc += *p_splice;
+
+    int* p_rw = nullptr;
+    {
+        auto rw = std::ref(outer);
+        p_rw = rw.get().data();
+    }
+    acc += *p_rw;
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <memory>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases = [
+            '-DTEST_STATIC_CAST_LVALUE_A_CLEAR_BAD',
+            '-DTEST_STATIC_CAST_LVALUE_B_CLEAR_BAD',
+            '-DTEST_CONST_CAST_LVALUE_BAD',
+            '-DTEST_DYNAMIC_CAST_LVALUE_BAD',
+            '-DTEST_REINTERPRET_CAST_LVALUE_BAD',
+            '-DTEST_STATIC_CAST_RVALUE_RESET_BAD',
+            '-DTEST_DYNAMIC_CAST_RVALUE_RESET_BAD',
+            '-DTEST_ALIASING_CONST_CAST_CLEAR_BAD',
+            '-DTEST_ALIASING_CONST_CAST_RVALUE_RESET_BAD',
+            '-DTEST_SCOPE_EXIT_VECTOR_DATA_BAD',
+            '-DTEST_SCOPE_EXIT_VECTOR_ITER_BAD',
+            '-DTEST_SCOPE_EXIT_SPAN_BAD',
+            '-DTEST_SCOPE_EXIT_STRING_VIEW_BAD',
+            '-DTEST_SCOPE_EXIT_STRUCT_MEMBER_VEC_BAD',
+            '-DTEST_SCOPE_EXIT_OPTIONAL_BAD',
+            '-DTEST_SCOPE_EXIT_VARIANT_BAD',
+            '-DTEST_SCOPE_EXIT_DEQUE_BAD',
+            '-DTEST_SCOPE_EXIT_MAP_BAD',
+            '-DTEST_SCOPE_EXIT_STRUCTURED_BINDING_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

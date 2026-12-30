@@ -1476,7 +1476,10 @@ public:
     void reset(Y* p) {
         ptr_ = p;
     }
-    T& operator*() const noexcept { return *ptr_; }
+    template <typename U = T>
+    U& operator*() const noexcept {
+        return *ptr_;
+    }
     T* operator->() const noexcept { return ptr_; }
     T* get() const noexcept { return ptr_; }
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
@@ -1493,6 +1496,10 @@ public:
     shared_ptr(const shared_ptr<Y>&, T* ptr) noexcept : __shared_ptr<T>(ptr) {}
     template <typename Y>
     shared_ptr(shared_ptr<Y>&&, T* ptr) noexcept : __shared_ptr<T>(ptr) {}
+    template <typename Y>
+    shared_ptr(const shared_ptr<Y>& o) noexcept : __shared_ptr<T>(o.get()) {}
+    template <typename Y>
+    shared_ptr(shared_ptr<Y>&& o) noexcept : __shared_ptr<T>(o.get()) {}
     shared_ptr(const shared_ptr&) = default;
     shared_ptr(shared_ptr&&) noexcept = default;
     shared_ptr& operator=(const shared_ptr&) = default;
@@ -1510,6 +1517,38 @@ public:
 
 template <typename T, typename... Args>
 shared_ptr<T> make_shared(Args&&...);
+
+template <typename T, typename U>
+shared_ptr<T> static_pointer_cast(const shared_ptr<U>& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> static_pointer_cast(shared_ptr<U>&& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> dynamic_pointer_cast(const shared_ptr<U>& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> dynamic_pointer_cast(shared_ptr<U>&& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> const_pointer_cast(const shared_ptr<U>& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> const_pointer_cast(shared_ptr<U>&& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> reinterpret_pointer_cast(const shared_ptr<U>& r) noexcept;
+template <typename T, typename U>
+shared_ptr<T> reinterpret_pointer_cast(shared_ptr<U>&& r) noexcept;
+
+template <typename T>
+class [[clang::annotate("safecpp.allow_view_field")]] reference_wrapper {
+    T* ptr_;
+
+public:
+    reference_wrapper(T& x) noexcept : ptr_(&x) {}
+    T& get() const noexcept { return *ptr_; }
+    operator T&() const noexcept { return *ptr_; }
+};
+
+template <typename T>
+reference_wrapper<T> ref(T& x) noexcept {
+    return reference_wrapper<T>(x);
+}
 
 struct nullopt_t {
     explicit constexpr nullopt_t(int) {}
@@ -16984,6 +17023,439 @@ int ok_r38_container_smart_ptr_safe_patterns() {
     m5.reserve(64);
     m5.insert_or_assign(2, std::make_unique<std::vector<int>>(1, 99));
     acc += *it5;
+
+    return acc;
+}
+
+// ============================================================================
+// Round 39 regression tests:
+//   1. std::shared_ptr standard pointer casts (static/dynamic/const/reinterpret,
+//      lvalue & C++20 rvalue overloads, aliasing shared_ptr preservation)
+//   2. Local owning storage invalidation at scope exit (CFGLifetimeEnds)
+// ============================================================================
+
+struct CastBase {
+    virtual ~CastBase() = default;
+    std::vector<int> v;
+};
+
+struct CastDerived : CastBase {};
+
+struct ScopeBox {
+    std::vector<int> v;
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] ScopeViewPtrRefBox {
+    std::vector<int>* vp;
+    std::vector<int>& vr;
+    std::span<int> sp;
+};
+
+struct ScopeSmartPtrBox {
+    std::unique_ptr<std::vector<int>> u;
+    std::vector<int> v;
+};
+
+extern std::span<int> get_ext_span_r39();
+extern std::vector<int>* get_ext_vec_ptr_r39();
+extern ScopeViewPtrRefBox get_ext_view_ptr_ref_box_r39();
+extern std::vector<std::string_view> get_ext_svs_r39();
+
+void bad_r39_shared_ptr_casts() {
+    // static_pointer_cast (lvalue): mutating a invalidates b->begin().
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    auto b1 = std::static_pointer_cast<std::vector<int>>(a1);
+    auto it1 = b1->begin();
+    a1->clear();
+    use_int(*it1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // static_pointer_cast (lvalue): mutating b invalidates a->begin().
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    auto b2 = std::static_pointer_cast<std::vector<int>>(a2);
+    auto it2 = a2->begin();
+    b2->clear();
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // static_pointer_cast through void* round-trip.
+    auto a3 = std::make_shared<std::vector<int>>(1, 42);
+    std::shared_ptr<void> vp3 = a3;
+    auto b3 = std::static_pointer_cast<std::vector<int>>(vp3);
+    auto it3 = b3->begin();
+    a3->clear();
+    use_int(*it3); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // const_pointer_cast (lvalue): mutating mutable cast invalidates const owner iterator.
+    std::shared_ptr<const std::vector<int>> a4 = std::make_shared<std::vector<int>>(1, 42);
+    auto b4 = std::const_pointer_cast<std::vector<int>>(a4);
+    auto it4 = a4->begin();
+    b4->clear();
+    use_int(*it4); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // dynamic_pointer_cast (lvalue): mutating through derived invalidates base iterator.
+    auto a5 = std::make_shared<CastDerived>();
+    std::shared_ptr<CastBase> base5 = a5;
+    auto b5 = std::dynamic_pointer_cast<CastDerived>(base5);
+    auto it5 = b5->v.begin();
+    a5->v.clear();
+    use_int(*it5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // reinterpret_pointer_cast (lvalue): mutating original invalidates cast iterator.
+    auto a6 = std::make_shared<std::vector<int>>(1, 42);
+    auto b6 = std::reinterpret_pointer_cast<std::vector<int>>(a6);
+    auto it6 = b6->begin();
+    a6->clear();
+    use_int(*it6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue static_pointer_cast: b is sole owner, b.reset() destroys pointee.
+    auto a7 = std::make_shared<std::vector<int>>(1, 42);
+    auto b7 = std::static_pointer_cast<std::vector<int>>(std::move(a7));
+    auto it7 = b7->begin();
+    b7.reset();
+    use_int(*it7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue const_pointer_cast: b is sole owner, b.reset() destroys pointee.
+    std::shared_ptr<const std::vector<int>> a8 = std::make_shared<std::vector<int>>(1, 42);
+    auto b8 = std::const_pointer_cast<std::vector<int>>(std::move(a8));
+    auto it8 = b8->begin();
+    b8.reset();
+    use_int(*it8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue reinterpret_pointer_cast: b is sole owner, b.reset() destroys pointee.
+    auto a9 = std::make_shared<std::vector<int>>(1, 42);
+    auto b9 = std::reinterpret_pointer_cast<std::vector<int>>(std::move(a9));
+    auto it9 = b9->begin();
+    b9.reset();
+    use_int(*it9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // C++20 rvalue dynamic_pointer_cast: if cast succeeded, b.reset() destroys pointee.
+    auto a10 = std::make_shared<CastDerived>();
+    std::shared_ptr<CastBase> base10 = std::move(a10);
+    auto b10 = std::dynamic_pointer_cast<CastDerived>(std::move(base10));
+    auto it10 = b10->v.begin();
+    b10.reset();
+    use_int(*it10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Direct temporary cast expression: static_pointer_cast(a)->begin() + a->clear().
+    auto a11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = std::static_pointer_cast<std::vector<int>>(a11)->begin();
+    a11->clear();
+    use_int(*it11); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Discarded C++20 rvalue cast destroys the transferred pointee at end of full-expression.
+    auto a12 = std::make_shared<std::vector<int>>(1, 42);
+    auto it12 = a12->begin();
+    (void)std::static_pointer_cast<std::vector<int>>(std::move(a12));
+    use_int(*it12); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Aliasing shared_ptr passed through const_pointer_cast preserves BOTH stored pointer
+    // AND control-block ownership.
+    std::vector<int> v13(1, 42);
+    auto it13 = v13.begin();
+    auto owner13 = std::make_shared<int>(0);
+    std::shared_ptr<const std::vector<int>> alias13(owner13, &v13);
+    auto mut13 = std::const_pointer_cast<std::vector<int>>(alias13);
+    mut13->clear();
+    use_int(*it13); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    auto box14 = std::make_shared<AliasingBox>();
+    auto it14 = box14->v.begin();
+    std::shared_ptr<const std::vector<int>> alias14(box14, &box14->v);
+    auto mut14 = std::const_pointer_cast<std::vector<int>>(std::move(alias14));
+    box14.reset();
+    use_int(*it14);
+    mut14.reset();
+    use_int(*it14); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r39_shared_ptr_casts_safe() {
+    int acc = 0;
+
+    // Shared ownership preserved across lvalue static_pointer_cast: resetting a does NOT
+    // invalidate b while b lives.
+    auto a1 = std::make_shared<std::vector<int>>(1, 42);
+    auto b1 = std::static_pointer_cast<std::vector<int>>(a1);
+    auto it1 = b1->begin();
+    a1.reset();
+    acc += *it1;
+
+    // Assignment from lvalue cast does NOT detach a.
+    auto a2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = a2->begin();
+    std::shared_ptr<std::vector<int>> b2;
+    b2 = std::static_pointer_cast<std::vector<int>>(a2);
+    b2.reset();
+    acc += *it2;
+
+    // C++20 rvalue static_pointer_cast: a is detached, so a.reset() is a no-op and does NOT
+    // invalidate b's pointee.
+    auto a3 = std::make_shared<std::vector<int>>(1, 42);
+    auto b3 = std::static_pointer_cast<std::vector<int>>(std::move(a3));
+    auto it3 = b3->begin();
+    a3.reset();
+    acc += *it3;
+
+    // C++20 rvalue dynamic_pointer_cast leaving inner scope while outer b lives.
+    std::shared_ptr<CastDerived> b4;
+    int* p4 = nullptr;
+    {
+        auto a4 = std::make_shared<CastDerived>();
+        p4 = a4->v.data();
+        b4 = std::dynamic_pointer_cast<CastDerived>(std::move(a4));
+    }
+    if (b4) {
+        acc += *p4;
+    }
+
+    // C++20 rvalue dynamic_pointer_cast failed branch: a is NOT marked definitely moved-from.
+    auto a5 = std::make_shared<CastDerived>();
+    std::shared_ptr<CastBase> base5 = std::move(a5);
+    auto d5 = std::dynamic_pointer_cast<CastDerived>(std::move(base5));
+    if (!d5) {
+        acc += static_cast<int>(base5->v.size());
+    }
+
+    // Discarded lvalue cast does NOT destroy pointee while original owner lives.
+    auto a6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = a6->begin();
+    (void)std::static_pointer_cast<std::vector<int>>(a6);
+    acc += *it6;
+
+    // Aliasing shared_ptr to live local vector passed through const_pointer_cast: resetting
+    // both owner and cast destroys only owner's control block, NOT v.
+    std::vector<int> v7(1, 42);
+    auto it7 = v7.begin();
+    {
+        auto owner7 = std::make_shared<int>(0);
+        std::shared_ptr<const std::vector<int>> alias7(owner7, &v7);
+        auto mut7 = std::const_pointer_cast<std::vector<int>>(std::move(alias7));
+        mut7.reset();
+    }
+    acc += *it7;
+
+    return acc;
+}
+
+void bad_r39_scope_exit_container_aliases() {
+    // Direct Codex repro: vector::data() escapes inner scope.
+    int* p1 = nullptr;
+    {
+        std::vector<int> v1(1, 42);
+        p1 = v1.data();
+    }
+    use_int(*p1); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Iterator escaping inner scope.
+    std::vector<int>::iterator it2;
+    {
+        std::vector<int> v2(1, 42);
+        it2 = v2.begin();
+    }
+    use_int(*it2); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::span escaping inner scope.
+    std::span<int> sp3;
+    {
+        std::vector<int> v3(1, 42);
+        sp3 = v3;
+    }
+    use_int(sp3[0]); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::string_view escaping inner scope.
+    std::string_view sv4;
+    {
+        std::string s4 = "hello";
+        sv4 = s4;
+    }
+    use_int(static_cast<int>(sv4[0])); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Local struct containing vector escaping inner scope.
+    int* p5 = nullptr;
+    {
+        ScopeBox sb5;
+        p5 = sb5.v.data();
+    }
+    use_int(*p5); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::optional escaping inner scope.
+    int* p6 = nullptr;
+    {
+        std::optional<int> o6(42);
+        p6 = &*o6;
+    }
+    use_int(*p6); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::array escaping inner scope.
+    int* p7 = nullptr;
+    {
+        std::array<int, 2> a7{{42, 7}};
+        p7 = a7.data();
+    }
+    use_int(*p7); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::list element pointer escaping inner scope.
+    int* p8 = nullptr;
+    {
+        std::list<int> l8;
+        p8 = &l8.front();
+    }
+    use_int(*p8); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Owning structured binding escaping inner scope.
+    int* p9 = nullptr;
+    {
+        auto [v9, n9] = std::make_pair(std::vector<int>(1, 42), 1);
+        p9 = v9.data();
+        (void)n9;
+    }
+    use_int(*p9); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Pointer taken from local vector inside loop, dereferenced after loop exit.
+    int* p10 = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<int> v10(1, 42);
+        p10 = v10.data();
+        use_int(*p10);
+    }
+    use_int(*p10); // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int ok_r39_scope_exit_exclusions() {
+    int acc = 0;
+
+    // Reference to outer container leaving scope MUST NOT invalidate outer.
+    std::vector<int> outer1(1, 42);
+    int* p1 = nullptr;
+    {
+        std::vector<int>& r1 = outer1;
+        p1 = r1.data();
+    }
+    acc += *p1;
+
+    // Const reference to outer element leaving scope MUST NOT invalidate outer.
+    std::vector<int> outer2(1, 42);
+    const int* p2 = nullptr;
+    {
+        const int& cr2 = outer2[0];
+        p2 = &cr2;
+    }
+    acc += *p2;
+
+    // Non-owning view/span/iterator of outer container leaving scope MUST NOT invalidate outer.
+    std::vector<int> outer3(1, 42);
+    int* p3 = nullptr;
+    {
+        std::span<int> sp3 = outer3;
+        auto it3 = outer3.begin();
+        p3 = sp3.data();
+        (void)it3;
+    }
+    acc += *p3;
+
+    // Untracked external span/pointer leaving scope MUST NOT falsely invalidate aliases.
+    int* p4 = nullptr;
+    {
+        std::span<int> sp4 = get_ext_span_r39();
+        p4 = sp4.data();
+    }
+    acc += *p4;
+
+    int* p5 = nullptr;
+    {
+        std::vector<int>* q5 = get_ext_vec_ptr_r39();
+        p5 = q5->data();
+    }
+    acc += *p5;
+
+    // Struct with pointer/reference/span fields from external source leaving scope MUST NOT
+    // falsely invalidate aliases of the external targets.
+    int* p6a = nullptr;
+    int* p6b = nullptr;
+    int* p6c = nullptr;
+    {
+        ScopeViewPtrRefBox box6 = get_ext_view_ptr_ref_box_r39();
+        p6a = box6.vp->data();
+        p6b = box6.vr.data();
+        p6c = box6.sp.data();
+    }
+    acc += *p6a + *p6b + *p6c;
+
+    // Vector of non-owning string_views leaving scope MUST NOT invalidate pointers to
+    // underlying external strings.
+    const char* p7 = nullptr;
+    {
+        std::vector<std::string_view> svs7 = get_ext_svs_r39();
+        p7 = svs7[0].data();
+    }
+    acc += static_cast<int>(*p7);
+
+    // unique_ptr moved out to outer owner MUST NOT be invalidated at inner scope exit.
+    int* p8 = nullptr;
+    std::unique_ptr<int> keep8;
+    {
+        auto u8 = std::make_unique<int>(42);
+        p8 = u8.get();
+        keep8 = std::move(u8);
+    }
+    acc += *p8;
+
+    // Struct holding unique_ptr moved out to outer owner MUST NOT invalidate moved-out heap pointee.
+    int* p9 = nullptr;
+    std::unique_ptr<std::vector<int>> keep9;
+    {
+        ScopeSmartPtrBox sb9;
+        sb9.u = std::make_unique<std::vector<int>>(1, 42);
+        p9 = sb9.u->data();
+        keep9 = std::move(sb9.u);
+    }
+    acc += *p9;
+
+    // shared_ptr copy leaving inner scope while outer shared_ptr survives MUST NOT invalidate.
+    auto a10 = std::make_shared<int>(42);
+    int* p10 = a10.get();
+    {
+        auto b10 = a10;
+    }
+    acc += *p10;
+
+    // Reference structured binding and std::tie structured binding leaving scope MUST NOT
+    // invalidate outer container.
+    auto pair11 = std::make_pair(std::vector<int>(1, 42), 1);
+    int* p11 = nullptr;
+    {
+        auto& [v11, n11] = pair11;
+        p11 = v11.data();
+        (void)n11;
+    }
+    acc += *p11;
+
+    std::vector<int> outer12(1, 42);
+    int x12 = 1;
+    int* p12 = nullptr;
+    {
+        auto [r12, rx12] = std::tie(outer12, x12);
+        p12 = r12.data();
+        (void)rx12;
+    }
+    acc += *p12;
+
+    // std::list whole-list splice into outer list transfers node ownership cleanly.
+    std::list<int> outer13;
+    int* p13 = nullptr;
+    {
+        std::list<int> inner13;
+        p13 = &inner13.front();
+        outer13.splice(outer13.end(), inner13);
+    }
+    acc += *p13;
+
+    // std::reference_wrapper leaving scope MUST NOT invalidate outer container.
+    std::vector<int> outer14(1, 42);
+    int* p14 = nullptr;
+    {
+        auto rw14 = std::ref(outer14);
+        p14 = rw14.get().data();
+    }
+    acc += *p14;
 
     return acc;
 }

@@ -892,6 +892,27 @@ bool is_std_shared_ptr_record(const CXXRecordDecl* rd) {
     return is_std_named_record_or_base(rd, "shared_ptr");
 }
 
+bool is_std_shared_ptr_cast_call(const CallExpr* call, bool* is_dynamic_out = nullptr) {
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->getIdentifier() || !callee->isInStdNamespace()) return false;
+    const llvm::StringRef name = callee->getName();
+    const bool is_dynamic = (name == "dynamic_pointer_cast");
+    if (!is_dynamic && name != "static_pointer_cast" && name != "const_pointer_cast" &&
+        name != "reinterpret_pointer_cast") {
+        return false;
+    }
+    const QualType ret_ty = call->getType().getNonReferenceType().getCanonicalType();
+    const QualType arg_ty = call->getArg(0)->getType().getNonReferenceType().getCanonicalType();
+    if (ret_ty.isNull() || arg_ty.isNull()) return false;
+    if (!is_std_shared_ptr_record(ret_ty->getAsCXXRecordDecl()) ||
+        !is_std_shared_ptr_record(arg_ty->getAsCXXRecordDecl())) {
+        return false;
+    }
+    if (is_dynamic_out) *is_dynamic_out = is_dynamic;
+    return true;
+}
+
 bool is_std_variant_type(QualType qt) {
     if (qt.isNull()) return false;
     qt = qt.getNonReferenceType().getCanonicalType();
@@ -4165,6 +4186,12 @@ private:
                     call->getArg(0), is_shared, fallback_site, st, src_cks_out,
                     src_may_be_unknown_out, materialize_src_if_shared);
             }
+            if (is_std_shared_ptr_cast_call(call)) {
+                return extract_smart_ptr_value_pointees(
+                    call->getArg(0), is_shared, fallback_site, st,
+                    /*src_cks_out=*/nullptr, /*src_may_be_unknown_out=*/nullptr,
+                    materialize_src_if_shared);
+            }
         }
 
         if (is_std_owning_smart_ptr_record(ty->getAsCXXRecordDecl())) {
@@ -5463,7 +5490,15 @@ private:
         }
     }
 
-    void destroy_smart_ptr_var_at_scope_exit(const VarDecl* vd, CfgState& st) const {
+    static bool is_non_owning_local_storage_type(QualType qt) {
+        if (qt.isNull() || qt->isReferenceType()) return true;
+        const QualType canon = qt.getCanonicalType();
+        if (canon->isPointerType()) return true;
+        return is_non_owning_view_type(canon) || is_non_owning_element_proxy_type(canon) ||
+               is_iterator_like_type(canon) || is_std_reference_wrapper_type(canon);
+    }
+
+    void destroy_local_var_at_scope_exit(const VarDecl* vd, CfgState& st) const {
         if (!vd) return;
         const VarDecl* cvd = canonical_var_decl(vd);
         if (!cvd || !cvd->hasLocalStorage()) return;
@@ -5512,6 +5547,29 @@ private:
                 invalidate_smart_ptr_pointees(fallback, is_std_shared_ptr_record(rd), empty_excl,
                                               st);
             }
+        }
+
+        // Invalidate aliases of the dying local object's own storage and direct value
+        // subobjects, while excluding references, pointers, non-owning views/proxies/iterators,
+        // and indirectly owned pointees (`ContainerKey::is_prefix_of` refuses to cross
+        // pointer/reference fields or indirect smart-pointer/element steps).
+        if (const auto* dd = dyn_cast<DecompositionDecl>(cvd)) {
+            const QualType dd_ty = dd->getType().getNonReferenceType().getCanonicalType();
+            if (!is_non_owning_local_storage_type(dd->getType())) {
+                st.invalidate_container(ContainerKey{cvd, {}});
+            }
+            unsigned idx = 0;
+            for (const BindingDecl* bd : dd->flat_bindings()) {
+                const unsigned cur_idx = idx++;
+                if (!bd) continue;
+                if (tuple_type_element_is_reference(dd_ty, cur_idx) ||
+                    is_non_owning_local_storage_type(bd->getType())) {
+                    continue;
+                }
+                st.invalidate_container(ContainerKey{canonical_value_decl(bd), {}});
+            }
+        } else if (!is_non_owning_local_storage_type(cvd->getType())) {
+            st.invalidate_container(ContainerKey{cvd, {}});
         }
     }
 
@@ -6641,7 +6699,9 @@ private:
 
         const size_t before = out.size();
         extract_alias_origins(recv, st, out, false);
-        if (out.size() == before) {
+        if (out.size() == before && !is_non_owning_view_type(recv_ty) &&
+            !is_non_owning_element_proxy_type(recv_ty) && !is_iterator_like_type(recv_ty) &&
+            !is_std_reference_wrapper_type(recv_ty)) {
             extract_container_keys(recv, st, out);
         }
     }
@@ -17177,6 +17237,9 @@ private:
             const bool is_ref_tuple_factory =
                 callee && callee->isInStdNamespace() && callee->getIdentifier() &&
                 (callee->getName() == "tie" || callee->getName() == "forward_as_tuple");
+            bool is_dynamic_ptr_cast = false;
+            const bool is_shared_ptr_cast =
+                is_std_shared_ptr_cast_call(call, &is_dynamic_ptr_cast);
 
             // Record whether `arg 0` of `std::exchange(obj, new_val)` was already invalidated
             // before evaluating arguments (so its own evaluation will diagnose it).
@@ -17394,8 +17457,11 @@ private:
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified() &&
                         !is_ref_tuple_factory) {
-                        consume_moved_expr(call->getArg(i), st);
-                        if (!is_std_exchange && !is_free_swap && !is_free_iter_swap) {
+                        if (!(is_shared_ptr_cast && is_dynamic_ptr_cast)) {
+                            consume_moved_expr(call->getArg(i), st);
+                        }
+                        if (!is_std_exchange && !is_free_swap && !is_free_iter_swap &&
+                            !is_shared_ptr_cast) {
                             consume_smart_ptr_move_arg(call->getArg(i), is_tuple_factory, st);
                         }
                     }
@@ -17605,6 +17671,45 @@ private:
                     st);
             }
 
+            // Standard `std::shared_ptr` cast functions (`static_pointer_cast`,
+            // `dynamic_pointer_cast`, `const_pointer_cast`, `reinterpret_pointer_cast`):
+            // propagate both shared control-block ownership and stored-pointer identity.
+            if (is_shared_ptr_cast) {
+                const Expr* arg0 = call->getArg(0);
+                const ParmVarDecl* param0 =
+                    (callee && callee->getNumParams() >= 1) ? callee->getParamDecl(0) : nullptr;
+                const bool moves_src =
+                    param0 && param0->getType()->isRValueReferenceType() &&
+                    !param0->getType().getNonReferenceType().isConstQualified();
+                ContainerKeyList src_cks;
+                bool src_may_unknown = false;
+                SmartPtrPointeeState cast_state = extract_smart_ptr_value_pointees(
+                    arg0, /*is_shared=*/true, call, st, &src_cks, &src_may_unknown,
+                    /*materialize_src_if_shared=*/!moves_src || is_dynamic_ptr_cast);
+                if (moves_src && !src_cks.empty()) {
+                    if (is_dynamic_ptr_cast) {
+                        // C++20 `dynamic_pointer_cast(shared_ptr<U>&&)` only moves from the
+                        // source on cast success; weakly join empty so the source no longer
+                        // must-owns the pointee while retaining its possible key if cast fails.
+                        const SmartPtrPointeeState empty_state =
+                            SmartPtrPointeeState::make_empty(/*shared=*/true);
+                        for (const ContainerKey& ck : src_cks) {
+                            weak_join_smart_ptr_pointee(ck, empty_state, st);
+                        }
+                    } else {
+                        detach_smart_ptr_owners(src_cks, src_may_unknown, /*is_shared=*/true, st);
+                    }
+                }
+                if (discarded_smart_ptr_exprs.count(call)) {
+                    const ContainerKeyList empty_excl;
+                    invalidate_smart_ptr_pointees(cast_state.keys, /*is_shared=*/true, empty_excl,
+                                                  st);
+                    st.expr_pointees.erase(call);
+                } else {
+                    st.expr_pointees[call] = std::move(cast_state);
+                }
+            }
+
             if (is_noreturn_call(call)) st.terminated = true;
             return;
         }
@@ -17695,7 +17800,7 @@ private:
                                        true);
                 }
             } else if (const auto cfg_life = elem.getAs<CFGLifetimeEnds>()) {
-                destroy_smart_ptr_var_at_scope_exit(cfg_life->getVarDecl(), cur);
+                destroy_local_var_at_scope_exit(cfg_life->getVarDecl(), cur);
             }
         }
         if (!cur.halted()) {

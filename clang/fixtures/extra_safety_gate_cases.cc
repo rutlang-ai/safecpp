@@ -17100,6 +17100,247 @@ int good_r45_standard_default_delete_and_allocator_dtors_pure() {
     return *g_r45_opt;
 }
 
+// ============================================================================
+// Round 47 (PR #28 review thread PRRT_kwDOWaTJHM7KghI8):
+// Model the path that skips static-local / thread_local initialization so
+// persistent initializers cannot prove invocation-local engagement, cached
+// predicate, reference-alias, or SAFECPP_OUT_PARAM definite-write facts.
+// ============================================================================
+
+static std::optional<int> g_r47_opt;
+std::optional<int> r47_make_opt();
+
+// Positive cases (MUST warn)
+
+int bad_r47_static_bool_init_predicate(std::optional<int> o) {
+    static bool ok = o.has_value();
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_static_const_bool_init_predicate(std::optional<int> o) {
+    static const bool ok = o.has_value();
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_thread_local_bool_init_predicate(std::optional<int> o) {
+    thread_local bool ok = o.has_value();
+    if (ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_static_bool_if_init_predicate(std::optional<int> o) {
+    if (static bool ok = o.has_value(); ok) {
+        return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_static_opt_init_then_reset() {
+    static std::optional<int> so = 1;
+    int v = *so;  // expected-warning {{unchecked dereference of optional/expected value}}
+    so.reset();
+    return v;
+}
+
+int bad_r47_thread_local_opt_init_then_reset() {
+    thread_local std::optional<int> to = 1;
+    int v = *to;  // expected-warning {{unchecked dereference of optional/expected value}}
+    to.reset();
+    return v;
+}
+
+int bad_r47_static_expected_init_then_unexpected() {
+    static std::expected<int, int> se = 1;
+    int v = *se;  // expected-warning {{unchecked dereference of optional/expected value}}
+    se = std::unexpected(42);
+    return v;
+}
+
+int bad_r47_static_expected_default_init_then_unexpected() {
+    static std::expected<int, int> se;
+    int v = *se;  // expected-warning {{unchecked dereference of optional/expected value}}
+    se = std::unexpected(42);
+    return v;
+}
+
+int bad_r47_thread_local_expected_init_then_unexpected() {
+    thread_local std::expected<int, int> te = 1;
+    int v = *te;  // expected-warning {{unchecked dereference of optional/expected value}}
+    te = std::unexpected(42);
+    return v;
+}
+
+int bad_r47_static_ref_alias_to_param(std::optional<int>& o) {
+    static std::optional<int>& r = o;
+    if (o.has_value()) {
+        return *r;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_static_const_opt_from_param(std::optional<int> o) {
+    static const std::optional<int> k = o;
+    if (o.has_value()) {
+        return *k;  // expected-warning {{unchecked dereference of optional/expected value}}
+    }
+    return 0;
+}
+
+int bad_r47_static_const_opt_from_runtime_call() {
+    static const std::optional<int> k = r47_make_opt();
+    return *k;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r47_static_constexpr_nullopt() {
+    static constexpr std::optional<int> k = std::nullopt;
+    return *k;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r47_static_constexpr_unexpected() {
+    static constexpr std::expected<int, int> e = std::unexpected(1);
+    return *e;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r47_static_const_opt_goto_skip(bool skip) {
+    if (skip) goto done;
+    static const std::optional<int> k = 1;
+done:
+    return *k;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r47_static_init_side_effect_resets_global() {
+    g_r47_opt.emplace(1);
+    static int dummy = (g_r47_opt.reset(), 0);
+    (void)dummy;
+    return *g_r47_opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_r47_static_const_opt_init_side_effect_resets_param(std::optional<int>& o) {
+    o.emplace(1);
+    static const std::optional<int> k = (o.reset(), 42);
+    (void)*k;
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r47_out_param_static_init_write(SAFECPP_OUT_PARAM int* out) {
+    static int dummy = (*out = 1, 0);
+    (void)dummy;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r47_out_param_static_init_last_stmt(SAFECPP_OUT_PARAM int* out) {
+    static int dummy = (*out = 1, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r47_out_param_thread_local_init_write(SAFECPP_OUT_PARAM int* out) {
+    thread_local int dummy = (*out = 1, 0);
+    (void)dummy;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r47_out_param_static_ref_alias(SAFECPP_OUT_PARAM int* out) {
+    static int*& alias = out;
+    *alias = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_r47_out_param_static_ptr_alias(SAFECPP_OUT_PARAM int* out) {
+    static int* alias = out;
+    *alias = 1;
+}
+
+// Negative cases (MUST NOT warn)
+
+int good_r47_static_opt_checked() {
+    static std::optional<int> so = 1;
+    if (so.has_value()) {
+        return *so;
+    }
+    return 0;
+}
+
+int good_r47_static_opt_unconditional_emplace() {
+    static std::optional<int> so;
+    so.emplace(42);
+    return *so;
+}
+
+int good_r47_thread_local_opt_checked() {
+    thread_local std::optional<int> to = 1;
+    if (to.has_value()) {
+        return *to;
+    }
+    return 0;
+}
+
+int good_r47_static_expected_checked() {
+    static std::expected<int, int> se = 1;
+    if (se.has_value()) {
+        return *se;
+    }
+    return 0;
+}
+
+int good_r47_static_constexpr_opt() {
+    static constexpr std::optional<int> k = 1;
+    return *k;
+}
+
+int good_r47_static_const_opt() {
+    static const std::optional<int> k = 1;
+    return *k;
+}
+
+int good_r47_static_const_opt_in_place() {
+    static const std::optional<int> k{std::in_place, 42};
+    return *k;
+}
+
+int good_r47_static_const_opt_make_optional() {
+    static const std::optional<int> k = std::make_optional(42);
+    return *k;
+}
+
+int good_r47_static_constexpr_expected() {
+    static constexpr std::expected<int, int> e = 42;
+    return *e;
+}
+
+int good_r47_static_constexpr_expected_default() {
+    static constexpr std::expected<int, int> e;
+    return *e;
+}
+
+int good_r47_thread_local_constexpr_opt() {
+    thread_local constexpr std::optional<int> tk = 1;
+    return *tk;
+}
+
+int good_r47_static_bool_reassigned_unconditionally(std::optional<int> o) {
+    static bool ok = false;
+    ok = o.has_value();
+    if (ok) {
+        return *o;
+    }
+    return 0;
+}
+
+void good_r47_out_param_static_init_plus_unconditional_write(SAFECPP_OUT_PARAM int* out) {
+    static int counter = 0;
+    ++counter;
+    *out = counter;
+}
+
 
 
 

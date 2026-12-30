@@ -3488,6 +3488,7 @@ public:
         opts.AddImplicitDtors = false;
         opts.AddTemporaryDtors = false;
         opts.AddEHEdges = true;
+        opts.AddStaticInitBranches = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg) return;
 
@@ -3637,7 +3638,9 @@ public:
                 }
             }
             const Stmt* term_stmt = b->getTerminatorStmt();
-            const Expr* term_cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition());
+            const Expr* term_cond = isa_and_nonnull<DeclStmt>(term_stmt)
+                                        ? nullptr
+                                        : dyn_cast_or_null<Expr>(b->getTerminatorCondition());
             if (!cur.terminated && b->getTerminator().isStmtBranch() && term_cond &&
                 !cfg_stmts.count(term_cond) && !unevaluated.count(term_cond) &&
                 !cfg_split_ops.count(term_cond)) {
@@ -3831,7 +3834,9 @@ public:
                 if (ends_in_return_or_throw) continue;
 
                 const Stmt* pterm_stmt = pb->getTerminatorStmt();
-                const Expr* pterm_cond = dyn_cast_or_null<Expr>(pb->getTerminatorCondition());
+                const Expr* pterm_cond = isa_and_nonnull<DeclStmt>(pterm_stmt)
+                                             ? nullptr
+                                             : dyn_cast_or_null<Expr>(pb->getTerminatorCondition());
                 const bool pcond_branch = pb->getTerminator().isStmtBranch() &&
                                           is_conditional_terminator(pterm_stmt) && pterm_cond &&
                                           pb->succ_size() == 2;
@@ -13203,7 +13208,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 handle_opt_implicit_dtor(*cfg_dtor, cur);
             }
         }
-        if (!cur.terminated && b->getTerminator().isStmtBranch()) {
+        if (!cur.terminated && b->getTerminator().isStmtBranch() &&
+            !isa_and_nonnull<DeclStmt>(b->getTerminatorStmt())) {
             if (const Stmt* term = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(term) && !unevaluated_stmts.count(term)) {
                     check_and_transfer_opt(term, cur, emit_diags, cfg_stmts, unevaluated_stmts,
@@ -13221,6 +13227,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         opts.AddTemporaryDtors = true;
         opts.AddInitializers = true;
         opts.AddEHEdges = true;
+        opts.AddStaticInitBranches = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
         if (!cfg) return;
 
@@ -13398,7 +13405,9 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (cur.terminated && !cur.terminated_by_throw) continue;
 
             const Stmt* term_stmt = b->getTerminatorStmt();
-            const Expr* term_cond = dyn_cast_or_null<Expr>(b->getTerminatorCondition());
+            const Expr* term_cond = isa_and_nonnull<DeclStmt>(term_stmt)
+                                        ? nullptr
+                                        : dyn_cast_or_null<Expr>(b->getTerminatorCondition());
             const bool cond_branch = !cur.terminated && b->getTerminator().isStmtBranch() &&
                                      is_conditional_terminator(term_stmt) && term_cond &&
                                      b->succ_size() == 2;
@@ -13481,6 +13490,33 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                     if (const auto* term_aco =
                             dyn_cast_or_null<AbstractConditionalOperator>(term_stmt)) {
                         edge_state.ternary_facts.erase(term_aco);
+                    }
+                } else if (!is_eh_edge && !cur.terminated && b->getTerminator().isStmtBranch() &&
+                           b->succ_size() == 2 && idx == 0) {
+                    // On the skipped-initialization branch of a block-scope static/thread_local
+                    // DeclStmt terminator, non-volatile `const`/`constexpr` std::optional or
+                    // std::expected value objects initialized unconditionally to an engaged value
+                    // (independent of invocation-local state) remain engaged on subsequent calls.
+                    if (const auto* term_ds = dyn_cast_or_null<DeclStmt>(term_stmt);
+                        term_ds && term_ds->isSingleDecl()) {
+                        if (const auto* vd = dyn_cast_or_null<VarDecl>(term_ds->getSingleDecl());
+                            vd && vd->isStaticLocal()) {
+                            const QualType raw_ty = vd->getType();
+                            if (!raw_ty->isReferenceType() && raw_ty.isConstQualified() &&
+                                !raw_ty.isVolatileQualified() &&
+                                is_std_optional_or_expected_type(raw_ty)) {
+                                const OptCfgState empty_state;
+                                const EngageState imm_es =
+                                    vd->getInit() ? eval_engagement(vd->getInit(), empty_state)
+                                                  : default_construct_engagement(raw_ty);
+                                if (imm_es == EngageState::Engaged) {
+                                    edge_state.set_place(
+                                        OptPlaceKey{canonical_value_decl(vd), nullptr, nullptr},
+                                        EngageState::Engaged,
+                                        /*is_mutation=*/false);
+                                }
+                            }
+                        }
                     }
                 }
 

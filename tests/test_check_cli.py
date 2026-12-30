@@ -2601,6 +2601,245 @@ void test_r30_real_closure_leak_invoke() {
         self.assertIn('double lock of non-recursive mutex on same path', out_r30_cls)
         self.assertIn('mutex locked without matching unlock on exit path', out_r30_cls)
 
+        # 17) Real <array>/<mutex>/<shared_mutex>/<utility>: round-31 regressions
+        #     for local arrays of guards (C arrays, multi-dim, arrays in structs,
+        #     arrays of structs, std::array, C++20 paren init, element ops).
+        r31_src = self.root / 'round31_real.cc'
+        r31_src.write_text('''#include <array>
+#include <mutex>
+#include <shared_mutex>
+#include <utility>
+
+struct R31Holder {
+    std::lock_guard<std::mutex> g;
+};
+
+struct R31UniqueHolder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R31ArrInStruct {
+    std::lock_guard<std::mutex> g[2];
+};
+
+struct R31UniqueArrInStruct {
+    std::unique_lock<std::mutex> g[2];
+};
+
+void test_r31_real_ok(std::mutex& m1, std::mutex& m2, std::shared_mutex& sm, int idx) {
+    {
+        std::lock_guard<std::mutex> g1[] = {std::lock_guard<std::mutex>(m1)};
+        (void)g1;
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::lock_guard<std::mutex> g2[2] = {
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m2),
+        };
+        (void)g2;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::unique_lock<std::mutex> u[2] = {
+            std::unique_lock<std::mutex>(m1),
+            {m2, std::defer_lock},
+        };
+        u[0].unlock();
+        m1.lock();
+        m1.unlock();
+        u[1].lock();
+    }
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::scoped_lock<std::mutex, std::mutex> sl[1] = {
+            std::scoped_lock<std::mutex, std::mutex>(m1, m2),
+        };
+        (void)sl;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::shared_lock<std::shared_mutex> sh[2] = {
+            std::shared_lock<std::shared_mutex>(sm),
+            {sm, std::defer_lock},
+        };
+        (void)sh;
+    }
+    sm.lock();
+    sm.unlock();
+
+    {
+        std::lock_guard<std::mutex> g2d[2][1] = {
+            {std::lock_guard<std::mutex>(m1)},
+            {std::lock_guard<std::mutex>(m2)},
+        };
+        (void)g2d;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        R31Holder hs[2] = {
+            {std::lock_guard<std::mutex>(m1)},
+            {std::lock_guard<std::mutex>(m2)},
+        };
+        (void)hs;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        R31ArrInStruct s = {{
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m2),
+        }};
+        (void)s;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        sa[0].unlock();
+        m1.lock();
+        m1.unlock();
+        std::get<1>(sa).unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        auto [g0, g1] = std::move(guards);
+        g0.unlock();
+        m1.lock();
+        m1.unlock();
+        (void)g1;
+    }
+
+    {
+        std::unique_lock<std::mutex> pguards[2](
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2, std::defer_lock));
+        (void)pguards;
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::unique_lock<std::mutex> dyn[2];
+        dyn[idx] = std::unique_lock<std::mutex>(m1);
+    }
+    m1.lock();
+    m1.unlock();
+}
+
+#ifdef TEST_BAD_R31_ARRAY_GUARDS
+void test_r31_real_double_bad(std::mutex& m1, std::mutex& m2, std::shared_mutex& sm) {
+    {
+        std::lock_guard<std::mutex> guards[] = {std::lock_guard<std::mutex>(m1)};
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::lock_guard<std::mutex> dup[2] = {
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m1),
+        };
+        (void)dup;
+    }
+    {
+        std::scoped_lock<std::mutex, std::mutex> sl[1] = {
+            std::scoped_lock<std::mutex, std::mutex>(m1, m2),
+        };
+        (void)sl;
+        m2.lock();
+        m2.unlock();
+    }
+    {
+        std::shared_lock<std::shared_mutex> sh[1] = {
+            std::shared_lock<std::shared_mutex>(sm),
+        };
+        (void)sh;
+        sm.lock();
+        sm.unlock();
+    }
+    {
+        std::lock_guard<std::mutex> g2d[2][1] = {
+            {std::lock_guard<std::mutex>(m1)},
+            {std::lock_guard<std::mutex>(m2)},
+        };
+        (void)g2d;
+        m2.lock();
+        m2.unlock();
+    }
+    {
+        R31ArrInStruct s = {{
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m2),
+        }};
+        (void)s;
+        m1.lock();
+        m1.unlock();
+    }
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        sa[0].unlock();
+        m2.lock();
+        m2.unlock();
+    }
+    {
+        std::unique_lock<std::mutex> pguards[2](
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2, std::defer_lock));
+        m1.lock();
+        m1.unlock();
+    }
+}
+
+void test_r31_real_release_leak_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> guards[2] = {
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    };
+    (void)guards[0].release();
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r31_src)
+        out_r31_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency',
+                                   r31_src, '--', '-DTEST_BAD_R31_ARRAY_GUARDS')
+        self.assertIn('concurrency=9', out_r31_bad)
+        self.assertIn('double lock of non-recursive mutex on same path', out_r31_bad)
+        self.assertIn('mutex locked without matching unlock on exit path', out_r31_bad)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

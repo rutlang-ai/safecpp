@@ -3231,18 +3231,84 @@ struct AdoptedMutex {
     bool operator!=(const AdoptedMutex& o) const { return !(*this == o); }
 };
 
+struct GuardSubobjectPath {
+    struct Step {
+        const FieldDecl* field = nullptr;
+        int64_t index = 0;
+
+        static Step make_field(const FieldDecl* fd) { return Step{fd, 0}; }
+        static Step make_index(int64_t idx) { return Step{nullptr, idx}; }
+
+        bool operator==(const Step& o) const {
+            return field == o.field && (field != nullptr || index == o.index);
+        }
+        bool operator!=(const Step& o) const { return !(*this == o); }
+        bool operator<(const Step& o) const {
+            if (field != o.field) return field < o.field;
+            if (field == nullptr) return index < o.index;
+            return false;
+        }
+    };
+
+    llvm::SmallVector<Step, 2> steps;
+
+    bool empty() const { return steps.empty(); }
+    void clear() { steps.clear(); }
+
+    const FieldDecl* top_field() const {
+        return (!steps.empty() && steps.front().field != nullptr) ? steps.front().field : nullptr;
+    }
+
+    bool starts_with(const GuardSubobjectPath& prefix) const {
+        if (prefix.steps.size() > steps.size()) return false;
+        for (size_t i = 0; i < prefix.steps.size(); ++i) {
+            if (steps[i] != prefix.steps[i]) return false;
+        }
+        return true;
+    }
+
+    GuardSubobjectPath strip_prefix(const GuardSubobjectPath& prefix) const {
+        GuardSubobjectPath out;
+        if (!starts_with(prefix)) return out;
+        out.steps.append(steps.begin() + prefix.steps.size(), steps.end());
+        return out;
+    }
+
+    GuardSubobjectPath prepend(const GuardSubobjectPath& prefix) const {
+        GuardSubobjectPath out = prefix;
+        out.steps.append(steps.begin(), steps.end());
+        return out;
+    }
+
+    GuardSubobjectPath with_field(const FieldDecl* fd) const {
+        GuardSubobjectPath next = *this;
+        if (fd) next.steps.push_back(Step::make_field(fd));
+        return next;
+    }
+
+    GuardSubobjectPath with_index(int64_t idx) const {
+        GuardSubobjectPath next = *this;
+        next.steps.push_back(Step::make_index(idx));
+        return next;
+    }
+
+    bool operator==(const GuardSubobjectPath& o) const { return steps == o.steps; }
+    bool operator!=(const GuardSubobjectPath& o) const { return !(*this == o); }
+    bool operator<(const GuardSubobjectPath& o) const { return steps < o.steps; }
+};
+
 struct WrappedGuardRef {
     const VarDecl* var = nullptr;
-    const FieldDecl* field = nullptr;
+    GuardSubobjectPath path;
 
     bool is_valid() const { return var != nullptr; }
     bool operator==(const WrappedGuardRef& o) const {
-        return var == o.var && field == o.field;
+        return var == o.var && path == o.path;
     }
     bool operator!=(const WrappedGuardRef& o) const { return !(*this == o); }
     bool operator<(const WrappedGuardRef& o) const {
         if (var != o.var) return var < o.var;
-        return field < o.field;
+        return path < o.path;
     }
 };
 
@@ -3269,7 +3335,7 @@ struct AdoptedTarget {
     uint8_t own_count = 1;
     bool has_branch_vals = false;
     bool may_be_disassociated = false;
-    const FieldDecl* owner_field = nullptr;
+    GuardSubobjectPath owner_path;
     LockVal on_owns;
     LockVal on_not_owns;
     llvm::SmallVector<WrappedGuardRef, 1> wrapped_guards;
@@ -3278,7 +3344,7 @@ struct AdoptedTarget {
         return is_recursive == o.is_recursive && is_shared == o.is_shared && bits == o.bits &&
                own_count == o.own_count && has_branch_vals == o.has_branch_vals &&
                may_be_disassociated == o.may_be_disassociated &&
-               owner_field == o.owner_field && wrapped_guards == o.wrapped_guards &&
+               owner_path == o.owner_path && wrapped_guards == o.wrapped_guards &&
                (!has_branch_vals || (on_owns == o.on_owns && on_not_owns == o.on_not_owns));
     }
     bool operator!=(const AdoptedTarget& o) const { return !(*this == o); }
@@ -3322,12 +3388,15 @@ struct TempGuard {
 
 struct OwnedGuardTarget {
     const VarDecl* var = nullptr;
-    const FieldDecl* top_field = nullptr;
+    GuardSubobjectPath path;
 };
 
 struct MemberGuardRef {
     const VarDecl* owner_var = nullptr;
-    const FieldDecl* top_field = nullptr;
+    GuardSubobjectPath path;
+    bool has_dynamic_index = false;
+
+    bool is_exact() const { return owner_var != nullptr && !has_dynamic_index && !path.empty(); }
 };
 
 struct MutexCfgState {
@@ -3389,8 +3458,8 @@ struct MutexCfgState {
                 const bool merged_shared = dt.is_shared || ot.is_shared;
                 const bool merged_disassoc =
                     dt.may_be_disassociated || ot.may_be_disassociated;
-                const FieldDecl* merged_field =
-                    (dt.owner_field == ot.owner_field) ? dt.owner_field : nullptr;
+                const GuardSubobjectPath merged_path =
+                    (dt.owner_path == ot.owner_path) ? dt.owner_path : GuardSubobjectPath{};
                 uint8_t merged_count = dt.own_count;
                 if (dt.own_count != ot.own_count) {
                     merged_count = std::min(dt.own_count, ot.own_count);
@@ -3399,13 +3468,13 @@ struct MutexCfgState {
                 if (merged_bits != dt.bits || merged_rec != dt.is_recursive ||
                     merged_shared != dt.is_shared || merged_count != dt.own_count ||
                     merged_disassoc != dt.may_be_disassociated ||
-                    merged_field != dt.owner_field) {
+                    merged_path != dt.owner_path) {
                     dt.bits = merged_bits;
                     dt.is_recursive = merged_rec;
                     dt.is_shared = merged_shared;
                     dt.own_count = merged_count;
                     dt.may_be_disassociated = merged_disassoc;
-                    dt.owner_field = merged_field;
+                    dt.owner_path = merged_path;
                     changed = true;
                 }
                 for (const WrappedGuardRef& wg : ot.wrapped_guards) {
@@ -4408,6 +4477,7 @@ const VarDecl* extract_guard_var(const Expr* e,
                                 extract_guard_var(init, mutated_ptrs, depth + 1)) {
                             return resolved;
                         }
+                        if (is_ref_alias) return nullptr;
                     }
                 }
             }
@@ -4444,54 +4514,370 @@ const VarDecl* extract_moved_guard_var(
     return nullptr;
 }
 
-MemberGuardRef extract_member_guard(
-    const Expr* e,
-    const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
-    bool unwrap_move = false,
-    unsigned depth = 0) {
-    if (!e || depth > 8) return {};
-    while (e) {
-        e = strip_wrappers(e);
-        if (!e) return {};
-        if (unwrap_move) {
-            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+const VarDecl* extract_member_guard_impl(
+    const ASTContext& ctx,
+    const Expr* expr,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs,
+    bool unwrap_move,
+    llvm::SmallPtrSetImpl<const VarDecl*>& visited,
+    unsigned depth,
+    llvm::SmallVectorImpl<GuardSubobjectPath::Step>& rev_steps,
+    int64_t& ptr_offset,
+    bool& dynamic_ptr_offset,
+    bool& saw_dynamic_index) {
+    if (!expr || depth > 16) return nullptr;
+
+    auto unwrap_keep_decay = [unwrap_move](const Expr* e) -> const Expr* {
+        while (e) {
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+                continue;
+            }
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                e = bte->getSubExpr();
+                continue;
+            }
+            if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+                continue;
+            }
+            if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+                continue;
+            }
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                if (ice->getCastKind() == CK_ArrayToPointerDecay) break;
+                e = ice->getSubExpr();
+                continue;
+            }
+            if (const auto* cc = dyn_cast<CXXConstCastExpr>(e)) {
+                e = cc->getSubExpr();
+                continue;
+            }
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e);
+                fce && (unwrap_move || fce->getCastKind() == CK_NoOp)) {
                 e = fce->getSubExpr();
+                continue;
+            }
+            if (const auto* ece = dyn_cast<ExplicitCastExpr>(e);
+                ece && ece->getCastKind() == CK_NoOp) {
+                e = ece->getSubExpr();
+                continue;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+                if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref) {
+                    e = uo->getSubExpr();
+                    continue;
+                }
+            }
+            if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                bo && bo->getOpcode() == BO_Comma) {
+                e = bo->getRHS();
                 continue;
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
-                    fn && fn->getIdentifier() && fn->getName() == "move" &&
-                    is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-                    e = call->getArg(0);
+                    fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                    call->getNumArgs() == 1) {
+                    const llvm::StringRef name = fn->getName();
+                    if (name == "addressof" ||
+                        (unwrap_move && (name == "move" || name == "forward"))) {
+                        e = call->getArg(0);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        return e;
+    };
+
+    while (expr) {
+        expr = unwrap_keep_decay(expr);
+        if (!expr) return nullptr;
+
+        if (const auto* ice = dyn_cast<ImplicitCastExpr>(expr);
+            ice && ice->getCastKind() == CK_ArrayToPointerDecay) {
+            if (dynamic_ptr_offset) {
+                dynamic_ptr_offset = false;
+                ptr_offset = 0;
+            } else {
+                rev_steps.push_back(GuardSubobjectPath::Step::make_index(ptr_offset));
+                ptr_offset = 0;
+            }
+            expr = ice->getSubExpr();
+            continue;
+        }
+
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(expr)) {
+            int64_t idx = 0;
+            const bool const_idx = extract_constant_index(ctx, ase->getIdx(), idx);
+            const Expr* base = unwrap_keep_decay(ase->getBase());
+            if (!base) return nullptr;
+            if (const auto* ice = dyn_cast<ImplicitCastExpr>(base);
+                ice && ice->getCastKind() == CK_ArrayToPointerDecay) {
+                if (const_idx && !dynamic_ptr_offset) {
+                    int64_t total = 0;
+                    if (__builtin_add_overflow(idx, ptr_offset, &total)) return nullptr;
+                    rev_steps.push_back(GuardSubobjectPath::Step::make_index(total));
+                } else {
+                    rev_steps.clear();
+                    saw_dynamic_index = true;
+                }
+                dynamic_ptr_offset = false;
+                ptr_offset = 0;
+                expr = ice->getSubExpr();
+                continue;
+            }
+            if (const_idx && !dynamic_ptr_offset) {
+                int64_t next_off = 0;
+                if (__builtin_add_overflow(ptr_offset, idx, &next_off)) return nullptr;
+                ptr_offset = next_off;
+            } else {
+                rev_steps.clear();
+                saw_dynamic_index = true;
+                dynamic_ptr_offset = true;
+                ptr_offset = 0;
+            }
+            expr = base;
+            continue;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(expr);
+            bo && bo->getType()->isPointerType()) {
+            if (bo->getOpcode() == BO_Add) {
+                const Expr* ptr_side = nullptr;
+                const Expr* int_side = nullptr;
+                if (bo->getLHS()->getType()->isPointerType() &&
+                    bo->getRHS()->getType()->isIntegerType()) {
+                    ptr_side = bo->getLHS();
+                    int_side = bo->getRHS();
+                } else if (bo->getRHS()->getType()->isPointerType() &&
+                           bo->getLHS()->getType()->isIntegerType()) {
+                    ptr_side = bo->getRHS();
+                    int_side = bo->getLHS();
+                }
+                if (ptr_side && int_side) {
+                    int64_t delta = 0;
+                    if (extract_constant_index(ctx, int_side, delta) && !dynamic_ptr_offset) {
+                        int64_t next_off = 0;
+                        if (__builtin_add_overflow(ptr_offset, delta, &next_off)) return nullptr;
+                        ptr_offset = next_off;
+                    } else {
+                        rev_steps.clear();
+                        saw_dynamic_index = true;
+                        dynamic_ptr_offset = true;
+                        ptr_offset = 0;
+                    }
+                    expr = ptr_side;
+                    continue;
+                }
+            } else if (bo->getOpcode() == BO_Sub &&
+                       bo->getLHS()->getType()->isPointerType() &&
+                       bo->getRHS()->getType()->isIntegerType()) {
+                int64_t delta = 0;
+                if (extract_constant_index(ctx, bo->getRHS(), delta) && !dynamic_ptr_offset) {
+                    int64_t next_off = 0;
+                    if (__builtin_sub_overflow(ptr_offset, delta, &next_off)) return nullptr;
+                    ptr_offset = next_off;
+                } else {
+                    rev_steps.clear();
+                    saw_dynamic_index = true;
+                    dynamic_ptr_offset = true;
+                    ptr_offset = 0;
+                }
+                expr = bo->getLHS();
+                continue;
+            }
+        }
+
+        if (const auto* me = dyn_cast<MemberExpr>(expr)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return nullptr;
+            if (ptr_offset != 0 || dynamic_ptr_offset) return nullptr;
+            if (!is_std_array_record(dyn_cast<CXXRecordDecl>(fd->getParent()))) {
+                rev_steps.push_back(GuardSubobjectPath::Step::make_field(fd->getCanonicalDecl()));
+            }
+            expr = me->getBase();
+            continue;
+        }
+
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(expr);
+            op && op->getOperator() == OO_Subscript && op->getNumArgs() == 2) {
+            const CXXRecordDecl* rd =
+                op->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+            if (is_std_array_record(rd)) {
+                int64_t idx = 0;
+                if (extract_constant_index(ctx, op->getArg(1), idx) && !dynamic_ptr_offset) {
+                    int64_t total = 0;
+                    if (__builtin_add_overflow(idx, ptr_offset, &total)) return nullptr;
+                    rev_steps.push_back(GuardSubobjectPath::Step::make_index(total));
+                } else {
+                    rev_steps.clear();
+                    saw_dynamic_index = true;
+                }
+                dynamic_ptr_offset = false;
+                ptr_offset = 0;
+                expr = op->getArg(0);
+                continue;
+            }
+        }
+
+        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(expr)) {
+            const CXXMethodDecl* md = mce->getMethodDecl();
+            if (md && is_std_array_record(md->getParent())) {
+                const Expr* obj = mce->getImplicitObjectArgument();
+                if ((md->getOverloadedOperator() == OO_Subscript ||
+                     (md->getIdentifier() && md->getName() == "at")) &&
+                    mce->getNumArgs() == 1) {
+                    int64_t idx = 0;
+                    if (extract_constant_index(ctx, mce->getArg(0), idx) && !dynamic_ptr_offset) {
+                        int64_t total = 0;
+                        if (__builtin_add_overflow(idx, ptr_offset, &total)) return nullptr;
+                        rev_steps.push_back(GuardSubobjectPath::Step::make_index(total));
+                    } else {
+                        rev_steps.clear();
+                        saw_dynamic_index = true;
+                    }
+                    dynamic_ptr_offset = false;
+                    ptr_offset = 0;
+                    expr = obj;
+                    continue;
+                }
+                if (md->getIdentifier() &&
+                    (md->getName() == "front" || md->getName() == "data") &&
+                    mce->getNumArgs() == 0) {
+                    if (dynamic_ptr_offset) {
+                        dynamic_ptr_offset = false;
+                        ptr_offset = 0;
+                    } else {
+                        rev_steps.push_back(GuardSubobjectPath::Step::make_index(ptr_offset));
+                        ptr_offset = 0;
+                    }
+                    expr = obj;
+                    continue;
+                }
+                if (md->getIdentifier() && md->getName() == "back" && mce->getNumArgs() == 0) {
+                    int64_t extent = 0;
+                    if (!obj || !get_std_array_extent(obj->getType(), extent) || extent <= 0) {
+                        return nullptr;
+                    }
+                    if (dynamic_ptr_offset) {
+                        rev_steps.clear();
+                        saw_dynamic_index = true;
+                        dynamic_ptr_offset = false;
+                        ptr_offset = 0;
+                    } else {
+                        int64_t total = 0;
+                        if (__builtin_add_overflow(extent - 1, ptr_offset, &total)) return nullptr;
+                        rev_steps.push_back(GuardSubobjectPath::Step::make_index(total));
+                        ptr_offset = 0;
+                    }
+                    expr = obj;
                     continue;
                 }
             }
         }
-        break;
-    }
-    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(e)) {
-        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
-            if (const Expr* binding = bd->getBinding()) {
-                return extract_member_guard(binding, mutated_ptrs, unwrap_move, depth + 1);
+
+        if (const auto* call = dyn_cast<CallExpr>(expr)) {
+            if (const FunctionDecl* fn = call->getDirectCallee();
+                fn && fn->getIdentifier() && fn->getName() == "get" &&
+                is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                const CXXRecordDecl* rd =
+                    call->getArg(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (is_std_array_record(rd)) {
+                    const TemplateArgumentList* targs = fn->getTemplateSpecializationArgs();
+                    if (!targs || targs->size() < 1 ||
+                        (*targs)[0].getKind() != TemplateArgument::Integral) {
+                        return nullptr;
+                    }
+                    const llvm::APSInt val = (*targs)[0].getAsIntegral();
+                    int64_t idx = 0;
+                    if (val.isSigned()) {
+                        if (!val.isSignedIntN(64)) return nullptr;
+                        idx = val.getExtValue();
+                    } else {
+                        if (!val.isIntN(63)) return nullptr;
+                        idx = static_cast<int64_t>(val.getZExtValue());
+                    }
+                    if (dynamic_ptr_offset) {
+                        rev_steps.clear();
+                        saw_dynamic_index = true;
+                        dynamic_ptr_offset = false;
+                        ptr_offset = 0;
+                    } else {
+                        int64_t total = 0;
+                        if (__builtin_add_overflow(idx, ptr_offset, &total)) return nullptr;
+                        rev_steps.push_back(GuardSubobjectPath::Step::make_index(total));
+                        ptr_offset = 0;
+                    }
+                    expr = call->getArg(0);
+                    continue;
+                }
             }
         }
-        return {};
+
+        break;
     }
-    const auto* me = dyn_cast_or_null<MemberExpr>(e);
-    if (!me) return {};
-    const FieldDecl* top_field = nullptr;
-    const Expr* base = me;
-    while (const auto* cur_me = dyn_cast_or_null<MemberExpr>(strip_wrappers(base))) {
-        const auto* fd = dyn_cast<FieldDecl>(cur_me->getMemberDecl());
-        if (!fd) return {};
-        top_field = fd->getCanonicalDecl();
-        base = cur_me->getBase();
+
+    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(expr)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                return extract_member_guard_impl(ctx, binding, mutated_ptrs, unwrap_move, visited,
+                                                 depth + 1, rev_steps, ptr_offset,
+                                                 dynamic_ptr_offset, saw_dynamic_index);
+            }
+            return nullptr;
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (!isa<ParmVarDecl>(vd)) {
+                if (const Expr* init = vd->getAnyInitializer()) {
+                    const bool is_ref_alias =
+                        vd->getType()->isReferenceType() && !is_lifetime_extended_local_ref(vd);
+                    const bool is_ptr_alias =
+                        vd->getType()->isPointerType() &&
+                        (vd->getType().isConstQualified() ||
+                         (mutated_ptrs && vd->hasLocalStorage() && !mutated_ptrs->count(canon)));
+                    if ((is_ref_alias || is_ptr_alias) && visited.insert(canon).second) {
+                        const VarDecl* resolved = extract_member_guard_impl(
+                            ctx, init, mutated_ptrs, unwrap_move, visited, depth + 1, rev_steps,
+                            ptr_offset, dynamic_ptr_offset, saw_dynamic_index);
+                        visited.erase(canon);
+                        return resolved;
+                    }
+                }
+            }
+            if (vd->getType()->isPointerType() || ptr_offset != 0 || dynamic_ptr_offset) {
+                return nullptr;
+            }
+            return canon;
+        }
     }
-    if (!top_field) return {};
-    if (const VarDecl* owner = extract_guard_var(base, mutated_ptrs)) {
-        return MemberGuardRef{owner, top_field};
+    return nullptr;
+}
+
+MemberGuardRef extract_member_guard(
+    const ASTContext& ctx,
+    const Expr* e,
+    const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr,
+    bool unwrap_move = false) {
+    if (!e) return {};
+    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+    llvm::SmallVector<GuardSubobjectPath::Step, 4> rev_steps;
+    int64_t ptr_offset = 0;
+    bool dynamic_ptr_offset = false;
+    bool saw_dynamic_index = false;
+    const VarDecl* owner = extract_member_guard_impl(
+        ctx, e, mutated_ptrs, unwrap_move, visited, /*depth=*/0, rev_steps, ptr_offset,
+        dynamic_ptr_offset, saw_dynamic_index);
+    if (!owner) return {};
+    if (rev_steps.empty() && !saw_dynamic_index) return {};
+    GuardSubobjectPath path;
+    for (auto it = rev_steps.rbegin(); it != rev_steps.rend(); ++it) {
+        path.steps.push_back(*it);
     }
-    return {};
+    return MemberGuardRef{owner, std::move(path), saw_dynamic_index};
 }
 
 GuardCtorKind classify_lock_guard_ctor(
@@ -4550,23 +4936,25 @@ GuardCtorKind classify_lock_guard_ctor(
         } else if (is_unique_or_shared_lock_record(ard)) {
             const VarDecl* inner_vd = extract_guard_var(a, mutated_ptrs);
             const MemberGuardRef inner_mref =
-                inner_vd ? MemberGuardRef{} : extract_member_guard(a, mutated_ptrs);
-            const VarDecl* lookup_var = inner_vd ? inner_vd : inner_mref.owner_var;
-            const FieldDecl* lookup_field = inner_vd ? nullptr : inner_mref.top_field;
+                inner_vd ? MemberGuardRef{} : extract_member_guard(ctx, a, mutated_ptrs);
+            const VarDecl* lookup_var =
+                inner_vd ? inner_vd : (inner_mref.is_exact() ? inner_mref.owner_var : nullptr);
+            const GuardSubobjectPath lookup_path =
+                inner_vd ? GuardSubobjectPath{} : inner_mref.path;
             if (lookup_var) {
                 if (auto it = state.adopted_guards.find(lookup_var);
                     it != state.adopted_guards.end()) {
                     unsigned matched_count = 0;
                     for (const auto& [key, target] : it->second.targets) {
-                        if (lookup_field && target.owner_field != lookup_field) continue;
+                        if (!lookup_path.empty() && target.owner_path != lookup_path) continue;
                         ++matched_count;
                     }
                     const bool is_multi = matched_count > 1;
                     for (const auto& [key, target] : it->second.targets) {
-                        if (lookup_field && target.owner_field != lookup_field) continue;
+                        if (!lookup_path.empty() && target.owner_path != lookup_path) continue;
                         out.push_back(ClassifiedGuardTarget{
                             key, target.is_recursive, target.is_shared, is_multi,
-                            WrappedGuardRef{lookup_var, lookup_field}});
+                            WrappedGuardRef{lookup_var, lookup_path}});
                     }
                 }
             }
@@ -4686,6 +5074,30 @@ public:
         return true;
     }
     bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+    bool TraverseInitListExpr(InitListExpr* ile) {
+        if (!ile) return true;
+        InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (!sem) sem = ile;
+        for (Expr* init : sem->inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        if (sem->hasArrayFiller()) {
+            if (Expr* filler = sem->getArrayFiller()) {
+                if (!TraverseStmt(filler)) return false;
+            }
+        }
+        return true;
+    }
+    bool TraverseCXXParenListInitExpr(CXXParenListInitExpr* plie) {
+        if (!plie) return true;
+        for (Expr* init : plie->getInitExprs()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        if (Expr* filler = plie->getArrayFiller()) {
+            if (!TraverseStmt(filler)) return false;
+        }
+        return true;
+    }
     bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
         if (!die || !die->getExpr()) return true;
         const FieldDecl* fd = die->getField();
@@ -7274,8 +7686,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             dt.is_recursive |= at.is_recursive;
             dt.is_shared |= at.is_shared;
             dt.has_branch_vals = false;
-            if (dt.owner_field != at.owner_field) {
-                dt.owner_field = nullptr;
+            if (dt.owner_path != at.owner_path) {
+                dt.owner_path.clear();
             }
             for (const WrappedGuardRef& wg : at.wrapped_guards) {
                 add_wrapped_guard(dt.wrapped_guards, wg);
@@ -7292,13 +7704,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
-    static AdoptedGuard extract_targets_for_field(AdoptedGuard& src, const FieldDecl* field) {
+    static AdoptedGuard extract_targets_for_path(AdoptedGuard& src,
+                                                 const GuardSubobjectPath& path) {
         AdoptedGuard out;
-        if (!field) return out;
+        if (path.empty()) return out;
         for (auto it = src.targets.begin(); it != src.targets.end();) {
-            if (it->second.owner_field == field) {
+            if (it->second.owner_path.starts_with(path)) {
                 AdoptedTarget t = std::move(it->second);
-                t.owner_field = nullptr;
+                t.owner_path = t.owner_path.strip_prefix(path);
                 t.has_branch_vals = false;
                 out.targets.emplace(it->first, std::move(t));
                 it = src.targets.erase(it);
@@ -7614,11 +8027,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (it == state.adopted_guards.end()) continue;
             auto tit = it->second.targets.find(key);
             if (tit == it->second.targets.end()) continue;
-            if (wg.field && tit->second.owner_field && tit->second.owner_field != wg.field) {
+            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
+                tit->second.owner_path != wg.path) {
                 continue;
             }
             const bool multi =
-                is_multi_target || (wg.field == nullptr && it->second.targets.size() > 1);
+                is_multi_target || (wg.path.empty() && it->second.targets.size() > 1);
             tit->second.bits = multi ? static_cast<uint8_t>(AdoptedGuard::Owns |
                                                             AdoptedGuard::UnlockedByGuard)
                                      : AdoptedGuard::Owns;
@@ -7649,7 +8063,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (it == state.adopted_guards.end()) continue;
             auto tit = it->second.targets.find(key);
             if (tit == it->second.targets.end()) continue;
-            if (wg.field && tit->second.owner_field && tit->second.owner_field != wg.field) {
+            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
+                tit->second.owner_path != wg.path) {
                 continue;
             }
             const bool already_released = (tit->second.bits & AdoptedGuard::Released) != 0 ||
@@ -7657,7 +8072,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             const uint8_t not_own_bits =
                 already_released ? AdoptedGuard::Released : AdoptedGuard::UnlockedByGuard;
             tit->second.bits = static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
-            if (allow_branch_vals && wg.field == nullptr && it->second.targets.size() == 1) {
+            if (allow_branch_vals && wg.path.empty() && it->second.targets.size() == 1) {
                 tit->second.has_branch_vals = true;
                 tit->second.on_owns = prev.on_lock(is_shared);
                 tit->second.on_not_owns = prev;
@@ -7690,7 +8105,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (it == state.adopted_guards.end()) continue;
             auto tit = it->second.targets.find(key);
             if (tit == it->second.targets.end()) continue;
-            if (wg.field && tit->second.owner_field && tit->second.owner_field != wg.field) {
+            if (!wg.path.empty() && !tit->second.owner_path.empty() &&
+                tit->second.owner_path != wg.path) {
                 continue;
             }
             const bool next_released =
@@ -7795,7 +8211,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
         const VarDecl* guard_var,
         llvm::ArrayRef<ClassifiedGuardTarget> targets,
-        const FieldDecl* owner_field = nullptr,
+        const GuardSubobjectPath& owner_path = {},
         bool merge_into_owner = false) {
         AdoptedGuard g;
         for (const ClassifiedGuardTarget& ct : targets) {
@@ -7806,7 +8222,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 bits = static_cast<uint8_t>(AdoptedGuard::Owns | AdoptedGuard::Released);
             }
             AdoptedTarget target{ct.is_recursive, ct.is_shared, bits, /*own_count=*/1};
-            target.owner_field = owner_field;
+            target.owner_path = owner_path;
             add_wrapped_guard(target.wrapped_guards, ct.wrapped_guard);
             const bool allow_branch =
                 !merge_into_owner && targets.size() == 1 && !ct.is_multi_target_inner;
@@ -7880,6 +8296,80 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    void swap_guard_slots(
+        MutexCfgState& state,
+        llvm::DenseMap<const CallExpr*, TryLockGuard>& expr_guards,
+        const VarDecl* g1,
+        const MemberGuardRef& m1,
+        const VarDecl* g2,
+        const MemberGuardRef& m2) {
+        if (!m1.owner_var && !m2.owner_var) {
+            swap_guard_vars(state, expr_guards, g1, g2);
+            return;
+        }
+        const VarDecl* v1 = g1 ? g1 : (m1.is_exact() ? m1.owner_var : nullptr);
+        const VarDecl* v2 = g2 ? g2 : (m2.is_exact() ? m2.owner_var : nullptr);
+        const GuardSubobjectPath p1 = g1 ? GuardSubobjectPath{} : m1.path;
+        const GuardSubobjectPath p2 = g2 ? GuardSubobjectPath{} : m2.path;
+        if (v1 && v2 && v1 == v2 && p1 == p2) return;
+
+        const bool local1 =
+            v1 && (p1.empty() ? (is_local_auto_guard(v1) || is_local_auto_owner(context, v1))
+                              : is_local_auto_owner(context, v1));
+        const bool local2 =
+            v2 && (p2.empty() ? (is_local_auto_guard(v2) || is_local_auto_owner(context, v2))
+                              : is_local_auto_owner(context, v2));
+        if (v1 && p1.empty()) invalidate_temp_moved_from(state, v1);
+        if (v2 && p2.empty()) invalidate_temp_moved_from(state, v2);
+
+        auto take_slot = [&](const VarDecl* v, const GuardSubobjectPath& p) -> AdoptedGuard {
+            AdoptedGuard out;
+            auto it = state.adopted_guards.find(v);
+            if (it == state.adopted_guards.end()) return out;
+            if (p.empty()) {
+                out = std::move(it->second);
+                state.adopted_guards.erase(it);
+                detach_guard_var_from_try_guards(state, expr_guards, v);
+            } else {
+                out = extract_targets_for_path(it->second, p);
+                if (it->second.targets.empty()) {
+                    state.adopted_guards.erase(it);
+                }
+            }
+            return out;
+        };
+
+        auto put_slot = [&](const VarDecl* v, const GuardSubobjectPath& p, AdoptedGuard& g) {
+            if (g.targets.empty()) return;
+            for (auto& [k, t] : g.targets) {
+                t.owner_path = p;
+                t.has_branch_vals = false;
+            }
+            if (p.empty()) {
+                state.adopted_guards[v] = std::move(g);
+            } else {
+                merge_adopted_guard_into(state.adopted_guards[v], g);
+            }
+        };
+
+        if (local1 && local2) {
+            AdoptedGuard a1 = take_slot(v1, p1);
+            AdoptedGuard a2 = take_slot(v2, p2);
+            put_slot(v2, p2, a1);
+            put_slot(v1, p1, a2);
+        } else if (local1) {
+            AdoptedGuard a1 = take_slot(v1, p1);
+            if (!a1.targets.empty()) {
+                apply_guard_unlock(state, expr_guards, a1);
+            }
+        } else if (local2) {
+            AdoptedGuard a2 = take_slot(v2, p2);
+            if (!a2.targets.empty()) {
+                apply_guard_unlock(state, expr_guards, a2);
+            }
+        }
+    }
+
     void apply_lambda_call_op_summary(
         const CXXMethodDecl* md,
         const Expr* receiver,
@@ -7926,12 +8416,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         };
 
         auto apply_to_adopted_guard = [&](AdoptedGuard& guard,
-                                          const FieldDecl* filter_owner_field,
+                                          const GuardSubobjectPath& filter_owner_path,
                                           bool use_aggregate_bits) {
             AdoptedGuard to_unlock;
             for (auto tit = guard.targets.begin(); tit != guard.targets.end();) {
                 AdoptedTarget& target = tit->second;
-                if (filter_owner_field && target.owner_field != filter_owner_field) {
+                if (!filter_owner_path.empty() &&
+                    !target.owner_path.starts_with(filter_owner_path)) {
                     ++tit;
                     continue;
                 }
@@ -7939,9 +8430,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     ++tit;
                     continue;
                 }
+                const FieldDecl* cap_field = nullptr;
+                if (!use_aggregate_bits &&
+                    target.owner_path.steps.size() == filter_owner_path.steps.size() + 1) {
+                    cap_field = target.owner_path.steps.back().field;
+                }
                 uint8_t exit_bits = LambdaCallOpSummary::MayOwn;
-                if (!use_aggregate_bits && target.owner_field) {
-                    auto fit = summary.field_exit_bits.find(target.owner_field);
+                if (cap_field) {
+                    auto fit = summary.field_exit_bits.find(cap_field);
                     if (fit == summary.field_exit_bits.end()) {
                         ++tit;
                         continue;
@@ -7980,7 +8476,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         if (const VarDecl* vd = extract_guard_var(receiver, &mutated_ptrs)) {
             if (auto it = state.adopted_guards.find(vd); it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, /*filter_owner_field=*/nullptr,
+                apply_to_adopted_guard(it->second, GuardSubobjectPath{},
                                        /*use_aggregate_bits=*/false);
                 if (it->second.targets.empty()) {
                     state.adopted_guards.erase(it);
@@ -7988,11 +8484,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             return;
         }
-        if (const MemberGuardRef mref = extract_member_guard(receiver, &mutated_ptrs);
-            mref.owner_var) {
+        if (const MemberGuardRef mref = extract_member_guard(context, receiver, &mutated_ptrs);
+            mref.is_exact()) {
             if (auto it = state.adopted_guards.find(mref.owner_var);
                 it != state.adopted_guards.end()) {
-                apply_to_adopted_guard(it->second, mref.top_field, /*use_aggregate_bits=*/true);
+                apply_to_adopted_guard(it->second, mref.path, /*use_aggregate_bits=*/false);
                 if (it->second.targets.empty()) {
                     state.adopted_guards.erase(it);
                 }
@@ -8001,7 +8497,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
         if (const CXXBindTemporaryExpr* bte = extract_temp_guard_bte(raw_receiver)) {
             if (auto it = state.temp_guards.find(bte); it != state.temp_guards.end()) {
-                apply_to_adopted_guard(it->second.adopted_guard, /*filter_owner_field=*/nullptr,
+                apply_to_adopted_guard(it->second.adopted_guard, GuardSubobjectPath{},
                                        /*use_aggregate_bits=*/true);
                 if (std::optional<uint8_t> agg = aggregate_lock_exit_bits()) {
                     const uint8_t exit_bits = *agg;
@@ -8039,7 +8535,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
-    static void apply_rvalue_ref_guard_args(
+    void apply_rvalue_ref_guard_args(
         const CallExpr* call,
         const FunctionDecl* callee,
         unsigned start_arg_idx,
@@ -8069,6 +8565,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.adopted_guards.erase(it);
                     }
                 }
+            } else if (const MemberGuardRef moved_mref = extract_member_guard(
+                           context, call->getArg(i), &mutated_ptrs, /*unwrap_move=*/true);
+                       moved_mref.is_exact()) {
+                const CXXRecordDecl* arg_rd =
+                    call->getArg(i)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (!is_std_lock_guard_record(arg_rd)) {
+                    if (auto it = state.adopted_guards.find(moved_mref.owner_var);
+                        it != state.adopted_guards.end()) {
+                        AdoptedGuard moved =
+                            extract_targets_for_path(it->second, moved_mref.path);
+                        if (it->second.targets.empty()) {
+                            state.adopted_guards.erase(it);
+                        }
+                        if (!moved.targets.empty()) {
+                            apply_guard_unlock(state, expr_guards, moved);
+                        }
+                    }
+                }
             }
         }
     }
@@ -8088,6 +8602,301 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         apply_guard_unlock(state, expr_guards, dying);
     }
 
+    void collect_owned_guard_ctors_impl(
+        const Expr* e,
+        const VarDecl* owner_var,
+        const GuardSubobjectPath& path,
+        const CXXBindTemporaryExpr* owner_bte,
+        const llvm::DenseSet<const CXXBindTemporaryExpr*>& cfg_temp_dtors,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        llvm::DenseSet<const CXXConstructExpr*>& var_init_ctors,
+        llvm::DenseMap<const CXXConstructExpr*, OwnedGuardTarget>& ctor_to_owner_var,
+        llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*>& ctor_to_temp_bte,
+        llvm::DenseMap<const CXXDefaultInitExpr*, OwnedGuardTarget>* die_to_owner_var,
+        llvm::DenseMap<const CXXDefaultInitExpr*, const CXXBindTemporaryExpr*>* die_to_temp_bte,
+        unsigned depth,
+        bool allow_elided_temp_bte = false) const {
+        if (!e || depth > 16) return;
+        while (e) {
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
+                e = mte->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
+                if (!allow_elided_temp_bte && bte != owner_bte && cfg_temp_dtors.count(bte)) {
+                    return;
+                }
+                e = bte->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e);
+                       ice && (ice->getCastKind() == CK_NoOp ||
+                               ice->getCastKind() == CK_ConstructorConversion)) {
+                e = ice->getSubExpr();
+            } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e);
+                       fce && (fce->getCastKind() == CK_NoOp ||
+                               fce->getCastKind() == CK_ConstructorConversion)) {
+                e = fce->getSubExpr();
+            } else if (const auto* ece = dyn_cast<ExplicitCastExpr>(e);
+                       ece && ece->getCastKind() == CK_NoOp) {
+                e = ece->getSubExpr();
+            } else if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                       bo && bo->getOpcode() == BO_Comma) {
+                e = bo->getRHS();
+            } else {
+                break;
+            }
+        }
+        if (!e) return;
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+            if (die_to_owner_var || die_to_temp_bte) {
+                if (owner_var && die_to_owner_var) {
+                    (*die_to_owner_var)[die] = OwnedGuardTarget{owner_var, path};
+                } else if (owner_bte && die_to_temp_bte) {
+                    (*die_to_temp_bte)[die] = owner_bte;
+                }
+            } else if (const Expr* sub = die->getExpr()) {
+                collect_owned_guard_ctors_impl(sub, owner_var, path, owner_bte, cfg_temp_dtors,
+                                               mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                                               ctor_to_temp_bte, nullptr, nullptr, depth + 1,
+                                               allow_elided_temp_bte);
+            }
+            return;
+        }
+        if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+            collect_owned_guard_ctors_impl(co->getTrueExpr(), owner_var, path, owner_bte,
+                                           cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                           ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                           die_to_temp_bte, depth + 1, allow_elided_temp_bte);
+            collect_owned_guard_ctors_impl(co->getFalseExpr(), owner_var, path, owner_bte,
+                                           cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                           ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                           die_to_temp_bte, depth + 1, allow_elided_temp_bte);
+            return;
+        }
+        if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+            collect_owned_guard_ctors_impl(bco->getCommon(), owner_var, path, owner_bte,
+                                           cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                           ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                           die_to_temp_bte, depth + 1, allow_elided_temp_bte);
+            collect_owned_guard_ctors_impl(bco->getFalseExpr(), owner_var, path, owner_bte,
+                                           cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                           ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                           die_to_temp_bte, depth + 1, allow_elided_temp_bte);
+            return;
+        }
+        if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+            llvm::DenseMap<const ValueDecl*, FieldDecl*> capture_fields;
+            FieldDecl* this_field = nullptr;
+            if (const CXXRecordDecl* lrd = le->getLambdaClass()) {
+                lrd->getCaptureFields(capture_fields, this_field);
+            }
+            auto cap_it = le->capture_begin();
+            auto cap_end = le->capture_end();
+            for (const Expr* cap_init : le->capture_inits()) {
+                const LambdaCapture* cap = (cap_it != cap_end) ? &(*cap_it++) : nullptr;
+                if (!cap_init) continue;
+                if (cap && cap->getCaptureKind() == LCK_ByRef) continue;
+                const FieldDecl* cap_field = nullptr;
+                if (cap && cap->capturesVariable()) {
+                    const ValueDecl* cap_decl = cap->getCapturedVar();
+                    if (const auto* cap_vd = dyn_cast_or_null<VarDecl>(cap_decl);
+                        cap_vd && cap_vd->getType()->isReferenceType()) {
+                        continue;
+                    }
+                    if (cap_decl) {
+                        if (auto fit = capture_fields.find(cap_decl);
+                            fit != capture_fields.end() && fit->second) {
+                            cap_field = fit->second->getCanonicalDecl();
+                        }
+                    }
+                }
+                collect_owned_guard_ctors_impl(cap_init, owner_var, path.with_field(cap_field),
+                                               owner_bte, cfg_temp_dtors, mutated_ptrs,
+                                               var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte,
+                                               die_to_owner_var, die_to_temp_bte, depth + 1);
+            }
+            return;
+        }
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+            const llvm::ArrayRef<Expr*> inits = plie->getInitExprs();
+            if (plie->getType()->isArrayType()) {
+                for (unsigned idx = 0; idx < inits.size(); ++idx) {
+                    collect_owned_guard_ctors_impl(
+                        inits[idx], owner_var, path.with_index(static_cast<int64_t>(idx)),
+                        owner_bte, cfg_temp_dtors, mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                        ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte, depth + 1,
+                        /*allow_elided_temp_bte=*/true);
+                }
+                if (const Expr* filler = plie->getArrayFiller()) {
+                    const auto* cat = context.getAsConstantArrayType(plie->getType());
+                    const uint64_t total_elems = cat ? cat->getSize().getZExtValue() : 0;
+                    const uint64_t remaining =
+                        (total_elems > inits.size()) ? (total_elems - inits.size()) : 0;
+                    if (remaining == 1) {
+                        collect_owned_guard_ctors_impl(
+                            filler, owner_var, path.with_index(static_cast<int64_t>(inits.size())),
+                            owner_bte, cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                            ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte,
+                            depth + 1, /*allow_elided_temp_bte=*/true);
+                    } else if (remaining > 1) {
+                        collect_owned_guard_ctors_impl(
+                            filler, owner_var, GuardSubobjectPath{}, owner_bte, cfg_temp_dtors,
+                            mutated_ptrs, var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte,
+                            die_to_owner_var, die_to_temp_bte, depth + 1,
+                            /*allow_elided_temp_bte=*/true);
+                    }
+                }
+                return;
+            }
+            const RecordDecl* rd = plie->getType()->getAsRecordDecl();
+            if (!rd || rd->isUnion()) return;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd);
+                cxx_rd && is_std_array_record(cxx_rd)) {
+                if (!inits.empty()) {
+                    collect_owned_guard_ctors_impl(inits[0], owner_var, path, owner_bte,
+                                                   cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                                   ctor_to_owner_var, ctor_to_temp_bte,
+                                                   die_to_owner_var, die_to_temp_bte, depth + 1,
+                                                   /*allow_elided_temp_bte=*/true);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                for (unsigned b = 0; b < cxx_rd->getNumBases() && idx < inits.size();
+                     ++b, ++idx) {
+                    collect_owned_guard_ctors_impl(inits[idx], owner_var, path, owner_bte,
+                                                   cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                                   ctor_to_owner_var, ctor_to_temp_bte,
+                                                   die_to_owner_var, die_to_temp_bte, depth + 1,
+                                                   /*allow_elided_temp_bte=*/true);
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= inits.size()) break;
+                if (!fd->getType()->isReferenceType()) {
+                    collect_owned_guard_ctors_impl(
+                        inits[idx], owner_var, path.with_field(fd->getCanonicalDecl()), owner_bte,
+                        cfg_temp_dtors, mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                        ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte, depth + 1,
+                        /*allow_elided_temp_bte=*/true);
+                }
+                ++idx;
+            }
+            return;
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) return;
+            if (sem->getType()->isArrayType()) {
+                for (unsigned idx = 0; idx < sem->getNumInits(); ++idx) {
+                    collect_owned_guard_ctors_impl(
+                        sem->getInit(idx), owner_var, path.with_index(static_cast<int64_t>(idx)),
+                        owner_bte, cfg_temp_dtors, mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                        ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte, depth + 1);
+                }
+                if (sem->hasArrayFiller()) {
+                    if (const Expr* filler = sem->getArrayFiller()) {
+                        const auto* cat = context.getAsConstantArrayType(sem->getType());
+                        const uint64_t total_elems = cat ? cat->getSize().getZExtValue() : 0;
+                        const uint64_t remaining = (total_elems > sem->getNumInits())
+                                                       ? (total_elems - sem->getNumInits())
+                                                       : 0;
+                        if (remaining == 1) {
+                            collect_owned_guard_ctors_impl(
+                                filler, owner_var,
+                                path.with_index(static_cast<int64_t>(sem->getNumInits())),
+                                owner_bte, cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                die_to_temp_bte, depth + 1);
+                        } else if (remaining > 1) {
+                            collect_owned_guard_ctors_impl(
+                                filler, owner_var, GuardSubobjectPath{}, owner_bte, cfg_temp_dtors,
+                                mutated_ptrs, var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte,
+                                die_to_owner_var, die_to_temp_bte, depth + 1);
+                        }
+                    }
+                }
+                return;
+            }
+            const RecordDecl* rd = sem->getType()->getAsRecordDecl();
+            if (!rd || rd->isUnion()) return;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd);
+                cxx_rd && is_std_array_record(cxx_rd)) {
+                if (sem->getNumInits() > 0) {
+                    collect_owned_guard_ctors_impl(sem->getInit(0), owner_var, path, owner_bte,
+                                                   cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                                   ctor_to_owner_var, ctor_to_temp_bte,
+                                                   die_to_owner_var, die_to_temp_bte, depth + 1);
+                }
+                return;
+            }
+            unsigned idx = 0;
+            if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                for (unsigned b = 0; b < cxx_rd->getNumBases() && idx < sem->getNumInits();
+                     ++b, ++idx) {
+                    collect_owned_guard_ctors_impl(sem->getInit(idx), owner_var, path, owner_bte,
+                                                   cfg_temp_dtors, mutated_ptrs, var_init_ctors,
+                                                   ctor_to_owner_var, ctor_to_temp_bte,
+                                                   die_to_owner_var, die_to_temp_bte, depth + 1);
+                }
+            }
+            for (const FieldDecl* fd : rd->fields()) {
+                if (fd->isUnnamedBitField()) continue;
+                if (idx >= sem->getNumInits()) break;
+                if (!fd->getType()->isReferenceType()) {
+                    collect_owned_guard_ctors_impl(
+                        sem->getInit(idx), owner_var, path.with_field(fd->getCanonicalDecl()),
+                        owner_bte, cfg_temp_dtors, mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                        ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte, depth + 1);
+                }
+                ++idx;
+            }
+            return;
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (!cd || var_init_ctors.count(ctor)) return;
+            if (is_std_lock_guard_record(cd->getParent())) {
+                if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
+                    const Expr* inner = strip_wrappers(ctor->getArg(0));
+                    if (isa_and_nonnull<CXXConstructExpr>(inner) ||
+                        isa_and_nonnull<CXXFunctionalCastExpr>(inner) ||
+                        isa_and_nonnull<ConditionalOperator>(inner) ||
+                        isa_and_nonnull<BinaryConditionalOperator>(inner)) {
+                        var_init_ctors.insert(ctor);
+                        collect_owned_guard_ctors_impl(
+                            ctor->getArg(0), owner_var, path, owner_bte, cfg_temp_dtors,
+                            mutated_ptrs, var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte,
+                            die_to_owner_var, die_to_temp_bte, depth + 1);
+                        return;
+                    }
+                }
+                if (owner_var) {
+                    ctor_to_owner_var[ctor] = OwnedGuardTarget{owner_var, path};
+                } else if (owner_bte) {
+                    ctor_to_temp_bte[ctor] = owner_bte;
+                }
+                return;
+            }
+            if (cd->isMoveConstructor() && ctor->getNumArgs() == 1) {
+                if (owner_var) {
+                    ctor_to_owner_var[ctor] = OwnedGuardTarget{owner_var, path};
+                } else if (owner_bte) {
+                    ctor_to_temp_bte[ctor] = owner_bte;
+                }
+                if (!extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
+                    collect_owned_guard_ctors_impl(
+                        ctor->getArg(0), owner_var, path, owner_bte, cfg_temp_dtors, mutated_ptrs,
+                        var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                        die_to_temp_bte, depth + 1);
+                }
+            }
+        }
+    }
+
     void eval_mutex_stmt(
         const Stmt* s,
         MutexCfgState& state,
@@ -8097,6 +8906,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const llvm::DenseMap<const CXXConstructExpr*, OwnedGuardTarget>& ctor_to_owner_var,
         const llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*>&
             ctor_to_temp_bte,
+        const llvm::DenseMap<const CXXDefaultInitExpr*, OwnedGuardTarget>& die_to_owner_var,
+        const llvm::DenseMap<const CXXDefaultInitExpr*, const CXXBindTemporaryExpr*>&
+            die_to_temp_bte,
+        const llvm::DenseSet<const CXXBindTemporaryExpr*>& cfg_temp_dtors,
         const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
         bool diagnose,
         const llvm::DenseSet<const Stmt*>& cfg_stmts,
@@ -8108,8 +8921,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!is_top && cfg_stmts.count(s)) return;
         auto eval_child = [&](const Stmt* child) {
             eval_mutex_stmt(child, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                            ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs, diagnose, cfg_stmts,
-                            false, override_loc, override_range, default_depth);
+                            ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte,
+                            cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts, false, override_loc,
+                            override_range, default_depth);
         };
         auto report_double_lock = [&](SourceLocation loc, SourceRange range) {
             if (override_loc.isValid()) {
@@ -8122,7 +8936,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         auto eval_default_subexpr = [&](const Expr* sub,
                                         bool elide_top_guard,
                                         SourceLocation next_loc,
-                                        SourceRange next_range) {
+                                        SourceRange next_range,
+                                        const OwnedGuardTarget* die_owner = nullptr,
+                                        const CXXBindTemporaryExpr* die_bte = nullptr) {
             if (!sub || default_depth > 8) return;
             // Track any nested non-elided temporary lock guards inside `sub` that
             // were NOT already emitted as CFGTemporaryDtor elements by Clang's CFG,
@@ -8228,18 +9044,32 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                nested_temps};
             collector.walk(sub);
 
-            if (nested_temps.empty()) {
+            const bool has_die_owner = (die_owner && die_owner->var) || (die_bte != nullptr);
+            if (nested_temps.empty() && !has_die_owner) {
                 eval_mutex_stmt(sub, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs, diagnose,
-                                cfg_stmts, false, next_loc, next_range, default_depth + 1);
+                                ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                die_to_temp_bte, cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts,
+                                false, next_loc, next_range, default_depth + 1);
             } else {
+                auto merged_var_init_ctors = var_init_ctors;
+                auto merged_ctor_to_owner = ctor_to_owner_var;
                 auto merged_ctor_to_bte = ctor_to_temp_bte;
-                for (const auto& [ctor, bte] : nested_temps) {
-                    merged_ctor_to_bte[ctor] = bte;
+                if (has_die_owner) {
+                    collect_owned_guard_ctors_impl(
+                        sub, die_owner ? die_owner->var : nullptr,
+                        die_owner ? die_owner->path : GuardSubobjectPath{}, die_bte, cfg_temp_dtors,
+                        mutated_ptrs, merged_var_init_ctors, merged_ctor_to_owner,
+                        merged_ctor_to_bte, nullptr, nullptr, /*depth=*/0);
                 }
-                eval_mutex_stmt(sub, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                ctor_to_owner_var, merged_ctor_to_bte, mutated_ptrs, diagnose,
-                                cfg_stmts, false, next_loc, next_range, default_depth + 1);
+                for (const auto& [ctor, bte] : nested_temps) {
+                    if (!merged_ctor_to_owner.count(ctor) && !merged_ctor_to_bte.count(ctor)) {
+                        merged_ctor_to_bte[ctor] = bte;
+                    }
+                }
+                eval_mutex_stmt(sub, state, expr_guards, expr_mutex_ptrs, merged_var_init_ctors,
+                                merged_ctor_to_owner, merged_ctor_to_bte, die_to_owner_var,
+                                die_to_temp_bte, cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts,
+                                false, next_loc, next_range, default_depth + 1);
                 for (auto it = nested_temps.rbegin(); it != nested_temps.rend(); ++it) {
                     eval_mutex_temp_dtor(it->second, state, expr_guards);
                 }
@@ -8249,7 +9079,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
             const FieldDecl* fd = die->getField();
             const bool elide_top = fd && !fd->getType()->isReferenceType();
-            eval_default_subexpr(die->getExpr(), elide_top, override_loc, override_range);
+            const OwnedGuardTarget* die_owner = nullptr;
+            const CXXBindTemporaryExpr* die_bte = nullptr;
+            if (auto it = die_to_owner_var.find(die); it != die_to_owner_var.end()) {
+                die_owner = &it->second;
+            } else if (auto it2 = die_to_temp_bte.find(die); it2 != die_to_temp_bte.end()) {
+                die_bte = it2->second;
+            }
+            SourceLocation next_loc = override_loc;
+            SourceRange next_range = override_range;
+            if ((die_owner || die_bte) && !next_loc.isValid() && die->getUsedLocation().isValid()) {
+                next_loc = die->getUsedLocation();
+                next_range = SourceRange(next_loc, next_loc);
+            }
+            eval_default_subexpr(die->getExpr(), elide_top, next_loc, next_range, die_owner,
+                                 die_bte);
             return;
         }
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
@@ -8409,12 +9253,48 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     remap_guard_var_in_try_guards(state, expr_guards, src, canon);
                                 }
                             } else if (const MemberGuardRef mref = extract_member_guard(
-                                           ctor->getArg(0), &mutated_ptrs, /*unwrap_move=*/true);
-                                       mref.owner_var) {
+                                           context, ctor->getArg(0), &mutated_ptrs,
+                                           /*unwrap_move=*/true);
+                                       mref.is_exact()) {
                                 if (auto it = state.adopted_guards.find(mref.owner_var);
                                     it != state.adopted_guards.end()) {
                                     AdoptedGuard moved =
-                                        extract_targets_for_field(it->second, mref.top_field);
+                                        extract_targets_for_path(it->second, mref.path);
+                                    if (it->second.targets.empty()) {
+                                        state.adopted_guards.erase(it);
+                                    }
+                                    if (!moved.targets.empty()) {
+                                        state.adopted_guards[canon] = std::move(moved);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (is_local_auto_owner(context, vd)) {
+                        if (const auto* aile =
+                                dyn_cast_or_null<ArrayInitLoopExpr>(strip_wrappers(init))) {
+                            const Expr* src_expr =
+                                aile->getCommonExpr() ? aile->getCommonExpr()->getSourceExpr()
+                                                      : nullptr;
+                            if (const VarDecl* src =
+                                    extract_moved_guard_var(src_expr, &mutated_ptrs);
+                                src && src != canon) {
+                                invalidate_temp_moved_from(state, src);
+                                if (auto it = state.adopted_guards.find(src);
+                                    it != state.adopted_guards.end()) {
+                                    AdoptedGuard moved = std::move(it->second);
+                                    state.adopted_guards.erase(it);
+                                    for (auto& [k, t] : moved.targets) t.has_branch_vals = false;
+                                    state.adopted_guards[canon] = std::move(moved);
+                                }
+                                detach_guard_var_from_try_guards(state, expr_guards, src);
+                            } else if (const MemberGuardRef mref = extract_member_guard(
+                                           context, src_expr, &mutated_ptrs,
+                                           /*unwrap_move=*/true);
+                                       mref.is_exact()) {
+                                if (auto it = state.adopted_guards.find(mref.owner_var);
+                                    it != state.adopted_guards.end()) {
+                                    AdoptedGuard moved =
+                                        extract_targets_for_path(it->second, mref.path);
                                     if (it->second.targets.empty()) {
                                         state.adopted_guards.erase(it);
                                     }
@@ -8557,15 +9437,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_child(op->getArg(0));
                 const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
                 const MemberGuardRef lhs_mref =
-                    lhs ? MemberGuardRef{} : extract_member_guard(op->getArg(0), &mutated_ptrs);
+                    lhs ? MemberGuardRef{}
+                        : extract_member_guard(context, op->getArg(0), &mutated_ptrs);
                 const VarDecl* src = extract_moved_guard_var(op->getArg(1), &mutated_ptrs);
                 const MemberGuardRef src_mref =
                     src ? MemberGuardRef{}
-                        : extract_member_guard(op->getArg(1), &mutated_ptrs, /*unwrap_move=*/true);
+                        : extract_member_guard(context, op->getArg(1), &mutated_ptrs,
+                                               /*unwrap_move=*/true);
                 if (lhs && src && src == lhs) return;
-                if (lhs_mref.owner_var && src_mref.owner_var &&
+                if (lhs_mref.is_exact() && src_mref.is_exact() &&
                     lhs_mref.owner_var == src_mref.owner_var &&
-                    lhs_mref.top_field == src_mref.top_field) {
+                    lhs_mref.path == src_mref.path) {
                     return;
                 }
                 invalidate_temp_moved_from(state, lhs);
@@ -8585,11 +9467,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             state.adopted_guards[lhs] = std::move(moved);
                             remap_guard_var_in_try_guards(state, expr_guards, src, lhs);
                         }
-                    } else if (src_mref.owner_var) {
+                    } else if (src_mref.is_exact()) {
                         if (auto it = state.adopted_guards.find(src_mref.owner_var);
                             it != state.adopted_guards.end()) {
                             AdoptedGuard moved =
-                                extract_targets_for_field(it->second, src_mref.top_field);
+                                extract_targets_for_path(it->second, src_mref.path);
                             if (it->second.targets.empty()) {
                                 state.adopted_guards.erase(it);
                             }
@@ -8616,15 +9498,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 } else if (lhs_mref.owner_var && is_local_auto_owner(context, lhs_mref.owner_var)) {
-                    if (auto it = state.adopted_guards.find(lhs_mref.owner_var);
-                        it != state.adopted_guards.end()) {
-                        AdoptedGuard prev_field =
-                            extract_targets_for_field(it->second, lhs_mref.top_field);
-                        if (it->second.targets.empty()) {
-                            state.adopted_guards.erase(it);
-                        }
-                        if (!prev_field.targets.empty()) {
-                            apply_guard_unlock(state, expr_guards, prev_field);
+                    const GuardSubobjectPath dst_path =
+                        lhs_mref.is_exact() ? lhs_mref.path : GuardSubobjectPath{};
+                    if (lhs_mref.is_exact()) {
+                        if (auto it = state.adopted_guards.find(lhs_mref.owner_var);
+                            it != state.adopted_guards.end()) {
+                            AdoptedGuard prev_slot =
+                                extract_targets_for_path(it->second, lhs_mref.path);
+                            if (it->second.targets.empty()) {
+                                state.adopted_guards.erase(it);
+                            }
+                            if (!prev_slot.targets.empty()) {
+                                apply_guard_unlock(state, expr_guards, prev_slot);
+                            }
                         }
                     }
                     if (src) {
@@ -8633,23 +9519,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             AdoptedGuard moved = std::move(it->second);
                             state.adopted_guards.erase(it);
                             for (auto& [k, t] : moved.targets) {
-                                t.owner_field = lhs_mref.top_field;
+                                t.owner_path = dst_path;
                                 t.has_branch_vals = false;
                             }
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var],
                                                      moved);
                             detach_guard_var_from_try_guards(state, expr_guards, src);
                         }
-                    } else if (src_mref.owner_var) {
+                    } else if (src_mref.is_exact()) {
                         if (auto it = state.adopted_guards.find(src_mref.owner_var);
                             it != state.adopted_guards.end()) {
                             AdoptedGuard moved =
-                                extract_targets_for_field(it->second, src_mref.top_field);
+                                extract_targets_for_path(it->second, src_mref.path);
                             if (it->second.targets.empty()) {
                                 state.adopted_guards.erase(it);
                             }
                             for (auto& [k, t] : moved.targets) {
-                                t.owner_field = lhs_mref.top_field;
+                                t.owner_path = dst_path;
                                 t.has_branch_vals = false;
                             }
                             if (!moved.targets.empty()) {
@@ -8664,21 +9550,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             context, rhs_ctor, state, expr_mutex_ptrs, &mutated_ptrs, targets);
                         if (kind == GuardCtorKind::Adopt) {
                             AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                            for (auto& [k, t] : g.targets) t.owner_field = lhs_mref.top_field;
+                            for (auto& [k, t] : g.targets) t.owner_path = dst_path;
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var], g);
                         } else if (kind == GuardCtorKind::Defer) {
-                            AdoptedGuard g = make_deferred_guard(state, targets);
-                            for (auto& [k, t] : g.targets) t.owner_field = lhs_mref.top_field;
-                            merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var], g);
+                            if (!dst_path.empty()) {
+                                AdoptedGuard g = make_deferred_guard(state, targets);
+                                for (auto& [k, t] : g.targets) t.owner_path = dst_path;
+                                merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var],
+                                                         g);
+                            }
                         } else if (kind == GuardCtorKind::TryToLock) {
                             apply_try_to_lock_guard_ctor(state, expr_guards, lhs_mref.owner_var,
-                                                         targets, lhs_mref.top_field,
+                                                         targets, dst_path,
                                                          /*merge_into_owner=*/true);
                         } else if (kind == GuardCtorKind::Acquire) {
                             AdoptedGuard g = apply_acquire_guard_targets(
                                 state, expr_guards, targets, rhs_ctor->getBeginLoc(),
                                 rhs_ctor->getSourceRange(), diagnose, override_loc, override_range);
-                            for (auto& [k, t] : g.targets) t.owner_field = lhs_mref.top_field;
+                            for (auto& [k, t] : g.targets) t.owner_path = dst_path;
                             merge_adopted_guard_into(state.adopted_guards[lhs_mref.owner_var], g);
                         }
                     }
@@ -8689,11 +9578,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.adopted_guards.erase(it);
                     }
                     detach_guard_var_from_try_guards(state, expr_guards, src);
-                } else if (src_mref.owner_var) {
+                } else if (src_mref.is_exact()) {
                     if (auto it = state.adopted_guards.find(src_mref.owner_var);
                         it != state.adopted_guards.end()) {
                         AdoptedGuard moved =
-                            extract_targets_for_field(it->second, src_mref.top_field);
+                            extract_targets_for_path(it->second, src_mref.path);
                         if (it->second.targets.empty()) {
                             state.adopted_guards.erase(it);
                         }
@@ -8709,27 +9598,81 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 eval_child(op->getArg(1));
                 eval_child(op->getArg(0));
                 const VarDecl* lhs = extract_guard_var(op->getArg(0), &mutated_ptrs);
+                const MemberGuardRef lhs_mref =
+                    lhs ? MemberGuardRef{}
+                        : extract_member_guard(context, op->getArg(0), &mutated_ptrs);
                 const VarDecl* src = extract_moved_guard_var(op->getArg(1), &mutated_ptrs);
+                const MemberGuardRef src_mref =
+                    src ? MemberGuardRef{}
+                        : extract_member_guard(context, op->getArg(1), &mutated_ptrs,
+                                               /*unwrap_move=*/true);
                 const CXXBindTemporaryExpr* rhs_bte =
-                    src ? nullptr : extract_temp_guard_bte(op->getArg(1));
-                if (lhs && src && lhs == src) {
+                    (src || src_mref.owner_var) ? nullptr : extract_temp_guard_bte(op->getArg(1));
+                if ((lhs && src && lhs == src) ||
+                    (lhs_mref.is_exact() && src_mref.is_exact() &&
+                     lhs_mref.owner_var == src_mref.owner_var &&
+                     lhs_mref.path == src_mref.path)) {
                     invalidate_call_mutated_ptrs(op, state);
                     return;
                 }
                 invalidate_temp_moved_from(state, lhs);
                 invalidate_temp_moved_from(state, src);
-                if (lhs && is_local_auto_owner(context, lhs)) {
-                    if (auto it = state.adopted_guards.find(lhs);
-                        it != state.adopted_guards.end()) {
-                        apply_guard_unlock(state, expr_guards, it->second);
-                        state.adopted_guards.erase(it);
+                const VarDecl* dst_owner =
+                    (lhs && is_local_auto_owner(context, lhs))
+                        ? lhs
+                        : ((lhs_mref.owner_var && is_local_auto_owner(context, lhs_mref.owner_var))
+                               ? lhs_mref.owner_var
+                               : nullptr);
+                if (dst_owner) {
+                    const bool dst_is_whole = (lhs != nullptr);
+                    const bool dst_is_exact_slot = (!dst_is_whole && lhs_mref.is_exact());
+                    if (dst_is_whole) {
+                        if (auto it = state.adopted_guards.find(dst_owner);
+                            it != state.adopted_guards.end()) {
+                            apply_guard_unlock(state, expr_guards, it->second);
+                            state.adopted_guards.erase(it);
+                        }
+                    } else if (dst_is_exact_slot) {
+                        if (auto it = state.adopted_guards.find(dst_owner);
+                            it != state.adopted_guards.end()) {
+                            AdoptedGuard prev_slot =
+                                extract_targets_for_path(it->second, lhs_mref.path);
+                            if (it->second.targets.empty()) {
+                                state.adopted_guards.erase(it);
+                            }
+                            if (!prev_slot.targets.empty()) {
+                                apply_guard_unlock(state, expr_guards, prev_slot);
+                            }
+                        }
                     }
+                    auto store_into_dst = [&](AdoptedGuard& moved) {
+                        if (moved.targets.empty()) return;
+                        for (auto& [k, t] : moved.targets) {
+                            t.has_branch_vals = false;
+                            if (dst_is_exact_slot) {
+                                t.owner_path = t.owner_path.prepend(lhs_mref.path);
+                            } else if (!dst_is_whole) {
+                                t.owner_path.clear();
+                            }
+                        }
+                        merge_adopted_guard_into(state.adopted_guards[dst_owner], moved);
+                    };
                     if (src) {
                         if (auto it = state.adopted_guards.find(src);
                             it != state.adopted_guards.end()) {
                             AdoptedGuard moved = std::move(it->second);
                             state.adopted_guards.erase(it);
-                            state.adopted_guards[lhs] = std::move(moved);
+                            store_into_dst(moved);
+                        }
+                    } else if (src_mref.is_exact()) {
+                        if (auto it = state.adopted_guards.find(src_mref.owner_var);
+                            it != state.adopted_guards.end()) {
+                            AdoptedGuard moved =
+                                extract_targets_for_path(it->second, src_mref.path);
+                            if (it->second.targets.empty()) {
+                                state.adopted_guards.erase(it);
+                            }
+                            store_into_dst(moved);
                         }
                     } else if (rhs_bte) {
                         if (auto it = state.temp_guards.find(rhs_bte);
@@ -8749,14 +9692,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         (target.bits & AdoptedGuard::UnlockedByGuard) != 0);
                                 }
                             }
-                            if (!it->second.acquired_guard.targets.empty()) {
-                                merge_adopted_guard_into(state.adopted_guards[lhs],
-                                                         it->second.acquired_guard);
-                            }
-                            if (!it->second.adopted_guard.targets.empty()) {
-                                merge_adopted_guard_into(state.adopted_guards[lhs],
-                                                         it->second.adopted_guard);
-                            }
+                            store_into_dst(it->second.acquired_guard);
+                            store_into_dst(it->second.adopted_guard);
                             state.temp_guards.erase(it);
                         }
                     }
@@ -8765,6 +9702,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         it != state.adopted_guards.end()) {
                         apply_guard_unlock(state, expr_guards, it->second);
                         state.adopted_guards.erase(it);
+                    }
+                } else if (src_mref.is_exact()) {
+                    if (auto it = state.adopted_guards.find(src_mref.owner_var);
+                        it != state.adopted_guards.end()) {
+                        AdoptedGuard moved =
+                            extract_targets_for_path(it->second, src_mref.path);
+                        if (it->second.targets.empty()) {
+                            state.adopted_guards.erase(it);
+                        }
+                        if (!moved.targets.empty()) {
+                            apply_guard_unlock(state, expr_guards, moved);
+                        }
                     }
                 } else if (rhs_bte) {
                     if (auto it = state.temp_guards.find(rhs_bte);
@@ -8838,7 +9787,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (kind == GuardCtorKind::Adopt) {
                 if (owner.var) {
                     AdoptedGuard g = make_adopted_guard(targets, AdoptedGuard::Owns);
-                    for (auto& [k, t] : g.targets) t.owner_field = owner.top_field;
+                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 } else if (temp_bte) {
                     merge_adopted_guard_into(
@@ -8850,11 +9799,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             } else if (kind == GuardCtorKind::Defer) {
                 if (owner.var &&
-                    (owner.top_field ||
+                    (!owner.path.empty() ||
                      is_std_lock_guard_record(
                          owner.var->getType().getNonReferenceType()->getAsCXXRecordDecl()))) {
                     AdoptedGuard g = make_deferred_guard(state, targets);
-                    for (auto& [k, t] : g.targets) t.owner_field = owner.top_field;
+                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 }
             } else if (kind == GuardCtorKind::Acquire) {
@@ -8862,7 +9811,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     AdoptedGuard g = apply_acquire_guard_targets(
                         state, expr_guards, targets, ctor->getBeginLoc(), ctor->getSourceRange(),
                         diagnose, override_loc, override_range);
-                    for (auto& [k, t] : g.targets) t.owner_field = owner.top_field;
+                    for (auto& [k, t] : g.targets) t.owner_path = owner.path;
                     merge_adopted_guard_into(state.adopted_guards[owner.var], g);
                 } else if (temp_bte) {
                     TempGuard& tg = state.temp_guards[temp_bte];
@@ -8912,7 +9861,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             } else if (kind == GuardCtorKind::TryToLock) {
                 if (owner.var) {
                     apply_try_to_lock_guard_ctor(state, expr_guards, owner.var, targets,
-                                                 owner.top_field,
+                                                 owner.path,
                                                  /*merge_into_owner=*/true);
                 } else if (temp_bte) {
                     merge_adopted_guard_into(
@@ -8932,10 +9881,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.adopted_guards.erase(it);
                                 for (auto& [key, target] : moved.targets) {
                                     target.has_branch_vals = false;
-                                    if (owner.top_field) {
-                                        target.owner_field = owner.top_field;
-                                    } else if (is_lock_move) {
-                                        target.owner_field = nullptr;
+                                    if (is_lock_move) {
+                                        target.owner_path = owner.path;
+                                    } else if (!owner.path.empty()) {
+                                        target.owner_path = target.owner_path.prepend(owner.path);
                                     }
                                 }
                                 merge_adopted_guard_into(state.adopted_guards[owner.var], moved);
@@ -8946,7 +9895,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             state.adopted_guards.erase(it);
                             for (auto& [key, target] : moved.targets) {
                                 target.has_branch_vals = false;
-                                target.owner_field = nullptr;
+                                target.owner_path.clear();
                             }
                             merge_adopted_guard_into(tg.adopted_guard, moved);
                             tg.moved_from_guards.try_emplace(src);
@@ -8956,30 +9905,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                     detach_guard_var_from_try_guards(state, expr_guards, src);
-                } else if (is_lock_move) {
-                    if (const MemberGuardRef mref = extract_member_guard(
-                            ctor->getArg(0), &mutated_ptrs, /*unwrap_move=*/true);
-                        mref.owner_var) {
-                        if (auto it = state.adopted_guards.find(mref.owner_var);
-                            it != state.adopted_guards.end()) {
-                            AdoptedGuard moved =
-                                extract_targets_for_field(it->second, mref.top_field);
-                            if (it->second.targets.empty()) {
-                                state.adopted_guards.erase(it);
-                            }
-                            if (!moved.targets.empty()) {
-                                if (owner.var) {
-                                    for (auto& [key, target] : moved.targets) {
-                                        target.owner_field = owner.top_field;
+                } else if (const MemberGuardRef mref = extract_member_guard(
+                               context, ctor->getArg(0), &mutated_ptrs, /*unwrap_move=*/true);
+                           mref.is_exact()) {
+                    if (auto it = state.adopted_guards.find(mref.owner_var);
+                        it != state.adopted_guards.end()) {
+                        AdoptedGuard moved = extract_targets_for_path(it->second, mref.path);
+                        if (it->second.targets.empty()) {
+                            state.adopted_guards.erase(it);
+                        }
+                        if (!moved.targets.empty()) {
+                            if (owner.var) {
+                                for (auto& [key, target] : moved.targets) {
+                                    if (is_lock_move) {
+                                        target.owner_path = owner.path;
+                                    } else if (!owner.path.empty()) {
+                                        target.owner_path = target.owner_path.prepend(owner.path);
                                     }
-                                    merge_adopted_guard_into(state.adopted_guards[owner.var],
-                                                             moved);
-                                } else if (temp_bte) {
-                                    merge_adopted_guard_into(
-                                        state.temp_guards[temp_bte].adopted_guard, moved);
-                                } else {
-                                    apply_guard_unlock(state, expr_guards, moved);
                                 }
+                                merge_adopted_guard_into(state.adopted_guards[owner.var], moved);
+                            } else if (temp_bte) {
+                                merge_adopted_guard_into(
+                                    state.temp_guards[temp_bte].adopted_guard, moved);
+                            } else {
+                                apply_guard_unlock(state, expr_guards, moved);
                             }
                         }
                     }
@@ -9060,8 +10009,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (gname == "swap" && mce->getNumArgs() == 1) {
                     const VarDecl* lhs =
                         extract_guard_var(mce->getImplicitObjectArgument(), &mutated_ptrs);
+                    const MemberGuardRef lhs_mref =
+                        lhs ? MemberGuardRef{}
+                            : extract_member_guard(context, mce->getImplicitObjectArgument(),
+                                                   &mutated_ptrs);
                     const VarDecl* rhs = extract_guard_var(mce->getArg(0), &mutated_ptrs);
-                    swap_guard_vars(state, expr_guards, lhs, rhs);
+                    const MemberGuardRef rhs_mref =
+                        rhs ? MemberGuardRef{}
+                            : extract_member_guard(context, mce->getArg(0), &mutated_ptrs);
+                    swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
                     return;
                 }
 
@@ -9214,20 +10170,63 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 } else if (const MemberGuardRef mref = extract_member_guard(
-                               mce->getImplicitObjectArgument(), &mutated_ptrs);
-                           mref.owner_var) {
+                               context, mce->getImplicitObjectArgument(), &mutated_ptrs);
+                           mref.is_exact()) {
                     auto it = state.adopted_guards.find(mref.owner_var);
                     if (it != state.adopted_guards.end()) {
-                        if (gname == "unlock") {
+                        if (is_bool_conv || gname == "owns_lock") {
+                            const MutexKey* found_key = nullptr;
+                            const AdoptedTarget* found_target = nullptr;
+                            unsigned matched_count = 0;
+                            for (const auto& [key, target] : it->second.targets) {
+                                if (target.owner_path != mref.path) continue;
+                                found_key = &key;
+                                found_target = &target;
+                                ++matched_count;
+                            }
+                            if (matched_count == 1) {
+                                const uint8_t bits = found_target->bits;
+                                const bool may_own = (bits & AdoptedGuard::Owns) != 0;
+                                const bool may_not_own = (bits & ~AdoptedGuard::Owns) != 0;
+                                if (may_own && may_not_own) {
+                                    const LockVal cur = get_lock_val(
+                                        state, *found_key, found_target->is_recursive);
+                                    LockVal on_success = cur;
+                                    LockVal on_failure = cur;
+                                    if (found_target->has_branch_vals) {
+                                        on_success = found_target->on_owns;
+                                        on_failure = found_target->on_not_owns;
+                                    } else if (!found_target->is_recursive &&
+                                               bits == (AdoptedGuard::Owns |
+                                                        AdoptedGuard::UnlockedByGuard)) {
+                                        on_success =
+                                            LockVal::locked(false, found_target->is_shared);
+                                        on_failure = LockVal::unlocked(false);
+                                    } else if (!found_target->is_recursive &&
+                                               (cur.bits & (found_target->is_shared
+                                                                ? LockVal::BitShared
+                                                                : LockVal::Bit1)) != 0) {
+                                        on_success.bits = found_target->is_shared
+                                                              ? LockVal::BitShared
+                                                              : LockVal::Bit1;
+                                    } else if ((cur.bits & LockVal::BitLockedMask) != 0) {
+                                        on_success.bits = cur.bits & LockVal::BitLockedMask;
+                                    }
+                                    expr_guards[mce] = TryLockGuard::make_single(
+                                        *found_key, found_target->is_recursive,
+                                        /*true_means_locked=*/true, on_success, on_failure);
+                                }
+                            }
+                        } else if (gname == "unlock") {
                             AdoptedGuard matched;
                             for (auto& [key, target] : it->second.targets) {
-                                if (target.owner_field != mref.top_field) continue;
+                                if (target.owner_path != mref.path) continue;
                                 matched.targets.emplace(key, target);
                             }
                             if (!matched.targets.empty()) {
                                 apply_guard_unlock(state, expr_guards, matched);
                                 for (auto& [key, target] : it->second.targets) {
-                                    if (target.owner_field != mref.top_field) continue;
+                                    if (target.owner_path != mref.path) continue;
                                     target.bits = (target.bits & AdoptedGuard::Released)
                                                       ? AdoptedGuard::Released
                                                       : AdoptedGuard::UnlockedByGuard;
@@ -9236,7 +10235,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         } else if (gname == "release") {
                             AdoptedGuard removed =
-                                extract_targets_for_field(it->second, mref.top_field);
+                                extract_targets_for_path(it->second, mref.path);
                             if (removed.targets.size() == 1) {
                                 const auto& [key, target] = *removed.targets.begin();
                                 if (!target.may_be_disassociated && target.wrapped_guards.empty()) {
@@ -9249,11 +10248,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (gname == "lock") {
                             unsigned matched_count = 0;
                             for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_field == mref.top_field) ++matched_count;
+                                if (target.owner_path == mref.path) ++matched_count;
                             }
                             const bool multi = matched_count > 1;
                             for (auto& [key, target] : it->second.targets) {
-                                if (target.owner_field != mref.top_field) continue;
+                                if (target.owner_path != mref.path) continue;
                                 const LockVal prev =
                                     get_lock_val(state, key, target.is_recursive);
                                 const LockVal eff =
@@ -9276,12 +10275,48 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                                  multi);
                                 }
                             }
+                        } else if (gname == "try_lock" || gname == "try_lock_for" ||
+                                   gname == "try_lock_until") {
+                            unsigned matched_count = 0;
+                            for (const auto& [key, target] : it->second.targets) {
+                                if (target.owner_path == mref.path) ++matched_count;
+                            }
+                            const bool single = (matched_count == 1);
+                            for (auto& [key, target] : it->second.targets) {
+                                if (target.owner_path != mref.path) continue;
+                                const LockVal prev =
+                                    get_lock_val(state, key, target.is_recursive);
+                                const LockVal on_success = prev.on_lock(target.is_shared);
+                                const LockVal on_failure = prev;
+                                const bool already_released =
+                                    (target.bits & AdoptedGuard::Released) != 0 ||
+                                    (!target.is_recursive && prev.may_be_locked());
+                                const uint8_t not_own_bits = already_released
+                                                                 ? AdoptedGuard::Released
+                                                                 : AdoptedGuard::UnlockedByGuard;
+                                mark_unlocked_guards_released(state, key);
+                                invalidate_guards_for_mutex(state, expr_guards, key);
+                                state.locks[key] = prev.on_try_lock(target.is_shared);
+                                if (single) {
+                                    expr_guards[mce] = TryLockGuard::make_single(
+                                        key, target.is_recursive, /*true_means_locked=*/true,
+                                        on_success, on_failure);
+                                }
+                                target.bits =
+                                    static_cast<uint8_t>(AdoptedGuard::Owns | not_own_bits);
+                                target.has_branch_vals = false;
+                                if (!target.wrapped_guards.empty()) {
+                                    mark_wrapped_guards_try_acquired(
+                                        state, key, target.wrapped_guards, target.is_recursive,
+                                        target.is_shared, prev, /*allow_branch_vals=*/false);
+                                }
+                            }
                         } else if (gname == "mutex") {
                             const MutexKey* found_key = nullptr;
                             const AdoptedTarget* found_target = nullptr;
                             unsigned matched_count = 0;
                             for (const auto& [key, target] : it->second.targets) {
-                                if (target.owner_field != mref.top_field) continue;
+                                if (target.owner_path != mref.path) continue;
                                 found_key = &key;
                                 found_target = &target;
                                 ++matched_count;
@@ -9400,12 +10435,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 if (fname == "swap" && call->getNumArgs() == 2) {
                     const VarDecl* lhs = extract_guard_var(call->getArg(0), &mutated_ptrs);
+                    const MemberGuardRef lhs_mref =
+                        lhs ? MemberGuardRef{}
+                            : extract_member_guard(context, call->getArg(0), &mutated_ptrs);
                     const VarDecl* rhs = extract_guard_var(call->getArg(1), &mutated_ptrs);
+                    const MemberGuardRef rhs_mref =
+                        rhs ? MemberGuardRef{}
+                            : extract_member_guard(context, call->getArg(1), &mutated_ptrs);
                     if ((is_unique_or_shared_lock_type(call->getArg(0)->getType()) &&
                          is_unique_or_shared_lock_type(call->getArg(1)->getType())) ||
                         (lhs && state.adopted_guards.count(lhs)) ||
-                        (rhs && state.adopted_guards.count(rhs))) {
-                        swap_guard_vars(state, expr_guards, lhs, rhs);
+                        (rhs && state.adopted_guards.count(rhs)) ||
+                        (lhs_mref.is_exact() && state.adopted_guards.count(lhs_mref.owner_var)) ||
+                        (rhs_mref.is_exact() && state.adopted_guards.count(rhs_mref.owner_var))) {
+                        swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
                         return;
                     }
                     bool rec0 = false;
@@ -9510,6 +10553,43 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     it != state.adopted_guards.end()) {
                                     const bool multi = it->second.targets.size() > 1;
                                     for (auto& [key, target] : it->second.targets) {
+                                        const LockVal prev =
+                                            get_lock_val(state, key, target.is_recursive);
+                                        const LockVal eff = get_effective_lock_val(
+                                            state, key, target.is_recursive);
+                                        if (diagnose && !target.is_recursive &&
+                                            eff.may_be_locked()) {
+                                            report_double_lock(call->getExprLoc(),
+                                                               call->getSourceRange());
+                                        }
+                                        mark_unlocked_guards_released(state, key);
+                                        invalidate_guards_for_mutex(state, expr_guards, key);
+                                        state.locks[key] = multi ? prev.on_try_lock(target.is_shared)
+                                                                 : prev.on_lock(target.is_shared);
+                                        target.bits = multi
+                                                          ? static_cast<uint8_t>(
+                                                                AdoptedGuard::Owns |
+                                                                AdoptedGuard::UnlockedByGuard)
+                                                          : AdoptedGuard::Owns;
+                                        target.has_branch_vals = false;
+                                        if (!target.wrapped_guards.empty()) {
+                                            mark_wrapped_guards_acquired(
+                                                state, key, target.wrapped_guards, multi);
+                                        }
+                                    }
+                                }
+                            } else if (const MemberGuardRef mref =
+                                           extract_member_guard(context, arg, &mutated_ptrs);
+                                       mref.is_exact()) {
+                                if (auto it = state.adopted_guards.find(mref.owner_var);
+                                    it != state.adopted_guards.end()) {
+                                    unsigned matched_count = 0;
+                                    for (const auto& [key, target] : it->second.targets) {
+                                        if (target.owner_path == mref.path) ++matched_count;
+                                    }
+                                    const bool multi = matched_count > 1;
+                                    for (auto& [key, target] : it->second.targets) {
+                                        if (target.owner_path != mref.path) continue;
                                         const LockVal prev =
                                             get_lock_val(state, key, target.is_recursive);
                                         const LockVal eff = get_effective_lock_val(
@@ -9777,11 +10857,64 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
 
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            for (const Expr* elem : plie->getInitExprs()) {
+                if (elem) eval_child(elem);
+            }
+            if (plie->getType()->isArrayType()) {
+                if (const Expr* filler = plie->getArrayFiller()) {
+                    const auto* cat = context.getAsConstantArrayType(plie->getType());
+                    const uint64_t total_elems = cat ? cat->getSize().getZExtValue() : 0;
+                    const uint64_t remaining = (total_elems > plie->getInitExprs().size())
+                                                   ? (total_elems - plie->getInitExprs().size())
+                                                   : 0;
+                    const uint64_t eval_count = std::min<uint64_t>(remaining, 2);
+                    for (uint64_t i = 0; i < eval_count; ++i) {
+                        eval_child(filler);
+                    }
+                }
+            }
+            if (const RecordDecl* rd = plie->getType()->getAsRecordDecl()) {
+                const llvm::ArrayRef<Expr*> inits = plie->getInitExprs();
+                unsigned idx = 0;
+                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
+                    idx += cxx_rd->getNumBases();
+                }
+                for (const FieldDecl* fd : rd->fields()) {
+                    if (fd->isUnnamedBitField()) continue;
+                    if (idx >= inits.size()) break;
+                    const QualType fty = fd->getType();
+                    if (fty->isReferenceType() &&
+                        !fty.getNonReferenceType().isConstQualified()) {
+                        escape_bool_guard_expr(inits[idx], state, /*erase_now=*/false);
+                        if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(inits[idx])) {
+                            state.escaped_ptrs.insert(ptr_vd);
+                        }
+                    }
+                    ++idx;
+                }
+            }
+            return;
+        }
+
         if (const auto* ile = dyn_cast<InitListExpr>(s)) {
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (sem) {
                 for (const Expr* elem : sem->inits()) {
                     if (elem) eval_child(elem);
+                }
+                if (sem->getType()->isArrayType() && sem->hasArrayFiller()) {
+                    if (const Expr* filler = sem->getArrayFiller()) {
+                        const auto* cat = context.getAsConstantArrayType(sem->getType());
+                        const uint64_t total_elems = cat ? cat->getSize().getZExtValue() : 0;
+                        const uint64_t remaining = (total_elems > sem->getNumInits())
+                                                       ? (total_elems - sem->getNumInits())
+                                                       : 0;
+                        const uint64_t eval_count = std::min<uint64_t>(remaining, 2);
+                        for (uint64_t i = 0; i < eval_count; ++i) {
+                            eval_child(filler);
+                        }
+                    }
                 }
                 if (const RecordDecl* rd = sem->getType()->getAsRecordDecl()) {
                     unsigned idx = 0;
@@ -9920,6 +11053,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const llvm::DenseMap<const CXXConstructExpr*, OwnedGuardTarget>& ctor_to_owner_var,
         const llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*>&
             ctor_to_temp_bte,
+        const llvm::DenseMap<const CXXDefaultInitExpr*, OwnedGuardTarget>& die_to_owner_var,
+        const llvm::DenseMap<const CXXDefaultInitExpr*, const CXXBindTemporaryExpr*>&
+            die_to_temp_bte,
+        const llvm::DenseSet<const CXXBindTemporaryExpr*>& cfg_temp_dtors,
         const llvm::DenseMap<const CXXBindTemporaryExpr*,
                              llvm::SmallVector<const ExprWithCleanups*, 2>>& bte_to_ewcs,
         const llvm::DenseMap<const ExprWithCleanups*, llvm::DenseSet<const Stmt*>>&
@@ -9952,13 +11089,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             eval_mutex_stmt(st, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                            ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs, diagnose, cfg_stmts,
-                            true);
+                            ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var, die_to_temp_bte,
+                            cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts, true);
         } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
             if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
                 if (const Expr* init_expr = ci->getInit()) {
                     eval_mutex_stmt(init_expr, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                    ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs, diagnose,
+                                    ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                    die_to_temp_bte, cfg_temp_dtors, mutated_ptrs, diagnose,
                                     cfg_stmts, false);
                     if (const FieldDecl* fd = ci->getMember()) {
                         const FieldDecl* canon = fd->getCanonicalDecl();
@@ -10077,148 +11215,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         llvm::DenseMap<const CXXConstructExpr*, OwnedGuardTarget> ctor_to_owner_var;
         llvm::DenseMap<const CXXConstructExpr*, const CXXBindTemporaryExpr*> ctor_to_temp_bte;
+        llvm::DenseMap<const CXXDefaultInitExpr*, OwnedGuardTarget> die_to_owner_var;
+        llvm::DenseMap<const CXXDefaultInitExpr*, const CXXBindTemporaryExpr*> die_to_temp_bte;
         llvm::DenseMap<const CXXBindTemporaryExpr*,
                        llvm::SmallVector<const CXXBindTemporaryExpr*, 2>>
             mutually_exclusive_btes;
         llvm::DenseMap<const CXXBindTemporaryExpr*, llvm::SmallVector<const ExprWithCleanups*, 2>>
             bte_to_ewc;
         llvm::DenseMap<const ExprWithCleanups*, llvm::DenseSet<const Stmt*>> ewc_related_stmts;
-
-        auto collect_owned_guard_ctors =
-            [&](auto& self, const Expr* e, const VarDecl* owner_var, const FieldDecl* top_field,
-                const CXXBindTemporaryExpr* owner_bte, unsigned depth) -> void {
-            if (!e || depth > 16) return;
-            while (e) {
-                if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
-                    e = ewc->getSubExpr();
-                } else if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(e)) {
-                    e = mte->getSubExpr();
-                } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
-                    e = p->getSubExpr();
-                } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
-                    if (bte != owner_bte && cfg_temp_dtors.count(bte)) {
-                        return;
-                    }
-                    e = bte->getSubExpr();
-                } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e);
-                           ice && (ice->getCastKind() == CK_NoOp ||
-                                   ice->getCastKind() == CK_ConstructorConversion)) {
-                    e = ice->getSubExpr();
-                } else if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e);
-                           fce && (fce->getCastKind() == CK_NoOp ||
-                                   fce->getCastKind() == CK_ConstructorConversion)) {
-                    e = fce->getSubExpr();
-                } else if (const auto* ece = dyn_cast<ExplicitCastExpr>(e);
-                           ece && ece->getCastKind() == CK_NoOp) {
-                    e = ece->getSubExpr();
-                } else if (const auto* bo = dyn_cast<BinaryOperator>(e);
-                           bo && bo->getOpcode() == BO_Comma) {
-                    e = bo->getRHS();
-                } else {
-                    break;
-                }
-            }
-            if (!e) return;
-            if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
-                self(self, co->getTrueExpr(), owner_var, top_field, owner_bte, depth + 1);
-                self(self, co->getFalseExpr(), owner_var, top_field, owner_bte, depth + 1);
-                return;
-            }
-            if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
-                self(self, bco->getCommon(), owner_var, top_field, owner_bte, depth + 1);
-                self(self, bco->getFalseExpr(), owner_var, top_field, owner_bte, depth + 1);
-                return;
-            }
-            if (const auto* le = dyn_cast<LambdaExpr>(e)) {
-                llvm::DenseMap<const ValueDecl*, FieldDecl*> capture_fields;
-                FieldDecl* this_field = nullptr;
-                if (const CXXRecordDecl* lrd = le->getLambdaClass()) {
-                    lrd->getCaptureFields(capture_fields, this_field);
-                }
-                auto cap_it = le->capture_begin();
-                auto cap_end = le->capture_end();
-                for (const Expr* cap_init : le->capture_inits()) {
-                    const LambdaCapture* cap = (cap_it != cap_end) ? &(*cap_it++) : nullptr;
-                    if (!cap_init) continue;
-                    if (cap && cap->getCaptureKind() == LCK_ByRef) continue;
-                    const FieldDecl* cap_field = nullptr;
-                    if (cap && cap->capturesVariable()) {
-                        const ValueDecl* cap_decl = cap->getCapturedVar();
-                        if (const auto* cap_vd = dyn_cast_or_null<VarDecl>(cap_decl);
-                            cap_vd && cap_vd->getType()->isReferenceType()) {
-                            continue;
-                        }
-                        if (cap_decl) {
-                            if (auto fit = capture_fields.find(cap_decl);
-                                fit != capture_fields.end() && fit->second) {
-                                cap_field = fit->second->getCanonicalDecl();
-                            }
-                        }
-                    }
-                    const FieldDecl* next_field = top_field ? top_field : cap_field;
-                    self(self, cap_init, owner_var, next_field, owner_bte, depth + 1);
-                }
-                return;
-            }
-            if (const auto* ile = dyn_cast<InitListExpr>(e)) {
-                const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
-                if (!sem) return;
-                const RecordDecl* rd = sem->getType()->getAsRecordDecl();
-                if (!rd || rd->isUnion()) return;
-                unsigned idx = 0;
-                if (const auto* cxx_rd = dyn_cast<CXXRecordDecl>(rd)) {
-                    for (unsigned b = 0; b < cxx_rd->getNumBases() && idx < sem->getNumInits();
-                         ++b, ++idx) {
-                        self(self, sem->getInit(idx), owner_var, top_field, owner_bte, depth + 1);
-                    }
-                }
-                for (const FieldDecl* fd : rd->fields()) {
-                    if (fd->isUnnamedBitField()) continue;
-                    if (idx >= sem->getNumInits()) break;
-                    if (!fd->getType()->isReferenceType()) {
-                        const FieldDecl* next_field =
-                            top_field ? top_field : fd->getCanonicalDecl();
-                        self(self, sem->getInit(idx), owner_var, next_field, owner_bte, depth + 1);
-                    }
-                    ++idx;
-                }
-                return;
-            }
-            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
-                const CXXConstructorDecl* cd = ctor->getConstructor();
-                if (!cd || var_init_ctors.count(ctor)) return;
-                if (is_std_lock_guard_record(cd->getParent())) {
-                    if (cd->isCopyOrMoveConstructor() && ctor->getNumArgs() == 1) {
-                        const Expr* inner = strip_wrappers(ctor->getArg(0));
-                        if (isa_and_nonnull<CXXConstructExpr>(inner) ||
-                            isa_and_nonnull<CXXFunctionalCastExpr>(inner) ||
-                            isa_and_nonnull<ConditionalOperator>(inner) ||
-                            isa_and_nonnull<BinaryConditionalOperator>(inner)) {
-                            var_init_ctors.insert(ctor);
-                            self(self, ctor->getArg(0), owner_var, top_field, owner_bte,
-                                 depth + 1);
-                            return;
-                        }
-                    }
-                    if (owner_var) {
-                        ctor_to_owner_var[ctor] = OwnedGuardTarget{owner_var, top_field};
-                    } else if (owner_bte) {
-                        ctor_to_temp_bte[ctor] = owner_bte;
-                    }
-                    return;
-                }
-                if (cd->isMoveConstructor() && ctor->getNumArgs() == 1) {
-                    if (owner_var) {
-                        ctor_to_owner_var[ctor] = OwnedGuardTarget{owner_var, top_field};
-                    } else if (owner_bte) {
-                        ctor_to_temp_bte[ctor] = owner_bte;
-                    }
-                    if (!extract_moved_guard_var(ctor->getArg(0), &mutated_ptrs)) {
-                        self(self, ctor->getArg(0), owner_var, top_field, owner_bte, depth + 1);
-                    }
-                }
-            }
-        };
 
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
@@ -10236,8 +11240,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         unwrap_lock_guard_init_ctor(vd->getInit()) != nullptr) {
                         continue;
                     }
-                    collect_owned_guard_ctors(collect_owned_guard_ctors, vd->getInit(),
-                                              vd->getCanonicalDecl(), nullptr, nullptr, 0);
+                    collect_owned_guard_ctors_impl(
+                        vd->getInit(), vd->getCanonicalDecl(), GuardSubobjectPath{}, nullptr,
+                        cfg_temp_dtors, mutated_ptrs, var_init_ctors, ctor_to_owner_var,
+                        ctor_to_temp_bte, &die_to_owner_var, &die_to_temp_bte, /*depth=*/0);
                 }
             }
         }
@@ -10259,8 +11265,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(sub)) {
                     ctor_to_temp_bte[ctor] = bte;
                 }
-                collect_owned_guard_ctors(collect_owned_guard_ctors, bte->getSubExpr(), nullptr,
-                                          nullptr, bte, 0);
+                collect_owned_guard_ctors_impl(
+                    bte->getSubExpr(), nullptr, GuardSubobjectPath{}, bte, cfg_temp_dtors,
+                    mutated_ptrs, var_init_ctors, ctor_to_owner_var, ctor_to_temp_bte,
+                    &die_to_owner_var, &die_to_temp_bte, /*depth=*/0);
             }
 
             // Collect enclosing ExprWithCleanups and ConditionalOperator sibling
@@ -10436,13 +11444,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::DenseMap<const CallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 eval_mutex_cfg_elem(elem, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                    ctor_to_owner_var, ctor_to_temp_bte, bte_to_ewc,
+                                    ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                    die_to_temp_bte, cfg_temp_dtors, bte_to_ewc,
                                     ewc_related_stmts, mutated_ptrs, /*diagnose=*/false, cfg_stmts);
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
                     eval_mutex_stmt(tc, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                    ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs,
+                                    ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                    die_to_temp_bte, cfg_temp_dtors, mutated_ptrs,
                                     /*diagnose=*/false, cfg_stmts, true);
                 }
             }
@@ -10486,13 +11496,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::DenseMap<const CallExpr*, AdoptedMutex> expr_mutex_ptrs;
             for (const CFGElement& elem : *b) {
                 eval_mutex_cfg_elem(elem, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                    ctor_to_owner_var, ctor_to_temp_bte, bte_to_ewc,
+                                    ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                    die_to_temp_bte, cfg_temp_dtors, bte_to_ewc,
                                     ewc_related_stmts, mutated_ptrs, /*diagnose=*/true, cfg_stmts);
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
                     eval_mutex_stmt(tc, cur, expr_guards, expr_mutex_ptrs, var_init_ctors,
-                                    ctor_to_owner_var, ctor_to_temp_bte, mutated_ptrs,
+                                    ctor_to_owner_var, ctor_to_temp_bte, die_to_owner_var,
+                                    die_to_temp_bte, cfg_temp_dtors, mutated_ptrs,
                                     /*diagnose=*/true, cfg_stmts, true);
                 }
             }

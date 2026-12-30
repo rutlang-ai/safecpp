@@ -10351,4 +10351,599 @@ void test_r30_closure_move_explicit_release_leak_bad() {
     std::move(task).operator()();
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
+// ===========================================================================
+// Round 31 regressions:
+//   Retain guard ownership in local array initializers (C arrays, nested
+//   arrays, arrays in structs, arrays of structs, std::array, C++20 paren
+//   init, default member initializers, lifetime-extended array refs, temp
+//   arrays, and element-level operations).
+// ===========================================================================
+
+namespace {
+
+std::mutex r31_global_m;
+
+struct R31LockHolder {
+    std::lock_guard<std::mutex> g;
+};
+
+struct R31UniqueHolder {
+    std::unique_lock<std::mutex> g;
+};
+
+struct R31ArrInStruct {
+    std::lock_guard<std::mutex> g[2];
+};
+
+struct R31UniqueArrInStruct {
+    std::unique_lock<std::mutex> g[2];
+};
+
+struct R31DefaultHolder {
+    int x = 0;
+    std::lock_guard<std::mutex> g{r31_global_m};
+};
+
+} // namespace
+
+// --- Round 31 positive (diagnostic expected) cases ---
+
+// Exact Codex repro: single-element local C array of std::lock_guard.
+void test_r31_array_lock_guard_single_double_bad(std::mutex& m) {
+    std::lock_guard<std::mutex> guards[] = {std::lock_guard<std::mutex>(m)};
+    m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m.unlock();
+}
+
+void test_r31_array_lock_guard_multi_double_bad(std::mutex& m1, std::mutex& m2) {
+    std::lock_guard<std::mutex> guards[2] = {
+        std::lock_guard<std::mutex>(m1),
+        std::lock_guard<std::mutex>(m2),
+    };
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r31_array_lock_guard_duplicate_elem_bad(std::mutex& m) {
+    std::lock_guard<std::mutex> guards[2] = {
+        std::lock_guard<std::mutex>(m),
+        std::lock_guard<std::mutex>(m), // expected-warning {{double lock of non-recursive mutex on same path}}
+    };
+    (void)guards;
+}
+
+void test_r31_array_unique_lock_modes_double_bad(std::mutex& m1,
+                                                 std::mutex& m2,
+                                                 std::mutex& m3,
+                                                 std::mutex& m4) {
+    m4.lock();
+    std::unique_lock<std::mutex> guards[4] = {
+        std::unique_lock<std::mutex>(m1),
+        {m2, std::defer_lock},
+        {m3, std::try_to_lock},
+        {m4, std::adopt_lock},
+    };
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    guards[1].lock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+    m4.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m4.unlock();
+}
+
+void test_r31_array_scoped_and_shared_lock_double_bad(std::mutex& m1,
+                                                      std::mutex& m2,
+                                                      std::shared_mutex& sm) {
+    std::scoped_lock<std::mutex, std::mutex> sl[1] = {
+        std::scoped_lock<std::mutex, std::mutex>(m1, m2),
+    };
+    (void)sl;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    std::shared_lock<std::shared_mutex> sh[2] = {
+        std::shared_lock<std::shared_mutex>(sm),
+        {sm, std::defer_lock},
+    };
+    (void)sh;
+    sm.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    sm.unlock();
+}
+
+void test_r31_array_multidim_double_bad(std::mutex& m1, std::mutex& m2) {
+    std::lock_guard<std::mutex> guards[2][1] = {
+        {std::lock_guard<std::mutex>(m1)},
+        {std::lock_guard<std::mutex>(m2)},
+    };
+    (void)guards;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r31_array_multidim_dup_bad(std::mutex& m) {
+    std::lock_guard<std::mutex> guards[2][1] = {
+        {std::lock_guard<std::mutex>(m)},
+        {std::lock_guard<std::mutex>(m)}, // expected-warning {{double lock of non-recursive mutex on same path}}
+    };
+    (void)guards;
+}
+
+void test_r31_array_of_structs_and_struct_of_array_double_bad(std::mutex& m1,
+                                                              std::mutex& m2,
+                                                              std::mutex& m3,
+                                                              std::mutex& m4) {
+    R31LockHolder hs[2] = {
+        {std::lock_guard<std::mutex>(m1)},
+        {std::lock_guard<std::mutex>(m2)},
+    };
+    (void)hs;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    R31ArrInStruct s = {{
+        std::lock_guard<std::mutex>(m3),
+        std::lock_guard<std::mutex>(m4),
+    }};
+    (void)s;
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+    m4.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m4.unlock();
+}
+
+void test_r31_std_array_guards_double_bad(std::mutex& m1, std::mutex& m2) {
+    std::array<std::unique_lock<std::mutex>, 2> sa = {
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    };
+    sa[0].unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r31_array_elem_release_leak_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> guards[2] = {
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    };
+    (void)guards[0].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r31_std_array_front_release_leak_bad(std::mutex& m1, std::mutex& m2) {
+    std::array<std::unique_lock<std::mutex>, 2> sa = {
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    };
+    (void)sa.front().release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r31_struct_array_release_leak_bad(std::mutex& m1, std::mutex& m2) {
+    R31UniqueArrInStruct s = {{
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    }};
+    (void)s.g[1].release();
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void test_r31_array_elem_assign_and_dynamic_double_bad(std::mutex& m1,
+                                                       std::mutex& m2,
+                                                       int idx) {
+    std::unique_lock<std::mutex> guards[2];
+    guards[0] = std::unique_lock<std::mutex>(m1);
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    std::unique_lock<std::mutex> dyn[2];
+    dyn[idx] = std::unique_lock<std::mutex>(m2);
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r31_array_move_in_out_cond_ref_temp_bad(std::mutex& m1,
+                                                  std::mutex& m2,
+                                                  std::mutex& m3,
+                                                  std::mutex& m4,
+                                                  std::mutex& m5,
+                                                  bool cond) {
+    std::unique_lock<std::mutex> lk(m1);
+    std::unique_lock<std::mutex> moved_in[1] = {std::move(lk)};
+    (void)moved_in;
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    std::unique_lock<std::mutex> cond_arr[1] = {
+        cond ? std::unique_lock<std::mutex>(m2) : std::unique_lock<std::mutex>(m3),
+    };
+    (void)cond_arr;
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+
+    const std::lock_guard<std::mutex> (&ref_arr)[1] = {std::lock_guard<std::mutex>(m4)};
+    (void)ref_arr;
+    m4.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m4.unlock();
+
+    using GuardArr1 = std::lock_guard<std::mutex>[1];
+    ((void)GuardArr1{std::lock_guard<std::mutex>(m5)},
+     m5.lock(), // expected-warning {{double lock of non-recursive mutex on same path}}
+     m5.unlock());
+}
+
+void test_r31_array_paren_init_and_swap_and_binding_bad(std::mutex& m1,
+                                                        std::mutex& m2,
+                                                        std::mutex& m3,
+                                                        std::mutex& m4) {
+    std::unique_lock<std::mutex> pguards[2](
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2, std::defer_lock));
+    m1.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m1.unlock();
+
+    std::unique_lock<std::mutex> sw[2] = {
+        std::unique_lock<std::mutex>(m3),
+        std::unique_lock<std::mutex>(m4),
+    };
+    sw[0].swap(sw[1]);
+    sw[0].unlock(); // unlocks m4, leaving m3 locked
+    m3.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m3.unlock();
+}
+
+void test_r31_array_structured_binding_double_bad(std::mutex& m1, std::mutex& m2) {
+    std::unique_lock<std::mutex> guards[2] = {
+        std::unique_lock<std::mutex>(m1),
+        std::unique_lock<std::mutex>(m2),
+    };
+    auto [g0, g1] = std::move(guards);
+    g0.unlock();
+    m2.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+    m2.unlock();
+}
+
+void test_r31_array_default_member_init_dup_bad() {
+    R31DefaultHolder dh[2] = {{1}, {2}}; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)dh;
+}
+
+void test_r31_array_default_member_init_partial_bad() {
+    R31DefaultHolder dh[2] = {{1}}; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)dh;
+}
+
+void test_r31_array_default_member_init_zero_bad() {
+    R31DefaultHolder dh[2] = {}; // expected-warning {{double lock of non-recursive mutex on same path}}
+    (void)dh;
+}
+
+// --- Round 31 negative (clean) cases ---
+
+void test_r31_array_scope_exit_clean_ok(std::mutex& m1,
+                                        std::mutex& m2,
+                                        std::shared_mutex& sm,
+                                        bool cond,
+                                        int idx) {
+    {
+        std::lock_guard<std::mutex> g1[] = {std::lock_guard<std::mutex>(m1)};
+        (void)g1;
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::lock_guard<std::mutex> g2[2] = {
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m2),
+        };
+        (void)g2;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::unique_lock<std::mutex> u[2] = {
+            std::unique_lock<std::mutex>(m1),
+            {m2, std::defer_lock},
+        };
+        (void)u;
+        m2.lock();
+        m2.unlock();
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::unique_lock<std::mutex> partial[2] = {std::unique_lock<std::mutex>(m1)};
+        (void)partial;
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::scoped_lock<std::mutex, std::mutex> sl[1] = {
+            std::scoped_lock<std::mutex, std::mutex>(m1, m2),
+        };
+        (void)sl;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::shared_lock<std::shared_mutex> sh[2] = {
+            std::shared_lock<std::shared_mutex>(sm),
+            {sm, std::defer_lock},
+        };
+        (void)sh;
+    }
+    sm.lock();
+    sm.unlock();
+
+    {
+        std::lock_guard<std::mutex> g2d[2][1] = {
+            {std::lock_guard<std::mutex>(m1)},
+            {std::lock_guard<std::mutex>(m2)},
+        };
+        (void)g2d;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        R31LockHolder hs[2] = {
+            {std::lock_guard<std::mutex>(m1)},
+            {std::lock_guard<std::mutex>(m2)},
+        };
+        (void)hs;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        R31ArrInStruct s = {{
+            std::lock_guard<std::mutex>(m1),
+            std::lock_guard<std::mutex>(m2),
+        }};
+        (void)s;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        (void)sa;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        const std::lock_guard<std::mutex> (&ref_arr)[1] = {std::lock_guard<std::mutex>(m1)};
+        (void)ref_arr;
+    }
+    m1.lock();
+    m1.unlock();
+
+    using GuardArr1 = std::lock_guard<std::mutex>[1];
+    (void)GuardArr1{std::lock_guard<std::mutex>(m1)};
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::unique_lock<std::mutex> cond_arr[1] = {
+            cond ? std::unique_lock<std::mutex>(m1) : std::unique_lock<std::mutex>(m2),
+        };
+        (void)cond_arr;
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::unique_lock<std::mutex> pguards[2](
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2, std::defer_lock));
+        (void)pguards;
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        std::unique_lock<std::mutex> dyn[2];
+        dyn[idx] = std::unique_lock<std::mutex>(m1);
+    }
+    m1.lock();
+    m1.unlock();
+
+    {
+        R31DefaultHolder single[1] = {};
+        (void)single;
+    }
+    r31_global_m.lock();
+    r31_global_m.unlock();
+}
+
+void test_r31_array_elem_ops_clean_ok(std::mutex& m1, std::mutex& m2) {
+    // Element unlock, release, lock, try_lock, mutex(), swap, aliases, bindings.
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            {m2, std::defer_lock},
+        };
+        guards[0].unlock();
+        m1.lock();
+        m1.unlock();
+        guards[1].lock();
+        guards[1].unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        auto* pm = guards[0].release();
+        pm->unlock();
+        auto& g1 = guards[1];
+        g1.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        auto* p = guards;
+        p[1].unlock();
+        m2.lock();
+        m2.unlock();
+        guards->unlock();
+        m1.lock();
+        m1.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        guards[0].swap(guards[1]);
+        guards[0].unlock(); // unlocked m2
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            {m1, std::defer_lock},
+            {m2, std::defer_lock},
+        };
+        std::lock(guards[0], guards[1]);
+    }
+    m1.lock();
+    m1.unlock();
+    m2.lock();
+    m2.unlock();
+
+    {
+        std::unique_lock<std::mutex> guards[1] = {{m1, std::defer_lock}};
+        if (guards[0].try_lock()) {
+            guards[0].unlock();
+        }
+        m1.lock();
+        m1.unlock();
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        auto& [g0, g1] = guards;
+        g0.unlock();
+        m1.lock();
+        m1.unlock();
+        (void)g1;
+    }
+
+    {
+        std::unique_lock<std::mutex> guards[2] = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        auto [g0, g1] = std::move(guards);
+        g0.unlock();
+        m1.lock();
+        m1.unlock();
+        (void)g1;
+    }
+
+    {
+        R31UniqueHolder hs[2] = {
+            {std::unique_lock<std::mutex>(m1)},
+            {std::unique_lock<std::mutex>(m2)},
+        };
+        hs[0].g.unlock();
+        m1.lock();
+        m1.unlock();
+        R31UniqueHolder moved = std::move(hs[1]);
+        moved.g.unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        R31UniqueArrInStruct s = {{
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        }};
+        s.g[0].unlock();
+        m1.lock();
+        m1.unlock();
+    }
+
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        sa[0].unlock();
+        m1.lock();
+        m1.unlock();
+        sa.back().unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::array<std::unique_lock<std::mutex>, 2> sa = {
+            std::unique_lock<std::mutex>(m1),
+            std::unique_lock<std::mutex>(m2),
+        };
+        std::get<0>(sa).unlock();
+        m1.lock();
+        m1.unlock();
+        sa.at(1).unlock();
+        m2.lock();
+        m2.unlock();
+    }
+
+    {
+        std::recursive_mutex rm;
+        std::lock_guard<std::recursive_mutex> rg[2] = {
+            std::lock_guard<std::recursive_mutex>(rm),
+            std::lock_guard<std::recursive_mutex>(rm),
+        };
+        (void)rg;
+        rm.lock();
+        rm.unlock();
+    }
+}
+
 #pragma clang diagnostic pop

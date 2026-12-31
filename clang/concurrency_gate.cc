@@ -1324,6 +1324,9 @@ struct StackProvState {
     llvm::DenseMap<const VarDecl*, bool> ref_prov;
     std::map<const VarDecl*, TrackedSlot> ref_alias;
     std::map<const VarDecl*, TrackedSlot> ptr_to_var;
+    std::map<const VarDecl*, const VarDecl*> ptr_target_var;
+    std::map<const VarDecl*, const VarDecl*> ref_target_var;
+    std::map<const VarDecl*, const VarDecl*> rw_target_var;
     llvm::DenseSet<const VarDecl*> addr_taken;
     llvm::DenseMap<const Expr*, bool> expr_prov;
     std::map<const VarDecl*, AggTaintSet> agg_prov;
@@ -1473,6 +1476,9 @@ struct StackProvState {
         };
         intersect_alias_map(ref_alias, other.ref_alias);
         intersect_alias_map(ptr_to_var, other.ptr_to_var);
+        intersect_alias_map(ptr_target_var, other.ptr_target_var);
+        intersect_alias_map(ref_target_var, other.ref_target_var);
+        intersect_alias_map(rw_target_var, other.rw_target_var);
         return changed;
     }
 };
@@ -3787,6 +3793,124 @@ TrackedSlot resolve_addr_of_tracked_slot(const Expr* e,
     return {};
 }
 
+// Resolve an lvalue expression to a single definite non-reference VarDecl root
+// (or nullptr if ambiguous, aliased, or through an unknown pointer deref).
+const VarDecl* resolve_definite_lval_target_var(const Expr* e,
+                                                const StackProvState& state,
+                                                unsigned depth = 0) {
+    if (!e || depth > 8) return nullptr;
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+            return bd->getBinding()
+                       ? resolve_definite_lval_target_var(bd->getBinding(), state, depth + 1)
+                       : nullptr;
+        }
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd) return nullptr;
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (vd->getType()->isReferenceType()) {
+            if (auto it = state.ref_target_var.find(canon); it != state.ref_target_var.end()) {
+                return it->second;
+            }
+            return nullptr;
+        }
+        return canon;
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (me->isArrow()) return nullptr;
+        return resolve_definite_lval_target_var(me->getBase(), state, depth + 1);
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        const Expr* base = strip_wrappers(ase->getBase());
+        if (base && base->getType()->isArrayType()) {
+            return resolve_definite_lval_target_var(base, state, depth + 1);
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+const VarDecl* resolve_definite_ptr_target_var(const Expr* e,
+                                               const StackProvState& state,
+                                               unsigned depth = 0) {
+    if (!e || depth > 8) return nullptr;
+    e = strip_void_ptr_casts(e);
+    if (!e) return nullptr;
+    if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_AddrOf) {
+        return resolve_definite_lval_target_var(uo->getSubExpr(), state, depth + 1);
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+            call->getNumArgs() == 1) {
+            const llvm::StringRef name = fn->getName();
+            if (name == "addressof") {
+                return resolve_definite_lval_target_var(call->getArg(0), state, depth + 1);
+            }
+            if (name == "move" || name == "forward") {
+                return resolve_definite_ptr_target_var(call->getArg(0), state, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    if (e->getType()->isArrayType()) {
+        return resolve_definite_lval_target_var(e, state, depth + 1);
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd || vd->getType()->isReferenceType() || !vd->hasLocalStorage() ||
+            isa<ParmVarDecl>(vd)) {
+            return nullptr;
+        }
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (state.addr_taken.count(canon)) return nullptr;
+        if (auto it = state.ptr_target_var.find(canon); it != state.ptr_target_var.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
+const VarDecl* resolve_definite_rw_target_var(const Expr* e,
+                                              const StackProvState& state,
+                                              unsigned depth = 0) {
+    if (!e || depth > 8) return nullptr;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+        if (is_tracked_rw_type(ref_inner->getType())) {
+            return resolve_definite_rw_target_var(ref_inner, state, depth + 1);
+        }
+        return resolve_definite_lval_target_var(ref_inner, state, depth + 1);
+    }
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+            ctor->getNumArgs() >= 1) {
+            if (is_tracked_rw_type(ctor->getArg(0)->getType())) {
+                return resolve_definite_rw_target_var(ctor->getArg(0), state, depth + 1);
+            }
+            return resolve_definite_lval_target_var(ctor->getArg(0), state, depth + 1);
+        }
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+        if (!vd || vd->getType()->isReferenceType() || !vd->hasLocalStorage() ||
+            isa<ParmVarDecl>(vd)) {
+            return nullptr;
+        }
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (state.addr_taken.count(canon)) return nullptr;
+        if (auto it = state.rw_target_var.find(canon); it != state.rw_target_var.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
 // Return the index of the first explicit argument in `call` corresponding to
 // `callee->getParamDecl(0)`. For `CXXOperatorCallExpr` invoking a member
 // operator without an explicit object parameter (both implicit-object and
@@ -3932,6 +4056,21 @@ bool is_std_container_record(const CXXRecordDecl* rd) {
 
 // Lexical scope and declaration-order map for a FunctionDecl, used to prove
 // whether a borrowed local variable strictly outlives a local RAII handle
+// Per-task lifetime observations for a non-escaping std::async call or
+// std::thread / std::jthread constructor.
+struct TaskLifetimeInfo {
+    // Local owners that still held this task at owner destruction, at a
+    // potentially-throwing statement, or at function exit. Any local variable
+    // that does not strictly outlive every owner here may die while the task
+    // is still live.
+    llvm::SmallPtrSet<const VarDecl*, 4> live_owners;
+    // Specific local variables whose destructor or lifetime-end executed while
+    // this task still had at least one live owner (local or `this` member).
+    llvm::SmallPtrSet<const VarDecl*, 4> dying_vars;
+
+    bool empty() const { return live_owners.empty() && dying_vars.empty(); }
+};
+
 // (std::future, std::shared_future, std::jthread) in C++ reverse-destruction order.
 struct LocalLifetimeMap {
     struct ScopeInfo {
@@ -4027,31 +4166,50 @@ struct LocalLifetimeMap {
     }
 
     // Fast path: returns true iff EVERY local variable in scope at `spawn_stmt`
-    // (except any owner itself when not referenced by `spawn_stmt`) strictly
-    // outlives EVERY `owner` in `owners`.
-    bool all_in_scope_locals_outlive_owners(
-        const Stmt* spawn_stmt,
-        const llvm::SmallPtrSetImpl<const VarDecl*>& owners) const {
-        if (!spawn_stmt || owners.empty()) return false;
+    // provably survives `info` (neither dies while the task is live nor fails
+    // to strictly outlive any owner that held the task at owner destruction,
+    // throw, or function exit).
+    bool all_in_scope_locals_survive_task(const Stmt* spawn_stmt,
+                                          const TaskLifetimeInfo& info) const {
+        if (!spawn_stmt) return false;
+        if (info.empty()) return true;
         auto pos_it = stmt_positions.find(spawn_stmt);
         if (pos_it == stmt_positions.end()) return false;
         const int s_scope = pos_it->second.scope_id;
         const unsigned s_order = pos_it->second.order;
 
-        for (const VarDecl* owner : owners) {
+        for (const VarDecl* owner : info.live_owners) {
             auto o_it = vars.find(owner ? owner->getCanonicalDecl() : nullptr);
             if (o_it == vars.end() || o_it->second.is_param) return false;
         }
-        if (stmt_references_any_var(spawn_stmt, owners)) return false;
+        if (!info.live_owners.empty() && stmt_references_any_var(spawn_stmt, info.live_owners)) {
+            return false;
+        }
 
-        for (const auto& [vd, vinfo] : vars) {
-            if (vinfo.is_param) continue;
-            if (!vd->hasLocalStorage()) continue;
-            if (owners.count(vd)) continue;
-            if (is_ancestor_or_same(vinfo.scope_id, s_scope) && vinfo.decl_order < s_order) {
-                for (const VarDecl* owner : owners) {
-                    if (!strictly_outlives(vd, owner)) {
-                        return false;
+        for (const VarDecl* dv : info.dying_vars) {
+            if (!dv) return false;
+            const VarDecl* canon = dv->getCanonicalDecl();
+            auto d_it = vars.find(canon);
+            if (d_it == vars.end() || d_it->second.is_param) return false;
+            if (is_ancestor_or_same(d_it->second.scope_id, s_scope) &&
+                d_it->second.decl_order < s_order) {
+                return false;
+            }
+        }
+        if (!info.dying_vars.empty() && stmt_references_any_var(spawn_stmt, info.dying_vars)) {
+            return false;
+        }
+
+        if (!info.live_owners.empty()) {
+            for (const auto& [vd, vinfo] : vars) {
+                if (vinfo.is_param) continue;
+                if (!vd->hasLocalStorage()) continue;
+                if (info.live_owners.count(vd)) continue;
+                if (is_ancestor_or_same(vinfo.scope_id, s_scope) && vinfo.decl_order < s_order) {
+                    for (const VarDecl* owner : info.live_owners) {
+                        if (!strictly_outlives(vd, owner)) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -4253,7 +4411,7 @@ public:
 
 struct AsyncEscapeInfo {
     bool escapes_fn = false;
-    llvm::SmallPtrSet<const VarDecl*, 4> live_owners;
+    TaskLifetimeInfo lifetime;
 };
 
 struct ResolvedThreadMemberCall {
@@ -16599,75 +16757,93 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         bool ptr_local = false;
         bool rw_local = false;
         bool agg_local = false;
+        bool has_lval_target = false;
+        const VarDecl* lval_target = nullptr;
+        bool has_ptr_target = false;
+        const VarDecl* ptr_target = nullptr;
+        bool has_rw_target = false;
+        const VarDecl* rw_target = nullptr;
     };
 
     struct ActiveOwnerFilter {
         const LocalLifetimeMap* lifetime_map = nullptr;
-        const llvm::SmallPtrSetImpl<const VarDecl*>* live_owners = nullptr;
+        const TaskLifetimeInfo* lifetime_info = nullptr;
 
         bool active() const {
-            return lifetime_map != nullptr && live_owners != nullptr && !live_owners->empty();
+            return lifetime_map != nullptr && lifetime_info != nullptr && !lifetime_info->empty();
         }
 
-        bool var_outlives_all_owners(const ValueDecl* vd) const {
+        bool var_survives_task(const ValueDecl* vd) const {
             if (!active() || !vd) return false;
             if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
-                return bd->getBinding() ? expr_lval_outlives_all_owners(bd->getBinding()) : false;
+                return bd->getBinding() ? expr_lval_survives_task(bd->getBinding()) : false;
             }
             const auto* var = dyn_cast<VarDecl>(vd);
             if (!var || var->getType()->isReferenceType()) return false;
-            for (const VarDecl* owner : *live_owners) {
-                if (!lifetime_map->strictly_outlives(var, owner)) return false;
+            const VarDecl* canon = var->getCanonicalDecl();
+            if (lifetime_info->dying_vars.count(canon)) return false;
+            if (lifetime_info->live_owners.empty()) {
+                if (!lifetime_map->vars.count(canon)) {
+                    const DeclContext* dc = canon->getDeclContext();
+                    if (lifetime_map->fn &&
+                        (dc == lifetime_map->fn || dc == lifetime_map->fn->getCanonicalDecl())) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            for (const VarDecl* owner : lifetime_info->live_owners) {
+                if (!lifetime_map->strictly_outlives(canon, owner)) return false;
             }
             return true;
         }
 
-        bool expr_lval_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+        bool expr_lval_survives_task(const Expr* e, unsigned depth = 0) const {
             if (!active() || !e || depth > 8) return false;
             e = strip_wrappers(e);
             if (!e) return false;
             if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
-                return var_outlives_all_owners(dre->getDecl());
+                return var_survives_task(dre->getDecl());
             }
             if (const auto* me = dyn_cast<MemberExpr>(e)) {
                 if (me->isArrow()) return false;
-                return expr_lval_outlives_all_owners(me->getBase(), depth + 1);
+                return expr_lval_survives_task(me->getBase(), depth + 1);
             }
             if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
                 const Expr* base = strip_wrappers(ase->getBase());
                 if (base && base->getType()->isArrayType()) {
-                    return expr_lval_outlives_all_owners(base, depth + 1);
+                    return expr_lval_survives_task(base, depth + 1);
                 }
                 return false;
             }
             return false;
         }
 
-        bool expr_ptr_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+        bool expr_ptr_survives_task(const Expr* e, unsigned depth = 0) const {
             if (!active() || !e || depth > 8) return false;
             e = strip_void_ptr_casts(e);
             if (!e) return false;
             if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_AddrOf) {
-                return expr_lval_outlives_all_owners(uo->getSubExpr(), depth + 1);
+                return expr_lval_survives_task(uo->getSubExpr(), depth + 1);
             }
             if (const auto* call = dyn_cast<CallExpr>(e)) {
                 if (const FunctionDecl* fn = call->getDirectCallee();
                     fn && fn->getIdentifier() && fn->getName() == "addressof" &&
                     is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
-                    return expr_lval_outlives_all_owners(call->getArg(0), depth + 1);
+                    return expr_lval_survives_task(call->getArg(0), depth + 1);
                 }
             }
             if (e->getType()->isArrayType()) {
-                return expr_lval_outlives_all_owners(e, depth + 1);
+                return expr_lval_survives_task(e, depth + 1);
             }
             return false;
         }
 
-        bool expr_rw_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+        bool expr_rw_survives_task(const Expr* e, unsigned depth = 0) const {
             if (!active() || !e || depth > 8) return false;
             const Expr* ref_inner = nullptr;
             if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
-                return expr_lval_outlives_all_owners(ref_inner, depth + 1);
+                return expr_lval_survives_task(ref_inner, depth + 1);
             }
             e = strip_wrappers(e);
             if (!e) return false;
@@ -16675,7 +16851,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const CXXConstructorDecl* cd = ctor->getConstructor();
                 if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
                     ctor->getNumArgs() >= 1) {
-                    return expr_lval_outlives_all_owners(ctor->getArg(0), depth + 1);
+                    return expr_lval_survives_task(ctor->getArg(0), depth + 1);
                 }
             }
             return false;
@@ -16686,8 +16862,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
     llvm::SmallPtrSet<const CXXConstructExpr*, 16> detached_thread_ctors;
-    llvm::DenseMap<const CXXConstructExpr*, llvm::SmallPtrSet<const VarDecl*, 4>>
-        jthread_live_owners;
+    llvm::DenseMap<const CXXConstructExpr*, TaskLifetimeInfo> thread_lifetime_info;
     llvm::SmallPtrSet<const CXXConstructExpr*, 16> stack_checked_jthread_ctors;
     llvm::DenseMap<const CallExpr*, AsyncEscapeInfo> async_escape_info;
     llvm::SmallPtrSet<const CallExpr*, 16> stack_checked_async_calls;
@@ -16702,6 +16877,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseMap<const Expr*, ArgStackProv> cfg_arg_prov;
     llvm::DenseSet<const CXXRecordDecl*> cfg_analyzed_lambdas;
     llvm::DenseSet<std::pair<const CXXRecordDecl*, unsigned>> lambda_cap_escapes_stack;
+    llvm::DenseMap<std::pair<const CXXRecordDecl*, unsigned>, const VarDecl*>
+        lambda_cap_definite_target;
     llvm::DenseMap<const CXXMethodDecl*, LambdaCallOpSummary> lambda_call_op_summaries;
     llvm::DenseMap<std::pair<const FunctionDecl*, unsigned>, RValueParamEffect> rvalue_param_cache;
     llvm::DenseMap<const FunctionDecl*, bool> fn_may_throw_cache;
@@ -16869,9 +17046,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     if (check_stack) {
                         const auto* init_var = dyn_cast<VarDecl>(vd);
+                        const bool target_survives = [&]() {
+                            if (!active_owner_filter || !has_cfg_caps) return false;
+                            auto it = lambda_cap_definite_target.find({canon, cur_cap_idx});
+                            return it != lambda_cap_definite_target.end() && it->second != nullptr &&
+                                   active_owner_filter->var_survives_task(it->second);
+                        }();
                         const bool exempt =
-                            active_owner_filter && init_var && init_var->isInitCapture() &&
-                            active_owner_filter->expr_ptr_outlives_all_owners(init_var->getInit());
+                            target_survives ||
+                            (active_owner_filter && init_var && init_var->isInitCapture() &&
+                             active_owner_filter->expr_ptr_survives_task(init_var->getInit()));
                         if (!exempt) {
                             if (has_cfg_caps) {
                                 if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
@@ -16890,9 +17074,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     if (check_stack) {
                         const auto* init_var = dyn_cast<VarDecl>(vd);
+                        const bool target_survives = [&]() {
+                            if (!active_owner_filter || !has_cfg_caps) return false;
+                            auto it = lambda_cap_definite_target.find({canon, cur_cap_idx});
+                            return it != lambda_cap_definite_target.end() && it->second != nullptr &&
+                                   active_owner_filter->var_survives_task(it->second);
+                        }();
                         const bool exempt =
-                            active_owner_filter && init_var && init_var->isInitCapture() &&
-                            active_owner_filter->expr_rw_outlives_all_owners(init_var->getInit());
+                            target_survives ||
+                            (active_owner_filter && init_var && init_var->isInitCapture() &&
+                             active_owner_filter->expr_rw_survives_task(init_var->getInit()));
                         if (!exempt) {
                             if (has_cfg_caps) {
                                 if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
@@ -16941,12 +17132,19 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
                 if (check_stack) {
+                    const bool target_survives = [&]() {
+                        if (!active_owner_filter || !has_cfg_caps) return false;
+                        auto it = lambda_cap_definite_target.find({canon, cur_cap_idx});
+                        return it != lambda_cap_definite_target.end() && it->second != nullptr &&
+                               active_owner_filter->var_survives_task(it->second);
+                    }();
                     const bool exempt =
-                        active_owner_filter &&
-                        (active_owner_filter->var_outlives_all_owners(vd) ||
-                         (isa<VarDecl>(vd) && cast<VarDecl>(vd)->isInitCapture() &&
-                          active_owner_filter->expr_lval_outlives_all_owners(
-                              cast<VarDecl>(vd)->getInit())));
+                        target_survives ||
+                        (active_owner_filter &&
+                         (active_owner_filter->var_survives_task(vd) ||
+                          (isa<VarDecl>(vd) && cast<VarDecl>(vd)->isInitCapture() &&
+                           active_owner_filter->expr_lval_survives_task(
+                               cast<VarDecl>(vd)->getInit()))));
                     if (!exempt) {
                         if (has_cfg_caps) {
                             if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
@@ -17086,7 +17284,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (check_stack &&
-                !(active_owner_filter && active_owner_filter->expr_lval_outlives_all_owners(arg)) &&
+                !(active_owner_filter &&
+                  (active_owner_filter->expr_lval_survives_task(arg) ||
+                   (has_cfg_prov && cfg_it->second.lval_target &&
+                    active_owner_filter->var_survives_task(cfg_it->second.lval_target)))) &&
                 (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
                               : (expr_is_local_stack_lvalue(arg, context) ||
                                  expr_agg_carries_local_stack(stripped, context)))) {
@@ -17107,7 +17308,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 if (check_stack &&
                     !(active_owner_filter &&
-                      active_owner_filter->expr_lval_outlives_all_owners(ref_inner)) &&
+                      (active_owner_filter->expr_lval_survives_task(ref_inner) ||
+                       (has_cfg_prov && cfg_it->second.rw_target &&
+                        active_owner_filter->var_survives_task(cfg_it->second.rw_target)))) &&
                     (has_cfg_prov ? cfg_it->second.rw_local
                                   : expr_ref_wrapper_targets_local_stack(arg, context))) {
                     report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -17130,7 +17333,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (check_stack &&
                 !(active_owner_filter &&
-                  active_owner_filter->expr_rw_outlives_all_owners(stripped)) &&
+                  (active_owner_filter->expr_rw_survives_task(stripped) ||
+                   (has_cfg_prov && cfg_it->second.rw_target &&
+                    active_owner_filter->var_survives_task(cfg_it->second.rw_target)))) &&
                 (has_cfg_prov ? cfg_it->second.rw_local
                               : expr_ref_wrapper_targets_local_stack(stripped, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -17164,7 +17369,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 report(loc, range, DiagKind::NotSend, kDiagNotSend);
             }
             if (check_stack &&
-                !(active_owner_filter && active_owner_filter->expr_ptr_outlives_all_owners(arg)) &&
+                !(active_owner_filter &&
+                  (active_owner_filter->expr_ptr_survives_task(arg) ||
+                   (has_cfg_prov && cfg_it->second.ptr_target &&
+                    active_owner_filter->var_survives_task(cfg_it->second.ptr_target)))) &&
                 (has_cfg_prov ? cfg_it->second.ptr_local
                               : expr_points_to_local_stack(arg, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -27852,9 +28060,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
-    void record_thread_live_at_point(const ThreadCfgState& cur,
-                                     const VarDecl* dying_var,
-                                     bool is_exit_or_throw) {
+    void record_thread_live_at_exit_or_throw(const ThreadCfgState& cur) {
         for (const auto& [k, ctors] : cur.var_ctors) {
             if (ctors.empty()) continue;
             const bool is_non_local_slot =
@@ -27866,12 +28072,42 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     detached_thread_ctors.insert(c);
                 }
             } else if (k.base_var) {
-                if (is_exit_or_throw || !dying_var || k.base_var != dying_var) {
-                    for (const CXXConstructExpr* c : ctors) {
-                        const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
-                        if (cd && is_std_jthread_record(cd->getParent())) {
-                            jthread_live_owners[c].insert(k.base_var);
-                        }
+                for (const CXXConstructExpr* c : ctors) {
+                    const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                    if (cd && is_std_jthread_record(cd->getParent())) {
+                        thread_lifetime_info[c].live_owners.insert(k.base_var);
+                    }
+                }
+            }
+        }
+    }
+
+    void record_thread_var_lifetime_end(const ThreadCfgState& cur, const VarDecl* canon) {
+        if (!canon || cur.var_ctors.empty()) return;
+        for (const auto& [k, ctors] : cur.var_ctors) {
+            if (ctors.empty()) continue;
+            const bool is_non_local_slot =
+                k.base_this ||
+                (k.base_var && (isa<ParmVarDecl>(k.base_var) || !k.base_var->hasLocalStorage() ||
+                                k.base_var->getType()->isReferenceType()));
+            if (!is_non_local_slot && k.base_var == canon) {
+                // The jthread owner itself is being destroyed while still holding
+                // an unjoined thread: record it as a live owner so any local that
+                // does not strictly outlive `canon` is checked.
+                for (const CXXConstructExpr* c : ctors) {
+                    const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                    if (cd && is_std_jthread_record(cd->getParent())) {
+                        thread_lifetime_info[c].live_owners.insert(canon);
+                    }
+                }
+            } else {
+                // Another local variable `canon` is ending its lifetime while this
+                // thread is still live (unjoined): record `canon` specifically so
+                // unrelated scopes ending before `.join()` do not poison other locals.
+                for (const CXXConstructExpr* c : ctors) {
+                    const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                    if (cd && is_std_thread_record(cd->getParent())) {
+                        thread_lifetime_info[c].dying_vars.insert(canon);
                     }
                 }
             }
@@ -27889,7 +28125,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (collect && context.getLangOpts().CXXExceptions && st &&
                 !unevaluated_stmts.count(st) && !is_direct_thread_join_stmt(st) &&
                 !cur.var_ctors.empty() && stmt_may_throw(st, cfg_stmts)) {
-                record_thread_live_at_point(cur, /*dying_var=*/nullptr, /*is_exit_or_throw=*/true);
+                record_thread_live_at_exit_or_throw(cur);
             }
             eval_thread_stmt(st, cur, handled_ctors, collect, cfg_stmts, unevaluated_stmts, true);
         } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
@@ -27943,17 +28179,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
             if (const VarDecl* vd = dtor->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
-                if (collect) {
-                    for (const auto& [k, ctors] : cur.var_ctors) {
-                        if (k.base_var == canon) {
-                            for (const CXXConstructExpr* c : ctors) {
-                                const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
-                                if (cd && is_std_jthread_record(cd->getParent())) {
-                                    jthread_live_owners[c].insert(canon);
-                                }
-                            }
-                        }
+                if (collect && !cur.var_ctors.empty()) {
+                    if (context.getLangOpts().CXXExceptions && implicit_dtor_may_throw(*dtor)) {
+                        record_thread_live_at_exit_or_throw(cur);
                     }
+                    record_thread_var_lifetime_end(cur, canon);
                 }
                 cur.rw_aliases.erase(canon);
                 cur.escaped_rws.erase(canon);
@@ -27970,17 +28200,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const VarDecl* vd = life->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
                 if (collect && !cur.var_ctors.empty()) {
-                    record_thread_live_at_point(cur, canon, /*is_exit_or_throw=*/false);
-                    for (const auto& [k, ctors] : cur.var_ctors) {
-                        if (k.base_var == canon) {
-                            for (const CXXConstructExpr* c : ctors) {
-                                const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
-                                if (cd && is_std_jthread_record(cd->getParent())) {
-                                    jthread_live_owners[c].insert(canon);
-                                }
-                            }
-                        }
-                    }
+                    record_thread_var_lifetime_end(cur, canon);
                 }
                 cur.rw_aliases.erase(canon);
                 cur.escaped_rws.erase(canon);
@@ -28221,29 +28441,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!b->hasNoReturnElement() && !cur.var_ctors.empty()) {
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                     if (succ.getReachableBlock() == exit_block) {
-                        record_thread_live_at_point(cur, /*dying_var=*/nullptr,
-                                                    /*is_exit_or_throw=*/true);
+                        record_thread_live_at_exit_or_throw(cur);
                         break;
                     }
                 }
             }
         }
 
-        // Determine which non-escaping std::jthread constructors may outlive an
-        // in-scope local variable and therefore require stack-borrow checking.
-        llvm::SmallVector<const CXXConstructExpr*, 4> fn_jthreads;
-        for (const auto& [ctor, owners] : jthread_live_owners) {
-            if (detached_thread_ctors.count(ctor) || owners.empty()) continue;
+        // Determine which non-escaping std::thread / std::jthread constructors
+        // may outlive an in-scope local variable and therefore require
+        // stack-borrow checking.
+        llvm::SmallVector<const CXXConstructExpr*, 4> fn_threads;
+        for (const auto& [ctor, info] : thread_lifetime_info) {
+            if (detached_thread_ctors.count(ctor) || info.empty()) continue;
             if (spawn_enclosing_fn.count(ctor)) continue;
-            fn_jthreads.push_back(ctor);
+            fn_threads.push_back(ctor);
         }
-        if (!fn_jthreads.empty()) {
+        if (!fn_threads.empty()) {
             const LocalLifetimeMap& lmap = get_or_build_lifetime_map(fn);
-            for (const CXXConstructExpr* ctor : fn_jthreads) {
+            for (const CXXConstructExpr* ctor : fn_threads) {
                 if (!lmap.stmt_positions.count(ctor)) continue;
                 spawn_enclosing_fn[ctor] = fn;
-                const auto& owners = jthread_live_owners[ctor];
-                if (!lmap.all_in_scope_locals_outlive_owners(ctor, owners)) {
+                const auto& info = thread_lifetime_info[ctor];
+                if (!lmap.all_in_scope_locals_survive_task(ctor, info)) {
                     stack_checked_jthread_ctors.insert(ctor);
                 }
             }
@@ -28340,9 +28560,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
-    void record_async_live_at_point(const AsyncCfgState& cur,
-                                    const VarDecl* dying_var,
-                                    bool is_exit_or_throw) {
+    void record_async_live_at_exit_or_throw(const AsyncCfgState& cur) {
         for (const auto& [k, tasks] : cur.slot_tasks) {
             if (tasks.empty()) continue;
             if (k.base_this) {
@@ -28350,10 +28568,32 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     async_escape_info[c].escapes_fn = true;
                 }
             } else if (k.base_var) {
-                if (is_exit_or_throw || !dying_var || k.base_var != dying_var) {
-                    for (const CallExpr* c : tasks) {
-                        async_escape_info[c].live_owners.insert(k.base_var);
-                    }
+                for (const CallExpr* c : tasks) {
+                    async_escape_info[c].lifetime.live_owners.insert(k.base_var);
+                }
+            }
+        }
+    }
+
+    void record_async_var_lifetime_end(const AsyncCfgState& cur, const VarDecl* canon) {
+        if (!canon || cur.slot_tasks.empty()) return;
+        for (const auto& [k, tasks] : cur.slot_tasks) {
+            if (tasks.empty()) continue;
+            if (!k.base_this && k.base_var == canon) {
+                // The future owner itself is being destroyed while still holding
+                // unwaited tasks: record it as a live owner so any local that does
+                // not strictly outlive `canon` (including trivial locals whose
+                // CFGLifetimeEnds Clang emits after `~canon()`) is checked.
+                for (const CallExpr* c : tasks) {
+                    async_escape_info[c].lifetime.live_owners.insert(canon);
+                }
+            } else {
+                // Another local variable `canon` is ending its lifetime while
+                // `tasks` are still live in slot `k` (local owner or `this` field).
+                // Record `canon` specifically rather than the owner so an unrelated
+                // scope ending before `.wait()`/`.get()` does not taint other locals.
+                for (const CallExpr* c : tasks) {
+                    async_escape_info[c].lifetime.dying_vars.insert(canon);
                 }
             }
         }
@@ -29384,7 +29624,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (collect && context.getLangOpts().CXXExceptions && st &&
                 !unevaluated_stmts.count(st) && !is_direct_future_wait_or_get_stmt(st) &&
                 !cur.slot_tasks.empty() && stmt_may_throw(st, cfg_stmts)) {
-                record_async_live_at_point(cur, /*dying_var=*/nullptr, /*is_exit_or_throw=*/true);
+                record_async_live_at_exit_or_throw(cur);
             }
             eval_async_stmt(st, cur, collect, cfg_stmts, unevaluated_stmts, true, seen_async_calls);
         } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
@@ -29418,12 +29658,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const VarDecl* vd = dtor->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
                 const FutureSlotKey lk = FutureSlotKey::make_local(canon);
-                if (collect) {
-                    if (auto it = cur.slot_tasks.find(lk); it != cur.slot_tasks.end()) {
-                        for (const CallExpr* c : it->second) {
-                            async_escape_info[c].live_owners.insert(canon);
-                        }
+                if (collect && !cur.slot_tasks.empty()) {
+                    if (context.getLangOpts().CXXExceptions && implicit_dtor_may_throw(*dtor)) {
+                        record_async_live_at_exit_or_throw(cur);
                     }
+                    record_async_var_lifetime_end(cur, canon);
                 }
                 cur.slot_tasks.erase(lk);
                 cur.definite_slot_task.erase(lk);
@@ -29436,12 +29675,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const VarDecl* canon = vd->getCanonicalDecl();
                 const FutureSlotKey lk = FutureSlotKey::make_local(canon);
                 if (collect && !cur.slot_tasks.empty()) {
-                    record_async_live_at_point(cur, canon, /*is_exit_or_throw=*/false);
-                    if (auto it = cur.slot_tasks.find(lk); it != cur.slot_tasks.end()) {
-                        for (const CallExpr* c : it->second) {
-                            async_escape_info[c].live_owners.insert(canon);
-                        }
-                    }
+                    record_async_var_lifetime_end(cur, canon);
                 }
                 cur.slot_tasks.erase(lk);
                 cur.definite_slot_task.erase(lk);
@@ -29811,8 +30045,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!b->hasNoReturnElement() && !cur.slot_tasks.empty()) {
                 for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
                     if (succ.getReachableBlock() == exit_block) {
-                        record_async_live_at_point(cur, /*dying_var=*/nullptr,
-                                                   /*is_exit_or_throw=*/true);
+                        record_async_live_at_exit_or_throw(cur);
                         break;
                     }
                 }
@@ -29827,7 +30060,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (it == async_escape_info.end()) continue;
             if (it->second.escapes_fn) {
                 stack_checked_async_calls.insert(call);
-            } else if (!it->second.live_owners.empty()) {
+            } else if (!it->second.lifetime.empty()) {
                 need_lifetime_map = true;
             }
         }
@@ -29836,10 +30069,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             for (const CallExpr* call : seen_async_calls) {
                 auto it = async_escape_info.find(call);
                 if (it == async_escape_info.end() || it->second.escapes_fn ||
-                    it->second.live_owners.empty()) {
+                    it->second.lifetime.empty()) {
                     continue;
                 }
-                if (!lmap.all_in_scope_locals_outlive_owners(call, it->second.live_owners)) {
+                if (!lmap.all_in_scope_locals_survive_task(call, it->second.lifetime)) {
                     stack_checked_async_calls.insert(call);
                 }
             }
@@ -29868,6 +30101,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const Expr* rw_expr = is_ref_call ? arg : stripped;
         dst.rw_local |= expr_ref_wrapper_targets_local_stack(rw_expr, context, 0, &prov_ctx);
         dst.agg_local |= expr_agg_carries_local_stack(stripped, context, 0, &prov_ctx);
+
+        if (prov_ctx.state) {
+            auto intersect_target = [](bool& has_target, const VarDecl*& slot,
+                                       const VarDecl* candidate) {
+                if (!has_target) {
+                    has_target = true;
+                    slot = candidate;
+                } else if (slot != candidate) {
+                    slot = nullptr;
+                }
+            };
+            intersect_target(dst.has_lval_target, dst.lval_target,
+                             resolve_definite_lval_target_var(arg, *prov_ctx.state));
+            intersect_target(dst.has_ptr_target, dst.ptr_target,
+                             resolve_definite_ptr_target_var(arg, *prov_ctx.state));
+            intersect_target(dst.has_rw_target, dst.rw_target,
+                             resolve_definite_rw_target_var(rw_expr, *prov_ctx.state));
+        }
 
         // Also snapshot unwrapped referents of inline std::ref / reference_wrapper /
         // std::move / std::forward expressions so std::invoke target-conversion
@@ -29958,10 +30209,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (slot.fields.empty() && is_tracked_ptr_type(slot.var->getType())) {
             state.ptr_prov[slot.var] = state.ptr_prov.lookup(slot.var) || add_local;
             state.ptr_to_var.erase(slot.var);
+            state.ptr_target_var.erase(slot.var);
             return;
         }
         if (slot.fields.empty() && is_tracked_rw_type(slot.var->getType())) {
             state.rw_prov[slot.var] = state.rw_prov.lookup(slot.var) || add_local;
+            state.rw_target_var.erase(slot.var);
             return;
         }
         if (!add_local) return;
@@ -30140,21 +30393,38 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
                         const LambdaCaptureKind kind = cap.getCaptureKind();
                         const QualType vty = vd->getType().getNonReferenceType();
+                        auto record_cap_target = [&](const VarDecl* target) {
+                            auto [it, inserted] =
+                                lambda_cap_definite_target.try_emplace({canon, cur_idx}, target);
+                            if (!inserted && it->second != target) {
+                                it->second = nullptr;
+                            }
+                        };
                         if (kind == LCK_ByCopy) {
                             const auto* bd = dyn_cast<BindingDecl>(vd);
                             if (vty->isPointerType()) {
                                 bool escapes = false;
+                                const VarDecl* def_target = nullptr;
                                 if (eval_init) {
                                     escapes =
                                         expr_points_to_local_stack(eval_init, context, 0, &prov_ctx);
+                                    def_target = resolve_definite_ptr_target_var(eval_init, state);
                                 } else if (bd && bd->getBinding()) {
                                     escapes = expr_points_to_local_stack(bd->getBinding(), context,
                                                                          0, &prov_ctx);
+                                    def_target =
+                                        resolve_definite_ptr_target_var(bd->getBinding(), state);
                                 } else if (var && (var->isInitCapture() || var->hasLocalStorage())) {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto pit = state.ptr_prov.find(vcanon);
                                         pit != state.ptr_prov.end()) {
                                         escapes = pit->second;
+                                        if (!state.addr_taken.count(vcanon)) {
+                                            if (auto tit = state.ptr_target_var.find(vcanon);
+                                                tit != state.ptr_target_var.end()) {
+                                                def_target = tit->second;
+                                            }
+                                        }
                                     } else if (var->getDeclContext() != current_fn &&
                                                var->getInit()) {
                                         escapes = expr_points_to_local_stack(
@@ -30164,19 +30434,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (escapes) {
                                     lambda_cap_escapes_stack.insert({canon, cur_idx});
                                 }
+                                record_cap_target(def_target);
                             } else if (is_tracked_rw_type(vty)) {
                                 bool escapes = false;
+                                const VarDecl* def_target = nullptr;
                                 if (eval_init) {
                                     escapes = expr_ref_wrapper_targets_local_stack(
                                         eval_init, context, 0, &prov_ctx);
+                                    def_target = resolve_definite_rw_target_var(eval_init, state);
                                 } else if (bd && bd->getBinding()) {
                                     escapes = expr_ref_wrapper_targets_local_stack(
                                         bd->getBinding(), context, 0, &prov_ctx);
+                                    def_target =
+                                        resolve_definite_rw_target_var(bd->getBinding(), state);
                                 } else if (var && (var->isInitCapture() || var->hasLocalStorage())) {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto wit = state.rw_prov.find(vcanon);
                                         wit != state.rw_prov.end()) {
                                         escapes = wit->second;
+                                        if (!state.addr_taken.count(vcanon)) {
+                                            if (auto tit = state.rw_target_var.find(vcanon);
+                                                tit != state.rw_target_var.end()) {
+                                                def_target = tit->second;
+                                            }
+                                        }
                                     } else if (var->getDeclContext() != current_fn &&
                                                var->getInit()) {
                                         escapes = expr_ref_wrapper_targets_local_stack(
@@ -30186,6 +30467,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (escapes) {
                                     lambda_cap_escapes_stack.insert({canon, cur_idx});
                                 }
+                                record_cap_target(def_target);
                             } else if (type_can_hold_stack_prov(context, vty)) {
                                 bool escapes = false;
                                 if (eval_init) {
@@ -30212,28 +30494,42 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (kind == LCK_ByRef) {
                             if (is_local_stack_var(vd)) {
                                 lambda_cap_escapes_stack.insert({canon, cur_idx});
+                                if (var && !var->getType()->isReferenceType()) {
+                                    record_cap_target(var->getCanonicalDecl());
+                                }
                             } else if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
                                 bool escapes = false;
+                                const VarDecl* def_target = nullptr;
                                 if (eval_init) {
                                     escapes =
                                         expr_is_local_stack_lvalue(eval_init, context, 0, &prov_ctx);
+                                    def_target = resolve_definite_lval_target_var(eval_init, state);
                                 } else if (bd->getBinding()) {
                                     escapes = expr_is_local_stack_lvalue(bd->getBinding(), context,
                                                                          0, &prov_ctx);
+                                    def_target =
+                                        resolve_definite_lval_target_var(bd->getBinding(), state);
                                 }
                                 if (escapes) {
                                     lambda_cap_escapes_stack.insert({canon, cur_idx});
                                 }
+                                record_cap_target(def_target);
                             } else if (var && var->getType()->isReferenceType()) {
                                 bool escapes = false;
+                                const VarDecl* def_target = nullptr;
                                 if (eval_init) {
                                     escapes =
                                         expr_is_local_stack_lvalue(eval_init, context, 0, &prov_ctx);
+                                    def_target = resolve_definite_lval_target_var(eval_init, state);
                                 } else {
                                     const VarDecl* vcanon = var->getCanonicalDecl();
                                     if (auto rit = state.ref_prov.find(vcanon);
                                         rit != state.ref_prov.end()) {
                                         escapes = rit->second;
+                                        if (auto tit = state.ref_target_var.find(vcanon);
+                                            tit != state.ref_target_var.end()) {
+                                            def_target = tit->second;
+                                        }
                                     } else if (!isa<ParmVarDecl>(var) &&
                                                (var->isInitCapture() || var->hasLocalStorage()) &&
                                                var->getDeclContext() != current_fn &&
@@ -30245,6 +30541,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (escapes) {
                                     lambda_cap_escapes_stack.insert({canon, cur_idx});
                                 }
+                                record_cap_target(def_target);
                             }
                         }
                     }
@@ -30266,6 +30563,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (ty->isReferenceType()) {
                     state.ref_prov[canon] =
                         init ? expr_is_local_stack_lvalue(init, context, 0, &prov_ctx) : false;
+                    if (const VarDecl* rt =
+                            init ? resolve_definite_lval_target_var(init, state) : nullptr) {
+                        state.ref_target_var[canon] = rt;
+                    } else {
+                        state.ref_target_var.erase(canon);
+                    }
                     if (init && is_tracked_slot_type(context, ty)) {
                         bool unknown_deref = false;
                         TrackedSlot target = resolve_tracked_slot(init, state, unknown_deref);
@@ -30297,13 +30600,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else {
                             state.ptr_to_var.erase(canon);
                         }
+                        if (const VarDecl* pt = resolve_definite_ptr_target_var(init, state)) {
+                            state.ptr_target_var[canon] = pt;
+                        } else {
+                            state.ptr_target_var.erase(canon);
+                        }
                     } else {
                         state.ptr_to_var.erase(canon);
+                        state.ptr_target_var.erase(canon);
                     }
                 } else if (is_tracked_rw_type(ty)) {
                     state.rw_prov[canon] =
                         init ? expr_ref_wrapper_targets_local_stack(init, context, 0, &prov_ctx)
                              : false;
+                    if (const VarDecl* rwt =
+                            init ? resolve_definite_rw_target_var(init, state) : nullptr) {
+                        state.rw_target_var[canon] = rwt;
+                    } else {
+                        state.rw_target_var.erase(canon);
+                    }
                 } else if (type_can_hold_stack_prov(context, ty)) {
                     if (init) {
                         AggTaintSet taint = eval_agg_taint(init, context, 0, &prov_ctx);
@@ -30371,18 +30686,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 } else {
                                     state.ptr_to_var.erase(target.var);
                                 }
+                                if (const VarDecl* pt =
+                                        resolve_definite_ptr_target_var(bo->getRHS(), state)) {
+                                    state.ptr_target_var[target.var] = pt;
+                                } else {
+                                    state.ptr_target_var.erase(target.var);
+                                }
                             } else {
                                 if (rhs_local) state.ptr_prov[target.var] = true;
                                 state.ptr_to_var.erase(target.var);
+                                state.ptr_target_var.erase(target.var);
                             }
                         } else {
                             state.update_agg_field_bool(target, rhs_local);
                         }
-                    } else if (unknown_deref && rhs_local) {
+                    } else if (unknown_deref) {
                         for (const VarDecl* v : state.addr_taken) {
                             if (is_tracked_ptr_type(v->getType())) {
-                                state.ptr_prov[v] = true;
-                            } else if (type_can_hold_stack_prov(context, v->getType())) {
+                                if (rhs_local) state.ptr_prov[v] = true;
+                                state.ptr_to_var.erase(v);
+                                state.ptr_target_var.erase(v);
+                            } else if (rhs_local && type_can_hold_stack_prov(context, v->getType())) {
                                 state.weak_taint_agg_slot(TrackedSlot{v, {}, false}, context,
                                                           v->getType());
                             }
@@ -30469,17 +30793,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (target.fields.empty() && is_tracked_rw_type(target.var->getType())) {
                         if (!target.is_weak) {
                             state.rw_prov[target.var] = rhs_local;
-                        } else if (rhs_local) {
-                            state.rw_prov[target.var] = true;
+                            if (const VarDecl* rwt =
+                                    resolve_definite_rw_target_var(assign.rhs, state)) {
+                                state.rw_target_var[target.var] = rwt;
+                            } else {
+                                state.rw_target_var.erase(target.var);
+                            }
+                        } else {
+                            if (rhs_local) state.rw_prov[target.var] = true;
+                            state.rw_target_var.erase(target.var);
                         }
                     } else {
                         state.update_agg_field_bool(target, rhs_local);
                     }
-                } else if (unknown_deref && rhs_local) {
+                } else if (unknown_deref) {
                     for (const VarDecl* v : state.addr_taken) {
                         if (is_tracked_rw_type(v->getType())) {
-                            state.rw_prov[v] = true;
-                        } else if (type_can_hold_stack_prov(context, v->getType())) {
+                            if (rhs_local) state.rw_prov[v] = true;
+                            state.rw_target_var.erase(v);
+                        } else if (rhs_local && type_can_hold_stack_prov(context, v->getType())) {
                             state.weak_taint_agg_slot(TrackedSlot{v, {}, false}, context,
                                                       v->getType());
                         }
@@ -30641,14 +30973,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         TrackedSlot p1 =
                             (top1 && state.ptr_to_var.count(t1.var)) ? state.ptr_to_var[t1.var]
                                                                      : TrackedSlot{};
+                        const VarDecl* pt0 = (top0 && state.ptr_target_var.count(t0.var))
+                                                 ? state.ptr_target_var[t0.var]
+                                                 : nullptr;
+                        const VarDecl* pt1 = (top1 && state.ptr_target_var.count(t1.var))
+                                                 ? state.ptr_target_var[t1.var]
+                                                 : nullptr;
                         if (t0.valid()) {
                             if (top0) {
                                 state.ptr_prov[t0.var] = v1;
                                 if (p1.valid()) state.ptr_to_var[t0.var] = p1;
                                 else state.ptr_to_var.erase(t0.var);
+                                if (pt1) state.ptr_target_var[t0.var] = pt1;
+                                else state.ptr_target_var.erase(t0.var);
                             } else if (t0.fields.empty() && is_tracked_ptr_type(t0.var->getType())) {
                                 if (v1) state.ptr_prov[t0.var] = true;
                                 state.ptr_to_var.erase(t0.var);
+                                state.ptr_target_var.erase(t0.var);
                             } else {
                                 state.update_agg_field_bool(t0, v1);
                             }
@@ -30658,9 +30999,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 state.ptr_prov[t1.var] = v0;
                                 if (p0.valid()) state.ptr_to_var[t1.var] = p0;
                                 else state.ptr_to_var.erase(t1.var);
+                                if (pt0) state.ptr_target_var[t1.var] = pt0;
+                                else state.ptr_target_var.erase(t1.var);
                             } else if (t1.fields.empty() && is_tracked_ptr_type(t1.var->getType())) {
                                 if (v0) state.ptr_prov[t1.var] = true;
                                 state.ptr_to_var.erase(t1.var);
+                                state.ptr_target_var.erase(t1.var);
                             } else {
                                 state.update_agg_field_bool(t1, v0);
                             }
@@ -30676,18 +31020,40 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         bool u1 = false;
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, u0);
                         TrackedSlot t1 = resolve_tracked_slot(a1, state, u1);
+                        const bool top0 = t0.valid() && t0.fields.empty() && !t0.is_weak &&
+                                          is_tracked_rw_type(t0.var->getType());
+                        const bool top1 = t1.valid() && t1.fields.empty() && !t1.is_weak &&
+                                          is_tracked_rw_type(t1.var->getType());
+                        const VarDecl* rwt0 = (top0 && state.rw_target_var.count(t0.var))
+                                                  ? state.rw_target_var[t0.var]
+                                                  : nullptr;
+                        const VarDecl* rwt1 = (top1 && state.rw_target_var.count(t1.var))
+                                                  ? state.rw_target_var[t1.var]
+                                                  : nullptr;
                         if (t0.valid()) {
                             if (t0.fields.empty() && is_tracked_rw_type(t0.var->getType())) {
-                                if (!t0.is_weak) state.rw_prov[t0.var] = v1;
-                                else if (v1) state.rw_prov[t0.var] = true;
+                                if (!t0.is_weak) {
+                                    state.rw_prov[t0.var] = v1;
+                                    if (rwt1) state.rw_target_var[t0.var] = rwt1;
+                                    else state.rw_target_var.erase(t0.var);
+                                } else {
+                                    if (v1) state.rw_prov[t0.var] = true;
+                                    state.rw_target_var.erase(t0.var);
+                                }
                             } else {
                                 state.update_agg_field_bool(t0, v1);
                             }
                         }
                         if (t1.valid()) {
                             if (t1.fields.empty() && is_tracked_rw_type(t1.var->getType())) {
-                                if (!t1.is_weak) state.rw_prov[t1.var] = v0;
-                                else if (v0) state.rw_prov[t1.var] = true;
+                                if (!t1.is_weak) {
+                                    state.rw_prov[t1.var] = v0;
+                                    if (rwt0) state.rw_target_var[t1.var] = rwt0;
+                                    else state.rw_target_var.erase(t1.var);
+                                } else {
+                                    if (v0) state.rw_prov[t1.var] = true;
+                                    state.rw_target_var.erase(t1.var);
+                                }
                             } else {
                                 state.update_agg_field_bool(t1, v0);
                             }
@@ -30728,18 +31094,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     } else {
                                         state.ptr_to_var.erase(t0.var);
                                     }
+                                    if (const VarDecl* pt =
+                                            resolve_definite_ptr_target_var(a1, state)) {
+                                        state.ptr_target_var[t0.var] = pt;
+                                    } else {
+                                        state.ptr_target_var.erase(t0.var);
+                                    }
                                 } else {
                                     if (new_val) state.ptr_prov[t0.var] = true;
                                     state.ptr_to_var.erase(t0.var);
+                                    state.ptr_target_var.erase(t0.var);
                                 }
                             } else {
                                 state.update_agg_field_bool(t0, new_val);
                             }
-                        } else if (unknown_deref && new_val) {
+                        } else if (unknown_deref) {
                             for (const VarDecl* v : state.addr_taken) {
                                 if (is_tracked_ptr_type(v->getType())) {
-                                    state.ptr_prov[v] = true;
-                                } else if (type_can_hold_stack_prov(context, v->getType())) {
+                                    if (new_val) state.ptr_prov[v] = true;
+                                    state.ptr_to_var.erase(v);
+                                    state.ptr_target_var.erase(v);
+                                } else if (new_val &&
+                                           type_can_hold_stack_prov(context, v->getType())) {
                                     state.weak_taint_agg_slot(TrackedSlot{v, {}, false}, context,
                                                               v->getType());
                                 }
@@ -30757,16 +31133,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         TrackedSlot t0 = resolve_tracked_slot(a0, state, unknown_deref);
                         if (t0.valid()) {
                             if (t0.fields.empty() && is_tracked_rw_type(t0.var->getType())) {
-                                if (!t0.is_weak) state.rw_prov[t0.var] = new_val;
-                                else if (new_val) state.rw_prov[t0.var] = true;
+                                if (!t0.is_weak) {
+                                    state.rw_prov[t0.var] = new_val;
+                                    if (const VarDecl* rwt =
+                                            resolve_definite_rw_target_var(a1, state)) {
+                                        state.rw_target_var[t0.var] = rwt;
+                                    } else {
+                                        state.rw_target_var.erase(t0.var);
+                                    }
+                                } else {
+                                    if (new_val) state.rw_prov[t0.var] = true;
+                                    state.rw_target_var.erase(t0.var);
+                                }
                             } else {
                                 state.update_agg_field_bool(t0, new_val);
                             }
-                        } else if (unknown_deref && new_val) {
+                        } else if (unknown_deref) {
                             for (const VarDecl* v : state.addr_taken) {
                                 if (is_tracked_rw_type(v->getType())) {
-                                    state.rw_prov[v] = true;
-                                } else if (type_can_hold_stack_prov(context, v->getType())) {
+                                    if (new_val) state.rw_prov[v] = true;
+                                    state.rw_target_var.erase(v);
+                                } else if (new_val &&
+                                           type_can_hold_stack_prov(context, v->getType())) {
                                     state.weak_taint_agg_slot(TrackedSlot{v, {}, false}, context,
                                                               v->getType());
                                 }
@@ -30938,6 +31326,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 cur.ref_prov.erase(canon);
                 cur.ref_alias.erase(canon);
                 cur.ptr_to_var.erase(canon);
+                cur.ptr_target_var.erase(canon);
+                cur.ref_target_var.erase(canon);
+                cur.rw_target_var.erase(canon);
                 cur.agg_prov.erase(canon);
             }
         }
@@ -31219,10 +31610,10 @@ public:
         ActiveOwnerFilter local_filter;
         if (is_outliving_jthread) {
             if (auto fn_it = spawn_enclosing_fn.find(ctor); fn_it != spawn_enclosing_fn.end()) {
-                if (auto own_it = jthread_live_owners.find(ctor);
-                    own_it != jthread_live_owners.end() && !own_it->second.empty()) {
+                if (auto own_it = thread_lifetime_info.find(ctor);
+                    own_it != thread_lifetime_info.end() && !own_it->second.empty()) {
                     local_filter.lifetime_map = &get_or_build_lifetime_map(fn_it->second);
-                    local_filter.live_owners = &own_it->second;
+                    local_filter.lifetime_info = &own_it->second;
                     active_owner_filter = &local_filter;
                 }
             }
@@ -31327,12 +31718,12 @@ public:
                     if (check_stack) {
                         if (auto esc_it = async_escape_info.find(call);
                             esc_it != async_escape_info.end() && !esc_it->second.escapes_fn &&
-                            !esc_it->second.live_owners.empty()) {
+                            !esc_it->second.lifetime.empty()) {
                             if (auto fn_it = spawn_enclosing_fn.find(call);
                                 fn_it != spawn_enclosing_fn.end()) {
                                 local_filter.lifetime_map =
                                     &get_or_build_lifetime_map(fn_it->second);
-                                local_filter.live_owners = &esc_it->second.live_owners;
+                                local_filter.lifetime_info = &esc_it->second.lifetime;
                                 active_owner_filter = &local_filter;
                             }
                         }

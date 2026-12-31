@@ -24946,4 +24946,504 @@ std::shared_future<void> bad_loop_stale_copy_waits_old_instance() {
 
 }  // namespace r67_shared_future_copy_completion
 
+// ---------------------------------------------------------------------------
+// Regression tests (r68): Associate lifetime-end observations with the dying
+// variable instead of poisoning live owners when unrelated scopes end.
+// ---------------------------------------------------------------------------
+namespace r68_lifetime_end_per_var {
+
+void may_throw();
+void take_ptr(int*);
+void take_ref(std::reference_wrapper<int>);
+void opaque_mut_ptr(int*&);
+
+struct Guard {
+    int v = 0;
+    ~Guard() noexcept {}
+};
+
+struct ThrowingGuard {
+    int v = 0;
+    ~ThrowingGuard() noexcept(false) { may_throw(); }
+};
+
+struct MemberHost {
+    std::future<void> member_f;
+    std::jthread member_jt;
+    std::thread member_t;
+
+    void ok_member_future_unrelated_before_wait() {
+        int local = 0;
+        member_f = std::async(std::launch::async, [&local] { ++local; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        member_f.wait();
+    }
+
+    void ok_member_jthread_unrelated_before_join() {
+        int local = 0;
+        member_jt = std::jthread([&local] { ++local; });
+        {
+            Guard unrelated{1};
+            (void)unrelated;
+        }
+        member_jt.join();
+    }
+
+    void ok_member_thread_unrelated_before_join() {
+        int local = 0;
+        member_t = std::thread([&local] { ++local; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        member_t.join();
+    }
+
+    void bad_member_future_inner_borrowed_before_wait() {
+        {
+            int inner = 0;
+            member_f = std::async(std::launch::async, [&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        member_f.wait();
+    }
+
+    void bad_member_jthread_inner_borrowed_before_join() {
+        {
+            int inner = 0;
+            member_jt = std::jthread([&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        member_jt.join();
+    }
+
+    void bad_member_thread_inner_borrowed_before_join() {
+        {
+            int inner = 0;
+            member_t = std::thread([&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        member_t.join();
+    }
+};
+
+// --- Negative tests (0 FP): unrelated variable dies before explicit join/wait ---
+
+void ok_codex_repro_future_wait() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+    f.wait();
+}
+
+void ok_codex_repro_future_get_and_nonvoid() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+    f.get();
+
+    std::future<void> f2;
+    int local2 = 0;
+    f2 = std::async(std::launch::async, [&local2] { ++local2; });
+    {
+        Guard unrelated{2};
+        (void)unrelated;
+    }
+    f2.get();
+}
+
+void ok_jthread_and_thread_unrelated_before_join() {
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        t.join();
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; });
+        {
+            Guard unrelated{3};
+            (void)unrelated;
+        }
+        t.join();
+    }
+    {
+        std::thread t;
+        int local = 0;
+        t = std::thread([&local] { ++local; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        t.join();
+    }
+}
+
+void ok_nontrivial_unrelated_before_wait() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        Guard unrelated{4};
+        (void)unrelated;
+    }
+    f.wait();
+}
+
+void ok_in_scope_unrelated_dies_borrowing_surviving_local() {
+    {
+        std::future<void> f;
+        int a = 0;
+        {
+            int b = 0;
+            f = std::async(std::launch::async, [&a] { ++a; });
+            (void)b;
+        }
+        f.wait();
+    }
+    {
+        std::jthread t;
+        int a = 0;
+        {
+            Guard b{5};
+            t = std::jthread([&a] { ++a; });
+            (void)b;
+        }
+        t.join();
+    }
+}
+
+void ok_ptr_ref_rw_alias_unrelated_before_wait_and_join() {
+    // Pointer alias with unrelated inner scope AFTER spawn.
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        f = std::async(std::launch::async, [p] { ++*p; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    // Pointer, local ref, and reference_wrapper aliases with in-scope unrelated dying.
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        int& r = local;
+        auto rw = std::ref(local);
+        {
+            int unrelated = 0;
+            f = std::async(std::launch::async, [p, &r, rw] {
+                ++*p;
+                ++r;
+                ++rw.get();
+            });
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        {
+            int unrelated = 0;
+            f = std::async(std::launch::async, take_ptr, p);
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        auto rw = std::ref(local);
+        {
+            int unrelated = 0;
+            f = std::async(std::launch::async, take_ref, rw);
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        int* p = &local;
+        {
+            int unrelated = 0;
+            t = std::jthread([p] { ++*p; });
+            (void)unrelated;
+        }
+        t.join();
+    }
+}
+
+void ok_future_and_jthread_declared_after_local_with_unrelated_no_wait(int param) {
+    {
+        int local = 0;
+        auto f = std::async(std::launch::async, [&local, &param] { local += param; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        (void)f;
+    }
+    {
+        int local = 0;
+        std::jthread t([&local, &param] { local += param; });
+        {
+            Guard unrelated{6};
+            (void)unrelated;
+        }
+    }
+    // Parameter outlives non-escaping future even when declared before other locals.
+    {
+        std::future<void> f;
+        int unrelated = 0;
+        f = std::async(std::launch::async, [&param] { (void)param; });
+        (void)unrelated;
+    }
+}
+
+void ok_shared_future_unrelated_before_wait() {
+    {
+        std::shared_future<void> sf;
+        int local = 0;
+        sf = std::async(std::launch::async, [&local] { ++local; }).share();
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        sf.wait();
+    }
+    {
+        std::shared_future<void> sf1;
+        int local = 0;
+        {
+            auto sf2 = std::async(std::launch::async, [&local] { ++local; }).share();
+            sf1 = sf2;
+        }
+        sf1.wait();
+    }
+}
+
+void ok_loop_unrelated_before_wait() {
+    std::future<void> f;
+    int local = 0;
+    for (int i = 0; i < 2; ++i) {
+        f = std::async(std::launch::async, [&local] { ++local; });
+        {
+            int unrelated = i;
+            (void)unrelated;
+        }
+        f.wait();
+    }
+}
+
+// --- Positive tests (0 FN): borrowed local dies while task is still live ---
+
+void bad_inner_borrowed_local_dies_before_wait_or_join() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f.wait();
+    }
+    {
+        std::future<void> f;
+        {
+            Guard local{1};
+            f = std::async(std::launch::async, [&local] { ++local.v; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f.wait();
+    }
+    {
+        std::shared_future<void> sf;
+        {
+            int local = 0;
+            sf = std::async(std::launch::async, [&local] { ++local; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        sf.wait();
+    }
+    {
+        std::jthread t;
+        {
+            int local = 0;
+            t = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        t.join();
+    }
+    {
+        std::thread t;
+        {
+            int local = 0;
+            t = std::thread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        t.join();
+    }
+}
+
+void bad_no_wait_or_join_with_unrelated_scope() {
+    {
+        std::future<void> f;
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+    }
+    {
+        std::shared_future<void> sf;
+        int local = 0;
+        sf = std::async(std::launch::async, [&local] { ++local; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+    }
+}
+
+void bad_throw_before_wait_or_join() {
+    {
+        std::future<void> f;
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        may_throw();
+        f.wait();
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        may_throw();
+        t.join();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            ThrowingGuard tg{1};
+            (void)tg;
+        }
+        f.wait();
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            ThrowingGuard tg{2};
+            (void)tg;
+        }
+        t.join();
+    }
+}
+
+void bad_early_return_before_wait(bool cond) {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) return;
+    f.wait();
+}
+
+void bad_early_return_before_join(bool cond) {
+    std::jthread t;
+    int local = 0;
+    t = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) return;
+    t.join();
+}
+
+void bad_in_scope_borrowed_var_dies(bool cond) {
+    {
+        std::future<void> f;
+        int a = 0;
+        {
+            int b = 0;
+            f = std::async(std::launch::async, [&a, &b] { a += b; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f.wait();
+    }
+    // Pointer alias without wait -> warns.
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        f = std::async(std::launch::async, [p] { ++*p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+    }
+    // Pointer alias to dying inner var -> warns.
+    {
+        std::future<void> f;
+        {
+            int inner = 0;
+            int* p = &inner;
+            f = std::async(std::launch::async, [p] { ++*p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f.wait();
+    }
+    // Ambiguous pointer (may point to dying inner var) -> warns.
+    {
+        std::future<void> f;
+        int outer = 0;
+        {
+            int inner = 0;
+            int* p = cond ? &outer : &inner;
+            f = std::async(std::launch::async, [p] { ++*p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f.wait();
+    }
+    // Opaquely mutated pointer (may point to dying inner var) -> warns.
+    {
+        std::future<void> f;
+        int outer = 0;
+        {
+            int inner = 0;
+            int* p = &outer;
+            opaque_mut_ptr(p);
+            f = std::async(std::launch::async, [p] { ++*p; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+            (void)inner;
+        }
+        f.wait();
+    }
+}
+
+std::future<void> bad_escaping_future_borrows_param(int param) {
+    return std::async(std::launch::async, [&param] { (void)param; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+}  // namespace r68_lifetime_end_per_var
+
 #pragma clang diagnostic pop

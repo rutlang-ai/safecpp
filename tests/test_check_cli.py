@@ -5456,6 +5456,295 @@ std::shared_future<void> bad_loop_multi_instance() {
         if probe.returncode == 0:
             run_suite(['-stdlib=libc++'])
 
+    def test_concurrency_r68_lifetime_end_per_var_real_stl(self) -> None:
+        src = self.root / 'r68_lifetime_end_per_var.cc'
+        src.write_text('''
+#include <functional>
+#include <future>
+#include <string>
+#include <thread>
+
+void may_throw();
+void take_ptr(int*);
+void opaque_mut_ptr(int*&);
+
+struct Guard {
+    int v = 0;
+    ~Guard() noexcept {}
+};
+
+// --- Safe (0 FP) ---
+
+void ok_codex_repro_wait() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+    f.wait();
+}
+
+void ok_codex_repro_get_nontrivial_unrelated() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        std::string unrelated;
+        Guard g{1};
+        (void)unrelated;
+        (void)g;
+    }
+    f.get();
+
+    std::future<int> fi;
+    int local2 = 0;
+    fi = std::async(std::launch::async, [&local2] { return ++local2; });
+    {
+        std::string unrelated;
+        (void)unrelated;
+    }
+    (void)fi.get();
+}
+
+void ok_jthread_and_thread_unrelated_before_join() {
+    {
+        std::jthread t;
+        int local = 0;
+        t = std::jthread([&local] { ++local; });
+        {
+            std::string unrelated;
+            Guard g{2};
+            (void)unrelated;
+            (void)g;
+        }
+        t.join();
+    }
+    {
+        std::thread t;
+        int local = 0;
+        t = std::thread([&local] { ++local; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        t.join();
+    }
+}
+
+void ok_in_scope_unrelated_borrows_outer_local_and_ptr() {
+    {
+        std::future<void> f;
+        int a = 0;
+        {
+            int b = 0;
+            f = std::async(std::launch::async, [&a] { ++a; });
+            (void)b;
+        }
+        f.wait();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        f = std::async(std::launch::async, [p] { ++*p; });
+        {
+            int unrelated = 0;
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        int* p = &local;
+        {
+            int unrelated = 0;
+            f = std::async(std::launch::async, [p] { ++*p; });
+            (void)unrelated;
+        }
+        f.wait();
+    }
+    {
+        std::jthread t;
+        int local = 0;
+        int* p = &local;
+        {
+            int unrelated = 0;
+            t = std::jthread([p] { ++*p; });
+            (void)unrelated;
+        }
+        t.join();
+    }
+}
+
+void ok_future_after_local_unrelated_no_wait(int param) {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local, &param] { local += param; });
+    {
+        std::string unrelated = "hi";
+        (void)unrelated;
+    }
+    (void)f;
+}
+
+void ok_shared_future_unrelated_before_wait() {
+    std::shared_future<void> sf;
+    int local = 0;
+    sf = std::async(std::launch::async, [&local] { ++local; }).share();
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+    sf.wait();
+}
+
+#ifdef TEST_BAD_R68
+void bad_inner_local_dies_before_wait() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; });
+    }
+    f.wait();
+}
+
+void bad_inner_nontrivial_local_dies_before_wait() {
+    std::future<void> f;
+    {
+        std::string local = "hi";
+        f = std::async(std::launch::async, [&local] { (void)local.size(); });
+    }
+    f.wait();
+}
+
+void bad_no_wait_with_unrelated() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+}
+
+void bad_throw_before_wait() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    may_throw();
+    f.wait();
+}
+
+void bad_throwing_unrelated_ctor_before_wait() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    {
+        std::string throwing_unrelated = "hi";
+        (void)throwing_unrelated;
+    }
+    f.wait();
+}
+
+void bad_early_return_before_wait(bool cond) {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::async, [&local] { ++local; });
+    if (cond) return;
+    f.wait();
+}
+
+void bad_ptr_alias_no_wait() {
+    std::future<void> f;
+    int local = 0;
+    int* p = &local;
+    f = std::async(std::launch::async, [p] { ++*p; });
+    {
+        int unrelated = 0;
+        (void)unrelated;
+    }
+}
+
+void bad_ambiguous_ptr_in_scope_dying(bool cond) {
+    std::future<void> f;
+    int outer = 0;
+    {
+        int inner = 0;
+        int* p = cond ? &outer : &inner;
+        f = std::async(std::launch::async, [p] { ++*p; });
+    }
+    f.wait();
+}
+
+void bad_jthread_inner_dies_before_join() {
+    std::jthread t;
+    {
+        int local = 0;
+        t = std::jthread([&local] { ++local; });
+    }
+    t.join();
+}
+
+void bad_jthread_throw_before_join() {
+    std::jthread t;
+    int local = 0;
+    t = std::jthread([&local] { ++local; });
+    may_throw();
+    t.join();
+}
+
+void bad_jthread_early_return_before_join(bool cond) {
+    std::jthread t;
+    int local = 0;
+    t = std::jthread([&local] { ++local; });
+    if (cond) return;
+    t.join();
+}
+
+void bad_thread_inner_dies_before_join() {
+    std::thread t;
+    {
+        int local = 0;
+        t = std::thread([&local] { ++local; });
+    }
+    t.join();
+}
+
+void bad_shared_future_inner_dies_before_wait() {
+    std::shared_future<void> sf;
+    {
+        int local = 0;
+        sf = std::async(std::launch::async, [&local] { ++local; }).share();
+    }
+    sf.wait();
+}
+
+std::future<void> bad_escaping_future_param(int param) {
+    return std::async(std::launch::async, [&param] { (void)param; });
+}
+#endif
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src, '--', *extra_flags)
+            out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                                   '--', *extra_flags, '-DTEST_BAD_R68')
+            self.assertIn('concurrency=14', out_bad)
+            self.assertIn('stack address or local reference passed across thread boundary', out_bad)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <future>\n#include <thread>\n#include <string>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

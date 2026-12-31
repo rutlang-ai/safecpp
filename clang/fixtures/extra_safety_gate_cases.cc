@@ -547,7 +547,6 @@ void test_scanf_constant_format_offsets(const char* input,
     std::sscanf(input, fmt + 8, dst);
     std::sscanf(input, cond ? fmt + 8 : "%3s", dst);
 #pragma clang diagnostic pop
-
     char mutable_fmt[] = "prefix%s";
     std::sscanf(input, mutable_fmt + 6, dst);
     std::sscanf(input, fmt + runtime_off, dst);
@@ -11983,7 +11982,6 @@ bool bad_r33_volatile_assign_expr_return(SAFECPP_OUT_PARAM int* out) {
     return (ok = r31_try_fill(out));
 }
 #pragma clang diagnostic pop
-
 bool bad_r33_ref_param_bool(bool& ok, SAFECPP_OUT_PARAM int* out) {
     ok = r31_try_fill(out);
     r33_set_success();
@@ -24575,7 +24573,6 @@ void good_vla_sizeof_with_ptr_array_opt_access(int n) {
 }
 
 #pragma clang diagnostic pop
-
 }  // namespace r65_ptr_index_and_vla_sizeof
 
 namespace r66_ctor_init_unevaluated {
@@ -24890,7 +24887,6 @@ void bad_out_param_builtin_constant_p_only(SAFECPP_OUT_PARAM int* out) {
 }
 
 #pragma clang diagnostic pop
-
 }  // namespace r66_ctor_init_unevaluated
 
 // ============================================================================
@@ -26760,23 +26756,745 @@ void good_if_constexpr_discarded_guard(SAFECPP_OUT_PARAM int* out) {
 }
 
 #pragma clang diagnostic pop
-
 }  // namespace r68_out_param_dtor_eh
 
+// ============================================================================
+// Round 69: SAFECPP_OUT_PARAM union active-member invalidation (IC_kwDOWaTJHM8AAAAB6z29dw)
+// ============================================================================
+namespace r69_union_active_member_invalidation {
+
+struct Pair {
+    int x;
+    int y;
+};
+
+union U {
+    int scalar;
+    Pair pair;
+};
+
+union U2 {
+    struct {
+        int a;
+        int b;
+    } ab;
+    struct {
+        int x;
+        int y;
+    } xy;
+};
+
+union NestedU {
+    int outer_scalar;
+    union Inner {
+        int inner_scalar;
+        Pair pair;
+    } inner;
+};
+
+struct TaggedAnon {
+    int tag;
+    union {
+        int scalar;
+        Pair pair;
+    };
+};
+
+struct TaggedNamed {
+    int tag;
+    U u;
+};
+
+struct TwoUnions {
+    U u1;
+    U u2;
+};
+
+union UArr {
+    int scalar;
+    int arr[2];
+};
+
+union UStdArr {
+    int scalar;
+    std::array<int, 2> arr;
+};
+
+union UBig {
+    int scalar;
+    struct {
+        char buf[64];
+        int tail;
+    } big;
+};
+
+union UBigTwo {
+    struct {
+        char a[64];
+    } first;
+    struct {
+        char b[64];
+    } second;
+};
+
+struct Base {
+    int a;
+    int b;
+};
+
+struct Derived : Base {
+    int c;
+};
+
+union UDerived {
+    int scalar;
+    Derived d;
+};
+
+struct Empty {};
+
+union UEmptyPair {
+    Empty e;
+    Pair p;
+};
+
+struct WithMethod {
+    int x;
+    int y;
+    void touch() { x = 1; }
+};
+
+union UMethod {
+    int scalar;
+    struct {
+        WithMethod m;
+        int z;
+    } s;
+};
+
+union UBitfield {
+    int scalar;
+    struct {
+        unsigned a : 4;
+        unsigned b : 4;
+    } bf;
+};
+
+void fill_int(SAFECPP_OUT_PARAM int* p);
+void fill_int_ref(int& r);
+void fill_void(void* p);
+bool try_fill_int(SAFECPP_OUT_PARAM int* p);
+bool try_fill_pair(SAFECPP_OUT_PARAM Pair* p);
+bool try_fill_u(SAFECPP_OUT_PARAM U* u);
+U make_u();
+
+// --- Positive cases (MUST warn: 0 FN) ---
+
+// Exact Codex reproducer from IC_kwDOWaTJHM8AAAAB6z29dw.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_codex_repro_scalar_to_pair_x(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    out->pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_codex_repro_ref_param(SAFECPP_OUT_PARAM U& out) {
+    out.scalar = 1;
+    out.pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_codex_repro_pair_y_only(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    out->pair.y = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_reswitch_pair_x_scalar_pair_x(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->scalar = 2;
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_reswitch_pair_complete_scalar_pair_x(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->pair.y = 2;
+    out->scalar = 3;
+    out->pair.x = 4;
+}
+
+// Same-size 2-struct union: prior ByteCoverage [0,8) from `ab` must not revive `xy.y`.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_u2_same_size_structs_byte_coverage(SAFECPP_OUT_PARAM U2* out) {
+    out->ab = {1, 2};
+    out->xy.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_u2_fields_then_xy_x(SAFECPP_OUT_PARAM U2* out) {
+    out->ab.a = 1;
+    out->ab.b = 2;
+    out->xy.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_u2_memset_xy_x_after_ab(SAFECPP_OUT_PARAM U2* out) {
+    out->ab = {1, 2};
+    std::memset(&out->xy.x, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_whole_union_assign_then_pair_x(SAFECPP_OUT_PARAM U* out) {
+    *out = make_u();
+    out->pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_x_then_whole_assign_then_pair_y(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    *out = make_u();
+    out->pair.y = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_whole_union_memset_then_pair_x(SAFECPP_OUT_PARAM U* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_whole_union_memcpy_then_pair_x(SAFECPP_OUT_PARAM U* out, const void* src) {
+    out->pair = {1, 2};
+    std::memcpy(out, src, sizeof(*out));
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_u2_whole_memcpy_then_xy_x(SAFECPP_OUT_PARAM U2* out, const U2& src) {
+    out->xy = {1, 2};
+    std::memcpy(out, &src, sizeof(*out));
+    out->xy.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_char_cast_memset_then_pair_x(SAFECPP_OUT_PARAM U* out) {
+    out->pair = {1, 2};
+    std::memset(reinterpret_cast<char*>(out), 0, sizeof(*out));
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_branch_scalar_or_pair_x_then_pair_y(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->scalar = 1;
+    } else {
+        out->pair.x = 2;
+    }
+    out->pair.y = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_branch_scalar_or_pair_complete_then_pair_x(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->scalar = 1;
+    } else {
+        out->pair.x = 1;
+        out->pair.y = 2;
+    }
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_branch_only_then_scalar_then_pair_x(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->scalar = 1;
+    }
+    out->pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_loop_switches_union_partial(int n, SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    for (int i = 0; i < n; ++i) {
+        out->pair.x = i;
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_loop_switches_to_scalar_then_pair_x(int n, SAFECPP_OUT_PARAM U* out) {
+    out->pair = {1, 2};
+    for (int i = 0; i < n; ++i) {
+        out->scalar = i;
+    }
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_anon_union_switch_partial(SAFECPP_OUT_PARAM TaggedAnon* out) {
+    out->tag = 1;
+    out->scalar = 2;
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_named_union_switch_partial(SAFECPP_OUT_PARAM TaggedNamed* out) {
+    out->tag = 1;
+    out->u.scalar = 2;
+    out->u.pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_memset_whole_then_pair_x(SAFECPP_OUT_PARAM TaggedAnon* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nested_union_outer_to_inner_pair_x(SAFECPP_OUT_PARAM NestedU* out) {
+    out->outer_scalar = 1;
+    out->inner.pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nested_union_inner_scalar_to_pair_x(SAFECPP_OUT_PARAM NestedU* out) {
+    out->inner.inner_scalar = 1;
+    out->inner.pair.x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nested_union_whole_inner_assign_then_pair_x(SAFECPP_OUT_PARAM NestedU* out,
+                                                     NestedU::Inner src) {
+    out->inner.pair = {1, 2};
+    out->inner = src;
+    out->inner.pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_two_unions_switch_second_partial(SAFECPP_OUT_PARAM TwoUnions* out) {
+    out->u1.scalar = 1;
+    out->u2.scalar = 2;
+    out->u2.pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_helper_ptr_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    fill_int(&out->pair.x);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_helper_ref_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    fill_int_ref(out->pair.x);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_helper_void_ptr_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    fill_void(&out->pair.x);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_construct_at_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    std::construct_at(&out->pair.x, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_placement_new_int_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    new (&out->pair.x) int(2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_placement_new_default_pair_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    new (&out->pair) Pair;
+}
+
+bool bad_cond_helper_return_pair_x_after_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return try_fill_int(&out->pair.x);
+}
+
+bool bad_cond_helper_if_not_pair_x_after_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    if (!try_fill_int(&out->pair.x)) return false;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool bad_cond_helper_ignored_clobbers_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    (void)try_fill_int(&out->pair.x);
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool bad_cond_helper_stale_bool_guard_after_switch(SAFECPP_OUT_PARAM U* out) {
+    bool ok = try_fill_int(&out->pair.x);
+    out->scalar = 1;
+    if (ok) {
+        out->pair.y = 2;
+    }
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool bad_cond_helper_joined_guard_then_switch(bool cond, SAFECPP_OUT_PARAM U* out) {
+    bool ok = false;
+    if (cond) {
+        out->scalar = 1;
+        ok = true;
+    } else {
+        out->pair = {1, 2};
+        ok = true;
+    }
+    out->pair.x = 3;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+bool bad_cond_helper_whole_union_then_pair_x(SAFECPP_OUT_PARAM U* out) {
+    out->pair = {1, 2};
+    if (!try_fill_u(out)) return false;
+    out->pair.x = 3;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ptr_alias_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    int* px = &out->pair.x;
+    *px = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ref_alias_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    int& rx = out->pair.x;
+    rx = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_c_array_alt_partial_switch(SAFECPP_OUT_PARAM UArr* out) {
+    out->scalar = 1;
+    out->arr[0] = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_c_array_alt_dynamic_index_switch(int i, SAFECPP_OUT_PARAM UArr* out) {
+    out->scalar = 1;
+    out->arr[i] = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_alt_partial_switch(SAFECPP_OUT_PARAM UStdArr* out) {
+    out->scalar = 1;
+    out->arr[0] = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_unexpanded_array_elem_switch(SAFECPP_OUT_PARAM UBig* out) {
+    out->scalar = 1;
+    out->big.buf[0] = 'a';
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_unexpanded_same_size_half_memset_switch(SAFECPP_OUT_PARAM UBigTwo* out) {
+    std::memset(out->first.a, 0, 64);
+    std::memset(out->second.b, 0, 32);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_base_subobject_switch(SAFECPP_OUT_PARAM UDerived* out) {
+    out->scalar = 1;
+    static_cast<Base&>(out->d) = {1, 2};
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_empty_alt_to_pair_x(SAFECPP_OUT_PARAM UEmptyPair* out) {
+    out->e = {};
+    out->p.x = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_method_call_switches_union(SAFECPP_OUT_PARAM UMethod* out) {
+    out->scalar = 1;
+    out->s.m.touch();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_compound_assign_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    out->pair.x += 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_union_bitfield_switch_partial(SAFECPP_OUT_PARAM UBitfield* out) {
+    out->scalar = 1;
+    out->bf.a = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_array_of_unions_switch_elem1(SAFECPP_OUT_PARAM U (*out)[2]) {
+    (*out)[0].scalar = 1;
+    (*out)[1].scalar = 2;
+    (*out)[1].pair.x = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_fill_n_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    std::fill_n(&out->pair.x, 1, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_char_cast_pair_x_switches_union(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    *reinterpret_cast<char*>(&out->pair.x) = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_two_out_params_switch_second(SAFECPP_OUT_PARAM U* a, SAFECPP_OUT_PARAM U* b) {
+    a->scalar = 1;
+    b->scalar = 2;
+    b->pair.x = 3;
+}
+
+// --- Negative controls (MUST NOT warn: 0 FP) ---
+
+void good_same_alt_pair_x_then_y(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->pair.y = 2;
+}
+
+void good_same_alt_overwrite_x_after_complete(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->pair.y = 2;
+    out->pair.x = 3;
+}
+
+void good_pair_whole_assign_then_tweak_x(SAFECPP_OUT_PARAM U* out) {
+    out->pair = {1, 2};
+    out->pair.x = 3;
+}
+
+void good_switch_scalar_to_complete_pair(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    out->pair.x = 2;
+    out->pair.y = 3;
+}
+
+void good_switch_scalar_to_whole_pair(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    out->pair = {2, 3};
+}
+
+void good_switch_pair_to_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->pair.y = 2;
+    out->scalar = 3;
+}
+
+void good_switch_partial_pair_to_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->pair.x = 1;
+    out->scalar = 2;
+}
+
+void good_switch_u2_ab_to_complete_xy(SAFECPP_OUT_PARAM U2* out) {
+    out->ab = {1, 2};
+    out->xy.x = 3;
+    out->xy.y = 4;
+}
+
+void good_branch_join_different_complete_alts(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->scalar = 1;
+    } else {
+        out->pair.x = 2;
+        out->pair.y = 3;
+    }
+}
+
+void good_branch_join_same_pair_then_tweak_x(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->pair = {1, 2};
+    } else {
+        out->pair.x = 3;
+        out->pair.y = 4;
+    }
+    out->pair.x = 5;
+}
+
+void good_branch_join_pair_complete_or_pair_x_then_y(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->pair = {1, 2};
+    } else {
+        out->pair.x = 3;
+    }
+    out->pair.y = 4;
+}
+
+void good_branch_join_both_pair_x_then_y(bool cond, SAFECPP_OUT_PARAM U* out) {
+    if (cond) {
+        out->pair.x = 1;
+    } else {
+        out->pair.x = 2;
+    }
+    out->pair.y = 3;
+}
+
+void good_tagged_anon_switch_and_complete(SAFECPP_OUT_PARAM TaggedAnon* out) {
+    out->tag = 1;
+    out->scalar = 2;
+    out->pair.x = 3;
+    out->pair.y = 4;
+}
+
+void good_tagged_named_memset_then_complete_pair(SAFECPP_OUT_PARAM TaggedNamed* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->u.pair.x = 3;
+    out->u.pair.y = 4;
+}
+
+void good_two_unions_switch_second_complete(SAFECPP_OUT_PARAM TwoUnions* out) {
+    out->u1.scalar = 1;
+    out->u2.scalar = 2;
+    out->u2.pair.x = 3;
+    out->u2.pair.y = 4;
+}
+
+void good_nested_union_switch_and_complete(SAFECPP_OUT_PARAM NestedU* out) {
+    out->outer_scalar = 1;
+    out->inner.pair.x = 2;
+    out->inner.pair.y = 3;
+}
+
+void good_nested_union_inner_switch_to_scalar(SAFECPP_OUT_PARAM NestedU* out) {
+    out->inner.pair = {1, 2};
+    out->inner.inner_scalar = 3;
+}
+
+void good_whole_union_assign_after_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    *out = make_u();
+}
+
+void good_placement_new_whole_pair_after_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    new (&out->pair) Pair{1, 2};
+}
+
+void good_construct_at_both_fields_after_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    std::construct_at(&out->pair.x, 1);
+    std::construct_at(&out->pair.y, 2);
+}
+
+bool good_cond_helper_switch_and_complete(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    if (!try_fill_int(&out->pair.x)) return false;
+    out->pair.y = 2;
+    return true;
+}
+
+bool good_cond_helper_and_both_fields(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    return try_fill_int(&out->pair.x) && try_fill_int(&out->pair.y);
+}
+
+bool good_cond_helper_whole_pair(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    return try_fill_pair(&out->pair);
+}
+
+bool good_cond_helper_pair_then_tweak_x(SAFECPP_OUT_PARAM U* out) {
+    if (!try_fill_pair(&out->pair)) return false;
+    out->pair.x = 99;
+    return true;
+}
+
+bool good_cond_helper_tag_preserved_across_union_switch(SAFECPP_OUT_PARAM TaggedAnon* out) {
+    bool ok = try_fill_int(&out->tag);
+    out->scalar = 1;
+    out->pair.x = 2;
+    out->pair.y = 3;
+    return ok;
+}
+
+void good_loop_rewrites_same_pair_field(int n, SAFECPP_OUT_PARAM U* out) {
+    out->pair = {0, 0};
+    for (int i = 0; i < n; ++i) {
+        out->pair.x = i;
+    }
+}
+
+void good_loop_switches_to_complete_scalar(int n, SAFECPP_OUT_PARAM U* out) {
+    out->pair = {0, 0};
+    for (int i = 0; i < n; ++i) {
+        out->scalar = i;
+    }
+}
+
+void good_u2_memset_x_then_y_then_tweak_x(SAFECPP_OUT_PARAM U2* out) {
+    std::memset(&out->xy.x, 0, sizeof(int));
+    std::memset(&out->xy.y, 0, sizeof(int));
+    out->xy.x = 99;
+}
+
+void good_unexpanded_two_half_memsets_plus_tail(SAFECPP_OUT_PARAM UBig* out) {
+    std::memset(out->big.buf, 0, 32);
+    std::memset(out->big.buf + 32, 0, 32);
+    out->big.tail = 1;
+}
+
+void good_c_array_alt_both_elems_after_scalar(SAFECPP_OUT_PARAM UArr* out) {
+    out->scalar = 1;
+    out->arr[0] = 2;
+    out->arr[1] = 3;
+}
+
+void good_std_array_alt_both_elems_after_scalar(SAFECPP_OUT_PARAM UStdArr* out) {
+    out->scalar = 1;
+    out->arr[0] = 2;
+    out->arr[1] = 3;
+}
+
+void good_destroy_at_then_reinit_scalar(SAFECPP_OUT_PARAM U* out) {
+    out->scalar = 1;
+    std::destroy_at(&out->scalar);
+    out->scalar = 2;
+}
+
+void good_union_bitfield_switch_complete(SAFECPP_OUT_PARAM UBitfield* out) {
+    out->scalar = 1;
+    out->bf.a = 3;
+    out->bf.b = 5;
+}
+
+void good_array_of_unions_switch_elem1_complete(SAFECPP_OUT_PARAM U (*out)[2]) {
+    (*out)[0].scalar = 1;
+    (*out)[1].scalar = 2;
+    (*out)[1].pair.x = 3;
+    (*out)[1].pair.y = 4;
+}
+
+void good_split_whole_union_memset(SAFECPP_OUT_PARAM U* out) {
+    std::memset(out, 0, 4);
+    std::memset(reinterpret_cast<char*>(out) + 4, 0, 4);
+}
+
+void good_two_out_params_independent_unions(SAFECPP_OUT_PARAM U* a, SAFECPP_OUT_PARAM U* b) {
+    a->scalar = 1;
+    b->scalar = 2;
+    b->pair.x = 3;
+    b->pair.y = 4;
+}
+
+}  // namespace r69_union_active_member_invalidation
+
 #pragma clang diagnostic pop
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -2659,6 +2659,8 @@ class OutParamAnalyzer {
     struct ObjectModel {
         static constexpr uint32_t kInvalidNode = std::numeric_limits<uint32_t>::max();
         static constexpr uint32_t kEmptyNode = std::numeric_limits<uint32_t>::max() - 1;
+        static constexpr uint32_t kUnionNone = std::numeric_limits<uint32_t>::max();
+        static constexpr uint32_t kUnionUnknown = std::numeric_limits<uint32_t>::max() - 1;
         static constexpr unsigned kMaxNodes = 256;
         static constexpr uint64_t kMaxExpandedArrayLen = 32;
 
@@ -2673,6 +2675,7 @@ class OutParamAnalyzer {
             uint32_t parent = kInvalidNode;
             uint32_t subtree_end = 0;
             uint32_t nearest_union = kInvalidNode;
+            uint32_t union_slot = kInvalidNode;
             llvm::SmallVector<uint32_t, 4> children;
             std::optional<uint64_t> bit_offset;
             uint64_t bit_size = 0;
@@ -2691,6 +2694,9 @@ class OutParamAnalyzer {
         bool is_vacuously_init = false;
         bool is_void_pointee = false;
         llvm::SmallVector<Node, 8> nodes;
+        llvm::SmallVector<uint32_t, 2> union_nodes;
+
+        bool has_union() const { return !union_nodes.empty(); }
 
         bool is_descendant(uint32_t ancestor, uint32_t u) const {
             return ancestor < nodes.size() && u >= ancestor && u < nodes[ancestor].subtree_end;
@@ -2967,6 +2973,28 @@ class OutParamAnalyzer {
             return is_full(limit);
         }
 
+        void remove_range(uint64_t lo, uint64_t hi) {
+            if (lo >= hi || intervals.empty()) return;
+            llvm::SmallVector<ByteInterval, 4> next;
+            next.reserve(intervals.size() + 1);
+            for (const ByteInterval& iv : intervals) {
+                if (iv.hi <= lo || iv.lo >= hi) {
+                    next.push_back(iv);
+                } else {
+                    if (iv.lo < lo) {
+                        next.push_back({iv.lo, lo});
+                    }
+                    if (iv.hi > hi) {
+                        next.push_back({hi, iv.hi});
+                    }
+                }
+            }
+            if (next.size() > 32) {
+                next.resize(32);
+            }
+            intervals = std::move(next);
+        }
+
         static ByteCoverage intersect(const ByteCoverage& a, const ByteCoverage& b) {
             ByteCoverage res;
             size_t i = 0;
@@ -3012,10 +3040,13 @@ class OutParamAnalyzer {
         bool terminated = false;
         bool terminated_by_throw = false;
         llvm::SmallVector<OutInitState, 4> out_params;
-        // Must-covered byte ranges per out-param when out_params[i] != OutInitState::Init.
+        // Must-covered byte ranges per out-param (kept populated for union models even when Init).
         llvm::SmallVector<ByteCoverage, 4> byte_coverage;
-        // Must-initialized subobject nodes per out-param when out_params[i] != OutInitState::Init.
+        // Must-initialized subobject nodes per out-param (kept populated for union models even when Init).
         llvm::SmallVector<llvm::BitVector, 4> node_init;
+        // Active alternative child node per Union node in each out-param model:
+        // kUnionNone (unwritten), specific child node index, or kUnionUnknown (whole-union write or mixed join).
+        llvm::SmallVector<llvm::SmallVector<uint32_t, 2>, 4> active_union_alt;
         // Must-alias map: canonical VarDecl -> out-param alias target + byte offset.
         // Includes the out-parameters themselves so pointer rebinding invalidates them.
         llvm::DenseMap<const VarDecl*, AliasTarget> aliases;
@@ -3095,9 +3126,18 @@ class OutParamAnalyzer {
         const ObjectModel& model = out_param_models[idx];
         if (node >= model.nodes.size()) return;
         const unsigned base = out_param_node_bases[idx];
-        for (uint32_t u = node; u < model.nodes[node].subtree_end; ++u) {
-            flat.set(base + u);
-        }
+        auto set_subtree = [&](uint32_t root_sub) {
+            for (uint32_t u = root_sub; u < model.nodes[root_sub].subtree_end;) {
+                flat.set(base + u);
+                if (model.nodes[u].kind == ObjectModel::NodeKind::Union) {
+                    // Initializing a union as a whole does not establish which alternative is active.
+                    u = model.nodes[u].subtree_end;
+                } else {
+                    ++u;
+                }
+            }
+        };
+        set_subtree(node);
         const ObjectModel::Node& target_nd = model.nodes[node];
         if (!target_nd.is_complete_obj && target_nd.record_decl) {
             if (const auto* cxx = dyn_cast<CXXRecordDecl>(target_nd.record_decl);
@@ -3112,9 +3152,7 @@ class OutParamAnalyzer {
                             const uint32_t vnode = model.find_base_child(
                                 comp, vrd->getCanonicalDecl(), /*is_virtual=*/true);
                             if (vnode != ObjectModel::kInvalidNode) {
-                                for (uint32_t u = vnode; u < model.nodes[vnode].subtree_end; ++u) {
-                                    flat.set(base + u);
-                                }
+                                set_subtree(vnode);
                             }
                         }
                     }
@@ -3128,7 +3166,7 @@ class OutParamAnalyzer {
         for (unsigned i = 0; i < out_params.size(); ++i) {
             const unsigned base = out_param_node_bases[i];
             const unsigned count = static_cast<unsigned>(out_param_models[i].nodes.size());
-            if (state.out_params[i] == OutInitState::Init) {
+            if (state.out_params[i] == OutInitState::Init && !out_param_models[i].has_union()) {
                 mask.set(base, base + count);
             } else if (i < state.node_init.size()) {
                 for (unsigned u : state.node_init[i].set_bits()) {
@@ -3157,7 +3195,22 @@ class OutParamAnalyzer {
             const OutInitState next_init = join_out_init(dst.out_params[i], other.out_params[i]);
             ByteCoverage next_cov;
             llvm::BitVector next_nodes(out_param_models[i].nodes.size(), false);
-            if (next_init == OutInitState::Init) {
+            if (out_param_models[i].has_union()) {
+                next_cov = ByteCoverage::intersect(dst.byte_coverage[i], other.byte_coverage[i]);
+                next_nodes = dst.node_init[i];
+                next_nodes &= other.node_init[i];
+                const size_t num_unions = dst.active_union_alt[i].size();
+                for (size_t s = 0; s < num_unions; ++s) {
+                    const uint32_t a_alt = dst.active_union_alt[i][s];
+                    const uint32_t b_alt = other.active_union_alt[i][s];
+                    const uint32_t joined_alt =
+                        (a_alt == b_alt) ? a_alt : ObjectModel::kUnionUnknown;
+                    if (joined_alt != a_alt) {
+                        dst.active_union_alt[i][s] = joined_alt;
+                        changed = true;
+                    }
+                }
+            } else if (next_init == OutInitState::Init) {
                 // Both paths fully initialized; OutInitState::Init subsumes coverage.
             } else if (prev_init == OutInitState::Init) {
                 next_cov = other.byte_coverage[i];
@@ -3971,6 +4024,12 @@ class OutParamAnalyzer {
             fallback.subtree_end = 1;
             model.nodes.push_back(std::move(fallback));
         }
+        for (uint32_t u = 0; u < static_cast<uint32_t>(model.nodes.size()); ++u) {
+            if (model.nodes[u].kind == ObjectModel::NodeKind::Union) {
+                model.nodes[u].union_slot = static_cast<uint32_t>(model.union_nodes.size());
+                model.union_nodes.push_back(u);
+            }
+        }
         return model;
     }
 
@@ -4459,9 +4518,15 @@ class OutParamAnalyzer {
         return std::nullopt;
     }
 
-    static void mark_out_param_init(CfgState& state, unsigned idx) {
+    void mark_out_param_init(CfgState& state, unsigned idx) const {
         if (idx >= state.out_params.size()) return;
         state.out_params[idx] = OutInitState::Init;
+        if (idx < out_param_models.size() && out_param_models[idx].has_union()) {
+            // Preserve node_init, byte_coverage, and active_union_alt for models with
+            // unions so a later write to a different union alternative invalidates prior
+            // initialization proofs.
+            return;
+        }
         if (idx < state.byte_coverage.size()) {
             state.byte_coverage[idx].clear();
         }
@@ -4470,25 +4535,185 @@ class OutParamAnalyzer {
         }
     }
 
-    void mark_node_init(CfgState& state, unsigned idx, uint32_t node) const {
-        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
-        if (state.out_params[idx] == OutInitState::Init) return;
+    static std::optional<std::pair<uint64_t, uint64_t>> get_node_byte_range(
+        const ObjectModel::Node& nd,
+        std::optional<uint64_t> obj_sz) {
+        if (!nd.bit_offset || nd.bit_size == 0 || !obj_sz || *obj_sz == 0) {
+            return std::nullopt;
+        }
+        const uint64_t lo = *nd.bit_offset / 8;
+        if (lo >= *obj_sz) return std::nullopt;
+        const uint64_t end_bit =
+            (nd.bit_size > std::numeric_limits<uint64_t>::max() - *nd.bit_offset)
+                ? std::numeric_limits<uint64_t>::max()
+                : (*nd.bit_offset + nd.bit_size);
+        const uint64_t hi = std::min<uint64_t>((end_bit + 7) / 8, *obj_sz);
+        if (lo >= hi) return std::nullopt;
+        return std::make_pair(lo, hi);
+    }
+
+    void clear_union_from_cond_guards(CfgState& state,
+                                      unsigned idx,
+                                      uint32_t u,
+                                      bool include_union_and_ancestors) const {
+        if (idx >= out_param_models.size()) return;
         const ObjectModel& model = out_param_models[idx];
-        if (node == ObjectModel::kInvalidNode || node >= model.nodes.size()) return;
+        if (u >= model.nodes.size()) return;
+        const unsigned base = out_param_node_bases[idx];
+        const unsigned clear_lo = base + (include_union_and_ancestors ? u : (u + 1));
+        const unsigned clear_hi = base + model.nodes[u].subtree_end;
+
+        auto scrub_fact = [&](CondOutFact& fact) -> bool {
+            if (clear_lo < clear_hi) {
+                fact.on_true.reset(clear_lo, clear_hi);
+                fact.on_false.reset(clear_lo, clear_hi);
+            }
+            if (include_union_and_ancestors) {
+                for (uint32_t anc = model.nodes[u].parent; anc != ObjectModel::kInvalidNode;
+                     anc = model.nodes[anc].parent) {
+                    fact.on_true.reset(base + anc);
+                    fact.on_false.reset(base + anc);
+                }
+            }
+            return fact.is_top();
+        };
+
+        llvm::SmallVector<const VarDecl*, 4> drop_bools;
+        for (auto& entry : state.bool_guards) {
+            if (scrub_fact(entry.second)) drop_bools.push_back(entry.first);
+        }
+        for (const VarDecl* vd : drop_bools) {
+            state.bool_guards.erase(vd);
+        }
+
+        llvm::SmallVector<const Expr*, 4> drop_exprs;
+        for (auto& entry : state.expr_guards) {
+            if (scrub_fact(entry.second)) drop_exprs.push_back(entry.first);
+        }
+        for (const Expr* ex : drop_exprs) {
+            state.expr_guards.erase(ex);
+        }
+    }
+
+    void invalidate_union_node(CfgState& state, unsigned idx, uint32_t u) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (u >= model.nodes.size() || model.nodes[u].kind != ObjectModel::NodeKind::Union) return;
 
         auto& cov = state.node_init[idx];
         if (cov.size() != model.nodes.size()) {
             cov.resize(model.nodes.size(), false);
         }
+        const uint32_t end = model.nodes[u].subtree_end;
+        cov.reset(u, end);
+        for (uint32_t anc = model.nodes[u].parent; anc != ObjectModel::kInvalidNode;
+             anc = model.nodes[anc].parent) {
+            cov.reset(anc);
+        }
+        for (uint32_t nu = u + 1; nu < end; ++nu) {
+            if (model.nodes[nu].kind == ObjectModel::NodeKind::Union &&
+                model.nodes[nu].union_slot < state.active_union_alt[idx].size()) {
+                state.active_union_alt[idx][model.nodes[nu].union_slot] = ObjectModel::kUnionNone;
+            }
+        }
+        const ObjectModel::Node& und = model.nodes[u];
+        if (const auto range = get_node_byte_range(und, out_param_byte_sizes[idx])) {
+            state.byte_coverage[idx].remove_range(range->first, range->second);
+        } else if (!und.bit_offset) {
+            state.byte_coverage[idx].clear();
+        }
+        if (state.out_params[idx] == OutInitState::Init && !cov.test(0)) {
+            state.out_params[idx] = OutInitState::MaybeUninit;
+        }
+        clear_union_from_cond_guards(state, idx, u, /*include_union_and_ancestors=*/true);
+    }
 
+    void activate_union_path(CfgState& state, unsigned idx, uint32_t node) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (!model.has_union() || node == ObjectModel::kInvalidNode || node >= model.nodes.size()) {
+            return;
+        }
+        llvm::SmallVector<std::pair<uint32_t, uint32_t>, 4> chain;
+        for (uint32_t cur = node; cur != ObjectModel::kInvalidNode; cur = model.nodes[cur].parent) {
+            const uint32_t p = model.nodes[cur].parent;
+            if (p != ObjectModel::kInvalidNode &&
+                model.nodes[p].kind == ObjectModel::NodeKind::Union) {
+                chain.push_back({p, cur});
+            }
+        }
+        // Walk outermost -> innermost so invalidating an outer union does not clear the
+        // inner union's newly selected alternative.
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            const uint32_t u = it->first;
+            const uint32_t alt = it->second;
+            const uint32_t slot = model.nodes[u].union_slot;
+            if (slot >= state.active_union_alt[idx].size()) continue;
+            if (state.active_union_alt[idx][slot] != alt) {
+                invalidate_union_node(state, idx, u);
+                state.active_union_alt[idx][slot] = alt;
+            }
+        }
+    }
+
+    bool is_in_active_union_branch(const CfgState& state, unsigned idx, uint32_t node) const {
+        if (idx >= out_param_models.size() || idx >= state.active_union_alt.size()) return false;
+        const ObjectModel& model = out_param_models[idx];
+        if (node >= model.nodes.size()) return false;
+        for (uint32_t cur = node; cur != ObjectModel::kInvalidNode; cur = model.nodes[cur].parent) {
+            const uint32_t p = model.nodes[cur].parent;
+            if (p != ObjectModel::kInvalidNode &&
+                model.nodes[p].kind == ObjectModel::NodeKind::Union) {
+                const uint32_t slot = model.nodes[p].union_slot;
+                if (slot >= state.active_union_alt[idx].size() ||
+                    state.active_union_alt[idx][slot] != cur) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    void mark_subtree_in_state(CfgState& state,
+                               unsigned idx,
+                               uint32_t root_sub,
+                               bool record_leaf_bytes) const {
+        const ObjectModel& model = out_param_models[idx];
+        auto& cov = state.node_init[idx];
         const std::optional<uint64_t> obj_sz = out_param_byte_sizes[idx];
-        auto mark_subtree = [&](uint32_t root_sub) {
-            for (uint32_t u = root_sub; u < model.nodes[root_sub].subtree_end; ++u) {
-                if (cov.test(u)) continue;
+        for (uint32_t u = root_sub; u < model.nodes[root_sub].subtree_end;) {
+            const ObjectModel::Node& nd = model.nodes[u];
+            if (nd.kind == ObjectModel::NodeKind::Union) {
+                // Writing a whole union initializes the union node itself with an unknown
+                // active member and clears any prior member-specific initialization proof.
+                const uint32_t end = nd.subtree_end;
+                if (u + 1 < end) {
+                    cov.reset(u + 1, end);
+                }
+                if (nd.union_slot < state.active_union_alt[idx].size()) {
+                    state.active_union_alt[idx][nd.union_slot] = ObjectModel::kUnionUnknown;
+                }
+                for (uint32_t nu = u + 1; nu < end; ++nu) {
+                    if (model.nodes[nu].kind == ObjectModel::NodeKind::Union &&
+                        model.nodes[nu].union_slot < state.active_union_alt[idx].size()) {
+                        state.active_union_alt[idx][model.nodes[nu].union_slot] =
+                            ObjectModel::kUnionNone;
+                    }
+                }
+                if (record_leaf_bytes) {
+                    if (const auto range = get_node_byte_range(nd, obj_sz)) {
+                        state.byte_coverage[idx].remove_range(range->first, range->second);
+                    }
+                }
+                clear_union_from_cond_guards(state, idx, u, /*include_union_and_ancestors=*/false);
                 cov.set(u);
-                const ObjectModel::Node& nd = model.nodes[u];
-                if (nd.kind == ObjectModel::NodeKind::Leaf && obj_sz && *obj_sz > 0 &&
-                    nd.bit_offset && nd.bit_size > 0 && (*nd.bit_offset % 8 == 0) &&
+                u = end;
+                continue;
+            }
+            if (!cov.test(u)) {
+                cov.set(u);
+                if (record_leaf_bytes && nd.kind == ObjectModel::NodeKind::Leaf && obj_sz &&
+                    *obj_sz > 0 && nd.bit_offset && nd.bit_size > 0 && (*nd.bit_offset % 8 == 0) &&
                     (nd.bit_size % 8 == 0)) {
                     const uint64_t lo = *nd.bit_offset / 8;
                     const uint64_t len = nd.bit_size / 8;
@@ -4498,9 +4723,44 @@ class OutParamAnalyzer {
                     }
                 }
             }
-        };
+            ++u;
+        }
+    }
 
-        mark_subtree(node);
+    void mark_whole_object_init(CfgState& state, unsigned idx) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (model.has_union()) {
+            auto& cov = state.node_init[idx];
+            if (cov.size() != model.nodes.size()) {
+                cov.resize(model.nodes.size(), false);
+            }
+            mark_subtree_in_state(state, idx, /*root_sub=*/0, /*record_leaf_bytes=*/false);
+            if (const auto obj_sz = out_param_byte_sizes[idx]; obj_sz && *obj_sz > 0) {
+                state.byte_coverage[idx].add_range(0, *obj_sz, *obj_sz);
+            }
+            state.out_params[idx] = OutInitState::Init;
+            return;
+        }
+        mark_out_param_init(state, idx);
+    }
+
+    void mark_node_init(CfgState& state, unsigned idx, uint32_t node) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (!model.has_union() && state.out_params[idx] == OutInitState::Init) return;
+        if (node == ObjectModel::kInvalidNode || node >= model.nodes.size()) return;
+
+        auto& cov = state.node_init[idx];
+        if (cov.size() != model.nodes.size()) {
+            cov.resize(model.nodes.size(), false);
+        }
+
+        if (model.has_union()) {
+            activate_union_path(state, idx, node);
+        }
+
+        mark_subtree_in_state(state, idx, node, /*record_leaf_bytes=*/true);
 
         // Writing an entire non-complete base class subobject whose class has virtual bases
         // also initializes its virtual base subobject(s) in the enclosing complete object.
@@ -4518,7 +4778,8 @@ class OutParamAnalyzer {
                             const uint32_t vnode = model.find_base_child(
                                 comp, vrd->getCanonicalDecl(), /*is_virtual=*/true);
                             if (vnode != ObjectModel::kInvalidNode) {
-                                mark_subtree(vnode);
+                                mark_subtree_in_state(state, idx, vnode,
+                                                      /*record_leaf_bytes=*/true);
                             }
                         }
                     }
@@ -4534,13 +4795,15 @@ class OutParamAnalyzer {
 
     void apply_byte_coverage_to_nodes(CfgState& state, unsigned idx, uint32_t target_node) const {
         if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
-        if (state.out_params[idx] == OutInitState::Init) return;
         const ObjectModel& model = out_param_models[idx];
+        if (!model.has_union() && state.out_params[idx] == OutInitState::Init) return;
         const ByteCoverage& bc = state.byte_coverage[idx];
 
-        if (const auto obj_sz = out_param_byte_sizes[idx]; obj_sz && bc.is_full(*obj_sz)) {
-            mark_out_param_init(state, idx);
-            return;
+        if (!model.has_union()) {
+            if (const auto obj_sz = out_param_byte_sizes[idx]; obj_sz && bc.is_full(*obj_sz)) {
+                mark_out_param_init(state, idx);
+                return;
+            }
         }
 
         auto& cov = state.node_init[idx];
@@ -4557,55 +4820,189 @@ class OutParamAnalyzer {
             return bc.covers_range(byte_lo, byte_hi);
         };
 
-        bool any_new = false;
+        auto is_allowed_under_unions = [&](uint32_t u) -> bool {
+            const ObjectModel::Node& nd = model.nodes[u];
+            if (nd.nearest_union == ObjectModel::kInvalidNode) return true;
+            if (model.has_union()) {
+                return is_in_active_union_branch(state, idx, u);
+            }
+            if (target_node != ObjectModel::kInvalidNode) {
+                return model.is_strict_descendant(nd.nearest_union, target_node) &&
+                       (model.is_descendant(target_node, u) ||
+                        model.is_descendant(u, target_node));
+            }
+            return false;
+        };
+
+        // Pass 1: mark covered leaves (including leaves in the active union alternative)
+        // and propagate upward before falling back to whole-union byte coverage.
+        bool any_leaf = false;
         for (uint32_t u = 0; u < model.nodes.size(); ++u) {
             if (cov.test(u)) continue;
             const ObjectModel::Node& nd = model.nodes[u];
+            if (nd.kind != ObjectModel::NodeKind::Leaf || !nd.bit_offset || nd.bit_size == 0) {
+                continue;
+            }
+            if (is_allowed_under_unions(u) && covers_bits(*nd.bit_offset, nd.bit_size)) {
+                cov.set(u);
+                any_leaf = true;
+            }
+        }
+        if (any_leaf) {
+            propagate_node_init_upward(model, cov);
+        }
+
+        // Pass 2: mark whole Union nodes whose full byte extent is covered (unknown active member).
+        bool any_union = false;
+        for (uint32_t u : model.union_nodes) {
+            if (cov.test(u)) continue;
+            const ObjectModel::Node& nd = model.nodes[u];
             if (!nd.bit_offset || nd.bit_size == 0) continue;
-            if (nd.kind == ObjectModel::NodeKind::Leaf) {
-                bool allowed = (nd.nearest_union == ObjectModel::kInvalidNode);
-                if (!allowed && target_node != ObjectModel::kInvalidNode) {
-                    allowed = model.is_strict_descendant(nd.nearest_union, target_node) &&
-                              (model.is_descendant(target_node, u) ||
-                               model.is_descendant(u, target_node));
+            if (is_allowed_under_unions(u) && covers_bits(*nd.bit_offset, nd.bit_size)) {
+                const uint32_t end = nd.subtree_end;
+                if (u + 1 < end) {
+                    cov.reset(u + 1, end);
                 }
-                if (allowed && covers_bits(*nd.bit_offset, nd.bit_size)) {
-                    cov.set(u);
-                    any_new = true;
+                if (nd.union_slot < state.active_union_alt[idx].size()) {
+                    state.active_union_alt[idx][nd.union_slot] = ObjectModel::kUnionUnknown;
                 }
-            } else if (nd.kind == ObjectModel::NodeKind::Union) {
-                bool allowed = (nd.nearest_union == ObjectModel::kInvalidNode);
-                if (!allowed && target_node != ObjectModel::kInvalidNode) {
-                    allowed = model.is_strict_descendant(nd.nearest_union, target_node) &&
-                              (model.is_descendant(target_node, u) ||
-                               model.is_descendant(u, target_node));
+                for (uint32_t nu = u + 1; nu < end; ++nu) {
+                    if (model.nodes[nu].kind == ObjectModel::NodeKind::Union &&
+                        model.nodes[nu].union_slot < state.active_union_alt[idx].size()) {
+                        state.active_union_alt[idx][model.nodes[nu].union_slot] =
+                            ObjectModel::kUnionNone;
+                    }
                 }
-                if (allowed && covers_bits(*nd.bit_offset, nd.bit_size)) {
-                    cov.set(u);
-                    any_new = true;
+                clear_union_from_cond_guards(state, idx, u, /*include_union_and_ancestors=*/false);
+                cov.set(u);
+                any_union = true;
+            }
+        }
+        if (any_union) {
+            propagate_node_init_upward(model, cov);
+        }
+
+        if (cov.test(0)) {
+            mark_out_param_init(state, idx);
+        } else if (const auto obj_sz = out_param_byte_sizes[idx]; obj_sz && bc.is_full(*obj_sz)) {
+            mark_whole_object_init(state, idx);
+        }
+    }
+
+    std::optional<AliasTarget> find_enclosing_subobject_target(const CfgState& state,
+                                                               const Expr* expr,
+                                                               bool is_ptr,
+                                                               unsigned depth = 0) const {
+        if (!expr || depth > 16) return std::nullopt;
+        const Expr* cur = strip_parens_and_cleanups(expr);
+        if (!cur) return std::nullopt;
+
+        if (const auto loc = is_ptr ? resolve_out_param_ptr(state, cur)
+                                    : resolve_out_param_lvalue(state, cur);
+            loc && loc->has_subobject()) {
+            return loc;
+        }
+        if (const auto* cast = dyn_cast<CastExpr>(cur)) {
+            const CastKind ck = cast->getCastKind();
+            if (ck == CK_ArrayToPointerDecay) {
+                return find_enclosing_subobject_target(state, cast->getSubExpr(), /*is_ptr=*/false,
+                                                       depth + 1);
+            }
+            return find_enclosing_subobject_target(state, cast->getSubExpr(), is_ptr, depth + 1);
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
+            if (uo->getOpcode() == UO_AddrOf) {
+                return find_enclosing_subobject_target(state, uo->getSubExpr(), /*is_ptr=*/false,
+                                                       depth + 1);
+            }
+            if (uo->getOpcode() == UO_Deref) {
+                return find_enclosing_subobject_target(state, uo->getSubExpr(), /*is_ptr=*/true,
+                                                       depth + 1);
+            }
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+            const Expr* sb = strip_lvalue_wrappers(ase->getBase());
+            const bool base_is_ptr = sb && sb->getType().getCanonicalType()->isPointerType();
+            return find_enclosing_subobject_target(state, ase->getBase(), base_is_ptr, depth + 1);
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cur)) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if ((op == BO_Add || op == BO_Sub) && cur->getType()->isPointerType()) {
+                if (bo->getLHS() && bo->getLHS()->getType()->isPointerType()) {
+                    return find_enclosing_subobject_target(state, bo->getLHS(), /*is_ptr=*/true,
+                                                           depth + 1);
+                }
+                if (op == BO_Add && bo->getRHS() && bo->getRHS()->getType()->isPointerType()) {
+                    return find_enclosing_subobject_target(state, bo->getRHS(), /*is_ptr=*/true,
+                                                           depth + 1);
                 }
             }
         }
-        if (any_new) {
-            propagate_node_init_upward(model, cov);
-            if (cov.test(0)) {
-                mark_out_param_init(state, idx);
+        if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+            return find_enclosing_subobject_target(state, me->getBase(), me->isArrow(), depth + 1);
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(cur)) {
+            if (op->getOperator() == OO_Subscript && op->getNumArgs() == 2 &&
+                classify_std_array_accessor(op->getDirectCallee()) ==
+                    StdArrayAccessorKind::Subscript) {
+                return find_enclosing_subobject_target(state, op->getArg(0), /*is_ptr=*/false,
+                                                       depth + 1);
             }
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cur)) {
+            if (classify_std_array_accessor(mcall->getMethodDecl()) != StdArrayAccessorKind::None) {
+                if (const Expr* obj = mcall->getImplicitObjectArgument()) {
+                    return find_enclosing_subobject_target(state, obj, obj->getType()->isPointerType(),
+                                                           depth + 1);
+                }
+            }
+        }
+        if (const auto* call = dyn_cast<CallExpr>(cur)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->isInStdNamespace() && callee->getIdentifier() &&
+                callee->getName() == "addressof" && call->getNumArgs() == 1) {
+                return find_enclosing_subobject_target(state, call->getArg(0), /*is_ptr=*/false,
+                                                       depth + 1);
+            }
+        }
+        return std::nullopt;
+    }
+
+    void activate_enclosing_union_for_expr(CfgState& state, const Expr* expr, bool is_ptr) const {
+        if (!expr) return;
+        bool any_union = false;
+        for (const ObjectModel& m : out_param_models) {
+            if (m.has_union()) {
+                any_union = true;
+                break;
+            }
+        }
+        if (!any_union) return;
+        if (const auto enc = find_enclosing_subobject_target(state, expr, is_ptr);
+            enc && enc->has_subobject() && out_param_models[enc->idx].has_union()) {
+            activate_union_path(state, enc->idx, enc->node);
         }
     }
 
     void mark_lvalue_written(CfgState& state, const Expr* lhs) const {
         const auto loc = resolve_out_param_lvalue(state, lhs);
-        if (!loc) return;
+        if (!loc) {
+            activate_enclosing_union_for_expr(state, lhs, /*is_ptr=*/false);
+            return;
+        }
         if (loc->has_subobject()) {
             mark_node_init(state, loc->idx, loc->node);
             return;
         }
         // Fallback for unexpanded array elements / overflowed giant structs / raw byte stores:
+        // first activate any enclosing union alternative (e.g. `out->big.buf[0] = 'a'`), then
         // record exact byte coverage without falsely promoting the whole enclosing object.
+        activate_enclosing_union_for_expr(state, lhs, /*is_ptr=*/false);
         if (loc->byte_offset && lhs) {
             const unsigned idx = loc->idx;
-            if (idx >= state.out_params.size() || state.out_params[idx] == OutInitState::Init) {
+            if (idx >= state.out_params.size()) return;
+            const ObjectModel& model = out_param_models[idx];
+            if (!model.has_union() && state.out_params[idx] == OutInitState::Init) {
                 return;
             }
             const auto obj_sz = out_param_byte_sizes[idx];
@@ -4614,11 +5011,8 @@ class OutParamAnalyzer {
                 const uint64_t lo = *loc->byte_offset;
                 const uint64_t hi =
                     (*lhs_sz >= *obj_sz - lo) ? *obj_sz : (lo + *lhs_sz);
-                if (state.byte_coverage[idx].add_range(lo, hi, *obj_sz)) {
-                    mark_out_param_init(state, idx);
-                } else {
-                    apply_byte_coverage_to_nodes(state, idx, ObjectModel::kInvalidNode);
-                }
+                state.byte_coverage[idx].add_range(lo, hi, *obj_sz);
+                apply_byte_coverage_to_nodes(state, idx, ObjectModel::kInvalidNode);
             }
         }
     }
@@ -4627,7 +5021,9 @@ class OutParamAnalyzer {
         const auto loc = resolve_out_param_ptr(state, ptr);
         if (loc && loc->has_subobject()) {
             mark_node_init(state, loc->idx, loc->node);
+            return;
         }
+        activate_enclosing_union_for_expr(state, ptr, /*is_ptr=*/true);
     }
 
     void mark_memop_written(CfgState& state,
@@ -4636,11 +5032,18 @@ class OutParamAnalyzer {
                             std::optional<uint64_t> max_bytes_bound = std::nullopt) const {
         if (!dst_arg) return;
         const auto loc = resolve_out_param_ptr(state, dst_arg);
-        if (!loc || !loc->byte_offset) return;
+        if (!loc || !loc->byte_offset) {
+            if (!(const_bytes && *const_bytes == 0) &&
+                !(max_bytes_bound && *max_bytes_bound == 0)) {
+                activate_enclosing_union_for_expr(state, dst_arg, /*is_ptr=*/true);
+            }
+            return;
+        }
         const unsigned idx = loc->idx;
         const uint64_t offset = *loc->byte_offset;
         if (idx >= state.out_params.size()) return;
-        if (state.out_params[idx] == OutInitState::Init) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (!model.has_union() && state.out_params[idx] == OutInitState::Init) return;
 
         if ((const_bytes && *const_bytes == 0) ||
             (max_bytes_bound && *max_bytes_bound == 0)) {
@@ -4652,7 +5055,7 @@ class OutParamAnalyzer {
             // Unknown pointee extent (e.g., void* or incomplete type): preserve
             // positive/dynamic length semantics at offset 0 only.
             if (offset == 0) {
-                mark_out_param_init(state, idx);
+                mark_whole_object_init(state, idx);
             }
             return;
         }
@@ -4660,18 +5063,32 @@ class OutParamAnalyzer {
         const uint64_t limit = *obj_size;
         if (limit == 0) {
             if (offset == 0) {
-                mark_out_param_init(state, idx);
+                mark_whole_object_init(state, idx);
             }
             return;
         }
         if (offset >= limit) return;
+
+        uint32_t effective_node = loc->node;
+        if (model.has_union()) {
+            if (effective_node == ObjectModel::kInvalidNode) {
+                if (const auto enc =
+                        find_enclosing_subobject_target(state, dst_arg, /*is_ptr=*/true);
+                    enc && enc->idx == idx && enc->has_subobject()) {
+                    effective_node = enc->node;
+                }
+            }
+            if (effective_node != ObjectModel::kInvalidNode) {
+                activate_union_path(state, idx, effective_node);
+            }
+        }
 
         if (!const_bytes) {
             // Runtime/non-constant length: when targeting a strict subobject (e.g.,
             // `std::memset(out->buf, 0, n)` or `std::memset(&out->a, 0, n)`), credit only
             // that subobject rather than the whole enclosing out-parameter.
             if (loc->has_subobject() && loc->node != 0) {
-                const ObjectModel::Node& nd = out_param_models[idx].nodes[loc->node];
+                const ObjectModel::Node& nd = model.nodes[loc->node];
                 const uint64_t sub_bytes = (nd.bit_size + 7) / 8;
                 if (!max_bytes_bound || *max_bytes_bound >= sub_bytes) {
                     mark_node_init(state, idx, loc->node);
@@ -4680,17 +5097,41 @@ class OutParamAnalyzer {
             }
             // Writing to the whole object from offset 0 without a known smaller upper bound.
             if (offset == 0 && (!max_bytes_bound || *max_bytes_bound >= limit)) {
-                mark_out_param_init(state, idx);
+                mark_whole_object_init(state, idx);
             }
             return;
         }
 
         const uint64_t write_len = *const_bytes;
         const uint64_t hi = (write_len >= limit - offset) ? limit : (offset + write_len);
-        if (state.byte_coverage[idx].add_range(offset, hi, limit)) {
-            mark_out_param_init(state, idx);
-            return;
+
+        // If the memop targets a union itself or an enclosing non-union object containing a
+        // union whose storage overlaps [offset, hi), invalidate any previously active typed
+        // union alternative before recording the raw byte write. Preserve raw-byte coverage
+        // when the union is already in kUnionNone / kUnionUnknown (e.g., split whole-union
+        // memset calls).
+        if (model.has_union() && effective_node != ObjectModel::kInvalidNode) {
+            for (uint32_t un : model.union_nodes) {
+                if (!model.is_descendant(effective_node, un)) continue;
+                const auto urange = get_node_byte_range(model.nodes[un], obj_size);
+                if (!urange || (urange->first < hi && offset < urange->second)) {
+                    const uint32_t slot = model.nodes[un].union_slot;
+                    const uint32_t cur_alt =
+                        (slot < state.active_union_alt[idx].size())
+                            ? state.active_union_alt[idx][slot]
+                            : ObjectModel::kUnionNone;
+                    if (cur_alt != ObjectModel::kUnionNone &&
+                        cur_alt != ObjectModel::kUnionUnknown) {
+                        invalidate_union_node(state, idx, un);
+                    }
+                    if (slot < state.active_union_alt[idx].size()) {
+                        state.active_union_alt[idx][slot] = ObjectModel::kUnionUnknown;
+                    }
+                }
+            }
         }
+
+        state.byte_coverage[idx].add_range(offset, hi, limit);
         apply_byte_coverage_to_nodes(state, idx, loc->node);
     }
 
@@ -4927,13 +5368,17 @@ class OutParamAnalyzer {
 
     void apply_flat_node_mask(CfgState& state, const llvm::BitVector& flat) const {
         for (unsigned i = 0; i < out_params.size(); ++i) {
-            if (state.out_params[i] == OutInitState::Init) continue;
+            const ObjectModel& model = out_param_models[i];
+            if (!model.has_union() && state.out_params[i] == OutInitState::Init) continue;
             const unsigned base = out_param_node_bases[i];
-            const unsigned count = static_cast<unsigned>(out_param_models[i].nodes.size());
-            for (unsigned u = 0; u < count; ++u) {
+            const unsigned count = static_cast<unsigned>(model.nodes.size());
+            // Apply bottom-up so specific active union alternative leaves/aggregates are marked
+            // before their enclosing Union node, preserving active-alternative precision.
+            for (unsigned k = count; k > 0; --k) {
+                const unsigned u = k - 1;
                 if (flat.test(base + u) && !state.node_init[i].test(u)) {
                     mark_node_init(state, i, u);
-                    if (state.out_params[i] == OutInitState::Init) break;
+                    if (!model.has_union() && state.out_params[i] == OutInitState::Init) break;
                 }
             }
         }
@@ -5121,6 +5566,22 @@ class OutParamAnalyzer {
             return QualType();
         };
 
+        auto prepare_cond_out_target = [&](const AliasTarget& loc) {
+            const ObjectModel& model = out_param_models[loc.idx];
+            if (!model.has_union()) return;
+            // Passing a mutable subobject inside a union to a conditional out-param helper
+            // may switch the union's active member even on a false return path.
+            activate_union_path(state, loc.idx, loc.node);
+            for (uint32_t un : model.union_nodes) {
+                if (!model.is_descendant(loc.node, un)) continue;
+                invalidate_union_node(state, loc.idx, un);
+                if (model.nodes[un].union_slot < state.active_union_alt[loc.idx].size()) {
+                    state.active_union_alt[loc.idx][model.nodes[un].union_slot] =
+                        ObjectModel::kUnionUnknown;
+                }
+            }
+        };
+
         for (unsigned i = arg_start; i < args.size(); ++i) {
             const Expr* arg = args[i];
             if (!arg) continue;
@@ -5135,7 +5596,10 @@ class OutParamAnalyzer {
                     if (is_cond_out_param) {
                         if (const auto loc = resolve_out_param_lvalue(state, arg);
                             loc && loc->has_subobject()) {
+                            prepare_cond_out_target(*loc);
                             set_subtree_in_flat_mask(cond_on_true, loc->idx, loc->node);
+                        } else {
+                            activate_enclosing_union_for_expr(state, arg, /*is_ptr=*/false);
                         }
                     } else {
                         mark_lvalue_written(state, arg);
@@ -5151,7 +5615,10 @@ class OutParamAnalyzer {
                     if (is_cond_out_param) {
                         if (const auto loc = resolve_out_param_ptr(state, arg);
                             loc && loc->has_subobject()) {
+                            prepare_cond_out_target(*loc);
                             set_subtree_in_flat_mask(cond_on_true, loc->idx, loc->node);
+                        } else {
+                            activate_enclosing_union_for_expr(state, arg, /*is_ptr=*/true);
                         }
                     } else {
                         mark_ptr_written(state, arg);
@@ -5684,6 +6151,28 @@ class OutParamAnalyzer {
                         } else if (alloc_sz) {
                             mark_memop_written(state, dst, *alloc_sz);
                         }
+                    } else {
+                        activate_enclosing_union_for_expr(state, dst, /*is_ptr=*/true);
+                    }
+                } else if (dst) {
+                    // Even default-initialization of a trivial union member (e.g.
+                    // `new (&out->pair) Pair;`) begins its lifetime and invalidates the
+                    // previously active union member without initializing the new one.
+                    if (const auto loc = resolve_out_param_ptr(state, dst);
+                        loc && loc->has_subobject() && out_param_models[loc->idx].has_union()) {
+                        const ObjectModel& model = out_param_models[loc->idx];
+                        activate_union_path(state, loc->idx, loc->node);
+                        for (uint32_t un : model.union_nodes) {
+                            if (!model.is_descendant(loc->node, un)) continue;
+                            invalidate_union_node(state, loc->idx, un);
+                            if (model.nodes[un].union_slot <
+                                state.active_union_alt[loc->idx].size()) {
+                                state.active_union_alt[loc->idx][model.nodes[un].union_slot] =
+                                    ObjectModel::kUnionNone;
+                            }
+                        }
+                    } else {
+                        activate_enclosing_union_for_expr(state, dst, /*is_ptr=*/true);
                     }
                 }
             }
@@ -6173,10 +6662,16 @@ public:
         in_states[entry_bid].out_params.assign(out_params.size(), OutInitState::Uninit);
         in_states[entry_bid].byte_coverage.assign(out_params.size(), ByteCoverage{});
         in_states[entry_bid].node_init.reserve(out_params.size());
+        in_states[entry_bid].active_union_alt.reserve(out_params.size());
         for (unsigned i = 0; i < out_params.size(); ++i) {
             in_states[entry_bid].node_init.emplace_back(out_param_models[i].nodes.size(), false);
+            in_states[entry_bid].active_union_alt.emplace_back(
+                out_param_models[i].union_nodes.size(), ObjectModel::kUnionNone);
             if (out_param_models[i].is_vacuously_init) {
                 in_states[entry_bid].out_params[i] = OutInitState::Init;
+                if (!in_states[entry_bid].node_init[i].empty()) {
+                    in_states[entry_bid].node_init[i].set(0);
+                }
             }
             const QualType pt = out_params[i]->getType();
             bool decayed_arr = false;

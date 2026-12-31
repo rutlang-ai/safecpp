@@ -24532,4 +24532,353 @@ std::function<int()> ok_r54_fill_n_negative_does_not_inject_ref_lambda() {
     return cbs[0];
 }
 
+// =============================================================================
+// Round 55: Standard bind/callable wrapper smart-pointer ownership preservation
+// =============================================================================
+
+struct R55SharedHolder {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+struct R55UniqueHolder {
+    std::unique_ptr<std::vector<int>> up;
+};
+
+int ok_r55_codex_bind_front_shared_ptr_copy() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, p);
+    p.reset();
+    (void)keep;
+    return *it;
+}
+
+int ok_r55_bind_back_and_bind_shared_ptr_copy() {
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = std::bind_back([](int, const auto& owner) { return owner->size(); }, p1);
+    p1.reset();
+
+    auto p2 = std::make_shared<std::vector<int>>(1, 43);
+    auto it2 = p2->begin();
+    auto keep2 = std::bind([](const auto& owner) { return owner->size(); }, p2);
+    p2.reset();
+
+    auto p3 = std::make_shared<std::vector<int>>(1, 44);
+    auto it3 = p3->begin();
+    auto keep3 = std::bind([](int, const auto& owner) { return owner->size(); },
+                           std::placeholders::_1, p3);
+    p3.reset();
+
+    (void)keep1;
+    (void)keep2;
+    (void)keep3;
+    return *it1 + *it2 + *it3;
+}
+
+int ok_r55_bind_and_not_fn_lambda_by_value_capture() {
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = std::bind_front([p1]() { return p1->size(); });
+    p1.reset();
+
+    auto p2 = std::make_shared<std::vector<int>>(1, 43);
+    auto it2 = p2->begin();
+    auto keep2 = std::not_fn([p2]() { return p2->empty(); });
+    p2.reset();
+
+    auto p3 = std::make_shared<std::vector<int>>(1, 44);
+    auto it3 = p3->begin();
+    auto lam = [p3]() { return p3->empty(); };
+    auto keep3 = std::not_fn(std::move(lam));
+    p3.reset();
+
+    auto p4 = std::make_shared<std::vector<int>>(1, 45);
+    auto it4 = p4->begin();
+    auto keep4 = std::bind_back([p4](int) { return p4->size(); }, 1);
+    p4.reset();
+
+    (void)keep1;
+    (void)keep2;
+    (void)keep3;
+    (void)keep4;
+    return *it1 + *it2 + *it3 + *it4;
+}
+
+int ok_r55_bind_move_shared_and_unique_ptr() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p->begin();
+    auto keep1 = std::bind_front([](const auto& owner) { return owner->size(); }, std::move(p));
+
+    auto up = std::make_unique<std::vector<int>>(1, 43);
+    auto it2 = up->begin();
+    auto keep2 = std::bind_front([](const auto& owner) { return owner->size(); }, std::move(up));
+
+    auto up2 = std::make_unique<std::vector<int>>(1, 44);
+    auto it3 = up2->begin();
+    auto keep3 = std::bind_back([](int, const auto& owner) { return owner->size(); },
+                                std::move(up2));
+
+    auto up3 = std::make_unique<std::vector<int>>(1, 45);
+    auto it4 = up3->begin();
+    auto keep4 = std::not_fn([u = std::move(up3)]() { return u->empty(); });
+
+    (void)keep1;
+    (void)keep2;
+    (void)keep3;
+    (void)keep4;
+    return *it1 + *it2 + *it3 + *it4;
+}
+
+int ok_r55_nested_copy_move_std_function_and_pair() {
+    auto fn = [](const auto& owner) { return owner->size(); };
+
+    // Nested bind wrappers (copy and move).
+    auto p1 = std::make_shared<std::vector<int>>(1, 1);
+    auto it1 = p1->begin();
+    auto nested1 = std::bind_front(std::bind_front(fn, p1));
+    p1.reset();
+
+    auto p2 = std::make_shared<std::vector<int>>(1, 2);
+    auto it2 = p2->begin();
+    auto nested2 = std::bind_front(std::bind_front(fn, std::move(p2)));
+
+    // Copy and move of bind wrapper variable.
+    auto p3 = std::make_shared<std::vector<int>>(1, 3);
+    auto it3 = p3->begin();
+    auto keep3 = std::bind_front(fn, p3);
+    auto keep3_copy = keep3;
+    p3.reset();
+    {
+        auto inner_copy = keep3_copy;
+        (void)inner_copy;
+    }
+
+    auto p4 = std::make_shared<std::vector<int>>(1, 4);
+    auto it4 = p4->begin();
+    auto keep4_outer = std::bind_front(fn, p4);
+    {
+        auto keep4_src = std::bind_front(fn, p4);
+        keep4_outer = std::move(keep4_src);
+        p4.reset();
+    }
+
+    // Stored in std::function (direct init and assignment) and std::move_only_function.
+    auto p5 = std::make_shared<std::vector<int>>(1, 5);
+    auto it5 = p5->begin();
+    std::function<int()> f5 = std::bind_front(fn, p5);
+    p5.reset();
+
+    auto p6 = std::make_shared<std::vector<int>>(1, 6);
+    auto it6 = p6->begin();
+    std::function<int()> f6;
+    f6 = std::bind_front(fn, std::move(p6));
+
+    auto up7 = std::make_unique<std::vector<int>>(1, 7);
+    auto it7 = up7->begin();
+    std::move_only_function<int()> f7 = std::bind_front(fn, std::move(up7));
+
+    // Stored in make_pair, structured binding, and aggregate holder.
+    auto p8 = std::make_shared<std::vector<int>>(1, 8);
+    auto it8 = p8->begin();
+    auto pr8 = std::make_pair(std::bind_front(fn, p8), 1);
+    p8.reset();
+
+    auto p9 = std::make_shared<std::vector<int>>(1, 9);
+    auto it9 = p9->begin();
+    auto [b9, tag9] = std::make_pair(std::bind_front(fn, std::move(p9)), 1);
+    (void)tag9;
+
+    auto p10 = std::make_shared<std::vector<int>>(1, 10);
+    auto it10 = p10->begin();
+    R55SharedHolder h10{p10};
+    auto keep10 = std::bind_front([](const R55SharedHolder& h) { return h.sp->size(); },
+                                  std::move(h10));
+    p10.reset();
+
+    auto p11 = std::make_shared<std::vector<int>>(1, 11);
+    auto it11 = p11->begin();
+    auto keep11 = std::bind_front(fn, p11);
+    auto p12 = std::make_shared<std::vector<int>>(1, 12);
+    auto it12 = p12->begin();
+    keep11 = std::bind_front(fn, p12);
+    p12.reset();
+    (void)it11;
+
+    (void)nested1;
+    (void)nested2;
+    (void)keep3;
+    (void)keep3_copy;
+    (void)keep4_outer;
+    (void)f5;
+    (void)f6;
+    (void)f7;
+    (void)pr8;
+    (void)b9;
+    (void)keep10;
+    (void)keep11;
+    return *it1 + *it2 + *it3 + *it4 + *it5 + *it6 + *it7 + *it8 + *it9 + *it10 + *it12;
+}
+
+int bad_r55_bind_non_owning_ref_cref_ptr_ref_capture_and_weak_ptr() {
+    int acc = 0;
+
+    // std::ref(p) does NOT own p.
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    auto keep1 = std::bind_front([](const auto& owner) { return owner->size(); }, std::ref(p1));
+    p1.reset();
+    (void)keep1;
+    acc += *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::cref(p) does NOT own p.
+    auto p2 = std::make_shared<std::vector<int>>(1, 42);
+    auto it2 = p2->begin();
+    auto keep2 = std::bind_front([](const auto& owner) { return owner->size(); }, std::cref(p2));
+    p2.reset();
+    (void)keep2;
+    acc += *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Raw pointer &p does NOT own p.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto it3 = p3->begin();
+    auto keep3 = std::bind_front([](const auto* owner) { return (*owner)->size(); }, &p3);
+    p3.reset();
+    (void)keep3;
+    acc += *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Lambda capturing [&p] by reference does NOT own p.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    auto keep4 = std::bind_front([&p4]() { return p4->size(); });
+    p4.reset();
+    (void)keep4;
+    acc += *it4; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // not_fn wrapping [&p] does NOT own p.
+    auto p5 = std::make_shared<std::vector<int>>(1, 42);
+    auto it5 = p5->begin();
+    auto keep5 = std::not_fn([&p5]() { return p5->empty(); });
+    p5.reset();
+    (void)keep5;
+    acc += *it5; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::weak_ptr bound by value does NOT keep object alive.
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    std::weak_ptr<std::vector<int>> wp6 = p6;
+    auto keep6 = std::bind_front([](const auto&) { return 0; }, wp6);
+    p6.reset();
+    (void)keep6;
+    acc += *it6; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    return acc;
+}
+
+int bad_r55_bind_scope_exit_reassignment_discard_and_move() {
+    int acc = 0;
+    auto fn = [](const auto& owner) { return owner->size(); };
+
+    // Scope exit of keep (shared_ptr).
+    auto p1 = std::make_shared<std::vector<int>>(1, 42);
+    auto it1 = p1->begin();
+    {
+        auto keep1 = std::bind_front(fn, p1);
+        p1.reset();
+        (void)keep1;
+    }
+    acc += *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Scope exit of keep (unique_ptr).
+    auto up2 = std::make_unique<std::vector<int>>(1, 42);
+    auto it2 = up2->begin();
+    {
+        auto keep2 = std::bind_front(fn, std::move(up2));
+        (void)keep2;
+    }
+    acc += *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Reassignment of keep drops old owner.
+    auto p3 = std::make_shared<std::vector<int>>(1, 42);
+    auto other3 = std::make_shared<std::vector<int>>(1, 99);
+    auto it3 = p3->begin();
+    auto keep3 = std::bind_front(fn, p3);
+    p3.reset();
+    keep3 = std::bind_front(fn, other3);
+    (void)keep3;
+    acc += *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Reset of std::function drops old owner.
+    auto p4 = std::make_shared<std::vector<int>>(1, 42);
+    auto it4 = p4->begin();
+    std::function<int()> f4 = std::bind_front(fn, p4);
+    p4.reset();
+    f4 = nullptr;
+    acc += *it4; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Reset of std::move_only_function drops unique_ptr owner.
+    auto up5 = std::make_unique<std::vector<int>>(1, 42);
+    auto it5 = up5->begin();
+    std::move_only_function<int()> f5 = std::bind_front(fn, std::move(up5));
+    f5 = nullptr;
+    acc += *it5; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Discarded temporary bind wrapper (lvalue p + p.reset()).
+    auto p6 = std::make_shared<std::vector<int>>(1, 42);
+    auto it6 = p6->begin();
+    (void)std::bind_front(fn, p6);
+    p6.reset();
+    acc += *it6; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Discarded temporary bind wrapper (std::move(p) without p.reset()).
+    auto p7 = std::make_shared<std::vector<int>>(1, 42);
+    auto it7 = p7->begin();
+    (void)std::bind_front(fn, std::move(p7));
+    acc += *it7; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Discarded temporary bind wrapper (std::move(up)).
+    auto up8 = std::make_unique<std::vector<int>>(1, 42);
+    auto it8 = up8->begin();
+    (void)std::bind_front(fn, std::move(up8));
+    acc += *it8; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // keep moved into inner keep2 which dies while moved-from keep survives.
+    auto p9 = std::make_shared<std::vector<int>>(1, 42);
+    auto it9 = p9->begin();
+    auto keep9 = std::bind_front(fn, p9);
+    {
+        auto keep9_inner = std::move(keep9);
+        p9.reset();
+        (void)keep9_inner;
+    }
+    acc += *it9; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Moving keep into nested bind wrapper inside inner scope.
+    auto p10 = std::make_shared<std::vector<int>>(1, 42);
+    auto it10 = p10->begin();
+    auto keep10 = std::bind_front(fn, p10);
+    {
+        auto keep10_nested = std::bind_front(std::move(keep10));
+        p10.reset();
+        (void)keep10_nested;
+    }
+    acc += *it10; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Calling std::function wrapping bind_front that may reset its bound shared_ptr.
+    auto p11 = std::make_shared<std::vector<int>>(1, 42);
+    auto it11 = p11->begin();
+    std::function<int()> f11 = std::bind_front([](auto& owner) { owner.reset(); return 0; }, p11);
+    p11.reset();
+    (void)f11();
+    acc += *it11; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Use-after-move on p after binding via std::move(p).
+    auto p12 = std::make_shared<std::vector<int>>(1, 42);
+    auto keep12 = std::bind_front(fn, std::move(p12));
+    (void)keep12;
+    acc += static_cast<int>(p12->size()); // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
 }  // namespace lifetime_ext_tests

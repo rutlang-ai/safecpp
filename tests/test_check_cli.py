@@ -9763,6 +9763,14 @@ auto bad_case() {
 #ifdef TEST_R54_BIND_STD_FUNCTION_BAD
 std::function<int()> bad_case() {
     int x = 42;
+    auto f = std::bind([&x] { return x; });
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_BIND_FRONT_STD_FUNCTION_BAD
+std::function<int()> bad_case() {
+    int x = 42;
     auto f = std::bind_front([&x] { return x; });
     return f;
 }
@@ -9820,6 +9828,17 @@ auto bad_case() {
 #endif
 
 #ifdef TEST_R54_BIND_EXPIRED_SCOPE_BAD
+int bad_case() {
+    std::function<int()> f = std::bind(add_ptr, &g_val);
+    {
+        int x = 42;
+        f = std::bind(add_ptr, &x);
+    }
+    return f();
+}
+#endif
+
+#ifdef TEST_R54_BIND_FRONT_EXPIRED_SCOPE_BAD
 int bad_case() {
     auto f = std::bind_front(add_ptr, &g_val);
     {
@@ -9916,7 +9935,11 @@ int ok_local_only_bind_and_neg_counts() {
     int x = 42;
     auto local_f = std::bind_front([&x] { return x; });
     auto local_r = std::bind_front(add_ref, std::ref(x));
-    int acc = local_f() + local_r(1);
+    (void)local_f;
+    (void)local_r;
+    auto local_bf = std::bind([&x] { return x; });
+    auto local_br = std::bind(add_ref, std::ref(x), 1);
+    int acc = local_bf() + local_br();
 
     // Exact Codex Finding B reproducer and siblings across *_n / ranges::*_n.
     constexpr int neg_k = -3;
@@ -10001,6 +10024,429 @@ int ok_local_only_bind_and_neg_counts() {
                 with self.subTest(stdlib=label, define=define):
                     out = self.run_cli(
                         1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+            # Also exercise std::bind_front invocation and std::function conversion under C++20
+            # (avoiding GCC 14 libstdc++'s C++23 deducing-this forward_like issue with Clang).
+            for define in ('-DTEST_R54_BIND_FRONT_STD_FUNCTION_BAD',
+                           '-DTEST_R54_BIND_FRONT_EXPIRED_SCOPE_BAD'):
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(esc_msg, out)
+
+    def test_lifetime_ext_real_stl_bind_wrapper_smart_ptr_ownership(self):
+        src = self.root / 'real_stl_bind_smart_ptr.cc'
+        src.write_text('''#include <functional>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+struct SharedHolder {
+    std::shared_ptr<std::vector<int>> sp;
+};
+
+// Exact Codex P2 reproducer + clean 0-FP controls across bind_front / bind_back / bind / not_fn.
+int ok_codex_repro_and_controls() {
+    // Exact Codex reproducer.
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, p);
+    p.reset();
+    (void)keep;
+
+    // bind_back (C++23) and bind with placeholder.
+#if __cplusplus >= 202302L
+    auto pb = std::make_shared<std::vector<int>>(1, 10);
+    auto it_b = pb->begin();
+    auto keep_b = std::bind_back([](int, const auto& owner) { return owner->size(); }, pb);
+    pb.reset();
+    (void)keep_b;
+#else
+    auto pb = std::make_shared<std::vector<int>>(1, 10);
+    auto it_b = pb->begin();
+#endif
+
+    auto p_bind = std::make_shared<std::vector<int>>(1, 11);
+    auto it_bind = p_bind->begin();
+    auto keep_bind = std::bind([](int, const auto& owner) { return owner->size(); },
+                               std::placeholders::_1, p_bind);
+    p_bind.reset();
+    (void)keep_bind;
+
+    // Lambda capturing shared_ptr by value wrapped in bind_front and not_fn.
+    auto p_lam = std::make_shared<std::vector<int>>(1, 12);
+    auto it_lam = p_lam->begin();
+    auto keep_lam = std::bind_front([p_lam]() { return p_lam->size(); });
+    p_lam.reset();
+    (void)keep_lam;
+
+    auto p_not = std::make_shared<std::vector<int>>(1, 13);
+    auto it_not = p_not->begin();
+    auto keep_not = std::not_fn([p_not]() { return p_not->empty(); });
+    p_not.reset();
+    (void)keep_not;
+
+    // Bound via std::move(shared_ptr) and std::move(unique_ptr).
+    auto p_mv = std::make_shared<std::vector<int>>(1, 14);
+    auto it_mv = p_mv->begin();
+    auto keep_mv = std::bind_front([](const auto& owner) { return owner->size(); },
+                                   std::move(p_mv));
+    (void)keep_mv;
+
+    auto up = std::make_unique<std::vector<int>>(1, 15);
+    auto it_up = up->begin();
+    auto keep_up = std::bind_front([](const auto& owner) { return owner->size(); },
+                                   std::move(up));
+    (void)keep_up;
+
+    // Nested bind wrappers + copy/move of bind wrapper.
+    auto fn = [](const auto& owner) { return owner->size(); };
+    auto p_nest = std::make_shared<std::vector<int>>(1, 16);
+    auto it_nest = p_nest->begin();
+    auto keep_nest = std::bind_front(std::bind_front(fn, p_nest));
+    p_nest.reset();
+    (void)keep_nest;
+
+    auto p_cp = std::make_shared<std::vector<int>>(1, 17);
+    auto it_cp = p_cp->begin();
+    auto keep_cp1 = std::bind_front(fn, p_cp);
+    auto keep_cp2 = keep_cp1;
+    p_cp.reset();
+    {
+        auto keep_cp3 = std::move(keep_cp2);
+        (void)keep_cp3;
+    }
+    (void)keep_cp1;
+
+    // Storing into std::function (direct and via std::bind / std::not_fn).
+    auto p_fn = std::make_shared<std::vector<int>>(1, 18);
+    auto it_fn = p_fn->begin();
+    std::function<std::size_t()> f_bind = std::bind(fn, p_fn);
+    p_fn.reset();
+    (void)f_bind;
+
+    auto p_nfn = std::make_shared<std::vector<int>>(1, 19);
+    auto it_nfn = p_nfn->begin();
+    std::function<bool()> f_nfn = std::not_fn([p_nfn]() { return p_nfn->empty(); });
+    p_nfn.reset();
+    (void)f_nfn;
+
+    // Holder struct moved into bind_front + make_pair wrapping bind_front.
+    auto p_h = std::make_shared<std::vector<int>>(1, 20);
+    auto it_h = p_h->begin();
+    SharedHolder h{p_h};
+    auto keep_h = std::bind_front([](const SharedHolder& x) { return x.sp->size(); },
+                                  std::move(h));
+    p_h.reset();
+    (void)keep_h;
+
+    auto p_pr = std::make_shared<std::vector<int>>(1, 21);
+    auto it_pr = p_pr->begin();
+    auto pr = std::make_pair(std::bind_front(fn, std::move(p_pr)), 1);
+    (void)pr;
+
+    // Reassignment keeping the new owner alive.
+    auto p_re1 = std::make_shared<std::vector<int>>(1, 22);
+    auto p_re2 = std::make_shared<std::vector<int>>(1, 23);
+    auto it_re2 = p_re2->begin();
+    auto keep_re = std::bind_front(fn, p_re1);
+    keep_re = std::bind_front(fn, p_re2);
+    p_re2.reset();
+    (void)keep_re;
+
+    // Calling const std::bind with const-ref lambda preserves ownership.
+    auto p_c = std::make_shared<std::vector<int>>(1, 24);
+    auto it_c = p_c->begin();
+    const auto keep_c = std::bind(fn, p_c);
+    p_c.reset();
+    (void)keep_c();
+
+#if __cplusplus < 202302L
+    // Exercise std::function wrapping bind_front and const bind_front invocation in C++20.
+    auto p_f20 = std::make_shared<std::vector<int>>(1, 25);
+    auto it_f20 = p_f20->begin();
+    std::function<std::size_t()> f20 = std::bind_front(fn, p_f20);
+    p_f20.reset();
+    (void)f20;
+
+    auto p_c20 = std::make_shared<std::vector<int>>(1, 26);
+    auto it_c20 = p_c20->begin();
+    const auto keep_c20 = std::bind_front(fn, p_c20);
+    p_c20.reset();
+    (void)keep_c20();
+    return *it + *it_b + *it_bind + *it_lam + *it_not + *it_mv + *it_up + *it_nest + *it_cp +
+           *it_fn + *it_nfn + *it_h + *it_pr + *it_re2 + *it_c + *it_f20 + *it_c20;
+#else
+    return *it + *it_b + *it_bind + *it_lam + *it_not + *it_mv + *it_up + *it_nest + *it_cp +
+           *it_fn + *it_nfn + *it_h + *it_pr + *it_re2 + *it_c;
+#endif
+}
+
+#ifdef TEST_R55_REF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, std::ref(p));
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_CREF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, std::cref(p));
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_ADDR_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto* owner) { return (*owner)->size(); }, &p);
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_REF_LAMBDA_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([&p]() { return p->size(); });
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_WEAK_PTR_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::weak_ptr<std::vector<int>> wp = p;
+    auto keep = std::bind_front([](const auto&) { return 0; }, wp);
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_SCOPE_EXIT_SHARED_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    {
+        auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, p);
+        p.reset();
+        (void)keep;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_SCOPE_EXIT_UNIQUE_BAD
+int bad_case() {
+    auto up = std::make_unique<std::vector<int>>(1, 42);
+    auto it = up->begin();
+    {
+        auto keep = std::bind_front([](const auto& owner) { return owner->size(); },
+                                    std::move(up));
+        (void)keep;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_REASSIGN_BAD
+int bad_case() {
+    auto fn = [](const auto& owner) { return owner->size(); };
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto other = std::make_shared<std::vector<int>>(1, 99);
+    auto it = p->begin();
+    auto keep = std::bind_front(fn, p);
+    p.reset();
+    keep = std::bind_front(fn, other);
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_STD_FUNC_RESET_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<std::size_t()> f =
+        std::bind([](const auto& owner) { return owner->size(); }, p);
+    p.reset();
+    f = nullptr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_DISCARD_LVALUE_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    (void)std::bind_front([](const auto& owner) { return owner->size(); }, p);
+    p.reset();
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_DISCARD_MOVED_SHARED_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    (void)std::bind_front([](const auto& owner) { return owner->size(); }, std::move(p));
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_DISCARD_MOVED_UNIQUE_BAD
+int bad_case() {
+    auto up = std::make_unique<std::vector<int>>(1, 42);
+    auto it = up->begin();
+    (void)std::bind_front([](const auto& owner) { return owner->size(); }, std::move(up));
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_MOVED_OUT_KEEP_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, p);
+    {
+        auto keep2 = std::move(keep);
+        p.reset();
+        (void)keep2;
+    }
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_MUTATING_BIND_CALL_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::bind([](std::shared_ptr<std::vector<int>>& owner) { owner.reset(); }, p);
+    p.reset();
+    keep();
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_MUTATING_REF_LAMBDA_CALL_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto lam = [p]() mutable { p.reset(); };
+    auto keep = std::bind(std::ref(lam));
+    p.reset();
+    keep();
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_USE_AFTER_MOVE_BAD
+std::size_t bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto keep = std::bind_front([](const auto& owner) { return owner->size(); }, std::move(p));
+    (void)keep;
+    return p->size();
+}
+#endif
+
+#ifdef TEST_R55_C20_BIND_FRONT_FUNC_RESET_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::function<std::size_t()> f =
+        std::bind_front([](const auto& owner) { return owner->size(); }, p);
+    p.reset();
+    f = nullptr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R55_C20_BIND_FRONT_MUT_CALL_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep =
+        std::bind_front([](std::shared_ptr<std::vector<int>>& owner) { owner.reset(); }, p);
+    p.reset();
+    keep();
+    return *it;
+}
+#endif
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <functional>\n#include <memory>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        uam_msg = 'use of object after std::move'
+        cases_c23 = [
+            ('-DTEST_R55_REF_BAD', inv_msg),
+            ('-DTEST_R55_CREF_BAD', inv_msg),
+            ('-DTEST_R55_ADDR_BAD', inv_msg),
+            ('-DTEST_R55_REF_LAMBDA_BAD', inv_msg),
+            ('-DTEST_R55_WEAK_PTR_BAD', inv_msg),
+            ('-DTEST_R55_SCOPE_EXIT_SHARED_BAD', inv_msg),
+            ('-DTEST_R55_SCOPE_EXIT_UNIQUE_BAD', inv_msg),
+            ('-DTEST_R55_REASSIGN_BAD', inv_msg),
+            ('-DTEST_R55_STD_FUNC_RESET_BAD', inv_msg),
+            ('-DTEST_R55_DISCARD_LVALUE_BAD', inv_msg),
+            ('-DTEST_R55_DISCARD_MOVED_SHARED_BAD', inv_msg),
+            ('-DTEST_R55_DISCARD_MOVED_UNIQUE_BAD', inv_msg),
+            ('-DTEST_R55_MOVED_OUT_KEEP_BAD', inv_msg),
+            ('-DTEST_R55_MUTATING_BIND_CALL_BAD', inv_msg),
+            ('-DTEST_R55_MUTATING_REF_LAMBDA_CALL_BAD', inv_msg),
+            ('-DTEST_R55_USE_AFTER_MOVE_BAD', uam_msg),
+        ]
+        cases_c20 = [
+            ('-DTEST_R55_C20_BIND_FRONT_FUNC_RESET_BAD', inv_msg),
+            ('-DTEST_R55_C20_BIND_FRONT_MUT_CALL_BAD', inv_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, std='c++23', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            with self.subTest(stdlib=label, std='c++20', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define, expected_msg in cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+            for define, expected_msg in cases_c20:
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
                         define
                     )
                     self.assertIn('lifetime-ext=1', out)

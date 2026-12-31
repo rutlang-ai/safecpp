@@ -36,6 +36,7 @@
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23516,6 +23517,221 @@ int bad_addressof_elem_ptr_arith_invalidation(int i) {
 }
 
 }  // namespace r61_ptr_zero_index_normalization
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunevaluated-expression"
+#pragma clang diagnostic ignored "-Wpotentially-evaluated-expression"
+
+namespace r63_unevaluated_operands {
+
+struct Base {
+    int a = 1;
+    virtual ~Base() = default;
+};
+
+struct Derived : Base {
+    int b = 2;
+};
+
+struct PolyNoVirt {
+    virtual void ping() {}
+};
+
+struct Padded {
+    char c;
+    int x;
+};
+
+Base* pick_poly(int seed);
+
+// Exact Codex reproducer shape (noexcept operand on std::rand) and namespace-scope
+// unevaluated contexts must produce zero warnings.
+static_assert(noexcept(std::rand()) || !noexcept(std::rand()));
+static_assert(sizeof(std::rand()) > 0);
+static_assert(std::is_same_v<decltype(std::rand()), int>);
+
+using RandAlias = decltype(std::rand());
+typedef decltype(std::rand()) RandTypedef;
+
+void fn_with_noexcept_spec() noexcept(noexcept(std::rand()));
+void fn_with_decltype_param(decltype(std::rand()) x);
+auto fn_with_trailing_decltype() -> decltype(std::rand());
+auto fn_with_trailing_decltype_def() -> decltype(std::rand()) { return 0; }
+
+template <bool B = noexcept(std::rand())>
+struct NoexceptDefaultParam {};
+
+template <typename T = decltype(std::rand())>
+struct DecltypeDefaultParam {};
+
+template <typename T>
+concept RandReqConcept = requires(T) { std::rand(); };
+
+template <bool Enable>
+void templ_if_constexpr_inactive() {
+    if constexpr (Enable) {
+        (void)std::rand();
+    }
+}
+
+template <bool Enable>
+void templ_if_constexpr_active() {
+    if constexpr (Enable) {
+        (void)std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+    }
+}
+
+// C++20 lambdas inside unevaluated operands: nested unevaluated ops stay suppressed,
+// while callable lambda bodies are still checked.
+using SafeNestedUnevalLambda = decltype([]() { return sizeof(std::rand()); });
+using SafeUnevalCaptureLambda = decltype([x = std::rand()]() { return x; });
+using BadRandInDecltypeLambda = decltype([]() {
+    return std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+});
+using BadDeleteInDecltypeLambda = decltype([](PolyNoVirt* p) {
+    delete p;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+});
+
+void test_unevaluated_no_fp(bool flag, const int& cx, PolyNoVirt* poly_bad) {
+    Base b;
+    Derived d;
+    Padded p1{'a', 1};
+    Padded p2{'b', 2};
+    char buf[32] = {};
+
+    // Weak PRNG inside unevaluated operands must not warn.
+    bool n1 = noexcept(std::rand());
+    decltype(std::rand()) d1 = 0;
+    __typeof__(std::rand()) t1 = 0;
+    std::size_t s1 = sizeof(std::rand());
+    std::size_t a1 = alignof(decltype(std::rand()));
+    const std::type_info& ti1 = typeid(std::rand());
+    const std::type_info& ti2 = typeid(decltype(std::rand()));
+    bool r1 = requires { std::rand(); };
+    int cls = __builtin_classify_type(std::rand());
+
+    // Slicing inside unevaluated operands must not warn.
+    std::size_t s_slice1 = sizeof(Base(d));
+    std::size_t s_slice2 = sizeof(Base{d});
+    using SliceCondTy = decltype(Base(flag ? b : d));
+    bool n_slice1 = noexcept(b = d);
+    bool n_slice2 = noexcept(b.operator=(d));
+    bool r_slice = requires(Base& rb, Derived& rd) {
+        Base(rd);
+        rb = rd;
+    };
+
+    // Call-based checks (padding leak, identical memcpy, zero-len memset, scanf)
+    // inside unevaluated operands must not warn.
+    std::size_t s_pad = sizeof(std::memcpy(buf, &p1, sizeof(p1)));
+    bool n_pad = noexcept(std::memcmp(&p1, &p2, sizeof(p1)));
+    std::size_t s_same = sizeof(std::memcpy(buf, buf, sizeof(buf)));
+    bool n_zero = noexcept(std::memset(buf, 1, 0));
+    bool n_scanf = noexcept(std::scanf("%s", buf));
+
+    // Polymorphic non-virtual delete and const_cast inside unevaluated operands must not warn.
+    using DelTy = decltype(delete poly_bad);
+    bool n_del = noexcept(delete poly_bad);
+    bool r_del = requires(PolyNoVirt* p) { delete p; };
+    using CcTy = decltype(const_cast<int*>(&cx));
+    std::size_t s_cc = sizeof(const_cast<int*>(&cx));
+    bool n_cc = noexcept(const_cast<int*>(&cx));
+
+    // Discarded compile-time branches must not warn.
+    if constexpr (false) {
+        (void)std::rand();
+        auto dead_lam = []() { return std::rand(); };
+        (void)dead_lam();
+        Base dead_b = d;
+        (void)dead_b;
+    }
+    templ_if_constexpr_inactive<false>();
+
+    // Unselected _Generic and __builtin_choose_expr arms + controlling expr must not warn.
+    int g_safe = _Generic(std::rand(), int: 0, default: std::rand());
+    int c_safe = __builtin_choose_expr(1, 0, std::rand());
+
+    (void)n1;
+    (void)d1;
+    (void)t1;
+    (void)s1;
+    (void)a1;
+    (void)ti1;
+    (void)ti2;
+    (void)r1;
+    (void)cls;
+    (void)s_slice1;
+    (void)s_slice2;
+    (void)sizeof(SliceCondTy);
+    (void)n_slice1;
+    (void)n_slice2;
+    (void)r_slice;
+    (void)s_pad;
+    (void)n_pad;
+    (void)s_same;
+    (void)n_zero;
+    (void)n_scanf;
+    (void)sizeof(DelTy*);
+    (void)n_del;
+    (void)r_del;
+    (void)sizeof(CcTy);
+    (void)s_cc;
+    (void)n_cc;
+    (void)g_safe;
+    (void)c_safe;
+}
+
+void test_evaluated_controls_still_warn(bool flag, PolyNoVirt* poly_bad) {
+    Base b;
+    Derived d;
+    Padded p1{'a', 1};
+    char buf[32] = {};
+
+    // Normal evaluated call still warns.
+    int x = std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+    auto eval_cap_lam = [cap = std::rand()]() { return cap; };  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+
+    // Mixed decltype (unevaluated) + initializer (evaluated): warns once on initializer.
+    decltype(std::rand()) mixed = std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+
+    // Potentially-evaluated typeid on polymorphic glvalue still warns.
+    const std::type_info& ti_eval = typeid(*pick_poly(std::rand()));  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+
+    // Active if constexpr branch and init-statement still warn.
+    if constexpr (true) {
+        (void)std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+    }
+    if constexpr (false) {
+        (void)std::rand();
+    } else {
+        (void)std::rand();  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+    }
+    if constexpr (int init_r = std::rand(); false) {  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+        (void)init_r;
+    }
+    templ_if_constexpr_active<true>();
+
+    // Selected _Generic and __builtin_choose_expr arms still warn.
+    int g_bad = _Generic(0, int: std::rand(), default: 0);  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+    int c_bad = __builtin_choose_expr(1, std::rand(), 0);  // expected-warning {{call to weak PRNG; use a cryptographically secure RNG}}
+
+    // Other evaluated checks still warn.
+    Base sliced(flag ? b : d);  // expected-warning {{object slicing drops derived subobject when copying or assigning by value}}
+    std::memcpy(buf, &p1, sizeof(p1));  // expected-warning {{raw byte operation on struct with padding bytes may leak uninitialized memory}}
+    delete poly_bad;  // expected-warning {{deleting polymorphic object through class without virtual destructor}}
+
+    (void)x;
+    (void)eval_cap_lam;
+    (void)mixed;
+    (void)ti_eval;
+    (void)g_bad;
+    (void)c_bad;
+    (void)sliced;
+}
+
+}  // namespace r63_unevaluated_operands
+
+#pragma clang diagnostic pop
 
 
 

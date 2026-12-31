@@ -5249,9 +5249,27 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
     unsigned opt_default_expr_depth = 0;
     SourceLocation opt_diag_loc_override;
     SourceRange opt_diag_range_override;
+    unsigned unevaluated_depth = 0;
+
+    struct UnevaluatedScope {
+        unsigned& depth;
+        explicit UnevaluatedScope(unsigned& depth) : depth(depth) { ++depth; }
+        ~UnevaluatedScope() { --depth; }
+        UnevaluatedScope(const UnevaluatedScope&) = delete;
+        UnevaluatedScope& operator=(const UnevaluatedScope&) = delete;
+    };
+
+    struct EvaluatedScope {
+        unsigned& depth;
+        unsigned prev;
+        explicit EvaluatedScope(unsigned& depth) : depth(depth), prev(depth) { depth = 0; }
+        ~EvaluatedScope() { depth = prev; }
+        EvaluatedScope(const EvaluatedScope&) = delete;
+        EvaluatedScope& operator=(const EvaluatedScope&) = delete;
+    };
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
-        if (loc.isInvalid()) return;
+        if (unevaluated_depth > 0 || loc.isInvalid()) return;
         const auto& sm = context.getSourceManager();
         const SourceLocation exp_loc = sm.getExpansionLoc(loc);
         if (!safecpp_plugin::is_in_scope(context, checkout, exp_loc)) return;
@@ -17493,15 +17511,232 @@ public:
 
     bool shouldVisitTemplateInstantiations() const { return true; }
 
+    // Track unevaluated operand depth (sizeof/alignof, decltype, typeof, noexcept,
+    // requires, concepts, unevaluated typeid/builtins, expression traits, and
+    // unselected _Generic / __builtin_choose_expr / discarded if constexpr branches)
+    // so runtime safety diagnostics are suppressed for expressions that never execute,
+    // while C++20+ lambda call operator bodies inside unevaluated operands (e.g.,
+    // `using Deleter = decltype([](PolyBad* p) { delete p; });`) are still checked.
+    bool TraverseConceptDecl(ConceptDecl* decl) {
+        if (!decl) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseConceptDecl(decl);
+    }
+
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseCXXNoexceptExpr(expr);
+    }
+
+    bool TraverseRequiresExpr(RequiresExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseRequiresExpr(expr);
+    }
+
+    bool TraverseExpressionTraitExpr(ExpressionTraitExpr* expr) {
+        if (!expr) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseExpressionTraitExpr(expr);
+    }
+
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseDecltypeTypeLoc(
+            tl, traverse_qualifier);
+    }
+
+    bool TraverseDecltypeType(DecltypeType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseDecltypeType(
+            type, traverse_qualifier);
+    }
+
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseTypeOfExprTypeLoc(
+            tl, traverse_qualifier);
+    }
+
+    bool TraverseTypeOfExprType(TypeOfExprType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseTypeOfExprType(
+            type, traverse_qualifier);
+    }
+
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* expr) {
+        if (!expr) return true;
+        if (expr->getKind() == UETT_SizeOf) {
+            const QualType arg_ty =
+                expr->isArgumentType()
+                    ? expr->getArgumentType()
+                    : (expr->getArgumentExpr() ? expr->getArgumentExpr()->getType() : QualType());
+            if (!arg_ty.isNull() && !arg_ty->isDependentType() &&
+                arg_ty.getNonReferenceType()->isArrayType() &&
+                arg_ty->isVariablyModifiedType()) {
+                return RecursiveASTVisitor<ExtraSafetyGateVisitor>::
+                    TraverseUnaryExprOrTypeTraitExpr(expr);
+            }
+        }
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseUnaryExprOrTypeTraitExpr(expr);
+    }
+
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* expr) {
+        if (!expr) return true;
+        if (!expr->isTypeOperand() && expr->isPotentiallyEvaluated()) {
+            return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseCXXTypeidExpr(expr);
+        }
+        UnevaluatedScope scope(unevaluated_depth);
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseCXXTypeidExpr(expr);
+    }
+
+    bool TraverseCallExpr(CallExpr* call) {
+        if (!call) return true;
+        if (call->isUnevaluatedBuiltinCall(context)) {
+            UnevaluatedScope scope(unevaluated_depth);
+            return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseCallExpr(call);
+        }
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseCallExpr(call);
+    }
+
+    bool TraverseGenericSelectionExpr(GenericSelectionExpr* expr) {
+        if (!expr) return true;
+        {
+            UnevaluatedScope scope(unevaluated_depth);
+            if (expr->isExprPredicate()) {
+                if (!TraverseStmt(expr->getControllingExpr())) return false;
+            } else if (TypeSourceInfo* tsi = expr->getControllingType()) {
+                if (!TraverseTypeLoc(tsi->getTypeLoc())) return false;
+            }
+        }
+        for (const GenericSelectionExpr::Association assoc : expr->associations()) {
+            if (TypeSourceInfo* tsi = assoc.getTypeSourceInfo()) {
+                UnevaluatedScope scope(unevaluated_depth);
+                if (!TraverseTypeLoc(tsi->getTypeLoc())) return false;
+            }
+            if (!expr->isResultDependent() && assoc.isSelected()) {
+                if (!TraverseStmt(assoc.getAssociationExpr())) return false;
+            }
+        }
+        return true;
+    }
+
+    bool TraverseChooseExpr(ChooseExpr* expr) {
+        if (!expr) return true;
+        if (Expr* cond = expr->getCond()) {
+            if (!TraverseStmt(cond)) return false;
+        }
+        if (!expr->isConditionDependent()) {
+            if (Expr* chosen = expr->getChosenSubExpr()) {
+                if (!TraverseStmt(chosen)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool TraverseIfStmt(IfStmt* stmt) {
+        if (!stmt) return true;
+        if (stmt->isConstexpr()) {
+            if (stmt->getInit() && !TraverseStmt(stmt->getInit())) return false;
+            if (stmt->getConditionVariableDeclStmt() &&
+                !TraverseStmt(stmt->getConditionVariableDeclStmt())) {
+                return false;
+            }
+            if (stmt->getCond() && !TraverseStmt(stmt->getCond())) return false;
+            if (auto selected = stmt->getNondiscardedCase(context)) {
+                return !*selected || TraverseStmt(*selected);
+            }
+            // Dependent `if constexpr`: skip branches in the template pattern;
+            // concrete instantiations will traverse their non-discarded case.
+            return true;
+        }
+        return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseIfStmt(stmt);
+    }
+
+    // Keep lambda captures/init-captures in the enclosing (possibly unevaluated) context,
+    // while resetting unevaluated_depth for the lambda's call operator parameters, body,
+    // and generic specializations.
+    bool TraverseLambdaExpr(LambdaExpr* lambda) {
+        if (!lambda) return true;
+
+        for (unsigned i = 0, n = lambda->capture_size(); i != n; ++i) {
+            const LambdaCapture* capture = lambda->capture_begin() + i;
+            if (capture->isExplicit()) {
+                if (!TraverseLambdaCapture(lambda, capture, lambda->capture_init_begin()[i])) {
+                    return false;
+                }
+            }
+        }
+
+        if (TemplateParameterList* tpl = lambda->getTemplateParameterList()) {
+            for (NamedDecl* d : *tpl) {
+                if (!TraverseDecl(d)) return false;
+            }
+            if (Expr* req = tpl->getRequiresClause()) {
+                UnevaluatedScope scope(unevaluated_depth);
+                if (!TraverseStmt(req)) return false;
+            }
+        }
+
+        if (CXXMethodDecl* call_op = lambda->getCallOperator()) {
+            if (TypeSourceInfo* tsi = call_op->getTypeSourceInfo()) {
+                if (FunctionProtoTypeLoc proto =
+                        tsi->getTypeLoc().getAsAdjusted<FunctionProtoTypeLoc>()) {
+                    if (lambda->hasExplicitParameters()) {
+                        EvaluatedScope scope(unevaluated_depth);
+                        for (unsigned i = 0, n = proto.getNumParams(); i != n; ++i) {
+                            if (!TraverseDecl(proto.getParam(i))) return false;
+                        }
+                    }
+
+                    if (const FunctionProtoType* fpt = proto.getTypePtr()) {
+                        for (const QualType& exc : fpt->exceptions()) {
+                            if (!TraverseType(exc)) return false;
+                        }
+                        if (Expr* ne = fpt->getNoexceptExpr()) {
+                            if (!TraverseStmt(ne)) return false;
+                        }
+                    }
+
+                    if (lambda->hasExplicitResultType()) {
+                        if (!TraverseTypeLoc(proto.getReturnLoc())) return false;
+                    }
+                }
+            }
+        }
+
+        if (const Expr* trailing_req = lambda->getTrailingRequiresClause().ConstraintExpr) {
+            UnevaluatedScope scope(unevaluated_depth);
+            if (!TraverseStmt(const_cast<Expr*>(trailing_req))) return false;
+        }
+
+        {
+            EvaluatedScope scope(unevaluated_depth);
+            if (!WalkUpFromLambdaExpr(lambda)) return false;
+            if (Stmt* body = lambda->getBody()) {
+                if (!TraverseStmt(body)) return false;
+            }
+        }
+        return true;
+    }
+
     // Check 1: Ban const_cast.
     bool VisitCXXConstCastExpr(const CXXConstCastExpr* expr) {
-        if (!expr) return true;
+        if (unevaluated_depth > 0 || !expr) return true;
         report(expr->getOperatorLoc(), expr->getSourceRange(), kConstCast, kWarnConstCast);
         return true;
     }
 
     void check_slicing_construct(const CXXConstructExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return;
+        if (unevaluated_depth > 0 || !expr || expr->isTypeDependent() || expr->isValueDependent()) {
+            return;
+        }
         if (expr->getConstructionKind() != CXXConstructionKind::Complete) return;
 
         const CXXConstructorDecl* ctor = expr->getConstructor();
@@ -17547,6 +17782,7 @@ public:
 
     // Check 2a: Object slicing via copy/move constructor.
     bool VisitCXXConstructExpr(const CXXConstructExpr* expr) {
+        if (unevaluated_depth > 0) return true;
         check_slicing_construct(expr);
         return true;
     }
@@ -17554,7 +17790,9 @@ public:
     // Check 2a (aggregate/array init lists): RecursiveASTVisitor traverses only the syntactic
     // InitListExpr form, whereas element copy/move CXXConstructExprs live in the semantic form.
     bool VisitInitListExpr(const InitListExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !expr || expr->isTypeDependent() || expr->isValueDependent()) {
+            return true;
+        }
         const InitListExpr* sem = expr->getSemanticForm();
         if (!sem || sem == expr) return true;
         for (const Expr* elem : sem->inits()) {
@@ -17565,7 +17803,9 @@ public:
 
     // Check 2b: Object slicing via copy/move assignment operator (`b = d`).
     bool VisitCXXOperatorCallExpr(const CXXOperatorCallExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !expr || expr->isTypeDependent() || expr->isValueDependent()) {
+            return true;
+        }
         if (expr->getOperator() != OO_Equal || expr->getNumArgs() < 2) return true;
 
         const auto* method = dyn_cast_or_null<CXXMethodDecl>(expr->getDirectCallee());
@@ -17586,7 +17826,9 @@ public:
 
     // Check 2c: Object slicing via explicit assignment call (`b.operator=(d)`).
     bool VisitCXXMemberCallExpr(const CXXMemberCallExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !expr || expr->isTypeDependent() || expr->isValueDependent()) {
+            return true;
+        }
         if (expr->getNumArgs() < 1) return true;
 
         const CXXMethodDecl* method = expr->getMethodDecl();
@@ -17604,7 +17846,9 @@ public:
 
     // Check 3: Deleting polymorphic object through class without virtual destructor.
     bool VisitCXXDeleteExpr(const CXXDeleteExpr* expr) {
-        if (!expr || expr->isTypeDependent() || expr->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !expr || expr->isTypeDependent() || expr->isValueDependent()) {
+            return true;
+        }
         const QualType destroyed_ty = expr->getDestroyedType();
         if (destroyed_ty.isNull() || destroyed_ty->isDependentType()) return true;
 
@@ -17627,7 +17871,9 @@ public:
 
     // Checks 4, 5, 7, 9b: Call-based checks.
     bool VisitCallExpr(const CallExpr* call) {
-        if (!call || call->isTypeDependent() || call->isValueDependent()) return true;
+        if (unevaluated_depth > 0 || !call || call->isTypeDependent() || call->isValueDependent()) {
+            return true;
+        }
         const FunctionDecl* fn = call->getDirectCallee();
         if (!fn) return true;
 
@@ -17740,7 +17986,7 @@ public:
 
     // Check 6 (functions/methods) + Checks 8 & 9a (CFG per function).
     bool VisitFunctionDecl(const FunctionDecl* decl) {
-        if (!decl) return true;
+        if (unevaluated_depth > 0 || !decl) return true;
         if (!decl->isImplicit() && decl->isVariadic() && decl->doesThisDeclarationHaveABody() &&
             !is_safecpp_internal_trap(decl)) {
             bool is_lambda_op = false;

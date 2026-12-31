@@ -710,11 +710,21 @@ struct [[clang::annotate("safecpp.allow_view_field")]] array {
     using value_type = T;
     using iterator = T*;
     using const_iterator = const T*;
+    using reverse_iterator = TestIterator<T>;
+    using const_reverse_iterator = TestIterator<const T>;
 
     constexpr T* begin() noexcept { return elems_; }
     constexpr const T* begin() const noexcept { return elems_; }
     constexpr T* end() noexcept { return elems_ + N; }
     constexpr const T* end() const noexcept { return elems_ + N; }
+    constexpr reverse_iterator rbegin() noexcept { return reverse_iterator{elems_}; }
+    constexpr const_reverse_iterator crbegin() const noexcept {
+        return const_reverse_iterator{elems_};
+    }
+    constexpr reverse_iterator rend() noexcept { return reverse_iterator{elems_}; }
+    constexpr const_reverse_iterator crend() const noexcept {
+        return const_reverse_iterator{elems_};
+    }
     constexpr T* data() noexcept { return elems_; }
     constexpr const T* data() const noexcept { return elems_; }
     constexpr T& operator[](size_t i) noexcept { return elems_[i]; }
@@ -2938,6 +2948,38 @@ struct __move_fn {
     }
 };
 inline constexpr __move_fn move{};
+
+struct __move_backward_fn {
+    template <typename I1, typename S1, typename I2>
+    in_out_result<I1, I2> operator()(I1 first, S1, I2 result) const {
+        return {first, result};
+    }
+    template <typename R, typename I2>
+    auto operator()(R&& r, I2 result) const {
+        return in_out_result<decltype(r.begin()), I2>{r.begin(), result};
+    }
+};
+inline constexpr __move_backward_fn move_backward{};
+
+struct __uninitialized_move_fn {
+    template <typename I, typename S, typename O, typename OS>
+    in_out_result<I, O> operator()(I first, S, O out_first, OS) const {
+        return {first, out_first};
+    }
+    template <typename R1, typename R2>
+    auto operator()(R1&& r1, R2&& r2) const {
+        return in_out_result<decltype(r1.begin()), decltype(r2.begin())>{r1.begin(), r2.begin()};
+    }
+};
+inline constexpr __uninitialized_move_fn uninitialized_move{};
+
+struct __uninitialized_move_n_fn {
+    template <typename I, typename O, typename OS>
+    in_out_result<I, O> operator()(I first, size_t, O out_first, OS) const {
+        return {first, out_first};
+    }
+};
+inline constexpr __uninitialized_move_n_fn uninitialized_move_n{};
 
 struct __for_each_fn {
     template <typename R, typename F>
@@ -23696,6 +23738,262 @@ int ok_r52_clean_permutations_and_reinit() {
     auto t4 = std::move(dst[0]);
     (void)std::copy(src.begin(), src.end(), dst.begin());
     acc += *dst[0] + *dst[1];
+
+    return acc;
+}
+
+// ============================================================================
+// Round-53 tests: Reverse-iterator move/copy/swap_ranges exact mapping &
+// sound conservative fallback for non-exact moving sources
+// ============================================================================
+
+// Exact Codex reproducer (IC_kwDOWaTJHM8AAAAB6yQ02A):
+// std::move(src.rbegin(), src.rend(), dst.begin()) moves src[1] -> dst[0], src[0] -> dst[1].
+int bad_r53_codex_reverse_move_src0() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    (void)std::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[0]; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r53_codex_reverse_move_src1() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    (void)std::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[1]; // expected-warning {{use of object after std::move}}
+}
+
+int bad_r53_reverse_move_partial_and_variants() {
+    int acc = 0;
+
+    // Partial reverse move [rbegin(), rbegin() + 1) moves ONLY src[1] -> dst[0]; src[0] stays valid.
+    std::array<std::unique_ptr<int>, 2> psrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> pdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    (void)std::move(psrc.rbegin(), psrc.rbegin() + 1, pdst.begin());
+    acc += *psrc[0] + *pdst[0] + *pdst[1];
+    acc += *psrc[1]; // expected-warning {{use of object after std::move}}
+
+    // std::move(src.rbegin(), src.rend(), dst.rbegin()) transfers src[0] -> dst[0], src[1] -> dst[1].
+    std::array<std::unique_ptr<int>, 2> rdst_src = {std::make_unique<int>(1),
+                                                    std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    auto t_r0 = std::move(rdst_src[0]);
+    (void)std::move(rdst_src.rbegin(), rdst_src.rend(), rdst.rbegin());
+    acc += *rdst[1];
+    acc += *rdst[0]; // expected-warning {{use of object after std::move}}
+    acc += *rdst_src[1]; // expected-warning {{use of object after std::move}}
+
+    // Forward src -> reverse dst: src[0] (moved) -> dst[1], src[1] (valid) -> dst[0].
+    std::array<std::unique_ptr<int>, 2> f2r_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> f2r_dst = {std::make_unique<int>(3),
+                                                   std::make_unique<int>(4)};
+    auto t_f0 = std::move(f2r_src[0]);
+    (void)std::move(f2r_src.begin(), f2r_src.end(), f2r_dst.rbegin());
+    acc += *f2r_dst[0];
+    acc += *f2r_dst[1]; // expected-warning {{use of object after std::move}}
+
+    // Propagating pre-moved src[0] through reverse move into dst[1] (dst[0] stays valid!).
+    std::array<std::unique_ptr<int>, 2> prop_src = {std::make_unique<int>(1),
+                                                    std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> prop_dst = {std::make_unique<int>(3),
+                                                    std::make_unique<int>(4)};
+    auto t_p0 = std::move(prop_src[0]);
+    (void)std::move(prop_src.rbegin(), prop_src.rend(), prop_dst.begin());
+    acc += *prop_dst[0];
+    acc += *prop_dst[1]; // expected-warning {{use of object after std::move}}
+
+    // std::move_backward(src.rbegin(), src.rend(), dst.end()): src[1] -> dst[0], src[0] -> dst[1].
+    std::array<std::unique_ptr<int>, 2> mb_src = {std::make_unique<int>(1),
+                                                  std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mb_dst = {std::make_unique<int>(3),
+                                                  std::make_unique<int>(4)};
+    auto t_mb0 = std::move(mb_src[0]);
+    (void)std::move_backward(mb_src.rbegin(), mb_src.rend(), mb_dst.end());
+    acc += *mb_dst[0];
+    acc += *mb_dst[1]; // expected-warning {{use of object after std::move}}
+    acc += *mb_src[1]; // expected-warning {{use of object after std::move}}
+
+    // std::move_backward(src.rbegin(), src.rend(), dst.rend()): src[1] -> dst[1], src[0] -> dst[0].
+    std::array<std::unique_ptr<int>, 2> mbr_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mbr_dst = {std::make_unique<int>(3),
+                                                   std::make_unique<int>(4)};
+    auto t_mbr0 = std::move(mbr_src[0]);
+    (void)std::move_backward(mbr_src.rbegin(), mbr_src.rend(), mbr_dst.rend());
+    acc += *mbr_dst[1];
+    acc += *mbr_dst[0]; // expected-warning {{use of object after std::move}}
+
+    // std::copy with std::make_move_iterator(src.rbegin()), partial [rbegin, rbegin+1).
+    std::array<std::unique_ptr<int>, 2> mi_src = {std::make_unique<int>(1),
+                                                  std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mi_dst = {std::make_unique<int>(3),
+                                                  std::make_unique<int>(4)};
+    (void)std::copy(std::make_move_iterator(mi_src.rbegin()),
+                    std::make_move_iterator(mi_src.rbegin() + 1), mi_dst.begin());
+    acc += *mi_src[0] + *mi_dst[0];
+    acc += *mi_src[1]; // expected-warning {{use of object after std::move}}
+
+    // std::make_reverse_iterator(src.end()), std::make_reverse_iterator(src.begin()).
+    std::array<std::unique_ptr<int>, 2> mri_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mri_dst;
+    (void)std::move(std::make_reverse_iterator(mri_src.end()),
+                    std::make_reverse_iterator(mri_src.begin()), mri_dst.begin());
+    acc += *mri_dst[0] + *mri_dst[1];
+    acc += *mri_src[0]; // expected-warning {{use of object after std::move}}
+
+    // std::ranges::move(src.rbegin(), src.rend(), dst.begin()).
+    std::array<std::unique_ptr<int>, 2> rm_src = {std::make_unique<int>(1),
+                                                  std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rm_dst;
+    (void)std::ranges::move(rm_src.rbegin(), rm_src.rend(), rm_dst.begin());
+    acc += *rm_dst[0] + *rm_dst[1];
+    acc += *rm_src[0]; // expected-warning {{use of object after std::move}}
+
+    // std::ranges::move_backward(src.rbegin(), src.rend(), dst.end()).
+    std::array<std::unique_ptr<int>, 2> rmb_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rmb_dst;
+    (void)std::ranges::move_backward(rmb_src.rbegin(), rmb_src.rend(), rmb_dst.end());
+    acc += *rmb_dst[0] + *rmb_dst[1];
+    acc += *rmb_src[0]; // expected-warning {{use of object after std::move}}
+
+    // std::ranges::uninitialized_move & uninitialized_move_n with reverse iterators.
+    std::array<std::unique_ptr<int>, 2> rum_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rum_dst;
+    (void)std::ranges::uninitialized_move(rum_src.rbegin(), rum_src.rend(), rum_dst.begin(),
+                                          rum_dst.end());
+    acc += *rum_dst[0] + *rum_dst[1];
+    acc += *rum_src[0]; // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> rumn_src = {std::make_unique<int>(1),
+                                                    std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rumn_dst;
+    (void)std::ranges::uninitialized_move_n(rumn_src.rbegin(), 1, rumn_dst.begin(), rumn_dst.end());
+    acc += *rumn_src[0] + *rumn_dst[0];
+    acc += *rumn_src[1]; // expected-warning {{use of object after std::move}}
+
+    // std::uninitialized_move_n(src.rbegin(), 1, dst.begin()): only src[1] moved.
+    std::array<std::unique_ptr<int>, 2> umn_src = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> umn_dst;
+    (void)std::uninitialized_move_n(umn_src.rbegin(), 1, umn_dst.begin());
+    acc += *umn_src[0] + *umn_dst[0];
+    acc += *umn_src[1]; // expected-warning {{use of object after std::move}}
+
+    // Exact-size local vector partial reverse move: v[1] moved, v[0] stays valid.
+    std::vector<std::unique_ptr<int>> ev_src;
+    ev_src.push_back(std::make_unique<int>(1));
+    ev_src.push_back(std::make_unique<int>(2));
+    std::vector<std::unique_ptr<int>> ev_dst(2);
+    (void)std::move(ev_src.rbegin(), ev_src.rbegin() + 1, ev_dst.begin());
+    acc += *ev_src[0];
+    acc += *ev_src[1]; // expected-warning {{use of object after std::move}}
+
+    // Moving a whole vector and subscript-assigning still warns on the moved vector itself.
+    std::vector<std::unique_ptr<int>> wmv;
+    wmv.push_back(std::make_unique<int>(1));
+    auto wmv2 = std::move(wmv);
+    wmv[0] = std::make_unique<int>(2); // expected-warning {{use of object after std::move}}
+    (void)wmv2;
+
+    // std::swap_ranges(a.rbegin(), a.rend(), b.begin()): a[1] <-> b[0], a[0] <-> b[1].
+    std::array<std::unique_ptr<int>, 2> swa = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> swb = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t_sw0 = std::move(swa[0]);
+    (void)std::swap_ranges(swa.rbegin(), swa.rend(), swb.begin());
+    acc += *swa[0] + *swa[1] + *swb[0];
+    acc += *swb[1]; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+int bad_r53_non_exact_fallback_vector_and_dynamic_offset(int n, int i) {
+    int acc = 0;
+
+    // Runtime-sized std::vector<std::unique_ptr<int>> with rbegin()/rend(): fallback marks MaybeMoved.
+    std::vector<std::unique_ptr<int>> vsrc(static_cast<std::size_t>(n));
+    std::vector<std::unique_ptr<int>> vdst(static_cast<std::size_t>(n));
+    (void)std::move(vsrc.rbegin(), vsrc.rend(), vdst.begin());
+    acc += *vsrc[0]; // expected-warning {{use of object after std::move}}
+
+    // Dynamic offset on std::array: fallback marks MaybeMoved.
+    std::array<std::unique_ptr<int>, 2> dsrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> ddst;
+    (void)std::move(dsrc.begin() + i, dsrc.end(), ddst.begin());
+    acc += *dsrc[0]; // expected-warning {{use of object after std::move}}
+
+    // Stored reverse iterator on std::array: fallback marks MaybeMoved.
+    std::array<std::unique_ptr<int>, 2> ssrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> sdst;
+    auto rit = ssrc.rbegin();
+    (void)std::move(rit, ssrc.rend(), sdst.begin());
+    acc += *ssrc[0]; // expected-warning {{use of object after std::move}}
+
+    // Dynamic offset on std::vector: fallback marks MaybeMoved.
+    std::vector<std::unique_ptr<int>> vdyn;
+    vdyn.push_back(std::make_unique<int>(1));
+    vdyn.push_back(std::make_unique<int>(2));
+    std::vector<std::unique_ptr<int>> vdyn_dst(2);
+    (void)std::move(vdyn.begin() + i, vdyn.end(), vdyn_dst.begin());
+    acc += *vdyn[0]; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+int ok_r53_reverse_move_clean_controls(int n, int i) {
+    int acc = 0;
+
+    // Non-moving std::copy(rbegin, rend, dst.begin()) leaves src valid.
+    std::array<std::shared_ptr<int>, 2> csrc = {std::make_shared<int>(1),
+                                                std::make_shared<int>(2)};
+    std::array<std::shared_ptr<int>, 2> cdst;
+    (void)std::copy(csrc.rbegin(), csrc.rend(), cdst.begin());
+    acc += *csrc[0] + *csrc[1] + *cdst[0] + *cdst[1];
+
+    // Provably empty reverse ranges leave src valid.
+    std::array<std::unique_ptr<int>, 2> esrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> edst;
+    (void)std::move(esrc.rbegin(), esrc.rbegin(), edst.begin());
+    (void)std::move(esrc.rend(), esrc.rend(), edst.begin());
+    (void)std::uninitialized_move_n(esrc.rbegin(), 0, edst.begin());
+    acc += *esrc[0] + *esrc[1];
+
+    // Destination overwritten by valid moved-in elements is clean.
+    std::array<std::unique_ptr<int>, 2> msrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    auto t0 = std::move(mdst[0]);
+    (void)std::move(msrc.rbegin(), msrc.rend(), mdst.begin());
+    acc += *mdst[0] + *mdst[1];
+
+    // Re-initializing moved-from element after reverse move is clean.
+    msrc[0] = std::make_unique<int>(9);
+    acc += *msrc[0];
+
+    // Runtime-sized vector: re-init single element, clear(), or erase() after move is clean.
+    std::vector<std::unique_ptr<int>> v1(static_cast<std::size_t>(n));
+    std::vector<std::unique_ptr<int>> vdst(static_cast<std::size_t>(n));
+    (void)std::move(v1.rbegin(), v1.rend(), vdst.begin());
+    v1[0] = std::make_unique<int>(7);
+    acc += *v1[0];
+    v1.clear();
+    v1.push_back(std::make_unique<int>(8));
+    acc += *v1[0];
+
+    std::vector<std::unique_ptr<int>> v2(static_cast<std::size_t>(n));
+    (void)std::move(v2.begin() + i, v2.end(), vdst.begin());
+    v2.erase(v2.begin() + i, v2.end());
+    acc += *v2[0];
 
     return acc;
 }

@@ -9350,6 +9350,330 @@ int ok_r52_controls() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_real_stl_reverse_move_ranges(self):
+        src = self.root / 'reverse_move_ranges_stl.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <iterator>
+#include <memory>
+#include <ranges>
+#include <utility>
+#include <vector>
+
+#ifdef TEST_CODEX_R53_REV_MOVE_SRC0_BAD
+int bad_codex_rev_move_src0() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_CODEX_R53_REV_MOVE_SRC1_BAD
+int bad_codex_rev_move_src1() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[1];
+}
+#endif
+
+#ifdef TEST_R53_PARTIAL_REV_MOVE_BAD
+int bad_partial_rev_move() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move(src.rbegin(), src.rbegin() + 1, dst.begin());
+    return *src[1];
+}
+#endif
+
+#ifdef TEST_R53_REV_MOVE_PROPAGATES_MOVED_DST1_BAD
+int bad_rev_move_propagates_moved() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    auto taken = std::move(src[0]);
+    std::move(src.rbegin(), src.rend(), dst.begin());
+    return *dst[0] + *dst[1];
+}
+#endif
+
+#ifdef TEST_R53_REV_SRC_REV_DST_BAD
+int bad_rev_src_rev_dst() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    auto taken = std::move(src[0]);
+    std::move(src.rbegin(), src.rend(), dst.rbegin());
+    return *dst[1] + *dst[0];
+}
+#endif
+
+#ifdef TEST_R53_MOVE_BACKWARD_REV_BAD
+int bad_move_backward_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move_backward(src.rbegin(), src.rend(), dst.end());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_MAKE_MOVE_ITER_REV_BAD
+int bad_make_move_iter_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::copy(std::make_move_iterator(src.rbegin()), std::make_move_iterator(src.rend()),
+              dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_MAKE_REV_ITER_BAD
+int bad_make_rev_iter() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move(std::make_reverse_iterator(src.end()), std::make_reverse_iterator(src.begin()),
+              dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_RANGES_MOVE_REV_BAD
+int bad_ranges_move_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::ranges::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_RANGES_MOVE_BACKWARD_REV_BAD
+int bad_ranges_move_backward_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::ranges::move_backward(src.rbegin(), src.rend(), dst.end());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_RANGES_UNINIT_MOVE_REV_BAD
+int bad_ranges_uninit_move_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::ranges::uninitialized_move(src.rbegin(), src.rend(), dst.begin(), dst.end());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_RANGES_UNINIT_MOVE_N_REV_BAD
+int bad_ranges_uninit_move_n_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::ranges::uninitialized_move_n(src.rbegin(), 1, dst.begin(), dst.end());
+    return *src[1];
+}
+#endif
+
+#ifdef TEST_R53_CARR_RBEGIN_MOVE_BAD
+int bad_carr_rbegin_move() {
+    std::unique_ptr<int> src[2] = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::unique_ptr<int> dst[2];
+    std::move(std::rbegin(src), std::rend(src), dst);
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_EXACT_VEC_PARTIAL_REV_MOVE_BAD
+int bad_exact_vec_partial_rev_move() {
+    std::vector<std::unique_ptr<int>> src;
+    src.push_back(std::make_unique<int>(1));
+    src.push_back(std::make_unique<int>(2));
+    std::vector<std::unique_ptr<int>> dst(2);
+    std::move(src.rbegin(), src.rbegin() + 1, dst.begin());
+    return *src[0] + *src[1];
+}
+#endif
+
+#ifdef TEST_R53_WHOLE_MOVED_VEC_SUBSCRIPT_ASSIGN_BAD
+void bad_whole_moved_vec_subscript_assign() {
+    std::vector<std::unique_ptr<int>> v;
+    v.push_back(std::make_unique<int>(1));
+    auto v2 = std::move(v);
+    v[0] = std::make_unique<int>(2);
+    (void)v2;
+}
+#endif
+
+#ifdef TEST_R53_UNINIT_MOVE_N_REV_BAD
+int bad_uninit_move_n_rev() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::uninitialized_move_n(src.rbegin(), 1, dst.begin());
+    return *src[1];
+}
+#endif
+
+#ifdef TEST_R53_SWAP_RANGES_REV_BAD
+int bad_swap_ranges_rev() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> b = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto taken = std::move(a[0]);
+    std::swap_ranges(a.rbegin(), a.rend(), b.begin());
+    return *a[0] + *a[1] + *b[0] + *b[1];
+}
+#endif
+
+#ifdef TEST_R53_RUNTIME_VEC_REV_MOVE_BAD
+int bad_runtime_vec_rev_move(std::size_t n) {
+    std::vector<std::unique_ptr<int>> src(n);
+    std::vector<std::unique_ptr<int>> dst(n);
+    std::move(src.rbegin(), src.rend(), dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_DYNAMIC_OFFSET_MOVE_BAD
+int bad_dynamic_offset_move(std::ptrdiff_t i) {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::move(src.begin() + i, src.end(), dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R53_STORED_REV_ITER_MOVE_BAD
+int bad_stored_rev_iter_move() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    auto it = src.rbegin();
+    std::move(it, src.rend(), dst.begin());
+    return *src[0];
+}
+#endif
+
+int ok_r53_clean_controls(std::size_t n, std::ptrdiff_t i) {
+    int acc = 0;
+
+    // Partial reverse move leaves untouched src[0] valid.
+    std::array<std::unique_ptr<int>, 2> psrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> pdst;
+    std::move(psrc.rbegin(), psrc.rbegin() + 1, pdst.begin());
+    acc += *psrc[0] + *pdst[0];
+
+    // Partial reverse copy with make_move_iterator leaves untouched src[0] valid.
+    std::array<std::unique_ptr<int>, 2> msrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mdst;
+    std::copy(std::make_move_iterator(msrc.rbegin()),
+              std::make_move_iterator(msrc.rbegin() + 1), mdst.begin());
+    acc += *msrc[0] + *mdst[0];
+
+    // Non-moving std::copy(rbegin, rend, dst.begin()) leaves src valid.
+    std::array<std::shared_ptr<int>, 2> csrc = {std::make_shared<int>(1),
+                                                std::make_shared<int>(2)};
+    std::array<std::shared_ptr<int>, 2> cdst;
+    std::copy(csrc.rbegin(), csrc.rend(), cdst.begin());
+    acc += *csrc[0] + *csrc[1] + *cdst[0] + *cdst[1];
+
+    // Provably empty reverse ranges leave src valid.
+    std::array<std::unique_ptr<int>, 2> esrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> edst;
+    std::move(esrc.rbegin(), esrc.rbegin(), edst.begin());
+    std::move(esrc.rend(), esrc.rend(), edst.begin());
+    std::uninitialized_move_n(esrc.rbegin(), 0, edst.begin());
+    acc += *esrc[0] + *esrc[1];
+
+    // Destination overwritten by valid moved-in elements and re-initialized src[0] are clean.
+    std::array<std::unique_ptr<int>, 2> rsrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    auto t0 = std::move(rdst[0]);
+    std::move(rsrc.rbegin(), rsrc.rend(), rdst.begin());
+    acc += *rdst[0] + *rdst[1];
+    rsrc[0] = std::make_unique<int>(9);
+    acc += *rsrc[0];
+
+    // Propagated valid slot dst[0] stays clean when only src[0] was pre-moved.
+    std::array<std::unique_ptr<int>, 2> bsrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> bdst;
+    auto t1 = std::move(bsrc[0]);
+    std::move(bsrc.rbegin(), bsrc.rend(), bdst.begin());
+    acc += *bdst[0];
+
+    // Runtime-sized vector: re-init, clear(), and erase() after move are clean.
+    std::vector<std::unique_ptr<int>> v1(n);
+    std::vector<std::unique_ptr<int>> vdst(n);
+    std::move(v1.rbegin(), v1.rend(), vdst.begin());
+    v1[0] = std::make_unique<int>(5);
+    acc += *v1[0];
+    v1.clear();
+    v1.push_back(std::make_unique<int>(6));
+    acc += *v1[0];
+
+    std::vector<std::unique_ptr<int>> v2(n);
+    std::move(v2.begin() + i, v2.end(), vdst.begin());
+    v2.erase(v2.begin() + i, v2.end());
+    acc += *v2[0];
+
+    // Exact-size local vector partial reverse move leaves untouched v3[0] valid.
+    std::vector<std::unique_ptr<int>> v3;
+    v3.push_back(std::make_unique<int>(1));
+    v3.push_back(std::make_unique<int>(2));
+    std::vector<std::unique_ptr<int>> v3_dst(2);
+    std::move(v3.rbegin(), v3.rbegin() + 1, v3_dst.begin());
+    acc += *v3[0];
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <array>\n#include <iterator>\n#include <memory>\n#include <ranges>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        uam_msg = 'use of object after std::move'
+        cases = [
+            '-DTEST_CODEX_R53_REV_MOVE_SRC0_BAD',
+            '-DTEST_CODEX_R53_REV_MOVE_SRC1_BAD',
+            '-DTEST_R53_PARTIAL_REV_MOVE_BAD',
+            '-DTEST_R53_REV_MOVE_PROPAGATES_MOVED_DST1_BAD',
+            '-DTEST_R53_REV_SRC_REV_DST_BAD',
+            '-DTEST_R53_MOVE_BACKWARD_REV_BAD',
+            '-DTEST_R53_MAKE_MOVE_ITER_REV_BAD',
+            '-DTEST_R53_MAKE_REV_ITER_BAD',
+            '-DTEST_R53_RANGES_MOVE_REV_BAD',
+            '-DTEST_R53_RANGES_MOVE_BACKWARD_REV_BAD',
+            '-DTEST_R53_RANGES_UNINIT_MOVE_REV_BAD',
+            '-DTEST_R53_RANGES_UNINIT_MOVE_N_REV_BAD',
+            '-DTEST_R53_CARR_RBEGIN_MOVE_BAD',
+            '-DTEST_R53_EXACT_VEC_PARTIAL_REV_MOVE_BAD',
+            '-DTEST_R53_WHOLE_MOVED_VEC_SUBSCRIPT_ASSIGN_BAD',
+            '-DTEST_R53_UNINIT_MOVE_N_REV_BAD',
+            '-DTEST_R53_SWAP_RANGES_REV_BAD',
+            '-DTEST_R53_RUNTIME_VEC_REV_MOVE_BAD',
+            '-DTEST_R53_DYNAMIC_OFFSET_MOVE_BAD',
+            '-DTEST_R53_STORED_REV_ITER_MOVE_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(uam_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -728,6 +728,13 @@ bool is_std_move_iterator_type(QualType qt) {
     return rd && rd->isInStdNamespace() && rd->getIdentifier() && rd->getName() == "move_iterator";
 }
 
+bool is_std_reverse_iterator_type(QualType qt) {
+    if (qt.isNull()) return false;
+    const CXXRecordDecl* rd = qt.getNonReferenceType().getCanonicalType()->getAsCXXRecordDecl();
+    return rd && rd->isInStdNamespace() && rd->getIdentifier() &&
+           rd->getName() == "reverse_iterator";
+}
+
 bool is_std_function_expr(const Expr* e, bool is_arrow = false) {
     if (!e) return false;
     QualType ty = is_arrow ? extract_deref_element_type(e->getType())
@@ -3107,6 +3114,21 @@ struct CfgState {
             subobject_move_states.end());
     }
 
+    // Clear only descendant element/subobject move states under `cks` (leaving whole-object
+    // move state intact; used when a dynamic sequence container erases/resizes/shifts elements).
+    void clear_descendant_subobject_move_states(const ContainerKeyList& cks) {
+        if (cks.empty() || subobject_move_states.empty()) return;
+        subobject_move_states.erase(
+            std::remove_if(subobject_move_states.begin(), subobject_move_states.end(),
+                           [&](const std::pair<ContainerKey, MoveState>& entry) {
+                               for (const ContainerKey& ck : cks) {
+                                   if (is_strict_key_prefix_of(ck, entry.first)) return true;
+                               }
+                               return false;
+                           }),
+            subobject_move_states.end());
+    }
+
     void invalidate_container(const ContainerKey& ck,
                               InvalidationKind kind = InvalidationKind::All,
                               unsigned min_descendant_depth = 1) {
@@ -4369,6 +4391,22 @@ private:
         return false;
     }
 
+    bool is_trackable_sequence_element_type(QualType parent_ty, QualType& out_elem_ty) const {
+        if (parent_ty.isNull()) return false;
+        parent_ty = parent_ty.getNonReferenceType().getCanonicalType();
+        const CXXRecordDecl* rd = parent_ty->getAsCXXRecordDecl();
+        if (!is_std_sequence_container_record(rd)) return false;
+        const auto* cts = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+        if (!cts) return false;
+        const TemplateArgumentList& ctargs = cts->getTemplateArgs();
+        if (ctargs.size() >= 1 && ctargs[0].getKind() == TemplateArgument::Type) {
+            out_elem_ty = ctargs[0].getAsType().getCanonicalType();
+            return !out_elem_ty.isNull() && !out_elem_ty->isReferenceType() &&
+                   !out_elem_ty->isPointerType();
+        }
+        return false;
+    }
+
     bool is_trackable_movable_key(const ContainerKey& ck) const {
         if (!ck.base) return false;
         if (ck.is_plain_var()) {
@@ -4412,7 +4450,10 @@ private:
             } else if (step.kind == ContainerStep::Kind::ConstIndex) {
                 if (step.is_indirect) return false;
                 QualType next_ty;
-                if (!is_fixed_layout_element_type(cur_ty, step.index, next_ty)) return false;
+                if (!is_fixed_layout_element_type(cur_ty, step.index, next_ty) &&
+                    !is_trackable_sequence_element_type(cur_ty, next_ty)) {
+                    return false;
+                }
                 cur_ty = next_ty;
             } else {
                 return false;
@@ -21753,6 +21794,19 @@ private:
         if (const auto* fcast = dyn_cast<CXXFunctionalCastExpr>(e)) {
             return extract_direct_iter_container_base(fcast->getSubExpr(), depth + 1);
         }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (cd && ctor->getNumArgs() == 1) {
+                const CXXRecordDecl* prd = cd->getParent();
+                const bool is_adapter_ctor =
+                    prd && prd->isInStdNamespace() && prd->getIdentifier() &&
+                    (prd->getName() == "reverse_iterator" || prd->getName() == "move_iterator");
+                if (cd->isCopyOrMoveConstructor() || is_adapter_ctor) {
+                    return extract_direct_iter_container_base(ctor->getArg(0), depth + 1);
+                }
+            }
+            return nullptr;
+        }
         if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
             if (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub) {
                 if (const Expr* b = extract_direct_iter_container_base(bo->getLHS(), depth + 1)) {
@@ -21779,12 +21833,26 @@ private:
             }
             return nullptr;
         }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = mcall->getMethodDecl();
+            const Expr* obj = mcall->getImplicitObjectArgument();
+            if (md && obj && md->getIdentifier() && md->getName() == "base" &&
+                mcall->getNumArgs() == 0 &&
+                (is_std_reverse_iterator_type(obj->getType()) ||
+                 is_std_move_iterator_type(obj->getType()))) {
+                return extract_direct_iter_container_base(obj, depth + 1);
+            }
+            return nullptr;
+        }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (call->getNumArgs() == 1 && is_std_identity_ref_call(call)) {
                 return extract_direct_iter_container_base(call->getArg(0), depth + 1);
             }
             if (const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call)) {
-                if ((alg->name == "next" || alg->name == "prev") && alg->num_args >= 1) {
+                if ((alg->name == "next" || alg->name == "prev" ||
+                     alg->name == "make_move_iterator" || alg->name == "make_reverse_iterator" ||
+                     alg->name == "make_const_iterator" || alg->name == "make_const_sentinel") &&
+                    alg->num_args >= 1) {
                     return extract_direct_iter_container_base(call->getArg(alg->first_arg),
                                                               depth + 1);
                 }
@@ -24336,6 +24404,32 @@ private:
         return true;
     }
 
+    static bool reverse_pure_iter_position(PureIterPosition& pos) {
+        if (pos.offset == std::numeric_limits<int64_t>::min()) return false;
+        pos.offset = -pos.offset;
+        if (!pos.is_reversed) {
+            switch (pos.kind) {
+                case PureIterPosition::Kind::ContainerBegin:
+                    pos.kind = PureIterPosition::Kind::ContainerREnd;
+                    return true;
+                case PureIterPosition::Kind::ContainerEnd:
+                    pos.kind = PureIterPosition::Kind::ContainerRBegin;
+                    return true;
+                case PureIterPosition::Kind::ContainerRBegin:
+                    pos.kind = PureIterPosition::Kind::ContainerEnd;
+                    return true;
+                case PureIterPosition::Kind::ContainerREnd:
+                    pos.kind = PureIterPosition::Kind::ContainerBegin;
+                    return true;
+                case PureIterPosition::Kind::LocalIterVar:
+                case PureIterPosition::Kind::AddrOfKey:
+                    break;
+            }
+        }
+        pos.is_reversed = !pos.is_reversed;
+        return true;
+    }
+
     std::optional<PureIterPosition> extract_pure_iter_position(const Expr* e,
                                                                const CfgState& st,
                                                                unsigned depth = 0) const {
@@ -24384,11 +24478,9 @@ private:
                 }
                 if (is_rev_iter_ctor) {
                     auto base = extract_pure_iter_position(ctor->getArg(0), st, depth + 1);
-                    if (!base || base->offset == std::numeric_limits<int64_t>::min()) {
+                    if (!base || !reverse_pure_iter_position(*base)) {
                         return std::nullopt;
                     }
-                    base->offset = -base->offset;
-                    base->is_reversed = !base->is_reversed;
                     return base;
                 }
             }
@@ -24507,6 +24599,18 @@ private:
                     return make_container_pure_iter_pos(
                         obj, PureIterPosition::Kind::ContainerREnd, 0, st, is_arrow);
                 }
+                if (name == "base" && !is_arrow) {
+                    if (is_std_move_iterator_type(obj->getType())) {
+                        return extract_pure_iter_position(obj, st, depth + 1);
+                    }
+                    if (is_std_reverse_iterator_type(obj->getType())) {
+                        auto base = extract_pure_iter_position(obj, st, depth + 1);
+                        if (!base || !reverse_pure_iter_position(*base)) {
+                            return std::nullopt;
+                        }
+                        return base;
+                    }
+                }
             }
             return std::nullopt;
         }
@@ -24540,11 +24644,9 @@ private:
                     }
                     if (alg->name == "make_reverse_iterator") {
                         auto base = extract_pure_iter_position(a0, st, depth + 1);
-                        if (!base || base->offset == std::numeric_limits<int64_t>::min()) {
+                        if (!base || !reverse_pure_iter_position(*base)) {
                             return std::nullopt;
                         }
-                        base->offset = -base->offset;
-                        base->is_reversed = !base->is_reversed;
                         return base;
                     }
                 }
@@ -24614,6 +24716,23 @@ private:
             const bool rev_pair = p1->kind == PureIterPosition::Kind::ContainerRBegin &&
                                   p2->kind == PureIterPosition::Kind::ContainerREnd;
             if (fwd_pair || rev_pair) return true;
+        }
+        if (!p1->is_syntactic_key && !p2->is_syntactic_key && !p1->is_reversed &&
+            !p2->is_reversed && p1->key == p2->key) {
+            if (const std::optional<int64_t> f1 = resolve_pure_iter_forward_index(*p1, p1->key)) {
+                if (const std::optional<int64_t> f2 =
+                        resolve_pure_iter_forward_index(*p2, p2->key)) {
+                    const __int128 diff = static_cast<__int128>(*f2) - static_cast<__int128>(*f1);
+                    if (diff >= 0 && diff <= static_cast<__int128>(max_len)) return true;
+                }
+            }
+            if (const std::optional<int64_t> r1 = resolve_pure_iter_reverse_offset(*p1, p1->key)) {
+                if (const std::optional<int64_t> r2 =
+                        resolve_pure_iter_reverse_offset(*p2, p2->key)) {
+                    const __int128 diff = static_cast<__int128>(*r2) - static_cast<__int128>(*r1);
+                    if (diff >= 0 && diff <= static_cast<__int128>(max_len)) return true;
+                }
+            }
         }
         return false;
     }
@@ -25355,29 +25474,49 @@ private:
                 targets.permute2_last_arg ? call->getArg(*targets.permute2_last_arg) : nullptr;
 
             if (const std::optional<ExactIndexRange> r1 = resolve_exact_algo_index_range(
-                    first1, targets.dst_is_whole_range, last1, std::nullopt, ck1, st);
-                r1 && !r1->is_reverse_order) {
-                std::optional<int64_t> lo2;
+                    first1, targets.dst_is_whole_range, last1, std::nullopt, ck1, st)) {
                 int64_t len = r1->hi - r1->lo;
-                std::optional<unsigned> exact_sz2;
+                const int64_t start1 = r1->is_reverse_order ? (r1->hi - 1) : r1->lo;
+                const int64_t step1 = r1->is_reverse_order ? -1 : 1;
+                std::optional<int64_t> start2;
+                int64_t step2 = 1;
+                std::optional<int64_t> cap2;
                 if (targets.permute2_is_whole_range || last2) {
                     if (const std::optional<ExactIndexRange> r2 = resolve_exact_algo_index_range(
-                            first2, targets.permute2_is_whole_range, last2, std::nullopt, ck2, st);
-                        r2 && !r2->is_reverse_order) {
-                        lo2 = r2->lo;
-                        len = std::min(len, r2->hi - r2->lo);
-                        exact_sz2 = r2->container_exact_size;
+                            first2, targets.permute2_is_whole_range, last2, std::nullopt, ck2,
+                            st)) {
+                        const int64_t r2_len = r2->hi - r2->lo;
+                        len = std::min(len, r2_len);
+                        cap2 = r2_len;
+                        start2 = r2->is_reverse_order ? (r2->hi - 1) : r2->lo;
+                        step2 = r2->is_reverse_order ? -1 : 1;
                     }
                 } else if (const std::optional<PureIterPosition> p2 =
                                extract_pure_iter_position(first2, st)) {
-                    lo2 = resolve_pure_iter_forward_index(*p2, ck2);
-                    exact_sz2 = p2->known_exact_size;
+                    if (const std::optional<int64_t> f2 =
+                            resolve_pure_iter_forward_index(*p2, ck2)) {
+                        start2 = *f2;
+                        step2 = 1;
+                        if (p2->known_exact_size) {
+                            cap2 = static_cast<int64_t>(*p2->known_exact_size) - *f2;
+                        }
+                    } else if (const std::optional<int64_t> rev2 =
+                                   resolve_pure_iter_reverse_offset(*p2, ck2);
+                               rev2 && p2->known_exact_size) {
+                        const int64_t m = static_cast<int64_t>(*p2->known_exact_size);
+                        start2 = m - 1 - *rev2;
+                        step2 = -1;
+                        cap2 = m - *rev2;
+                    }
                 }
-                if (lo2 && len > 0 &&
-                    (!exact_sz2 || *lo2 + len <= static_cast<int64_t>(*exact_sz2))) {
+                if (start2 && len > 0 && (!cap2 || len <= *cap2)) {
+                    const int64_t lo1_used = (step1 > 0) ? start1 : (start1 - len + 1);
+                    const int64_t hi1_used = (step1 > 0) ? (start1 + len) : (start1 + 1);
+                    const int64_t lo2_used = (step2 > 0) ? *start2 : (*start2 - len + 1);
+                    const int64_t hi2_used = (step2 > 0) ? (*start2 + len) : (*start2 + 1);
                     const bool disjoint =
                         (ck1 == ck2)
-                            ? (r1->lo + len <= *lo2 || *lo2 + len <= r1->lo)
+                            ? (hi1_used <= lo2_used || hi2_used <= lo1_used)
                             : (!ck1.is_prefix_of(ck2) && !ck2.is_prefix_of(ck1));
                     if (disjoint) {
                         if (!st.has_moved_state_under(ck1) && !st.has_moved_state_under(ck2)) return;
@@ -25402,9 +25541,10 @@ private:
                                     const size_t idx = ck1.steps.size();
                                     const ContainerStep& step = entry.first.steps[idx];
                                     if (step.kind == ContainerStep::Kind::ConstIndex &&
-                                        !step.is_indirect && step.index >= r1->lo &&
-                                        step.index < r1->lo + len) {
-                                        const int64_t new_i = *lo2 + (step.index - r1->lo);
+                                        !step.is_indirect && step.index >= lo1_used &&
+                                        step.index < hi1_used) {
+                                        const int64_t k = (step.index - start1) * step1;
+                                        const int64_t new_i = *start2 + k * step2;
                                         ContainerKey reloc = ck2;
                                         reloc.steps.push_back(ContainerStep::make_index(
                                             new_i, /*indirect=*/false));
@@ -25423,9 +25563,10 @@ private:
                                     const size_t idx = ck2.steps.size();
                                     const ContainerStep& step = entry.first.steps[idx];
                                     if (step.kind == ContainerStep::Kind::ConstIndex &&
-                                        !step.is_indirect && step.index >= *lo2 &&
-                                        step.index < *lo2 + len) {
-                                        const int64_t new_i = r1->lo + (step.index - *lo2);
+                                        !step.is_indirect && step.index >= lo2_used &&
+                                        step.index < hi2_used) {
+                                        const int64_t k = (step.index - *start2) * step2;
+                                        const int64_t new_i = start1 + k * step1;
                                         ContainerKey reloc = ck1;
                                         reloc.steps.push_back(ContainerStep::make_index(
                                             new_i, /*indirect=*/false));
@@ -25444,11 +25585,11 @@ private:
                         if (len <= static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize)) {
                             for (int64_t k = 0; k < len; ++k) {
                                 ContainerKey ek1 = ck1;
-                                ek1.steps.push_back(
-                                    ContainerStep::make_index(r1->lo + k, /*indirect=*/false));
+                                ek1.steps.push_back(ContainerStep::make_index(
+                                    start1 + k * step1, /*indirect=*/false));
                                 ContainerKey ek2 = ck2;
-                                ek2.steps.push_back(
-                                    ContainerStep::make_index(*lo2 + k, /*indirect=*/false));
+                                ek2.steps.push_back(ContainerStep::make_index(
+                                    *start2 + k * step2, /*indirect=*/false));
                                 MovableTargets mt1;
                                 mt1.keys.push_back(ek1);
                                 mt1.is_must_alias = true;
@@ -25554,9 +25695,15 @@ private:
 
         const bool is_move = targets.moved_src_arg.has_value();
         const bool is_backward = (alg.name == "move_backward" || alg.name == "copy_backward");
+        const bool is_uncond_move_algo =
+            alg.name == "move" || alg.name == "move_backward" ||
+            alg.name == "uninitialized_move" || alg.name == "uninitialized_move_n";
+        const bool is_uncond_transfer = is_uncond_move_algo || targets.is_unconditional_copy;
         const bool is_one_to_one_order =
-            is_move || alg.name == "copy" || alg.name == "copy_n" || alg.name == "copy_backward" ||
-            alg.name == "uninitialized_copy" || alg.name == "uninitialized_copy_n";
+            is_uncond_move_algo || alg.name == "copy" || alg.name == "copy_n" ||
+            alg.name == "copy_backward" || alg.name == "uninitialized_copy" ||
+            alg.name == "uninitialized_copy_n";
+        const bool is_reverse_copy = (alg.name == "reverse_copy");
 
         const bool exact_src =
             !src.container_may_be_unknown && is_exact_single_container_key(src.container_cks);
@@ -25573,8 +25720,9 @@ private:
                                                        src_const_count, src.container_cks[0], st);
         }
 
-        std::optional<int64_t> dst_lo;
-        std::optional<int64_t> dst_len;
+        std::optional<int64_t> dst_start;
+        int64_t dst_step = 1;
+        std::optional<int64_t> dst_cap;
         if (exact_dst) {
             const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
             const Expr* dst_arg = call->getArg(targets.overwrite_args[0]);
@@ -25582,28 +25730,55 @@ private:
                 targets.dst_last_arg ? call->getArg(*targets.dst_last_arg) : nullptr;
             if (targets.dst_is_whole_range || dst_last || dst_const_count) {
                 if (const std::optional<ExactIndexRange> dr = resolve_exact_algo_index_range(
-                        dst_arg, targets.dst_is_whole_range, dst_last, dst_const_count, dst_ck, st);
-                    dr && !dr->is_reverse_order) {
-                    dst_lo = dr->lo;
-                    dst_len = dr->hi - dr->lo;
+                        dst_arg, targets.dst_is_whole_range, dst_last, dst_const_count, dst_ck,
+                        st)) {
+                    dst_cap = dr->hi - dr->lo;
+                    if (!dr->is_reverse_order) {
+                        dst_start = dr->lo;
+                        dst_step = 1;
+                    } else {
+                        dst_start = dr->hi - 1;
+                        dst_step = -1;
+                    }
                 }
             } else if (const std::optional<PureIterPosition> dp =
                            extract_pure_iter_position(dst_arg, st)) {
                 if (const std::optional<int64_t> idx =
                         resolve_pure_iter_forward_index(*dp, dst_ck)) {
                     if (is_backward) {
-                        if (src_range && !src_range->is_reverse_order) {
+                        if (src_range) {
                             const int64_t slen = src_range->hi - src_range->lo;
                             if (*idx >= slen) {
-                                dst_lo = *idx - slen;
-                                dst_len = slen;
+                                dst_start = *idx - slen;
+                                dst_step = 1;
+                                dst_cap = slen;
                             }
                         }
                     } else {
-                        dst_lo = *idx;
+                        dst_start = *idx;
+                        dst_step = 1;
                         if (dp->known_exact_size) {
-                            dst_len = static_cast<int64_t>(*dp->known_exact_size) - *idx;
+                            dst_cap = static_cast<int64_t>(*dp->known_exact_size) - *idx;
                         }
+                    }
+                } else if (const std::optional<int64_t> r_off =
+                               resolve_pure_iter_reverse_offset(*dp, dst_ck);
+                           r_off && dp->known_exact_size) {
+                    const int64_t m = static_cast<int64_t>(*dp->known_exact_size);
+                    if (is_backward) {
+                        if (src_range) {
+                            const int64_t slen = src_range->hi - src_range->lo;
+                            if (*r_off >= slen) {
+                                const int64_t r_lo = *r_off - slen;
+                                dst_start = m - 1 - r_lo;
+                                dst_step = -1;
+                                dst_cap = slen;
+                            }
+                        }
+                    } else {
+                        dst_start = m - 1 - *r_off;
+                        dst_step = -1;
+                        dst_cap = m - *r_off;
                     }
                 }
             }
@@ -25652,52 +25827,69 @@ private:
             }
         }
 
-        if (src_range && !src_range->is_reverse_order) {
+        if (src_range) {
             const ContainerKey& src_ck = src.container_cks[0];
-            int64_t len = src_range->hi - src_range->lo;
-            if (dst_len) len = std::min(len, *dst_len);
+            const int64_t slen = src_range->hi - src_range->lo;
+            if (slen == 0) return;
+            int64_t len = slen;
+            if (targets.dst_is_bounded_range && dst_cap) {
+                len = std::min(len, *dst_cap);
+                if (len == 0) return;
+            }
             if (len > 0 && len <= static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize) &&
                 src_ck.steps.size() < kMaxContainerPathDepth) {
+                const int64_t src_start =
+                    src_range->is_reverse_order ? (src_range->hi - 1) : src_range->lo;
+                const int64_t src_step = src_range->is_reverse_order ? -1 : 1;
+
                 llvm::SmallVector<SlotMoveSnap, 8> snaps;
                 snaps.reserve(static_cast<size_t>(len));
                 for (int64_t k = 0; k < len; ++k) {
                     ContainerKey sek = src_ck;
                     sek.steps.push_back(
-                        ContainerStep::make_index(src_range->lo + k, /*indirect=*/false));
+                        ContainerStep::make_index(src_start + k * src_step, /*indirect=*/false));
                     snaps.push_back(snapshot_slot(sek));
                 }
 
-                // Mark exact moved-from source elements as Moved before writing dst
+                // Mark exact moved-from source elements before writing dst
                 // (handles overlapping same-container shifts cleanly).
                 if (is_move) {
                     for (int64_t k = 0; k < len; ++k) {
                         ContainerKey sek = src_ck;
-                        sek.steps.push_back(
-                            ContainerStep::make_index(src_range->lo + k, /*indirect=*/false));
+                        sek.steps.push_back(ContainerStep::make_index(src_start + k * src_step,
+                                                                      /*indirect=*/false));
                         if (is_trackable_movable_key(sek)) {
-                            st.set_move_key(sek, MoveState::Moved);
+                            if (is_uncond_transfer) {
+                                st.set_move_key(sek, MoveState::Moved);
+                            } else {
+                                st.join_move_key(sek, MoveState::MaybeMoved);
+                            }
                         }
                     }
                 }
 
-                if (exact_dst && dst_lo && is_one_to_one_order &&
-                    dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
+                const bool dst_exact_writable =
+                    exact_dst && dst_start && (!dst_cap || len <= *dst_cap) &&
+                    dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth;
+
+                if (dst_exact_writable &&
+                    (is_one_to_one_order || (is_reverse_copy && len == slen))) {
                     const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
                     for (int64_t k = 0; k < len; ++k) {
+                        const int64_t snap_idx = is_reverse_copy ? (len - 1 - k) : k;
                         ContainerKey dek = dst_ck;
-                        dek.steps.push_back(
-                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
-                        write_slot_snap(dek, snaps[static_cast<size_t>(k)]);
+                        dek.steps.push_back(ContainerStep::make_index(*dst_start + k * dst_step,
+                                                                      /*indirect=*/false));
+                        write_slot_snap(dek, snaps[static_cast<size_t>(snap_idx)]);
                     }
                     return;
                 }
-                if (exact_dst && dst_lo && !src_has_moved &&
-                    dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
+                if (dst_exact_writable && is_uncond_transfer && !src_has_moved) {
                     const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
                     for (int64_t k = 0; k < len; ++k) {
                         ContainerKey dek = dst_ck;
-                        dek.steps.push_back(
-                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
+                        dek.steps.push_back(ContainerStep::make_index(*dst_start + k * dst_step,
+                                                                      /*indirect=*/false));
                         if (is_moved_state(st.lookup_move_key(dek)) ||
                             st.has_moved_state_under(dek)) {
                             st.set_move_key(dek, MoveState::Valid);
@@ -25710,7 +25902,7 @@ private:
                         if (dck.steps.size() < kMaxContainerPathDepth) {
                             ContainerKey wild = dck;
                             wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
-                            st.join_exact_subobject_move_entry(wild, MoveState::MaybeMoved);
+                            st.join_move_key(wild, MoveState::MaybeMoved);
                         }
                     }
                 }
@@ -25718,17 +25910,35 @@ private:
             }
         }
 
-        // Fallback when source range is non-exact (e.g. runtime-sized source):
+        // Fallback when source range is non-exact (e.g. runtime-sized source, dynamic offset,
+        // stored iterator, or size exceeding kMaxTrackedSize):
+        // Conservatively mark potentially moved source elements as MaybeMoved.
+        if (is_move && !src.container_cks.empty()) {
+            for (const ContainerKey& sck : src.container_cks) {
+                if (sck.steps.size() >= kMaxContainerPathDepth) continue;
+                ContainerKey probe = sck;
+                probe.steps.push_back(ContainerStep::make_index(0, /*indirect=*/false));
+                if (is_trackable_movable_key(probe)) {
+                    ContainerKey wild = sck;
+                    wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                    st.join_move_key(wild, MoveState::MaybeMoved);
+                }
+            }
+        }
+
         if (has_dst && !dst_targets[0].container_cks.empty()) {
             if (src_has_moved) {
                 for (const ContainerKey& dck : dst_targets[0].container_cks) {
                     if (dck.steps.size() < kMaxContainerPathDepth) {
                         ContainerKey wild = dck;
                         wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
-                        st.join_exact_subobject_move_entry(wild, MoveState::MaybeMoved);
+                        st.join_move_key(wild, MoveState::MaybeMoved);
                     }
                 }
-            } else if (!is_backward && exact_dst && dst_lo &&
+            } else if (!is_backward && is_uncond_transfer && exact_dst && dst_start &&
+                       (!is_move ||
+                        !is_same_single_exact_container(src.container_cks,
+                                                        dst_targets[0].container_cks)) &&
                        dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
                 // Only re-initialize destination slots up to a proven lower bound on the number
                 // of elements written from `src` (never using `dst`'s own length alone, since a
@@ -25748,8 +25958,8 @@ private:
                         guaranteed_written = static_cast<int64_t>(rr->size_info->min_size);
                     }
                 }
-                if (dst_len) {
-                    guaranteed_written = std::min(guaranteed_written, *dst_len);
+                if (dst_cap) {
+                    guaranteed_written = std::min(guaranteed_written, *dst_cap);
                 }
                 if (guaranteed_written > 0 &&
                     guaranteed_written <=
@@ -25757,8 +25967,8 @@ private:
                     const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
                     for (int64_t k = 0; k < guaranteed_written; ++k) {
                         ContainerKey dek = dst_ck;
-                        dek.steps.push_back(
-                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
+                        dek.steps.push_back(ContainerStep::make_index(*dst_start + k * dst_step,
+                                                                      /*indirect=*/false));
                         if (is_moved_state(st.lookup_move_key(dek)) ||
                             st.has_moved_state_under(dek)) {
                             st.set_move_key(dek, MoveState::Valid);
@@ -27903,13 +28113,17 @@ private:
                 !subscript_movable.keys.empty() &&
                 (suppressed_uam_subobject_calls.count(ocall) ||
                  movable_targets_all_valid(subscript_movable, st));
+            const bool suppress_subscript_base_uam =
+                suppress_subscript_uam &&
+                !is_std_sequence_container_record(
+                    unwrapped_receiver_record(ocall->getArg(0), false));
 
             // Evaluate arguments (never treating a member operator's receiver as an out-param,
             // and skipping UAM checks on `std::ranges::swap(a, b)` / `std::ranges::iter_swap(p, q)`
             // operands).
             for (unsigned i = 0; i < ocall->getNumArgs(); ++i) {
                 const Expr* arg = ocall->getArg(i);
-                if (suppress_subscript_uam && i == 0) {
+                if (suppress_subscript_base_uam && i == 0) {
                     check_lvalue_without_target_checks(arg, st, emit_diags, current_fn, cfg_stmts,
                                                        unevaluated_stmts, /*skip_uam=*/true,
                                                        /*skip_invalidated_alias=*/false);
@@ -28177,7 +28391,9 @@ private:
                         reset_key = obj_movable.keys[0];
                     }
                 }
-            } else if (suppress_elem_access_uam) {
+            } else if (suppress_elem_access_uam &&
+                       !is_std_sequence_container_record(
+                           unwrapped_receiver_record(obj, is_arrow))) {
                 skip_obj_uam_check = true;
             }
 
@@ -28539,6 +28755,23 @@ private:
                 }
             } else if (reset_key) {
                 st.set_move_key(*reset_key, MoveState::Valid);
+            } else if (md && obj && is_std_sequence_container_record(mcall_recv_rd) &&
+                       md->getIdentifier()) {
+                const llvm::StringRef mname = md->getName();
+                if (mname == "erase" || mname == "erase_after" || mname == "pop_back" ||
+                    mname == "pop_front" || mname == "resize" || mname == "insert" ||
+                    mname == "insert_range" || mname == "push_front" ||
+                    mname == "emplace_front" || mname == "prepend_range" || mname == "splice" ||
+                    mname == "splice_after" || mname == "remove" || mname == "remove_if" ||
+                    mname == "unique") {
+                    ContainerKeyList seq_cks;
+                    extract_container_keys(obj, st, seq_cks);
+                    st.clear_descendant_subobject_move_states(seq_cks);
+                } else if (mname == "reverse" || mname == "sort") {
+                    ContainerKeyList seq_cks;
+                    extract_container_keys(obj, st, seq_cks);
+                    widen_permuted_move_states(seq_cks, st);
+                }
             }
 
             // Check (b): container mutation invalidates derived aliases.

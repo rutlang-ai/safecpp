@@ -21921,4 +21921,287 @@ void dtor_if_constexpr_active_throw_leak(std::mutex& m) {
 
 }  // namespace r58_discarded_branch_throwing_summary
 
+// ============================================================================
+// Round 59: std::invoke / std::invoke_r conversions and reference_wrapper::operator()
+// ============================================================================
+namespace r59_invoke_conversions_and_ref_wrapper_call {
+
+struct Proxy {
+    operator int() const { throw 42; }
+};
+
+struct NonThrowingProxy {
+    operator int() const noexcept { return 1; }
+};
+
+struct CleanProxy {
+    operator int() const { return 1; }
+};
+
+struct ThrowingDest {
+    ThrowingDest(int) { throw 1; }
+};
+
+struct CleanDest {
+    CleanDest(int) {}
+};
+
+struct ThrowingRetProxy {
+    operator int() const { throw 1; }
+};
+
+struct CleanRetProxy {
+    operator int() const { return 7; }
+};
+
+struct ThrowingArgCtor {
+    ThrowingArgCtor(int) { throw 1; }
+};
+
+struct ThrowingDtorObj {
+    ~ThrowingDtorObj() noexcept(false) { throw 1; }
+};
+
+struct S {
+    void noexcept_mem(int) noexcept {}
+    void clean_mem(int) {}
+    void throwing_mem(int) { throw 1; }
+    static void static_ok(int) noexcept {}
+    static void static_clean(int) {}
+};
+
+struct Base {
+    virtual ~Base() = default;
+    virtual void v_clean(int) {}
+    virtual void v_noexcept(int) noexcept {}
+};
+
+struct FinalDerived final : Base {
+    void v_clean(int) override {}
+};
+
+struct ThrowingDerefPtr {
+    S s;
+    S& operator*() const { throw 1; }
+};
+
+struct CleanDerefPtr {
+    S s;
+    S& operator*() { return s; }
+};
+
+struct CleanFunctor {
+    void operator()(int) const {}
+};
+
+struct ThrowingFunctor {
+    void operator()(int) const { throw 1; }
+};
+
+struct NoexceptFunctor {
+    void operator()(int) const noexcept {}
+};
+
+void target(int) noexcept {}
+void clean_body_target(int) {}
+void throwing_target(int) { throw 1; }
+void throws() { throw 1; }
+void noexcept_fn() noexcept {}
+void clean_fn_0() {}
+int noexcept_int_fn() noexcept { return 1; }
+int clean_int_fn() { return 1; }
+ThrowingRetProxy ret_throwing_proxy() noexcept { return {}; }
+CleanRetProxy ret_clean_proxy() noexcept { return {}; }
+ThrowingDtorObj ret_throwing_dtor() noexcept { return {}; }
+void target_takes_ctor(ThrowingArgCtor) noexcept {}
+void calls_throws_via_invoke(int x) { std::invoke(&throwing_target, x); }
+
+// --- Positive (0 FN) cases ---
+
+void codex_repro_invoke_throwing_proxy_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(&target, Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_r_throwing_dest_leak(std::mutex& m) {
+    m.lock();
+    (void)std::invoke_r<ThrowingDest>(&noexcept_int_fn); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_r_throwing_ret_proxy_leak(std::mutex& m) {
+    m.lock();
+    (void)std::invoke_r<int>(&ret_throwing_proxy); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_r_void_throwing_dtor_leak(std::mutex& m) {
+    m.lock();
+    std::invoke_r<void>(&ret_throwing_dtor); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_pmf_throwing_deref_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(&S::noexcept_mem, ThrowingDerefPtr{}, 1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_pmf_throwing_arg_leak(std::mutex& m, S& s) {
+    m.lock();
+    std::invoke(&S::noexcept_mem, s, Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_pmf_ref_throwing_arg_leak(std::mutex& m, S& s) {
+    m.lock();
+    std::invoke(&S::noexcept_mem, std::ref(s), Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_static_member_throwing_proxy_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(&S::static_ok, Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_arg_converting_ctor_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(&target_takes_ctor, 42); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_functor_throwing_proxy_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(NoexceptFunctor{}, Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_lambda_throwing_proxy_leak(std::mutex& m) {
+    m.lock();
+    std::invoke([](int) noexcept {}, Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_virtual_pmf_leak(std::mutex& m, Base& b) {
+    m.lock();
+    std::invoke(&Base::v_clean, b, 1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_nested_same_specialization_throws_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(&calls_throws_via_invoke, 1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void codex_repro_ref_wrapper_throws_leak(std::mutex& m) {
+    auto wrapped = std::ref(throws);
+    m.lock();
+    wrapped(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void ref_wrapper_explicit_operator_call_throws_leak(std::mutex& m) {
+    auto wrapped = std::ref(throws);
+    m.lock();
+    wrapped.operator()(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void cref_throwing_functor_leak(std::mutex& m) {
+    ThrowingFunctor tf;
+    m.lock();
+    std::cref(tf)(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_ref_throws_leak(std::mutex& m) {
+    m.lock();
+    std::invoke(std::ref(throws)); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void invoke_wrapped_throws_leak(std::mutex& m) {
+    auto wrapped = std::ref(throws);
+    m.lock();
+    std::invoke(wrapped); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void ref_throwing_member_fn_leak(std::mutex& m, S& obj) {
+    auto throwing_member_fn = &S::throwing_mem;
+    m.lock();
+    std::ref(throwing_member_fn)(obj, 1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void ref_noexcept_with_throwing_proxy_leak(std::mutex& m) {
+    auto wrapped = std::ref(target);
+    m.lock();
+    wrapped(Proxy{}); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// --- Negative (0 FP) cases ---
+
+void invoke_and_ref_wrapper_negative_controls_ok(std::mutex& m, S& s, FinalDerived& fd, int& x) {
+    CleanDerefPtr clean_ptr;
+    CleanFunctor clean_functor;
+    auto clean_lambda = [](int) {};
+    auto wrapped_noexcept = std::ref(noexcept_fn);
+    auto wrapped_noexcept_1 = std::ref(target);
+    auto wrapped_clean_functor = std::ref(clean_functor);
+    auto wrapped_clean_lambda = std::ref(clean_lambda);
+    constexpr auto kCleanFn = &clean_body_target;
+    constexpr auto kCleanPmf = &S::clean_mem;
+    constexpr auto kNoexceptPmf = &S::noexcept_mem;
+
+    m.lock();
+    std::invoke(&target, 1);
+    std::invoke(&target, NonThrowingProxy{});
+    std::invoke(&target, CleanProxy{});
+    std::invoke(&clean_body_target, 1);
+    std::invoke(&clean_body_target, CleanProxy{});
+    std::invoke(kCleanFn, CleanProxy{});
+    std::invoke(&S::noexcept_mem, s, 1);
+    std::invoke(&S::clean_mem, s, 1);
+    std::invoke(&S::clean_mem, clean_ptr, CleanProxy{});
+    std::invoke(&S::clean_mem, std::ref(s), CleanProxy{});
+    std::invoke(&S::static_ok, CleanProxy{});
+    std::invoke(&S::static_clean, CleanProxy{});
+    std::invoke(&FinalDerived::v_clean, fd, 1);
+    std::invoke(&Base::v_noexcept, fd, 1);
+    (void)std::invoke_r<int>(&noexcept_int_fn);
+    (void)std::invoke_r<int>(&clean_int_fn);
+    (void)std::invoke_r<CleanDest>(&clean_int_fn);
+    (void)std::invoke_r<int>(&ret_clean_proxy);
+    std::invoke_r<void>(&clean_body_target, 1);
+    std::invoke(clean_functor, CleanProxy{});
+    std::invoke(clean_lambda, CleanProxy{});
+    std::ref(noexcept_fn)();
+    wrapped_noexcept();
+    wrapped_noexcept.operator()();
+    wrapped_noexcept_1(CleanProxy{});
+    std::ref(clean_functor)(1);
+    wrapped_clean_functor(1);
+    wrapped_clean_lambda(1);
+    std::ref(clean_fn_0)();
+    std::ref(clean_body_target)(CleanProxy{});
+    std::invoke(wrapped_noexcept);
+    std::invoke(wrapped_clean_functor, 1);
+    std::invoke(std::ref(clean_body_target), CleanProxy{});
+    std::ref(kNoexceptPmf)(s, 1);
+    std::ref(kCleanPmf)(clean_ptr, CleanProxy{});
+    std::invoke(std::ref(kCleanPmf), clean_ptr, CleanProxy{});
+    (void)std::ref(x).get();
+    auto wx = std::ref(x);
+    int& xr = wx;
+    (void)xr;
+    m.unlock();
+}
+
+}  // namespace r59_invoke_conversions_and_ref_wrapper_call
+
 #pragma clang diagnostic pop

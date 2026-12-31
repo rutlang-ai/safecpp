@@ -21939,9 +21939,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
             if (const CXXRecordDecl* parent = md->getParent()) {
                 bool is_rec = false;
-                if (is_std_mutex_record(parent, is_rec) || is_std_lock_guard_record(parent) ||
-                    is_std_record_named(parent, "reference_wrapper")) {
+                if (is_std_mutex_record(parent, is_rec) || is_std_lock_guard_record(parent)) {
                     return true;
+                }
+                if (is_std_record_named(parent, "reference_wrapper")) {
+                    if (md->getOverloadedOperator() == OO_Call) return false;
+                    if (isa<CXXDestructorDecl>(md) || isa<CXXConversionDecl>(md) ||
+                        md->isCopyAssignmentOperator() || md->isMoveAssignmentOperator()) {
+                        return true;
+                    }
+                    if (const auto* cd = dyn_cast<CXXConstructorDecl>(md)) {
+                        return cd->isCopyOrMoveConstructor();
+                    }
+                    if (md->getIdentifier() && md->getName() == "get") {
+                        return true;
+                    }
+                    return false;
                 }
                 if (is_std_array_record(parent)) {
                     if (md->getOverloadedOperator() == OO_Subscript) return true;
@@ -22358,19 +22371,191 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return may_throw;
     }
 
+    struct InvokeTargetOverride {
+        const FunctionDecl* target_fn = nullptr;
+        const CXXMethodDecl* target_pmf = nullptr;
+        bool allow_ref_wrapper_hop = false;
+    };
+
+    static bool is_std_invoke_forwarding_fn(const FunctionDecl* fn, bool allow_ref_wrapper) {
+        if (!fn) return false;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            return allow_ref_wrapper && md->getOverloadedOperator() == OO_Call &&
+                   is_std_record_named(md->getParent(), "reference_wrapper");
+        }
+        if (!fn->getIdentifier() || !is_in_std_namespace(fn->getDeclContext())) return false;
+        const llvm::StringRef n = fn->getName();
+        return n == "invoke" || n == "invoke_r" || n == "__invoke" || n == "__invoke_r" ||
+               n == "__invoke_impl" || n == "__invoke_pmf";
+    }
+
+    bool resolve_invoke_target_override(const Expr* callable_expr,
+                                        bool has_pmf_receiver,
+                                        bool require_ref_wrapper_peel,
+                                        InvokeTargetOverride& out) const {
+        const Expr* e = callable_expr;
+        bool peeled_ref_wrapper = false;
+        llvm::SmallPtrSet<const VarDecl*, 8> visited_vars;
+        for (unsigned step = 0; step < 16 && e; ++step) {
+            e = strip_wrappers(e);
+            if (!e) break;
+            if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+                e = ce->getSubExpr();
+                continue;
+            }
+            if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+                e = fce->getSubExpr();
+                continue;
+            }
+            if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                uo && (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref ||
+                       uo->getOpcode() == UO_Plus)) {
+                e = uo->getSubExpr();
+                continue;
+            }
+            if (const auto* c = dyn_cast<CallExpr>(e)) {
+                if (const FunctionDecl* cf = c->getDirectCallee();
+                    cf && cf->getIdentifier() &&
+                    is_in_std_namespace(cf->getDeclContext()) && c->getNumArgs() == 1) {
+                    const llvm::StringRef cn = cf->getName();
+                    if (cn == "ref" || cn == "cref") {
+                        peeled_ref_wrapper = true;
+                        e = c->getArg(0);
+                        continue;
+                    }
+                    if (cn == "move" || cn == "forward" || cn == "as_const") {
+                        e = c->getArg(0);
+                        continue;
+                    }
+                }
+            }
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                if (const CXXConstructorDecl* cd = ctor->getConstructor();
+                    cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() == 1) {
+                    peeled_ref_wrapper = true;
+                    e = ctor->getArg(0);
+                    continue;
+                }
+            }
+            if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                    vd && !isa<ParmVarDecl>(vd)) {
+                    const QualType vty = vd->getType();
+                    if (!vty.isVolatileQualified() &&
+                        (vd->isConstexpr() || vty.isConstQualified() ||
+                         (vty->isReferenceType() &&
+                          !vty.getNonReferenceType().isVolatileQualified() &&
+                          vty.getNonReferenceType().isConstQualified()))) {
+                        const QualType nr = vty.getNonReferenceType();
+                        if ((nr->isFunctionPointerType() || nr->isFunctionType() ||
+                             nr->isMemberFunctionPointerType()) &&
+                            vd->getAnyInitializer() &&
+                            visited_vars.insert(vd->getCanonicalDecl()).second) {
+                            e = vd->getAnyInitializer();
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if (!e || (require_ref_wrapper_peel && !peeled_ref_wrapper)) return false;
+
+        if (has_pmf_receiver) {
+            if (const CXXMethodDecl* md = resolve_definite_const_method(context, e)) {
+                if (!md->isStatic() && !md->isExplicitObjectMemberFunction()) {
+                    out.target_pmf = md;
+                    out.allow_ref_wrapper_hop = peeled_ref_wrapper;
+                    return true;
+                }
+                out.target_fn = md;
+                out.allow_ref_wrapper_hop = peeled_ref_wrapper;
+                return true;
+            }
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+            if (const auto* target_fn = dyn_cast<FunctionDecl>(dre->getDecl())) {
+                if (const auto* md = dyn_cast<CXXMethodDecl>(target_fn);
+                    md && !md->isStatic() && !md->isExplicitObjectMemberFunction()) {
+                    if (!has_pmf_receiver) return false;
+                    out.target_pmf = md;
+                } else {
+                    out.target_fn = target_fn;
+                }
+                out.allow_ref_wrapper_hop = peeled_ref_wrapper;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool invoke_forwarding_fn_may_throw(const FunctionDecl* fn,
+                                        llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                                        unsigned depth,
+                                        unsigned fwd_depth,
+                                        const InvokeTargetOverride* invoke_override) {
+        if (!fn) return true;
+        if (fn->isConsteval() || fn_is_declared_nothrow(fn) || is_known_nonthrowing_std_fn(fn)) {
+            return false;
+        }
+        const FunctionDecl* def = nullptr;
+        if (!fn->hasBody(def) || !def || !def->getBody()) {
+            return true;
+        }
+        if (def->hasAttr<WeakAttr>()) return true;
+        if (fwd_depth >= 16) return true;
+        const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+        return stmt_may_throw_impl(def->getBody(), empty_cfg_stmts, /*is_top=*/true, active, depth,
+                                   /*default_depth=*/0, /*respect_catch_all=*/true, fwd_depth + 1,
+                                   invoke_override);
+    }
+
     bool call_expr_may_throw(const CallExpr* call,
                              llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
-                             unsigned depth) {
+                             unsigned depth,
+                             unsigned fwd_depth = 0,
+                             const InvokeTargetOverride* invoke_override = nullptr,
+                             bool* consumed_override = nullptr) {
         if (!call) return false;
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
             if (const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce)) {
                 if (fn_is_declared_nothrow(md) || is_known_nonthrowing_std_fn(md)) return false;
                 if (!is_virtual_call_devirtualized(mce, md)) return true;
+                if (invoke_override &&
+                    is_std_invoke_forwarding_fn(md, invoke_override->allow_ref_wrapper_hop)) {
+                    if (consumed_override) *consumed_override = true;
+                    return invoke_forwarding_fn_may_throw(md, active, depth, fwd_depth,
+                                                          invoke_override);
+                }
+                if (!invoke_override &&
+                    is_std_invoke_forwarding_fn(md, /*allow_ref_wrapper=*/true)) {
+                    InvokeTargetOverride local_ov;
+                    const bool has_ov =
+                        fwd_depth == 0 &&
+                        resolve_invoke_target_override(mce->getImplicitObjectArgument(),
+                                                       mce->getNumArgs() >= 1,
+                                                       /*require_ref_wrapper_peel=*/true, local_ov);
+                    return invoke_forwarding_fn_may_throw(md, active, depth, fwd_depth,
+                                                          has_ov ? &local_ov : nullptr);
+                }
                 return function_may_throw(md, active, depth);
             }
             if (const auto* bo =
                     dyn_cast_or_null<BinaryOperator>(strip_wrappers(mce->getCallee()));
                 bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                if (invoke_override && invoke_override->target_pmf) {
+                    if (consumed_override) *consumed_override = true;
+                    const CXXMethodDecl* md = invoke_override->target_pmf;
+                    if (fn_is_declared_nothrow(md) || is_known_nonthrowing_std_fn(md)) {
+                        return false;
+                    }
+                    if (md->isVirtual() && !md->hasAttr<FinalAttr>() &&
+                        (!md->getParent() || !md->getParent()->hasAttr<FinalAttr>())) {
+                        return true;
+                    }
+                    return function_may_throw(md, active, depth);
+                }
                 if (const auto* mpt = bo->getRHS()->getType()->getAs<MemberPointerType>()) {
                     if (const auto* fpt = mpt->getPointeeType()->getAs<FunctionProtoType>()) {
                         return !fpt->isNothrow();
@@ -22381,85 +22566,54 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
 
         const FunctionDecl* callee = call->getDirectCallee();
-        if (callee && callee->getIdentifier() &&
-            is_in_std_namespace(callee->getDeclContext())) {
-            const llvm::StringRef fname = callee->getName();
-            if ((fname == "lock" || fname == "try_lock") && call->getNumArgs() >= 2) {
-                bool all_std_lockables = true;
-                for (const Expr* arg : call->arguments()) {
-                    bool is_rec = false;
-                    if (!arg || (!is_std_mutex_type(arg->getType(), is_rec) &&
-                                 !is_unique_or_shared_lock_type(arg->getType()))) {
-                        all_std_lockables = false;
-                        break;
+        if (callee) {
+            if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext())) {
+                const llvm::StringRef fname = callee->getName();
+                if ((fname == "lock" || fname == "try_lock") && call->getNumArgs() >= 2) {
+                    bool all_std_lockables = true;
+                    for (const Expr* arg : call->arguments()) {
+                        bool is_rec = false;
+                        if (!arg || (!is_std_mutex_type(arg->getType(), is_rec) &&
+                                     !is_unique_or_shared_lock_type(arg->getType()))) {
+                            all_std_lockables = false;
+                            break;
+                        }
                     }
+                    if (all_std_lockables) return false;
                 }
-                if (all_std_lockables) return false;
             }
-            if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 1) {
-                if (call->getNumArgs() >= 2) {
-                    if (const CXXMethodDecl* md =
-                            resolve_definite_const_method(context, call->getArg(0))) {
-                        if (fn_is_declared_nothrow(md) || is_known_nonthrowing_std_fn(md)) {
-                            return false;
-                        }
-                        if (md->isVirtual() && !md->hasAttr<FinalAttr>() &&
-                            (!md->getParent() || !md->getParent()->hasAttr<FinalAttr>())) {
-                            return true;
-                        }
-                        return function_may_throw(md, active, depth);
-                    }
-                }
-                const Expr* fn_arg = call->getArg(0);
-                while (fn_arg) {
-                    fn_arg = strip_wrappers(fn_arg);
-                    if (const auto* uo = dyn_cast_or_null<UnaryOperator>(fn_arg);
-                        uo && uo->getOpcode() == UO_AddrOf) {
-                        fn_arg = uo->getSubExpr();
-                        continue;
-                    }
-                    if (const auto* c = dyn_cast_or_null<CallExpr>(fn_arg)) {
-                        if (const FunctionDecl* cf = c->getDirectCallee();
-                            cf && cf->getIdentifier() &&
-                            is_in_std_namespace(cf->getDeclContext()) && c->getNumArgs() == 1) {
-                            const llvm::StringRef cn = cf->getName();
-                            if (cn == "ref" || cn == "cref" || cn == "move" || cn == "forward") {
-                                fn_arg = c->getArg(0);
-                                continue;
-                            }
-                        }
-                    }
-                    break;
-                }
-                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(fn_arg)) {
-                    if (const auto* target_fn = dyn_cast_or_null<FunctionDecl>(dre->getDecl())) {
-                        return function_may_throw(target_fn, active, depth);
-                    }
-                }
-                if (fn_arg) {
-                    QualType fty = fn_arg->getType().getNonReferenceType();
-                    if (auto rw_inner =
-                            get_std_template_first_type_arg(fty, "reference_wrapper")) {
-                        fty = rw_inner->getNonReferenceType();
-                    }
-                    if (const CXXRecordDecl* rd = fty->getAsCXXRecordDecl();
-                        rd && rd->isLambda()) {
-                        if (const CXXMethodDecl* md =
-                                resolve_invoked_record_call_op(context, call, rd)) {
-                            return function_may_throw(md, active, depth);
-                        }
-                    }
-                    if (fty->isPointerType()) fty = fty->getPointeeType();
-                    if (const auto* fpt = fty->getAs<FunctionProtoType>()) {
-                        return !fpt->isNothrow();
-                    }
-                }
-                return true;
+
+            if (invoke_override &&
+                is_std_invoke_forwarding_fn(callee, invoke_override->allow_ref_wrapper_hop)) {
+                if (consumed_override) *consumed_override = true;
+                return invoke_forwarding_fn_may_throw(callee, active, depth, fwd_depth,
+                                                      invoke_override);
             }
+
+            if (!invoke_override &&
+                is_std_invoke_forwarding_fn(callee, /*allow_ref_wrapper=*/true)) {
+                if (fn_is_declared_nothrow(callee)) return false;
+                InvokeTargetOverride local_ov;
+                bool has_ov = false;
+                if (fwd_depth == 0 && call->getNumArgs() >= 1) {
+                    const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                    const bool is_rw_call =
+                        md && md->getOverloadedOperator() == OO_Call &&
+                        is_std_record_named(md->getParent(), "reference_wrapper");
+                    has_ov = resolve_invoke_target_override(call->getArg(0), call->getNumArgs() >= 2,
+                                                            /*require_ref_wrapper_peel=*/is_rw_call,
+                                                            local_ov);
+                }
+                return invoke_forwarding_fn_may_throw(callee, active, depth, fwd_depth,
+                                                      has_ov ? &local_ov : nullptr);
+            }
+
+            return function_may_throw(callee, active, depth);
         }
 
-        if (callee) {
-            return function_may_throw(callee, active, depth);
+        if (invoke_override && invoke_override->target_fn && !isa<CXXOperatorCallExpr>(call)) {
+            if (consumed_override) *consumed_override = true;
+            return function_may_throw(invoke_override->target_fn, active, depth);
         }
         if (const Expr* ce = call->getCallee()) {
             QualType cty = ce->getType().getNonReferenceType();
@@ -22477,7 +22631,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                              llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
                              unsigned depth,
                              unsigned default_depth,
-                             bool respect_catch_all) {
+                             bool respect_catch_all,
+                             unsigned fwd_depth = 0,
+                             const InvokeTargetOverride* invoke_override = nullptr) {
         if (!s) return false;
         if (!is_top && cfg_stmts.count(s)) return false;
         if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
@@ -22493,13 +22649,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* ce = dyn_cast<ChooseExpr>(s)) {
             if (!ce->isConditionDependent()) {
                 return stmt_may_throw_impl(ce->getChosenSubExpr(), cfg_stmts, false, active, depth,
-                                           default_depth, respect_catch_all);
+                                           default_depth, respect_catch_all, fwd_depth,
+                                           invoke_override);
             }
         }
         if (const auto* gse = dyn_cast<GenericSelectionExpr>(s)) {
             if (!gse->isResultDependent()) {
                 return stmt_may_throw_impl(gse->getResultExpr(), cfg_stmts, false, active, depth,
-                                           default_depth, respect_catch_all);
+                                           default_depth, respect_catch_all, fwd_depth,
+                                           invoke_override);
             }
         }
         if (const auto* is = dyn_cast<IfStmt>(s)) {
@@ -22508,23 +22666,27 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     is->isNegatedConsteval() ? is->getThen() : is->getElse();
                 return active_branch != nullptr &&
                        stmt_may_throw_impl(active_branch, cfg_stmts, false, active, depth,
-                                           default_depth, respect_catch_all);
+                                           default_depth, respect_catch_all, fwd_depth,
+                                           invoke_override);
             }
             if (is->isConstexpr()) {
                 if (std::optional<const Stmt*> active_branch = is->getNondiscardedCase(context)) {
                     if (const Stmt* init = is->getInit();
                         init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
-                                                    default_depth, respect_catch_all)) {
+                                                    default_depth, respect_catch_all, fwd_depth,
+                                                    invoke_override)) {
                         return true;
                     }
                     if (const DeclStmt* cond_var = is->getConditionVariableDeclStmt();
                         cond_var && stmt_may_throw_impl(cond_var, cfg_stmts, false, active, depth,
-                                                        default_depth, respect_catch_all)) {
+                                                        default_depth, respect_catch_all, fwd_depth,
+                                                        invoke_override)) {
                         return true;
                     }
                     return *active_branch != nullptr &&
                            stmt_may_throw_impl(*active_branch, cfg_stmts, false, active, depth,
-                                               default_depth, respect_catch_all);
+                                               default_depth, respect_catch_all, fwd_depth,
+                                               invoke_override);
                 }
             }
         }
@@ -22548,7 +22710,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (!const_init) {
                         if (const Expr* init = vd->getInit();
                             init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
-                                                        default_depth, respect_catch_all)) {
+                                                        default_depth, respect_catch_all, fwd_depth,
+                                                        invoke_override)) {
                             return true;
                         }
                     }
@@ -22564,7 +22727,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* le = dyn_cast<LambdaExpr>(s)) {
             for (const Expr* init : le->capture_inits()) {
                 if (init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
-                                                default_depth, respect_catch_all)) {
+                                                default_depth, respect_catch_all, fwd_depth,
+                                                invoke_override)) {
                     return true;
                 }
             }
@@ -22573,12 +22737,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
             if (default_depth > 8) return false;
             return stmt_may_throw_impl(dae->getExpr(), cfg_stmts, false, active, depth,
-                                       default_depth + 1, respect_catch_all);
+                                       default_depth + 1, respect_catch_all, fwd_depth,
+                                       invoke_override);
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
             if (default_depth > 8) return false;
             return stmt_may_throw_impl(die->getExpr(), cfg_stmts, false, active, depth,
-                                       default_depth + 1, respect_catch_all);
+                                       default_depth + 1, respect_catch_all, fwd_depth,
+                                       invoke_override);
         }
         if (respect_catch_all) {
             if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
@@ -22591,7 +22757,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 if (!has_catch_all &&
                     stmt_may_throw_impl(ts->getTryBlock(), cfg_stmts, false, active, depth,
-                                        default_depth, respect_catch_all)) {
+                                        default_depth, respect_catch_all, fwd_depth,
+                                        invoke_override)) {
                     return true;
                 }
                 for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
@@ -22603,7 +22770,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         return true;
                     }
                     if (stmt_may_throw_impl(h->getHandlerBlock(), cfg_stmts, false, active, depth,
-                                            default_depth, respect_catch_all)) {
+                                            default_depth, respect_catch_all, fwd_depth,
+                                            invoke_override)) {
                         return true;
                     }
                 }
@@ -22647,7 +22815,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 return stmt_may_throw_impl(op, cfg_stmts, false, active, depth, default_depth,
-                                           respect_catch_all);
+                                           respect_catch_all, fwd_depth, invoke_override);
             }
             return false;
         } else if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
@@ -22669,12 +22837,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return true;
             }
         } else if (const auto* call = dyn_cast<CallExpr>(s)) {
-            if (call_expr_may_throw(call, active, depth)) return true;
+            bool consumed_override = false;
+            if (call_expr_may_throw(call, active, depth, fwd_depth, invoke_override,
+                                    &consumed_override)) {
+                return true;
+            }
+            const InvokeTargetOverride* child_override =
+                consumed_override ? nullptr : invoke_override;
+            for (const Stmt* ch : s->children()) {
+                if (ch && stmt_may_throw_impl(ch, cfg_stmts, false, active, depth, default_depth,
+                                              respect_catch_all, fwd_depth, child_override)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         for (const Stmt* ch : s->children()) {
             if (ch && stmt_may_throw_impl(ch, cfg_stmts, false, active, depth, default_depth,
-                                          respect_catch_all)) {
+                                          respect_catch_all, fwd_depth, invoke_override)) {
                 return true;
             }
         }

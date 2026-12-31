@@ -24232,6 +24232,346 @@ void good_fill_n_and_copy_n_full(SAFECPP_OUT_PARAM int* a,
 
 }  // namespace r64_out_param_memop_coverage
 
+// ============================================================================
+// Round-65: Pointer-based array index collection & evaluated VLA sizeof in CFG
+// ============================================================================
+namespace r65_ptr_index_and_vla_sizeof {
+
+struct WrapOpt {
+    std::optional<int> opt;
+};
+
+struct CustomOpt {
+    bool engaged = false;
+    int val = 0;
+
+    CustomOpt() = default;
+    explicit CustomOpt(int v) : engaged(true), val(v) {}
+
+    bool has_value() const { return engaged; }
+    explicit operator bool() const { return engaged; }
+    int& operator*() { return val; }
+    const int& operator*() const { return val; }
+    int& value() { return val; }
+    const int& value() const { return val; }
+};
+
+struct MemberArrHolder {
+    std::optional<int> a[2];
+    int read_after_assign() {
+        a[0] = 1;
+        a[1] = 2;
+        return **(a + 1);
+    }
+};
+
+struct CtorArrHolder {
+    std::optional<int> a[2];
+    int v;
+    CtorArrHolder() : a{1, 2}, v(**(a + 1)) {}
+};
+
+// --- Thread 1: Positive (safe, MUST NOT warn) ---
+
+int good_deref_offset_codex_repro() {
+    std::optional<int> a[2] = {1, 2};
+    return **(a + 1);
+}
+
+int good_deref_zero() {
+    std::optional<int> a[2] = {1, 2};
+    return **a;
+}
+
+int good_deref_commuted_and_chain() {
+    std::optional<int> a[3] = {1, 2, 3};
+    int x = **(1 + a);
+    int y = **(a + 2 - 1);
+    return x + y;
+}
+
+int good_deref_addr_elem_offsets() {
+    std::optional<int> a[3] = {1, 2, 3};
+    int x = **(&a[0] + 1);
+    int y = **(&a[1] - 1);
+    int z = **(&a[0] + 2);
+    return x + y + z;
+}
+
+int good_std_array_data_deref() {
+    std::array<std::optional<int>, 3> arr = {1, 2, 3};
+    int x = **arr.data();
+    int y = **(arr.data() + 1);
+    int z = **(&arr.front() + 2);
+    int w = **(&arr.back() - 1);
+    return x + y + z + w;
+}
+
+int good_arrow_member_receivers() {
+    std::optional<int> a[2] = {1, 2};
+    std::array<std::optional<int>, 2> arr = {3, 4};
+    int s = a->value() + (a + 1)->value() + (1 + a)->value() + (&a[0] + 1)->value() +
+            arr.data()->value() + (arr.data() + 1)->value();
+    return s;
+}
+
+int good_arrow_has_value_guard(std::optional<int> (&a)[2]) {
+    if ((a + 1)->has_value()) {
+        return **(a + 1);
+    }
+    if (a->has_value()) {
+        return a->value();
+    }
+    return 0;
+}
+
+int good_subscript_ptr_arith_bases() {
+    std::optional<int> a[3] = {1, 2, 3};
+    std::array<std::optional<int>, 2> arr = {4, 5};
+    int s = *(a + 1)[0] + *(a + 2)[-1] + *(&a[0])[1] + *(&a[1])[-1] + *(arr.data() + 1)[0];
+    return s;
+}
+
+int good_ref_alias_ptr_offset() {
+    std::optional<int> a[2] = {1, 2};
+    auto& r = a[0];
+    return **(&r + 1);
+}
+
+int good_struct_array_arrow_opt() {
+    WrapOpt s[2] = {{1}, {2}};
+    std::array<WrapOpt, 2> arr = {{{3}, {4}}};
+    return *(s + 1)->opt + s->opt.value() + (s + 1)->opt.value() + *(&s[0] + 1)->opt +
+           *(arr.data() + 1)->opt;
+}
+
+int good_2d_array_ptr_accesses() {
+    std::optional<int> m[2][3] = {{1, 2, 3}, {4, 5, 6}};
+    int a = *(*(m + 1))[2];
+    int b = **(*(m + 1) + 2);
+    int c = (*(m + 1) + 2)->value();
+    int d = **(m[1] + 2);
+    int e = **(&m[0][0] + 2);
+    return a + b + c + d + e;
+}
+
+int good_expected_ptr_accesses() {
+    std::expected<int, int> e[2] = {10, 20};
+    return **(e + 1) + (e + 1)->value() + **e;
+}
+
+int good_custom_opt_ptr_guards(CustomOpt (&c)[2], TestOptional<int> (&t)[2]) {
+    int sum = 0;
+    if ((c + 1)->has_value()) {
+        sum += **(c + 1) + (c + 1)->value();
+    }
+    if (*(t + 1)) {
+        sum += **(t + 1) + (t + 1)->value();
+    }
+    if (t->has_value()) {
+        sum += **t;
+    }
+    return sum;
+}
+
+int good_large_and_huge_arrays() {
+    std::optional<int> big[20] = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                                  11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    std::optional<int> huge[100000] = {1, 2};
+    return **(big + 16) + (big + 17)->value() + **(huge + 1);
+}
+
+// --- Thread 1: Negative controls (unsafe, MUST warn) ---
+
+int bad_deref_offset_omitted() {
+    std::optional<int> a[2] = {1};
+    return **(a + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_deref_offset_nullopt() {
+    std::optional<int> a[2] = {1, std::nullopt};
+    return **(a + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_arrow_value_nullopt() {
+    std::optional<int> a[2] = {1, std::nullopt};
+    return (a + 1)->value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_deref_zero_nullopt() {
+    std::optional<int> a[2] = {std::nullopt, 2};
+    return **a;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_arrow_zero_nullopt() {
+    std::optional<int> a[2] = {std::nullopt, 2};
+    return a->value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_subscript_ptr_arith_omitted() {
+    std::optional<int> a[2] = {1};
+    return *(a + 1)[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_subscript_neg_idx_omitted() {
+    std::optional<int> a[2] = {1};
+    return *(a + 2)[-1];  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_array_data_omitted() {
+    std::array<std::optional<int>, 2> arr = {1};
+    return **(arr.data() + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_std_array_data_arrow_omitted() {
+    std::array<std::optional<int>, 2> arr = {1};
+    return (arr.data() + 1)->value();  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_struct_array_arrow_nullopt() {
+    WrapOpt s[2] = {{1}, {std::nullopt}};
+    return *(s + 1)->opt;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_2d_array_omitted() {
+    std::optional<int> m[2][3] = {{1, 2, 3}, {4, 5}};
+    return **(*(m + 1) + 2);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_expected_ptr_offset_unexpected() {
+    std::expected<int, int> e[2] = {10, std::unexpected(1)};
+    return **(e + 1);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_large_array_omitted() {
+    std::optional<int> big[20] = {1};
+    return **(big + 16);  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// --- Thread 2: Evaluated VLA sizeof & typeid in CFG collector ---
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wvla-cxx-extension"
+
+struct PolyBase {
+    virtual ~PolyBase() = default;
+};
+
+struct NonPoly {
+    int x = 0;
+};
+
+PolyBase* reset_and_pick_poly(std::optional<int>& o, PolyBase* p) {
+    o.reset();
+    return p;
+}
+
+NonPoly* reset_and_pick_nonpoly(std::optional<int>& o, NonPoly* p) {
+    o.reset();
+    return p;
+}
+
+// Positive (unsafe, MUST warn)
+
+int bad_vla_sizeof_codex_repro(int n) {
+    int a[n];
+    std::optional<int> o = 1;
+    (void)sizeof((o.reset(), a));
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+void bad_vla_sizeof_unchecked_unwrap_inside(int n, std::optional<int> o) {
+    int a[n];
+    (void)sizeof(((void)*o, a));  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_type_vla_sizeof_resets_opt(int n) {
+    std::optional<int> o = 1;
+    (void)sizeof(int[(o.reset(), n)]);
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_2d_type_vla_sizeof_resets_opt(int n) {
+    std::optional<int> o = 1;
+    (void)sizeof(int[2][(o.reset(), n)]);
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_deref_ptr_to_vla_sizeof_resets_opt(int n) {
+    int a[n];
+    auto p = &a;
+    std::optional<int> o = 1;
+    (void)sizeof((o.reset(), *p));
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_typeid_poly_resets_opt(PolyBase* p) {
+    std::optional<int> o = 1;
+    (void)typeid(*reset_and_pick_poly(o, p));
+    return *o;  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+int bad_vla_sizeof_in_array_init_resets_earlier(int n) {
+    int vla[n];
+    std::optional<int> a[2] = {1, static_cast<int>(sizeof((a[0].reset(), vla)))};
+    return *a[0];  // expected-warning {{unchecked dereference of optional/expected value}}
+}
+
+// Negative controls (safe, MUST NOT warn)
+
+int good_fixed_array_sizeof_unevaluated() {
+    int fixed[4];
+    std::optional<int> o = 1;
+    (void)sizeof((o.reset(), fixed));
+    return *o;
+}
+
+int good_ptr_to_vla_sizeof_unevaluated(int n) {
+    int a[n];
+    auto p = &a;
+    std::optional<int> o = 1;
+    (void)sizeof((o.reset(), p));
+    (void)sizeof(int (*)[(o.reset(), n)]);
+    return *o;
+}
+
+int good_alignof_vla_unevaluated(int n) {
+    std::optional<int> o = 1;
+    (void)alignof(int[(o.reset(), n)]);
+    return *o;
+}
+
+int good_nested_uneval_inside_vla_sizeof(int n) {
+    int a[n];
+    std::optional<int> o = 1;
+    (void)sizeof(((void)sizeof((o.reset(), 0)), a));
+    (void)sizeof(int[((void)sizeof((o.reset(), 0)), n)]);
+    return *o;
+}
+
+int good_typedef_vla_sizeof_no_reeval(int n) {
+    std::optional<int> o = 1;
+    typedef int vla_t[(o.reset(), n)];
+    o = 2;
+    (void)sizeof(vla_t);
+    return *o;
+}
+
+int good_typeid_nonpoly_unevaluated(NonPoly* p) {
+    std::optional<int> o = 1;
+    (void)typeid(*reset_and_pick_nonpoly(o, p));
+    return *o;
+}
+
+void good_vla_sizeof_with_ptr_array_opt_access(int n) {
+    int a[n];
+    std::optional<int> opts[2] = {1, 2};
+    (void)sizeof(((void)**(opts + 1), a));
+}
+
+#pragma clang diagnostic pop
+
+}  // namespace r65_ptr_index_and_vla_sizeof
+
 #pragma clang diagnostic pop
 
 

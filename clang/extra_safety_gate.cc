@@ -106,6 +106,44 @@ bool is_global_or_std_free_function(const FunctionDecl* fn) {
     return is_global_or_std_context(fn->getDeclContext());
 }
 
+bool is_evaluated_vla_sizeof(const UnaryExprOrTypeTraitExpr* uett) {
+    if (!uett || uett->getKind() != UETT_SizeOf) return false;
+    const QualType arg_ty =
+        uett->isArgumentType()
+            ? uett->getArgumentType()
+            : (uett->getArgumentExpr() ? uett->getArgumentExpr()->getType() : QualType());
+    return !arg_ty.isNull() && !arg_ty->isDependentType() &&
+           arg_ty.getNonReferenceType()->isArrayType() &&
+           arg_ty->isVariablyModifiedType();
+}
+
+void collect_syntactic_vla_size_exprs(const TypeSourceInfo* tsi,
+                                      llvm::SmallVectorImpl<const Expr*>& out) {
+    if (!tsi) return;
+    TypeLoc tl = tsi->getTypeLoc();
+    while (!tl.isNull()) {
+        tl = tl.getUnqualifiedLoc();
+        if (auto ptl = tl.getAs<ParenTypeLoc>()) {
+            tl = ptl.getInnerLoc();
+            continue;
+        }
+        if (auto atl = tl.getAs<AttributedTypeLoc>()) {
+            tl = atl.getModifiedLoc();
+            continue;
+        }
+        if (auto arr_tl = tl.getAs<ArrayTypeLoc>()) {
+            if (auto vla_tl = arr_tl.getAs<VariableArrayTypeLoc>()) {
+                if (const Expr* sz = vla_tl.getSizeExpr()) {
+                    out.push_back(sz);
+                }
+            }
+            tl = arr_tl.getElementLoc();
+            continue;
+        }
+        break;
+    }
+}
+
 // Collect all statements inside unevaluated contexts so CFG evaluation ignores them.
 class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
     llvm::DenseSet<const Stmt*>& out;
@@ -119,8 +157,36 @@ class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtColle
         in_unevaluated = prev;
     }
 
+    void mark_type_loc(TypeSourceInfo* tsi) {
+        if (!tsi) return;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseTypeLoc(tsi->getTypeLoc());
+        in_unevaluated = prev;
+    }
+
 public:
     explicit UnevaluatedStmtCollector(llvm::DenseSet<const Stmt*>& out) : out(out) {}
+
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        const bool res = RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseDecltypeTypeLoc(
+            tl, traverse_qualifier);
+        in_unevaluated = prev;
+        return res;
+    }
+
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool traverse_qualifier = true) {
+        if (tl.isNull()) return true;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        const bool res = RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseTypeOfExprTypeLoc(
+            tl, traverse_qualifier);
+        in_unevaluated = prev;
+        return res;
+    }
 
     bool TraverseStmt(Stmt* s) {
         if (!s) return true;
@@ -129,7 +195,14 @@ public:
             return RecursiveASTVisitor::TraverseStmt(s);
         }
         if (auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s)) {
-            if (!uett->isArgumentType()) mark_subtree(uett->getArgumentExpr());
+            if (is_evaluated_vla_sizeof(uett)) {
+                return RecursiveASTVisitor::TraverseStmt(s);
+            }
+            if (!uett->isArgumentType()) {
+                mark_subtree(uett->getArgumentExpr());
+            } else {
+                mark_type_loc(uett->getArgumentTypeInfo());
+            }
             return true;
         }
         if (auto* ne = dyn_cast<CXXNoexceptExpr>(s)) {
@@ -140,9 +213,18 @@ public:
             mark_subtree(re);
             return true;
         }
+        if (auto* et = dyn_cast<ExpressionTraitExpr>(s)) {
+            mark_subtree(et->getQueriedExpression());
+            return true;
+        }
         if (auto* ti = dyn_cast<CXXTypeidExpr>(s)) {
-            if (!ti->isTypeOperand() && !ti->isPotentiallyEvaluated()) {
-                mark_subtree(ti->getExprOperand());
+            if (!ti->isTypeOperand()) {
+                if (!ti->isPotentiallyEvaluated()) {
+                    mark_subtree(ti->getExprOperand());
+                    return true;
+                }
+            } else {
+                mark_type_loc(ti->getTypeOperandSourceInfo());
                 return true;
             }
         }
@@ -4336,6 +4418,21 @@ class OutParamAnalyzer {
                             }
                         }
                     }
+                }
+            }
+            return;
+        }
+
+        if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(stmt)) {
+            if (!is_evaluated_vla_sizeof(uett)) return;
+            if (!uett->isArgumentType()) {
+                eval_stmt(uett->getArgumentExpr(), state, emit_diag, cfg_stmts, unevaluated, false);
+            } else {
+                llvm::SmallVector<const Expr*, 4> vla_sizes;
+                collect_syntactic_vla_size_exprs(uett->getArgumentTypeInfo(), vla_sizes);
+                for (const Expr* sz : vla_sizes) {
+                    eval_stmt(sz, state, emit_diag, cfg_stmts, unevaluated, false);
+                    if (state.terminated) return;
                 }
             }
             return;
@@ -12418,11 +12515,13 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return is_std_delegated_stmt_pure(cast_e->getSubExpr(), active, call_depth,
                                               stmt_depth + 1, this_is_local, hit_cycle);
         }
+        if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s)) {
+            return !is_evaluated_vla_sizeof(uett);
+        }
         if (isa<CXXThisExpr, DeclRefExpr, IntegerLiteral, CXXBoolLiteralExpr,
                 CXXNullPtrLiteralExpr, FloatingLiteral, CharacterLiteral, GNUNullExpr,
                 StringLiteral, PredefinedExpr, ImplicitValueInitExpr, CXXScalarValueInitExpr,
-                UnaryExprOrTypeTraitExpr, TypeTraitExpr, ConceptSpecializationExpr,
-                RequiresExpr>(s)) {
+                TypeTraitExpr, ConceptSpecializationExpr, RequiresExpr>(s)) {
             return true;
         }
         if (const auto* me = dyn_cast<MemberExpr>(s)) {
@@ -14160,9 +14259,20 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         }
         if (!e) return false;
+        if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(e)) {
+            if (!is_evaluated_vla_sizeof(uett)) return false;
+            if (!uett->isArgumentType()) {
+                return init_expr_may_have_side_effects(uett->getArgumentExpr(), depth + 1);
+            }
+            llvm::SmallVector<const Expr*, 4> vla_sizes;
+            collect_syntactic_vla_size_exprs(uett->getArgumentTypeInfo(), vla_sizes);
+            for (const Expr* sz : vla_sizes) {
+                if (init_expr_may_have_side_effects(sz, depth + 1)) return true;
+            }
+            return false;
+        }
         if (isa<IntegerLiteral, FloatingLiteral, CharacterLiteral, CXXBoolLiteralExpr,
-                CXXNullPtrLiteralExpr, StringLiteral, ImplicitValueInitExpr, DeclRefExpr,
-                UnaryExprOrTypeTraitExpr>(e)) {
+                CXXNullPtrLiteralExpr, StringLiteral, ImplicitValueInitExpr, DeclRefExpr>(e)) {
             return false;
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
@@ -16212,7 +16322,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         const FunctionDecl* fn,
         Stmt* body,
         const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
-        llvm::DenseMap<const Type*, llvm::SmallVector<uint64_t, 8>>& out) const {
+        llvm::DenseMap<const Type*, llvm::SmallVector<uint64_t, 8>>& out) {
         llvm::DenseMap<const Type*, llvm::SmallDenseSet<uint64_t, 8>> seen;
         auto record_index = [&](QualType elem_ty, uint64_t idx) {
             if (const Type* key = canonical_array_elem_key(elem_ty)) {
@@ -16222,15 +16332,78 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             }
         };
 
+        OptCfgState seed_st;
+        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn)) {
+            if (md->isInstance() && md->getParent()) {
+                seed_st.current_this_type = context.getCanonicalTagType(md->getParent());
+            }
+        }
+
+        auto record_place_indices = [&](const OptPlaceKey& pk) {
+            QualType ty = pk.base ? pk.base->getType() : seed_st.current_this_type;
+            const unsigned d = pk.depth();
+            for (unsigned i = 0; i < d; ++i) {
+                const OptPlaceStep& step = pk.steps[i];
+                const QualType next_ty = step_place_type(ty, step);
+                if (next_ty.isNull()) break;
+                if (step.is_index() && step.index >= 0) {
+                    record_index(next_ty, static_cast<uint64_t>(step.index));
+                }
+                ty = next_ty;
+            }
+        };
+
+        auto record_deref_indices = [&](const Expr* ptr_expr, int64_t initial_offset) {
+            if (!ptr_expr) return;
+            if (auto pk = extract_deref_place(ptr_expr, initial_offset, /*allow_ptr_deref=*/true,
+                                              seed_st, 0)) {
+                record_place_indices(*pk);
+                return;
+            }
+            const PtrOffsetSplit split = peel_ptr_offset(ptr_expr, initial_offset);
+            if (!split.valid || !split.base || split.offset < 0) return;
+            const Expr* raw_base =
+                (split.offset == 0) ? strip_place_casts(split.base) : split.base;
+            if (!raw_base) return;
+            QualType elem_ty;
+            if (const Expr* decayed = unwrap_array_decay(raw_base)) {
+                if (const auto* at =
+                        context.getAsArrayType(decayed->getType().getNonReferenceType())) {
+                    elem_ty = at->getElementType();
+                }
+            } else if (const auto* at =
+                           context.getAsArrayType(raw_base->getType().getNonReferenceType())) {
+                elem_ty = at->getElementType();
+            } else if (const auto* dmcall = dyn_cast<CXXMemberCallExpr>(raw_base);
+                       dmcall && is_std_array_data_call(dmcall)) {
+                const QualType recv_ty =
+                    unwrap_call_receiver_type(dmcall->getImplicitObjectArgument());
+                const QualType eff_ty = !recv_ty.isNull() ? recv_ty : dmcall->getObjectType();
+                elem_ty = get_std_array_elem_type(eff_ty);
+            } else {
+                const QualType rty = raw_base->getType().getNonReferenceType();
+                if (rty->isPointerType()) {
+                    elem_ty = rty->getPointeeType();
+                }
+            }
+            if (!elem_ty.isNull()) {
+                record_index(elem_ty, static_cast<uint64_t>(split.offset));
+            }
+        };
+
         llvm::SmallVector<const Stmt*, 64> worklist;
         llvm::DenseSet<const Stmt*> visited_stmts;
         llvm::DenseSet<const BindingDecl*> visited_bindings;
         if (body) worklist.push_back(body);
         if (const auto* ctor = dyn_cast_or_null<CXXConstructorDecl>(fn)) {
+            llvm::SmallVector<const Expr*, 8> ctor_inits;
             for (const CXXCtorInitializer* init : ctor->inits()) {
                 if (init && init->getInit()) {
-                    worklist.push_back(init->getInit());
+                    ctor_inits.push_back(init->getInit());
                 }
+            }
+            for (auto it = ctor_inits.rbegin(); it != ctor_inits.rend(); ++it) {
+                worklist.push_back(*it);
             }
         }
 
@@ -16240,18 +16413,52 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             if (!visited_stmts.insert(cur).second) continue;
 
             if (const auto* lam = dyn_cast<LambdaExpr>(cur)) {
+                llvm::SmallVector<const Expr*, 8> cap_inits;
                 for (const Expr* ci : lam->capture_inits()) {
-                    if (ci) worklist.push_back(ci);
+                    if (ci) cap_inits.push_back(ci);
+                }
+                for (auto it = cap_inits.rbegin(); it != cap_inits.rend(); ++it) {
+                    worklist.push_back(*it);
                 }
                 continue;
             }
-            if (isa<UnaryExprOrTypeTraitExpr, CXXNoexceptExpr, RequiresExpr>(cur)) {
+            if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(cur)) {
+                if (!is_evaluated_vla_sizeof(uett)) continue;
+                if (uett->isArgumentType()) {
+                    llvm::SmallVector<const Expr*, 4> vla_sizes;
+                    collect_syntactic_vla_size_exprs(uett->getArgumentTypeInfo(), vla_sizes);
+                    for (auto it = vla_sizes.rbegin(); it != vla_sizes.rend(); ++it) {
+                        if (*it) worklist.push_back(*it);
+                    }
+                    continue;
+                }
+            } else if (isa<CXXNoexceptExpr, RequiresExpr, ExpressionTraitExpr>(cur)) {
                 continue;
             }
 
-            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
-                if (auto idx = extract_const_array_index(ase->getIdx()); idx && *idx >= 0) {
-                    record_index(ase->getType(), static_cast<uint64_t>(*idx));
+            if (const auto* ds = dyn_cast<DeclStmt>(cur)) {
+                for (const Decl* d : ds->decls()) {
+                    const auto* vd = dyn_cast<VarDecl>(d);
+                    if (!vd || !vd->hasInit()) continue;
+                    const QualType raw_ty = vd->getType();
+                    if (raw_ty->isReferenceType() && !is_materialized_temp_expr(vd->getInit())) {
+                        const QualType vty = raw_ty.getNonReferenceType();
+                        if (vty->isRecordType() && is_this_object_expr(vd->getInit())) {
+                            seed_st.ref_aliases[canonical_value_decl(vd)] = OptPlaceKey(nullptr);
+                        } else if (auto pk = extract_opt_place(vd->getInit(),
+                                                               /*allow_deref=*/true, seed_st)) {
+                            seed_st.ref_aliases[canonical_value_decl(vd)] = *pk;
+                        }
+                    }
+                }
+            } else if (const auto* uo = dyn_cast<UnaryOperator>(cur);
+                       uo && uo->getOpcode() == UO_Deref) {
+                record_deref_indices(uo->getSubExpr(), 0);
+            } else if (const auto* me = dyn_cast<MemberExpr>(cur); me && me->isArrow()) {
+                record_deref_indices(me->getBase(), 0);
+            } else if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+                if (auto idx = extract_const_array_index(ase->getIdx())) {
+                    record_deref_indices(ase->getBase(), *idx);
                 }
             } else if (const auto* ocall = dyn_cast<CXXOperatorCallExpr>(cur);
                        ocall && is_std_array_subscript_call(ocall)) {
@@ -16311,8 +16518,12 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                 if (ove->getSourceExpr()) worklist.push_back(ove->getSourceExpr());
             }
 
+            llvm::SmallVector<const Stmt*, 8> children;
             for (const Stmt* child : cur->children()) {
-                if (child) worklist.push_back(child);
+                if (child) children.push_back(child);
+            }
+            for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                worklist.push_back(*it);
             }
         }
 
@@ -17542,6 +17753,22 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
             return;
         }
 
+        if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(s)) {
+            if (!is_evaluated_vla_sizeof(uett)) return;
+            if (!uett->isArgumentType()) {
+                check_and_transfer_opt(uett->getArgumentExpr(), st, emit_diags, cfg_stmts,
+                                       unevaluated_stmts, false);
+            } else {
+                llvm::SmallVector<const Expr*, 4> vla_sizes;
+                collect_syntactic_vla_size_exprs(uett->getArgumentTypeInfo(), vla_sizes);
+                for (const Expr* sz : vla_sizes) {
+                    check_and_transfer_opt(sz, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
+                    if (st.terminated) return;
+                }
+            }
+            return;
+        }
+
         for (const Stmt* child : s->children()) {
             if (child) {
                 check_and_transfer_opt(child, st, emit_diags, cfg_stmts, unevaluated_stmts, false);
@@ -18137,17 +18364,9 @@ public:
 
     bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr* expr) {
         if (!expr) return true;
-        if (expr->getKind() == UETT_SizeOf) {
-            const QualType arg_ty =
-                expr->isArgumentType()
-                    ? expr->getArgumentType()
-                    : (expr->getArgumentExpr() ? expr->getArgumentExpr()->getType() : QualType());
-            if (!arg_ty.isNull() && !arg_ty->isDependentType() &&
-                arg_ty.getNonReferenceType()->isArrayType() &&
-                arg_ty->isVariablyModifiedType()) {
-                return RecursiveASTVisitor<ExtraSafetyGateVisitor>::
-                    TraverseUnaryExprOrTypeTraitExpr(expr);
-            }
+        if (is_evaluated_vla_sizeof(expr)) {
+            return RecursiveASTVisitor<ExtraSafetyGateVisitor>::
+                TraverseUnaryExprOrTypeTraitExpr(expr);
         }
         UnevaluatedScope scope(unevaluated_depth);
         return RecursiveASTVisitor<ExtraSafetyGateVisitor>::TraverseUnaryExprOrTypeTraitExpr(expr);

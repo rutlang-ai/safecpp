@@ -11671,9 +11671,31 @@ struct AsyncCfgState {
     bool initialized = false;
     std::map<FutureSlotKey, llvm::SmallPtrSet<const CallExpr*, 4>> slot_tasks;
     std::map<const Expr*, llvm::SmallPtrSet<const CallExpr*, 4>> expr_tasks;
+    // Must-hold tracking: maps an exact future slot or expression to the single
+    // std::async CallExpr it is guaranteed to hold on every incoming path.
+    // Intersected at CFG joins; absent means empty/unknown/multi-task/aliased.
+    std::map<FutureSlotKey, const CallExpr*> definite_slot_task;
+    std::map<const Expr*, const CallExpr*> definite_expr_task;
+    // Async CallExprs that have been re-executed while an older dynamic
+    // instance of the same CallExpr was still live in some slot (e.g. loops).
+    llvm::SmallPtrSet<const CallExpr*, 4> multi_instance_tasks;
     std::map<const Expr*, ResolvedFutureSlot> expr_aliases;
     std::map<const VarDecl*, ResolvedFutureSlot> ref_aliases;
     llvm::SmallPtrSet<const VarDecl*, 8> escaped_vars;
+    // Local variables whose address/mutable reference may be held elsewhere
+    // (even without escaping the function), suppressing definite-task tracking
+    // without falsely marking local futures as escaping.
+    llvm::SmallPtrSet<const VarDecl*, 8> may_be_aliased_vars;
+
+    bool can_hold_definite_task(const FutureSlotKey& key) const {
+        if (!key.is_valid()) return false;
+        if (!key.is_unique_future_slot() && !key.is_shared_future_slot()) return false;
+        if (key.base_var &&
+            (escaped_vars.count(key.base_var) || may_be_aliased_vars.count(key.base_var))) {
+            return false;
+        }
+        return true;
+    }
 
     bool join_from(const AsyncCfgState& other) {
         if (!other.initialized) return false;
@@ -11695,6 +11717,27 @@ struct AsyncCfgState {
             for (const CallExpr* c : tasks) {
                 if (dst.insert(c).second) changed = true;
             }
+        }
+        for (auto it = definite_slot_task.begin(); it != definite_slot_task.end();) {
+            auto oit = other.definite_slot_task.find(it->first);
+            if (oit == other.definite_slot_task.end() || oit->second != it->second) {
+                it = definite_slot_task.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = definite_expr_task.begin(); it != definite_expr_task.end();) {
+            auto oit = other.definite_expr_task.find(it->first);
+            if (oit == other.definite_expr_task.end() || oit->second != it->second) {
+                it = definite_expr_task.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (const CallExpr* c : other.multi_instance_tasks) {
+            if (multi_instance_tasks.insert(c).second) changed = true;
         }
         for (const auto& [e, alias] : other.expr_aliases) {
             if (!alias.is_valid()) continue;
@@ -11725,6 +11768,9 @@ struct AsyncCfgState {
         }
         for (const VarDecl* vd : other.escaped_vars) {
             if (escaped_vars.insert(vd).second) changed = true;
+        }
+        for (const VarDecl* vd : other.may_be_aliased_vars) {
+            if (may_be_aliased_vars.insert(vd).second) changed = true;
         }
         return changed;
     }
@@ -11985,6 +12031,154 @@ void extract_async_rhs(const ASTContext& ctx,
         }
         if (!is_conditional && slot.is_exact_unique_future()) {
             out.definite_unique_moved_keys.push_back(slot.key);
+        }
+    }
+}
+
+const CallExpr* resolve_definite_async_task(const ASTContext& ctx,
+                                            const Expr* e,
+                                            const AsyncCfgState& state,
+                                            unsigned depth = 0) {
+    if (!e || depth > 16) return nullptr;
+    const Expr* orig_e = e;
+    e = strip_wrappers(e);
+    if (!e) return nullptr;
+
+    if (auto it = state.definite_expr_task.find(orig_e); it != state.definite_expr_task.end()) {
+        return it->second;
+    }
+    if (e != orig_e) {
+        if (auto it = state.definite_expr_task.find(e); it != state.definite_expr_task.end()) {
+            return it->second;
+        }
+    }
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        return resolve_definite_async_task(ctx, fce->getSubExpr(), state, depth + 1);
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        const CallExpr* t = resolve_definite_async_task(ctx, co->getTrueExpr(), state, depth + 1);
+        if (!t) return nullptr;
+        const CallExpr* f = resolve_definite_async_task(ctx, co->getFalseExpr(), state, depth + 1);
+        return (t == f) ? t : nullptr;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        return resolve_definite_async_task(ctx, bo->getRHS(), state, depth + 1);
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && is_std_future_record(cd->getParent()) && ctor->getNumArgs() == 1) {
+            return resolve_definite_async_task(ctx, ctor->getArg(0), state, depth + 1);
+        }
+        return nullptr;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (is_std_async_call(ctx, call)) {
+            return call;
+        }
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                return resolve_definite_async_task(ctx, call->getArg(0), state, depth + 1);
+            }
+        }
+        return nullptr;
+    }
+    ResolvedFutureSlot slot = resolve_async_slot(ctx, orig_e, state);
+    if ((slot.is_exact_unique_future() || slot.is_exact_shared_future()) &&
+        state.can_hold_definite_task(slot.key)) {
+        if (auto it = state.definite_slot_task.find(slot.key);
+            it != state.definite_slot_task.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
+void erase_moved_shared_future_definite(const ASTContext& ctx,
+                                        const Expr* e,
+                                        AsyncCfgState& state,
+                                        unsigned depth = 0) {
+    if (!e || depth > 16) return;
+    const Expr* orig_e = e;
+    e = strip_wrappers(e);
+    if (!e) return;
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        erase_moved_shared_future_definite(ctx, fce->getSubExpr(), state, depth + 1);
+        return;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        erase_moved_shared_future_definite(ctx, co->getTrueExpr(), state, depth + 1);
+        erase_moved_shared_future_definite(ctx, co->getFalseExpr(), state, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        erase_moved_shared_future_definite(ctx, bo->getRHS(), state, depth + 1);
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                erase_moved_shared_future_definite(ctx, call->getArg(0), state, depth + 1);
+                return;
+            }
+        }
+        return;
+    }
+    ResolvedFutureSlot slot = resolve_async_slot(ctx, orig_e, state);
+    if (slot.is_exact_shared_future()) {
+        state.definite_slot_task.erase(slot.key);
+    }
+}
+
+void mark_referenced_future_slots_aliased(const ASTContext& ctx,
+                                          const Expr* e,
+                                          AsyncCfgState& state,
+                                          unsigned depth = 0) {
+    if (!e || depth > 16) return;
+    const Expr* orig_e = e;
+    e = strip_wrappers(e);
+    if (!e) return;
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        mark_referenced_future_slots_aliased(ctx, fce->getSubExpr(), state, depth + 1);
+        return;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        mark_referenced_future_slots_aliased(ctx, co->getTrueExpr(), state, depth + 1);
+        mark_referenced_future_slots_aliased(ctx, co->getFalseExpr(), state, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        mark_referenced_future_slots_aliased(ctx, bo->getRHS(), state, depth + 1);
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                mark_referenced_future_slots_aliased(ctx, call->getArg(0), state, depth + 1);
+                return;
+            }
+        }
+    }
+    ResolvedFutureSlot slot = resolve_async_slot(ctx, orig_e, state);
+    if (slot.is_valid()) {
+        if (slot.key.base_var) {
+            state.may_be_aliased_vars.insert(slot.key.base_var);
+        }
+        state.definite_slot_task.erase(slot.key);
+    }
+}
+
+void invalidate_this_field_definite_tasks(AsyncCfgState& state) {
+    for (auto it = state.definite_slot_task.begin(); it != state.definite_slot_task.end();) {
+        if (it->first.base_this) {
+            it = state.definite_slot_task.erase(it);
+        } else {
+            ++it;
         }
     }
 }
@@ -28106,9 +28300,43 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!key.is_valid()) return;
         if (key.base_var) {
             state.escaped_vars.insert(key.base_var);
+            state.may_be_aliased_vars.insert(key.base_var);
         }
+        state.definite_slot_task.erase(key);
         if (auto it = state.slot_tasks.find(key); it != state.slot_tasks.end()) {
             mark_async_tasks_escaped(it->second, collect);
+        }
+    }
+
+    void complete_async_future_wait_or_get(const Expr* recv,
+                                           bool may_invalidate_unique,
+                                           AsyncCfgState& state) {
+        if (!recv) return;
+        const CallExpr* def_task = resolve_definite_async_task(context, recv, state);
+        if (def_task && !state.multi_instance_tasks.count(def_task)) {
+            for (auto it = state.slot_tasks.begin(); it != state.slot_tasks.end();) {
+                it->second.erase(def_task);
+                if (it->second.empty()) {
+                    it = state.slot_tasks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = state.expr_tasks.begin(); it != state.expr_tasks.end();) {
+                it->second.erase(def_task);
+                if (it->second.empty()) {
+                    it = state.expr_tasks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        ResolvedFutureSlot slot = resolve_async_slot(context, recv, state);
+        if (slot.is_exact_unique_future() || slot.is_exact_shared_future()) {
+            state.slot_tasks.erase(slot.key);
+            if (may_invalidate_unique && slot.is_exact_unique_future()) {
+                state.definite_slot_task.erase(slot.key);
+            }
         }
     }
 
@@ -28179,6 +28407,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     extract_async_rhs(context, init, state, rhs);
                     for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                         state.slot_tasks.erase(moved);
+                        state.definite_slot_task.erase(moved);
                     }
                     mark_async_tasks_escaped(rhs.tasks, collect);
                 }
@@ -28192,8 +28421,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (auto rit = state.ref_aliases.find(canon);
                             rit != state.ref_aliases.end() && rit->second.is_valid()) {
                             mark_async_slot_escaped(rit->second.key, state, collect);
-                        } else if (state.slot_tasks.count(lk)) {
-                            mark_async_slot_escaped(lk, state, collect);
+                        } else {
+                            if (state.slot_tasks.count(lk)) {
+                                mark_async_slot_escaped(lk, state, collect);
+                            }
+                            if (lk.is_unique_future_slot() || lk.is_shared_future_slot()) {
+                                state.may_be_aliased_vars.insert(canon);
+                                state.definite_slot_task.erase(lk);
+                            }
                         }
                     } else if (cap.getCaptureKind() == LCK_ByCopy) {
                         if (auto sit = state.slot_tasks.find(lk); sit != state.slot_tasks.end()) {
@@ -28219,10 +28454,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (!init) continue;
                     if (vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
                         is_lifetime_extending_temp_init(vd, init)) {
+                        const CallExpr* def = resolve_definite_async_task(context, init, state);
                         AsyncRhsInfo rhs;
                         extract_async_rhs(context, init, state, rhs);
                         for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                             state.slot_tasks.erase(moved);
+                            state.definite_slot_task.erase(moved);
                         }
                         const FutureSlotKey key = FutureSlotKey::make_local(canon);
                         if (!rhs.tasks.empty()) {
@@ -28230,19 +28467,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else {
                             state.slot_tasks.erase(key);
                         }
+                        if (def && state.can_hold_definite_task(key)) {
+                            state.definite_slot_task[key] = def;
+                        } else {
+                            state.definite_slot_task.erase(key);
+                        }
                     } else {
                         ResolvedFutureSlot alias = resolve_async_slot(context, init, state);
                         if (alias.is_valid()) {
                             state.ref_aliases[canon] = alias;
                         } else {
                             state.ref_aliases.erase(canon);
+                            if (!vd->getType().getNonReferenceType().isConstQualified()) {
+                                mark_referenced_future_slots_aliased(context, init, state);
+                            }
                         }
                     }
                     continue;
                 }
                 if (!init) {
                     if (vd->hasLocalStorage() && !isa<ParmVarDecl>(vd)) {
-                        state.slot_tasks.erase(FutureSlotKey::make_local(canon));
+                        const FutureSlotKey key = FutureSlotKey::make_local(canon);
+                        state.slot_tasks.erase(key);
+                        state.definite_slot_task.erase(key);
                     }
                     continue;
                 }
@@ -28263,10 +28510,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 }
+                const CallExpr* def = resolve_definite_async_task(context, init, state);
                 AsyncRhsInfo rhs;
                 extract_async_rhs(context, init, state, rhs);
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 if (!vd->hasLocalStorage() || isa<ParmVarDecl>(vd)) {
                     mark_async_tasks_escaped(rhs.tasks, collect);
@@ -28279,6 +28528,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         state.slot_tasks[key] = std::move(rhs.tasks);
                     } else {
                         state.slot_tasks.erase(key);
+                    }
+                    if (def && state.can_hold_definite_task(key)) {
+                        state.definite_slot_task[key] = def;
+                    } else {
+                        state.definite_slot_task.erase(key);
                     }
                 }
             }
@@ -28293,6 +28547,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 extract_async_rhs(context, rv, state, rhs);
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 mark_async_tasks_escaped(rhs.tasks, collect);
             }
@@ -28333,6 +28588,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 extract_async_rhs(context, init, state, rhs);
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 mark_async_tasks_escaped(rhs.tasks, collect);
             }
@@ -28378,10 +28634,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 seen_async_calls, default_depth);
             }
             ResolvedFutureSlot lhs = resolve_async_slot(context, assign.lhs, state);
+            const CallExpr* def = resolve_definite_async_task(context, assign.rhs, state);
             AsyncRhsInfo rhs;
             extract_async_rhs(context, assign.rhs, state, rhs);
+            const bool is_move_assign =
+                (assign.method && assign.method->isMoveAssignmentOperator()) ||
+                assign.rhs->isXValue();
+            bool is_self_move = false;
+            if (is_move_assign) {
+                ResolvedFutureSlot moved_slot = resolve_async_slot(context, assign.rhs, state);
+                if (lhs.is_valid() && moved_slot.is_valid() && moved_slot.key == lhs.key) {
+                    is_self_move = true;
+                }
+                erase_moved_shared_future_definite(context, assign.rhs, state);
+            }
             for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                 state.slot_tasks.erase(moved);
+                state.definite_slot_task.erase(moved);
             }
             if (lhs.is_valid()) {
                 if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
@@ -28393,11 +28662,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else {
                         state.slot_tasks.erase(lhs.key);
                     }
-                } else if (!rhs.tasks.empty()) {
-                    auto& dst = state.slot_tasks[lhs.key];
-                    for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                    if (!is_self_move && def && state.can_hold_definite_task(lhs.key)) {
+                        state.definite_slot_task[lhs.key] = def;
+                    } else {
+                        state.definite_slot_task.erase(lhs.key);
+                    }
+                } else {
+                    if (!rhs.tasks.empty()) {
+                        auto& dst = state.slot_tasks[lhs.key];
+                        for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                    }
+                    state.definite_slot_task.erase(lhs.key);
                 }
             } else {
+                mark_referenced_future_slots_aliased(context, assign.lhs, state);
+                invalidate_this_field_definite_tasks(state);
                 mark_async_tasks_escaped(rhs.tasks, collect);
             }
             return;
@@ -28414,6 +28693,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 extract_async_rhs(context, bo->getRHS(), state, rhs);
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 if (lhs.is_valid()) {
                     if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
@@ -28423,7 +28703,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         auto& dst = state.slot_tasks[lhs.key];
                         for (const CallExpr* c : rhs.tasks) dst.insert(c);
                     }
+                    state.definite_slot_task.erase(lhs.key);
                 } else {
+                    mark_referenced_future_slots_aliased(context, bo->getLHS(), state);
+                    invalidate_this_field_definite_tasks(state);
                     mark_async_tasks_escaped(rhs.tasks, collect);
                 }
             }
@@ -28439,27 +28722,49 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!cd) return;
             const CXXRecordDecl* parent = cd->getParent();
             if (is_std_future_record(parent) || is_std_value_wrapper_record(parent)) {
+                const CallExpr* def = nullptr;
+                if (is_std_future_record(parent) && ctor->getNumArgs() == 1) {
+                    def = resolve_definite_async_task(context, ctor->getArg(0), state);
+                }
                 AsyncRhsInfo rhs;
                 for (const Expr* a : ctor->arguments()) {
                     extract_async_rhs(context, a, state, rhs);
                 }
+                if (is_std_future_record(parent) && cd->isMoveConstructor() &&
+                    ctor->getNumArgs() == 1) {
+                    erase_moved_shared_future_definite(context, ctor->getArg(0), state);
+                } else if (is_std_value_wrapper_record(parent)) {
+                    for (const Expr* a : ctor->arguments()) {
+                        if (a && !a->isLValue()) {
+                            erase_moved_shared_future_definite(context, a, state);
+                        }
+                    }
+                }
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 if (!rhs.tasks.empty()) {
                     state.expr_tasks[ctor] = std::move(rhs.tasks);
                 } else {
                     state.expr_tasks.erase(ctor);
                 }
+                if (def) {
+                    state.definite_expr_task[ctor] = def;
+                } else {
+                    state.definite_expr_task.erase(ctor);
+                }
             } else {
                 // User-defined or unknown constructor: treat future arguments as escaping
                 // unless passed by `const std::future<T>&`.
+                invalidate_this_field_definite_tasks(state);
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     if (param_is_const_unique_future_lval_ref(cd, i)) continue;
                     AsyncRhsInfo rhs;
                     extract_async_rhs(context, ctor->getArg(i), state, rhs);
                     for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                         state.slot_tasks.erase(moved);
+                        state.definite_slot_task.erase(moved);
                     }
                     mark_async_tasks_escaped(rhs.tasks, collect);
                     if (i < cd->getNumParams()) {
@@ -28483,15 +28788,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
             if (sem) {
                 AsyncRhsInfo rhs;
+                const CallExpr* def = nullptr;
                 for (const Expr* elem : sem->inits()) {
                     if (elem) {
                         eval_async_stmt(elem, state, collect, cfg_stmts, unevaluated_stmts, false,
                                         seen_async_calls, default_depth);
+                        if (is_std_future_type(ile->getType()) && sem->getNumInits() == 1) {
+                            def = resolve_definite_async_task(context, elem, state);
+                        }
                         extract_async_rhs(context, elem, state, rhs);
+                        if (!elem->isLValue()) {
+                            erase_moved_shared_future_definite(context, elem, state);
+                        }
                     }
                 }
                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 if (!rhs.tasks.empty()) {
                     state.expr_tasks[ile] = rhs.tasks;
@@ -28500,26 +28813,47 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     state.expr_tasks.erase(ile);
                     state.expr_tasks.erase(sem);
                 }
+                if (def) {
+                    state.definite_expr_task[ile] = def;
+                    state.definite_expr_task[sem] = def;
+                } else {
+                    state.definite_expr_task.erase(ile);
+                    state.definite_expr_task.erase(sem);
+                }
             }
             return;
         }
 
         if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
             AsyncRhsInfo rhs;
-            for (const Expr* elem : plie->getInitExprs()) {
+            const CallExpr* def = nullptr;
+            const auto inits = plie->getInitExprs();
+            for (const Expr* elem : inits) {
                 if (elem) {
                     eval_async_stmt(elem, state, collect, cfg_stmts, unevaluated_stmts, false,
                                     seen_async_calls, default_depth);
+                    if (is_std_future_type(plie->getType()) && inits.size() == 1) {
+                        def = resolve_definite_async_task(context, elem, state);
+                    }
                     extract_async_rhs(context, elem, state, rhs);
+                    if (!elem->isLValue()) {
+                        erase_moved_shared_future_definite(context, elem, state);
+                    }
                 }
             }
             for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                 state.slot_tasks.erase(moved);
+                state.definite_slot_task.erase(moved);
             }
             if (!rhs.tasks.empty()) {
                 state.expr_tasks[plie] = std::move(rhs.tasks);
             } else {
                 state.expr_tasks.erase(plie);
+            }
+            if (def) {
+                state.definite_expr_task[plie] = def;
+            } else {
+                state.definite_expr_task.erase(plie);
             }
             return;
         }
@@ -28541,7 +28875,36 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             if (is_std_async_call(context, call)) {
                 seen_async_calls.insert(call);
+                // If an older dynamic instance of this std::async CallExpr is
+                // still live in any tracked slot (e.g. across a loop back-edge),
+                // mark it multi-instance so waiting on one copy does not clear
+                // other copies that may hold a different dynamic instance.
+                for (const auto& [k, tasks] : state.slot_tasks) {
+                    if (tasks.count(call)) {
+                        state.multi_instance_tasks.insert(call);
+                        break;
+                    }
+                }
+                // Invalidate stale definite-task bindings pointing to an older
+                // dynamic instance of `call` before introducing the fresh one.
+                for (auto it = state.definite_slot_task.begin();
+                     it != state.definite_slot_task.end();) {
+                    if (it->second == call) {
+                        it = state.definite_slot_task.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = state.definite_expr_task.begin();
+                     it != state.definite_expr_task.end();) {
+                    if (it->second == call) {
+                        it = state.definite_expr_task.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 state.expr_tasks[call].insert(call);
+                state.definite_expr_task[call] = call;
                 return;
             }
 
@@ -28553,25 +28916,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (is_std_future_record(parent) && md->getIdentifier()) {
                         const llvm::StringRef mname = md->getName();
                         if (mname == "get" || mname == "wait") {
-                            ResolvedFutureSlot slot = resolve_async_slot(context, recv, state);
-                            if (slot.is_exact_unique_future() || slot.is_exact_shared_future()) {
-                                state.slot_tasks.erase(slot.key);
-                            }
+                            complete_async_future_wait_or_get(recv, mname == "get", state);
                             return;
                         }
                         if (mname == "valid" || mname == "wait_for" || mname == "wait_until") {
                             return;
                         }
                         if (mname == "share") {
+                            const CallExpr* def =
+                                resolve_definite_async_task(context, recv, state);
                             AsyncRhsInfo rhs;
                             extract_async_rhs(context, recv, state, rhs);
                             for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                                 state.slot_tasks.erase(moved);
+                                state.definite_slot_task.erase(moved);
                             }
                             if (!rhs.tasks.empty()) {
                                 state.expr_tasks[call] = std::move(rhs.tasks);
                             } else {
                                 state.expr_tasks.erase(call);
+                            }
+                            if (def) {
+                                state.definite_expr_task[call] = def;
+                            } else {
+                                state.definite_expr_task.erase(call);
                             }
                             return;
                         }
@@ -28584,8 +28952,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             for (const Expr* a : mce->arguments()) {
                                 AsyncRhsInfo rhs;
                                 extract_async_rhs(context, a, state, rhs);
+                                if (a && !a->isLValue()) {
+                                    erase_moved_shared_future_definite(context, a, state);
+                                }
                                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                                     state.slot_tasks.erase(moved);
+                                    state.definite_slot_task.erase(moved);
                                 }
                                 if (recv_slot.is_valid() && recv_slot.key.base_var &&
                                     !state.escaped_vars.count(recv_slot.key.base_var)) {
@@ -28638,9 +29010,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             AsyncRhsInfo rhs;
                             for (const Expr* a : mce->arguments()) {
                                 extract_async_rhs(context, a, state, rhs);
+                                if (a && !a->isLValue()) {
+                                    erase_moved_shared_future_definite(context, a, state);
+                                }
                             }
                             for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                                 state.slot_tasks.erase(moved);
+                                state.definite_slot_task.erase(moved);
                             }
                             if (recv_slot.is_valid() && recv_slot.key.base_var &&
                                 !state.escaped_vars.count(recv_slot.key.base_var)) {
@@ -28730,7 +29106,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (!targets.empty()) {
                         bool all_safe_future_methods = true;
                         bool all_wait_or_get = true;
+                        bool any_get = false;
                         bool any_share = false;
+                        bool all_share = true;
                         const Expr* recv_expr = nullptr;
                         for (const ResolvedCallTarget& t : targets) {
                             const auto* md = dyn_cast_or_null<CXXMethodDecl>(t.callee);
@@ -28745,9 +29123,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 all_wait_or_get = false;
                                 recv_expr = t.receiver;
                             } else if (mname == "get" || mname == "wait") {
+                                all_share = false;
+                                if (mname == "get") any_get = true;
                                 recv_expr = t.receiver;
                             } else if (mname == "valid" || mname == "wait_for" ||
                                        mname == "wait_until") {
+                                all_share = false;
                                 all_wait_or_get = false;
                             } else {
                                 all_safe_future_methods = false;
@@ -28756,23 +29137,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         if (all_safe_future_methods) {
                             if (any_share && recv_expr) {
+                                const CallExpr* def =
+                                    all_share
+                                        ? resolve_definite_async_task(context, recv_expr, state)
+                                        : nullptr;
                                 AsyncRhsInfo rhs;
                                 extract_async_rhs(context, recv_expr, state, rhs);
                                 for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                                     state.slot_tasks.erase(moved);
+                                    state.definite_slot_task.erase(moved);
                                 }
                                 if (!rhs.tasks.empty()) {
                                     state.expr_tasks[call] = std::move(rhs.tasks);
                                 } else {
                                     state.expr_tasks.erase(call);
                                 }
-                            } else if (all_wait_or_get && recv_expr) {
-                                ResolvedFutureSlot slot =
-                                    resolve_async_slot(context, recv_expr, state);
-                                if (slot.is_exact_unique_future() ||
-                                    slot.is_exact_shared_future()) {
-                                    state.slot_tasks.erase(slot.key);
+                                if (def) {
+                                    state.definite_expr_task[call] = def;
+                                } else {
+                                    state.definite_expr_task.erase(call);
                                 }
+                            } else if (all_wait_or_get && recv_expr) {
+                                complete_async_future_wait_or_get(recv_expr, any_get, state);
                             }
                             return;
                         }
@@ -28790,9 +29176,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     AsyncRhsInfo rhs;
                     for (const Expr* a : call->arguments()) {
                         extract_async_rhs(context, a, state, rhs);
+                        if (a && !a->isLValue()) {
+                            erase_moved_shared_future_definite(context, a, state);
+                        }
                     }
                     for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                         state.slot_tasks.erase(moved);
+                        state.definite_slot_task.erase(moved);
                     }
                     if (!rhs.tasks.empty()) {
                         state.expr_tasks[call] = std::move(rhs.tasks);
@@ -28814,10 +29204,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     ResolvedFutureSlot s0 = resolve_async_slot(context, call->getArg(0), state);
                     ResolvedFutureSlot s1 = resolve_async_slot(context, call->getArg(1), state);
                     if (s0.is_valid() && s1.is_valid()) {
-                        auto t0 = state.slot_tasks.count(s0.key) ? state.slot_tasks[s0.key]
-                                                                 : llvm::SmallPtrSet<const CallExpr*, 4>{};
-                        auto t1 = state.slot_tasks.count(s1.key) ? state.slot_tasks[s1.key]
-                                                                 : llvm::SmallPtrSet<const CallExpr*, 4>{};
+                        auto t0 = state.slot_tasks.count(s0.key)
+                                      ? state.slot_tasks[s0.key]
+                                      : llvm::SmallPtrSet<const CallExpr*, 4>{};
+                        auto t1 = state.slot_tasks.count(s1.key)
+                                      ? state.slot_tasks[s1.key]
+                                      : llvm::SmallPtrSet<const CallExpr*, 4>{};
+                        const CallExpr* d0 = nullptr;
+                        if ((s0.is_exact_unique_future() || s0.is_exact_shared_future()) &&
+                            state.can_hold_definite_task(s0.key)) {
+                            if (auto it = state.definite_slot_task.find(s0.key);
+                                it != state.definite_slot_task.end()) {
+                                d0 = it->second;
+                            }
+                        }
+                        const CallExpr* d1 = nullptr;
+                        if ((s1.is_exact_unique_future() || s1.is_exact_shared_future()) &&
+                            state.can_hold_definite_task(s1.key)) {
+                            if (auto it = state.definite_slot_task.find(s1.key);
+                                it != state.definite_slot_task.end()) {
+                                d1 = it->second;
+                            }
+                        }
                         if ((s0.key.base_var && state.escaped_vars.count(s0.key.base_var)) ||
                             (s1.key.base_var && state.escaped_vars.count(s1.key.base_var))) {
                             mark_async_tasks_escaped(t0, collect);
@@ -28833,6 +29241,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         } else if (!s1.is_subobject) {
                             state.slot_tasks.erase(s1.key);
                         }
+                        if ((s0.is_exact_unique_future() || s0.is_exact_shared_future()) &&
+                            (s1.is_exact_unique_future() || s1.is_exact_shared_future())) {
+                            if (d1 && state.can_hold_definite_task(s0.key)) {
+                                state.definite_slot_task[s0.key] = d1;
+                            } else {
+                                state.definite_slot_task.erase(s0.key);
+                            }
+                            if (d0 && state.can_hold_definite_task(s1.key)) {
+                                state.definite_slot_task[s1.key] = d0;
+                            } else {
+                                state.definite_slot_task.erase(s1.key);
+                            }
+                        } else {
+                            state.definite_slot_task.erase(s0.key);
+                            state.definite_slot_task.erase(s1.key);
+                        }
                     } else {
                         if (s0.is_valid()) {
                             mark_async_slot_escaped(s0.key, state, collect);
@@ -28842,17 +29266,32 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             mark_async_slot_escaped(s1.key, state, collect);
                             if (s1.is_exact_unique_future()) state.slot_tasks.erase(s1.key);
                         }
+                        invalidate_this_field_definite_tasks(state);
                     }
                     return;
                 }
                 if (fname == "exchange" && call->getNumArgs() == 2) {
                     ResolvedFutureSlot lhs = resolve_async_slot(context, call->getArg(0), state);
+                    const CallExpr* old_def =
+                        resolve_definite_async_task(context, call->getArg(0), state);
+                    const CallExpr* new_def =
+                        resolve_definite_async_task(context, call->getArg(1), state);
                     AsyncRhsInfo old_info;
                     extract_async_rhs(context, call->getArg(0), state, old_info);
                     AsyncRhsInfo new_info;
                     extract_async_rhs(context, call->getArg(1), state, new_info);
+                    bool is_self_move = false;
+                    if (call->getArg(1) && !call->getArg(1)->isLValue()) {
+                        ResolvedFutureSlot moved_slot =
+                            resolve_async_slot(context, call->getArg(1), state);
+                        if (lhs.is_valid() && moved_slot.is_valid() && moved_slot.key == lhs.key) {
+                            is_self_move = true;
+                        }
+                        erase_moved_shared_future_definite(context, call->getArg(1), state);
+                    }
                     for (const FutureSlotKey& moved : new_info.definite_unique_moved_keys) {
                         state.slot_tasks.erase(moved);
+                        state.definite_slot_task.erase(moved);
                     }
                     if (lhs.is_valid()) {
                         if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
@@ -28864,11 +29303,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             } else {
                                 state.slot_tasks.erase(lhs.key);
                             }
-                        } else if (!new_info.tasks.empty()) {
-                            auto& dst = state.slot_tasks[lhs.key];
-                            for (const CallExpr* c : new_info.tasks) dst.insert(c);
+                            if (!is_self_move && new_def && state.can_hold_definite_task(lhs.key)) {
+                                state.definite_slot_task[lhs.key] = new_def;
+                            } else {
+                                state.definite_slot_task.erase(lhs.key);
+                            }
+                        } else {
+                            if (!new_info.tasks.empty()) {
+                                auto& dst = state.slot_tasks[lhs.key];
+                                for (const CallExpr* c : new_info.tasks) dst.insert(c);
+                            }
+                            state.definite_slot_task.erase(lhs.key);
                         }
                     } else {
+                        mark_referenced_future_slots_aliased(context, call->getArg(0), state);
+                        invalidate_this_field_definite_tasks(state);
                         mark_async_tasks_escaped(new_info.tasks, collect);
                     }
                     if (!old_info.tasks.empty()) {
@@ -28876,12 +29325,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else {
                         state.expr_tasks.erase(call);
                     }
+                    if (old_def) {
+                        state.definite_expr_task[call] = old_def;
+                    } else {
+                        state.definite_expr_task.erase(call);
+                    }
                     return;
                 }
             }
 
             // Unknown call: any argument carrying active async tasks escapes unless
             // passed by `const std::future<T>&`.
+            invalidate_this_field_definite_tasks(state);
             const unsigned arg_offset = callee ? call_expr_param_arg_offset(call, callee) : 0;
             for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                 const unsigned pidx = i - arg_offset;
@@ -28892,6 +29347,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 extract_async_rhs(context, call->getArg(i), state, arg_rhs);
                 for (const FutureSlotKey& moved : arg_rhs.definite_unique_moved_keys) {
                     state.slot_tasks.erase(moved);
+                    state.definite_slot_task.erase(moved);
                 }
                 mark_async_tasks_escaped(arg_rhs.tasks, collect);
                 const bool may_mutate_slot =
@@ -28938,14 +29394,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     seen_async_calls);
                     if (const FieldDecl* fd = ci->getMember();
                         fd && !fd->getType()->isReferenceType()) {
+                        const CallExpr* def =
+                            resolve_definite_async_task(context, init_expr, cur);
                         AsyncRhsInfo rhs;
                         extract_async_rhs(context, init_expr, cur, rhs);
                         for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
                             cur.slot_tasks.erase(moved);
+                            cur.definite_slot_task.erase(moved);
                         }
+                        const FutureSlotKey fkey = FutureSlotKey::make_this_field(fd);
                         if (!rhs.tasks.empty()) {
-                            cur.slot_tasks[FutureSlotKey::make_this_field(fd)] =
-                                std::move(rhs.tasks);
+                            cur.slot_tasks[fkey] = std::move(rhs.tasks);
+                        }
+                        if (def && cur.can_hold_definite_task(fkey)) {
+                            cur.definite_slot_task[fkey] = def;
+                        } else {
+                            cur.definite_slot_task.erase(fkey);
                         }
                     }
                 }
@@ -28962,8 +29426,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 cur.slot_tasks.erase(lk);
+                cur.definite_slot_task.erase(lk);
                 cur.ref_aliases.erase(canon);
                 cur.escaped_vars.erase(canon);
+                cur.may_be_aliased_vars.erase(canon);
             }
         } else if (const auto life = elem.getAs<CFGLifetimeEnds>()) {
             if (const VarDecl* vd = life->getVarDecl()) {
@@ -28978,8 +29444,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 cur.slot_tasks.erase(lk);
+                cur.definite_slot_task.erase(lk);
                 cur.ref_aliases.erase(canon);
                 cur.escaped_vars.erase(canon);
+                cur.may_be_aliased_vars.erase(canon);
             }
         }
     }
@@ -29046,6 +29514,112 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             return;
         }
         const unsigned num_blocks = cfg->getNumBlockIDs();
+        const bool exceptions_enabled = context.getLangOpts().CXXExceptions;
+
+        llvm::DenseSet<const Stmt*> all_cfg_stmts;
+        llvm::DenseMap<const CXXTryStmt*, const CFGBlock*> try_stmt_to_block;
+        for (const CFGBlock* b : *cfg) {
+            if (!b) continue;
+            if (const auto* ts = dyn_cast_or_null<CXXTryStmt>(b->getTerminatorStmt())) {
+                try_stmt_to_block[ts] = b;
+            }
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    all_cfg_stmts.insert(cs->getStmt());
+                }
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                if (ci && ci->getInit()) {
+                    collect_unevaluated_stmts(ci->getInit(), unevaluated_stmts);
+                }
+            }
+        }
+        collect_unevaluated_stmts(body, unevaluated_stmts);
+
+        llvm::DenseMap<const Stmt*, const CXXTryStmt*> stmt_enclosing_try;
+        llvm::DenseMap<const VarDecl*, llvm::SmallVector<const CXXTryStmt*, 4>> var_try_scopes;
+        if (exceptions_enabled && !try_stmt_to_block.empty()) {
+            llvm::SmallVector<const CXXTryStmt*, 4> active_tries;
+            std::function<void(const Stmt*)> walk_try = [&](const Stmt* s) {
+                if (!s) return;
+                if (!active_tries.empty()) {
+                    stmt_enclosing_try[s] = active_tries.back();
+                }
+                if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+                    for (const Expr* init : le->capture_inits()) {
+                        walk_try(init);
+                    }
+                    return;
+                }
+                if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+                    if (!active_tries.empty()) {
+                        for (const Decl* d : ds->decls()) {
+                            if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                                var_try_scopes[vd->getCanonicalDecl()] = active_tries;
+                            }
+                        }
+                    }
+                }
+                if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
+                    active_tries.push_back(ts);
+                    walk_try(ts->getTryBlock());
+                    active_tries.pop_back();
+                    for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
+                        walk_try(ts->getHandler(i));
+                    }
+                    return;
+                }
+                for (const Stmt* child : s->children()) {
+                    if (child) walk_try(child);
+                }
+            };
+            if (const auto* fn_try = dyn_cast<CXXTryStmt>(body)) {
+                if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+                    active_tries.push_back(fn_try);
+                    for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                        if (ci && ci->getInit()) walk_try(ci->getInit());
+                    }
+                    active_tries.pop_back();
+                }
+            }
+            walk_try(body);
+        }
+
+        auto unwind_async_state_for_eh = [&](AsyncCfgState& eh_state,
+                                             const CXXTryStmt* target_try) {
+            if (!target_try || var_try_scopes.empty()) return;
+            auto in_target_try = [&](const VarDecl* vd) -> bool {
+                auto it = var_try_scopes.find(vd);
+                if (it == var_try_scopes.end()) return false;
+                return llvm::is_contained(it->second, target_try);
+            };
+            for (auto it = eh_state.slot_tasks.begin(); it != eh_state.slot_tasks.end();) {
+                if (it->first.base_var && in_target_try(it->first.base_var)) {
+                    it = eh_state.slot_tasks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = eh_state.definite_slot_task.begin();
+                 it != eh_state.definite_slot_task.end();) {
+                if (it->first.base_var && in_target_try(it->first.base_var)) {
+                    it = eh_state.definite_slot_task.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = eh_state.ref_aliases.begin(); it != eh_state.ref_aliases.end();) {
+                if (in_target_try(it->first)) {
+                    it = eh_state.ref_aliases.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
 
         llvm::BitVector reachable(num_blocks, false);
         llvm::SmallVector<const CFGBlock*, 64> stack;
@@ -29053,6 +29627,35 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         reachable.set(cfg->getEntry().getBlockID());
         while (!stack.empty()) {
             const CFGBlock* b = stack.pop_back_val();
+            if (exceptions_enabled && !try_stmt_to_block.empty() &&
+                !isa_and_nonnull<CXXTryStmt>(b->getTerminatorStmt())) {
+                for (const CFGElement& elem : *b) {
+                    if (const auto cs = elem.getAs<CFGStmt>()) {
+                        const Stmt* st = cs->getStmt();
+                        if (st && !unevaluated_stmts.count(st) &&
+                            stmt_may_throw(st, all_cfg_stmts)) {
+                            if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(st)) {
+                                if (const CFGBlock* tb = try_stmt_to_block.lookup(ts);
+                                    tb && !reachable.test(tb->getBlockID())) {
+                                    reachable.set(tb->getBlockID());
+                                    stack.push_back(tb);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (const Stmt* tc = b->getTerminatorCondition();
+                    tc && !all_cfg_stmts.count(tc) && !unevaluated_stmts.count(tc) &&
+                    stmt_may_throw(tc, all_cfg_stmts)) {
+                    if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(tc)) {
+                        if (const CFGBlock* tb = try_stmt_to_block.lookup(ts);
+                            tb && !reachable.test(tb->getBlockID())) {
+                            reachable.set(tb->getBlockID());
+                            stack.push_back(tb);
+                        }
+                    }
+                }
+            }
             const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
             const bool skip_consteval = consteval_if && consteval_if->isConsteval();
             const unsigned active_idx =
@@ -29073,15 +29676,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
 
         llvm::DenseSet<const Stmt*> cfg_stmts;
-        llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
-            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
-                if (ci && ci->getInit()) {
-                    collect_unevaluated_stmts(ci->getInit(), unevaluated_stmts);
-                }
-            }
-        }
-        collect_unevaluated_stmts(body, unevaluated_stmts);
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
             for (const CFGElement& elem : *b) {
@@ -29100,6 +29694,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         worklist.push_back(&cfg->getEntry());
         in_worklist.set(entry_bid);
 
+        auto enqueue_state = [&](const CFGBlock* s, const AsyncCfgState& st) {
+            if (!s || !reachable.test(s->getBlockID())) return;
+            const unsigned sid = s->getBlockID();
+            if (in_states[sid].join_from(st)) {
+                if (!in_worklist.test(sid)) {
+                    in_worklist.set(sid);
+                    worklist.push_back(s);
+                }
+            }
+        };
+
+        const CFGBlock* exit_block = &cfg->getExit();
         llvm::SmallPtrSet<const CallExpr*, 8> seen_async_calls;
         const unsigned max_steps = num_blocks * 16 + 64;
         unsigned steps = 0;
@@ -29112,12 +29718,56 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!in_states[bid].initialized) continue;
 
             AsyncCfgState cur = in_states[bid];
+            if (isa_and_nonnull<CXXTryStmt>(b->getTerminatorStmt())) {
+                if (exceptions_enabled) {
+                    for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                        const CFGBlock* s = succ.getReachableBlock();
+                        if (!s || s == exit_block || !reachable.test(s->getBlockID())) continue;
+                        if (const auto* outer_ts =
+                                dyn_cast_or_null<CXXTryStmt>(s->getTerminatorStmt())) {
+                            AsyncCfgState edge = cur;
+                            unwind_async_state_for_eh(edge, outer_ts);
+                            enqueue_state(s, edge);
+                        } else {
+                            enqueue_state(s, cur);
+                        }
+                    }
+                }
+                continue;
+            }
             for (const CFGElement& elem : *b) {
+                if (exceptions_enabled && !try_stmt_to_block.empty()) {
+                    if (const auto cs = elem.getAs<CFGStmt>()) {
+                        const Stmt* st = cs->getStmt();
+                        if (st && !unevaluated_stmts.count(st) &&
+                            !is_direct_future_wait_or_get_stmt(st) &&
+                            stmt_may_throw(st, cfg_stmts)) {
+                            if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(st)) {
+                                if (const CFGBlock* tb = try_stmt_to_block.lookup(ts)) {
+                                    AsyncCfgState eh_state = cur;
+                                    unwind_async_state_for_eh(eh_state, ts);
+                                    enqueue_state(tb, eh_state);
+                                }
+                            }
+                        }
+                    }
+                }
                 eval_async_cfg_elem(elem, cur, /*collect=*/false, cfg_stmts, unevaluated_stmts,
                                     seen_async_calls);
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
+                    if (exceptions_enabled && !try_stmt_to_block.empty() &&
+                        !unevaluated_stmts.count(tc) && !is_direct_future_wait_or_get_stmt(tc) &&
+                        stmt_may_throw(tc, cfg_stmts)) {
+                        if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(tc)) {
+                            if (const CFGBlock* tb = try_stmt_to_block.lookup(ts)) {
+                                AsyncCfgState eh_state = cur;
+                                unwind_async_state_for_eh(eh_state, ts);
+                                enqueue_state(tb, eh_state);
+                            }
+                        }
+                    }
                     eval_async_stmt(tc, cur, /*collect=*/false, cfg_stmts, unevaluated_stmts, true,
                                     seen_async_calls);
                 }
@@ -29135,25 +29785,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         continue;
                     }
                     const CFGBlock* s = succ.getReachableBlock();
-                    if (s && reachable.test(s->getBlockID())) {
-                        const unsigned sid = s->getBlockID();
-                        if (in_states[sid].join_from(cur)) {
-                            if (!in_worklist.test(sid)) {
-                                in_worklist.set(sid);
-                                worklist.push_back(s);
-                            }
-                        }
-                    }
+                    enqueue_state(s, cur);
                     ++succ_idx;
                 }
             }
         }
 
         // Collection pass over converged states.
-        const CFGBlock* exit_block = &cfg->getExit();
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
             if (!in_states[b->getBlockID()].initialized) continue;
+            if (isa_and_nonnull<CXXTryStmt>(b->getTerminatorStmt())) continue;
 
             AsyncCfgState cur = in_states[b->getBlockID()];
             for (const CFGElement& elem : *b) {

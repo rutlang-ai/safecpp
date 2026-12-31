@@ -24578,4 +24578,372 @@ std::jthread ok_jthread_by_value_return() {
 
 }  // namespace r66_async_future_escape_stack_borrow
 
+// ---------------------------------------------------------------------------
+// Regression tests (r67): shared_future completion across tracked copies
+// ---------------------------------------------------------------------------
+namespace r67_shared_future_copy_completion {
+
+static std::shared_future<void> g_sf;
+void opaque_mut(std::shared_future<void>&);
+void may_throw();
+
+struct Holder {
+    std::shared_future<void> f;
+};
+
+// --- Negative tests (0 FP): provably completed shared_future copies ---
+
+std::shared_future<void> ok_codex_repro_wait_then_return_copy() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> ok_copy_get_then_return_orig() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    b.get();
+    return a;
+}
+
+std::shared_future<void> ok_wait_then_throw_caught() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    try {
+        a.wait();
+        may_throw();
+    } catch (...) {
+        return b;
+    }
+    return b;
+}
+
+std::shared_future<void> ok_transitive_copy_chain_and_holder() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    auto c = b;
+    Holder h{b};
+    c.wait();
+    return h.f;
+}
+
+std::shared_future<void> ok_invoke_wait_and_get(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    if (cond) {
+        std::invoke(&std::shared_future<void>::wait, a);
+    } else {
+        std::invoke(&std::shared_future<void>::get, b);
+    }
+    return b;
+}
+
+std::shared_future<void> ok_invoke_r_wait() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    std::invoke_r<void>(&std::shared_future<void>::wait, a);
+    return b;
+}
+
+std::shared_future<void> ok_both_branches_wait_different_copies(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    if (cond) {
+        a.wait();
+    } else {
+        b.wait();
+    }
+    return b;
+}
+
+void ok_assign_to_outer_after_copy_wait(std::shared_future<void>& out_sf) {
+    std::shared_future<void> outer_local;
+    {
+        int x = 0;
+        auto a = std::async(std::launch::async, [&] { ++x; }).share();
+        auto b = a;
+        a.wait();
+        outer_local = b;
+        out_sf = b;
+        g_sf = b;
+    }
+    (void)outer_local;
+}
+
+std::shared_future<void> ok_unique_wait_then_share_or_return(bool cond) {
+    int x = 0;
+    auto f = std::async(std::launch::async, [&] { ++x; });
+    if (cond) {
+        f.wait();
+    } else {
+        std::invoke(&std::future<void>::wait, f);
+    }
+    auto a = f.share();
+    return a;
+}
+
+std::shared_future<void> ok_pick_waited_returns_pick_only(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    auto pick = cond ? a : b;
+    pick.wait();
+    return pick;
+}
+
+std::shared_future<void> ok_same_task_ternary_wait(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    (cond ? a : b).wait();
+    return b;
+}
+
+std::shared_future<void> ok_swap_and_exchange_waited_holder() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    std::shared_future<void> c;
+    std::swap(a, c);
+    c.wait();
+    return b;
+}
+
+std::shared_future<void> ok_exchange_waits_old() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    auto old = std::exchange(a, std::shared_future<void>{});
+    old.wait();
+    return b;
+}
+
+std::shared_future<void> ok_move_into_c_then_c_wait() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    auto c = std::move(a);
+    c.wait();
+    return b;
+}
+
+std::shared_future<void> ok_ref_wait_completes_copy() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    auto& r = a;
+    r.wait();
+    return b;
+}
+
+void ok_loop_wait_each_iteration(std::shared_future<void>& out_sf) {
+    for (int i = 0; i < 2; ++i) {
+        int x = 0;
+        auto a = std::async(std::launch::async, [&] { ++x; }).share();
+        auto b = a;
+        a.wait();
+        out_sf = b;
+    }
+}
+
+// --- Positive tests (0 FN): incomplete / uncertain waits MUST still warn ---
+
+std::shared_future<void> bad_never_waited_copy() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    return b;
+}
+
+std::shared_future<void> bad_only_one_branch_waits(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    if (cond) {
+        a.wait();
+    }
+    return b;
+}
+
+std::shared_future<void> bad_maybe_empty_wait_does_not_clear_copy(bool cond) {
+    int x = 0;
+    std::shared_future<void> a;
+    auto b = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) {
+        a = b;
+    }
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_maybe_empty_invoke_wait(bool cond) {
+    int x = 0;
+    std::shared_future<void> a;
+    auto b = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    if (cond) {
+        a = b;
+    }
+    std::invoke(&std::shared_future<void>::wait, a);
+    return b;
+}
+
+std::shared_future<void> bad_pick_two_tasks_wait_returns_other(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    auto pick = cond ? a : b;
+    pick.wait();
+    return a;
+}
+
+std::shared_future<void> bad_overwritten_receiver(std::shared_future<void> other_sf) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    a = other_sf;
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_opaque_mut_receiver() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    opaque_mut(a);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_wait_for_and_wait_until(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    if (cond) {
+        (void)a.wait_for(0);
+    } else {
+        (void)a.wait_until(0);
+    }
+    return b;
+}
+
+void bad_outer_copy_throw_before_wait() {
+    std::shared_future<void> outer_b;
+    {
+        int x = 0;
+        auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        outer_b = a;
+        may_throw();
+        a.wait();
+    }
+}
+
+std::shared_future<void> bad_catch_returns_before_wait() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    try {
+        may_throw();
+        a.wait();
+    } catch (...) {
+        return b;
+    }
+    return b;
+}
+
+std::shared_future<void> bad_moved_from_shared_future_ctor() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = std::move(a);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_moved_from_shared_future_assign() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    std::shared_future<void> b;
+    b = std::move(a);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_swap_empties_waited_slot() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    std::shared_future<void> empty;
+    std::swap(a, empty);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_exchange_empties_waited_slot() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    (void)std::exchange(a, std::shared_future<void>{});
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_cond_ref_mutation(bool cond, std::shared_future<void> other_sf) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    auto& r = cond ? a : b;
+    r = other_sf;
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_push_back_move_empties_waited_slot() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto b = a;
+    std::vector<std::shared_future<void>> v;
+    v.push_back(std::move(a));
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_loop_multi_instance_copy() {
+    int x = 0;
+    std::shared_future<void> a, b;
+    for (int i = 0; i < 2; ++i) {
+        a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+        if (i == 0) {
+            b = a;
+        } else {
+            a.wait();
+        }
+    }
+    return b;
+}
+
+std::shared_future<void> bad_loop_stale_copy_waits_old_instance() {
+    int x = 0;
+    std::shared_future<void> a, b;
+    for (int i = 0; i < 2; ++i) {
+        if (i == 0) {
+            a = std::async(std::launch::async, [&] { ++x; }).share();
+            b = a;
+            a.wait();
+        } else {
+            a = std::async(std::launch::async, [&] { ++x; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+            b.wait();
+        }
+    }
+    return a;
+}
+
+}  // namespace r67_shared_future_copy_completion
+
 #pragma clang diagnostic pop

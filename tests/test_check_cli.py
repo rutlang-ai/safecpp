@@ -5238,6 +5238,224 @@ void bad_jthread_order() {
         if probe.returncode == 0:
             run_suite(['-stdlib=libc++'])
 
+    def test_concurrency_r67_shared_future_copy_completion_real_stl(self) -> None:
+        src = self.root / 'r67_shared_future_copy_completion.cc'
+        src.write_text('''
+#include <chrono>
+#include <functional>
+#include <future>
+#include <utility>
+#include <vector>
+
+static std::shared_future<void> g_sf;
+void opaque_mut(std::shared_future<void>&);
+void may_throw();
+
+// --- Safe (0 FP) ---
+
+std::shared_future<void> ok_codex_repro() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> ok_copy_get() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    b.get();
+    return a;
+}
+
+std::shared_future<int> ok_nonvoid_get() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { return ++x; }).share();
+    auto b = a;
+    (void)a.get();
+    return b;
+}
+
+std::shared_future<void> ok_invoke_wait_and_get(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    if (cond) {
+        std::invoke(&std::shared_future<void>::wait, a);
+    } else {
+        std::invoke(&std::shared_future<void>::get, b);
+    }
+    return b;
+}
+
+std::shared_future<void> ok_both_branches_wait(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    if (cond) {
+        a.wait();
+    } else {
+        b.wait();
+    }
+    return b;
+}
+
+void ok_outer_assign_after_wait(std::shared_future<void>& out_sf) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    a.wait();
+    out_sf = b;
+    g_sf = b;
+}
+
+std::shared_future<void> ok_future_wait_then_share() {
+    int x = 0;
+    auto f = std::async(std::launch::async, [&] { ++x; });
+    f.wait();
+    return f.share();
+}
+
+std::shared_future<void> ok_pick_returns_waited_pick(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    auto pick = cond ? a : b;
+    pick.wait();
+    return pick;
+}
+
+#ifdef TEST_BAD_R67
+std::shared_future<void> bad_never_waited() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    return b;
+}
+
+std::shared_future<void> bad_conditional_wait(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    if (cond) {
+        a.wait();
+    }
+    return b;
+}
+
+std::shared_future<void> bad_maybe_empty_wait(bool cond) {
+    int x = 0;
+    std::shared_future<void> a;
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    if (cond) {
+        a = b;
+    }
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_maybe_empty_invoke_wait(bool cond) {
+    int x = 0;
+    std::shared_future<void> a;
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    if (cond) {
+        a = b;
+    }
+    std::invoke(&std::shared_future<void>::wait, a);
+    return b;
+}
+
+std::shared_future<void> bad_pick_two_tasks(bool cond) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = std::async(std::launch::async, [&] { ++x; }).share();
+    auto pick = cond ? a : b;
+    pick.wait();
+    return a;
+}
+
+std::shared_future<void> bad_overwritten_a(std::shared_future<void> other_sf) {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    a = other_sf;
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_opaque_mut_a() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    opaque_mut(a);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_wait_for() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    (void)a.wait_for(std::chrono::seconds(0));
+    return b;
+}
+
+std::shared_future<void> bad_throw_before_wait() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = a;
+    try {
+        may_throw();
+        a.wait();
+    } catch (...) {
+        return b;
+    }
+    return b;
+}
+
+std::shared_future<void> bad_moved_from_wait() {
+    int x = 0;
+    auto a = std::async(std::launch::async, [&] { ++x; }).share();
+    auto b = std::move(a);
+    a.wait();
+    return b;
+}
+
+std::shared_future<void> bad_loop_multi_instance() {
+    int x = 0;
+    std::shared_future<void> a, b;
+    for (int i = 0; i < 2; ++i) {
+        a = std::async(std::launch::async, [&] { ++x; }).share();
+        if (i == 0) {
+            b = a;
+        } else {
+            a.wait();
+        }
+    }
+    return b;
+}
+#endif
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src, '--', *extra_flags)
+            out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                                   '--', *extra_flags, '-DTEST_BAD_R67')
+            self.assertIn('concurrency=11', out_bad)
+            self.assertIn('stack address or local reference passed across thread boundary', out_bad)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <future>\n#include <functional>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

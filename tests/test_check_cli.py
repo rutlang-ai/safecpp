@@ -9674,6 +9674,338 @@ int ok_r53_clean_controls(std::size_t n, std::ptrdiff_t i) {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(uam_msg, out)
 
+    def test_lifetime_ext_real_stl_bind_wrappers_and_negative_algo_counts(self):
+        src = self.root / 'real_stl_bind_and_neg_count.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+int add_val(int a, int b) { return a + b; }
+int add_ref(int& a, int b) { return a + b; }
+int read_cref(const int& a, int b) { return a + b; }
+int add_ptr(int* p) { return *p; }
+int use_sv(std::string_view sv) { return static_cast<int>(sv.size()); }
+int use_arr(int* p) { return p[0]; }
+int g_val = 7;
+
+struct Obj {
+    int v = 1;
+    int method(int y) const { return v + y; }
+#ifdef TEST_R54_BIND_THIS_BAD
+    auto bad_this() {
+        return std::bind_front(&Obj::method, this);
+    }
+#endif
+};
+
+#ifdef TEST_R54_CODEX_BIND_FRONT_DIRECT_BAD
+auto bad_case() {
+    int x = 42;
+    return std::bind_front([&x] { return x; });
+}
+#endif
+
+#ifdef TEST_R54_CODEX_BIND_FRONT_LOCAL_BAD
+auto bad_case() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_BIND_BACK_BAD
+auto bad_case() {
+    int x = 42;
+    return std::bind_back([&x](int y) { return x + y; }, 1);
+}
+#endif
+
+#ifdef TEST_R54_BIND_BAD
+auto bad_case() {
+    int x = 42;
+    return std::bind([&x] { return x; });
+}
+#endif
+
+#ifdef TEST_R54_NOT_FN_BAD
+auto bad_case() {
+    int x = 42;
+    auto f = std::not_fn([&x] { return x > 0; });
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_NESTED_BIND_BAD
+auto bad_case() {
+    int x = 42;
+    auto f = std::bind_front([&x](int a, int b) { return x + a + b; }, 1);
+    auto g = std::bind_back(f, 2);
+    return g;
+}
+#endif
+
+#ifdef TEST_R54_BIND_MOVE_BAD
+auto bad_case() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return std::move(f);
+}
+#endif
+
+#ifdef TEST_R54_BIND_STD_FUNCTION_BAD
+std::function<int()> bad_case() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_BIND_STD_REF_BAD
+auto bad_case() {
+    int x = 42;
+    return std::bind_front(add_ref, std::ref(x));
+}
+#endif
+
+#ifdef TEST_R54_BIND_PTR_BAD
+auto bad_case() {
+    int x = 42;
+    auto f = std::bind_front(add_ptr, &x);
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_BIND_SV_BAD
+auto bad_case() {
+    std::string s = "hello";
+    return std::bind_front(use_sv, std::string_view(s));
+}
+#endif
+
+#ifdef TEST_R54_BIND_MEMBER_LOCAL_BAD
+auto bad_case() {
+    Obj o{5};
+    return std::bind_front(&Obj::method, &o);
+}
+#endif
+
+#ifdef TEST_R54_BIND_MEM_FN_LOCAL_REF_BAD
+auto bad_case() {
+    Obj o{5};
+    auto f = std::bind_front(std::mem_fn(&Obj::method), std::ref(o));
+    return f;
+}
+#endif
+
+#ifdef TEST_R54_BIND_LOCAL_ARRAY_BAD
+auto bad_case() {
+    int arr[4] = {1, 2, 3, 4};
+    return std::bind_front(use_arr, arr);
+}
+#endif
+
+#ifdef TEST_R54_BIND_PLACEHOLDER_REF_BAD
+auto bad_case() {
+    int x = 42;
+    return std::bind(add_ref, std::ref(x), std::placeholders::_1);
+}
+#endif
+
+#ifdef TEST_R54_BIND_EXPIRED_SCOPE_BAD
+int bad_case() {
+    auto f = std::bind_front(add_ptr, &g_val);
+    {
+        int x = 42;
+        f = std::bind_front(add_ptr, &x);
+    }
+    return f();
+}
+#endif
+
+#ifdef TEST_R54_FILL_N_POS_BAD
+int bad_case() {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    std::fill_n(v.begin(), 1, std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_R54_FILL_N_RUNTIME_BAD
+int bad_case(int n) {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    std::fill_n(v.begin(), n, std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_R54_FILL_N_SIZE_T_NEG_BAD
+int bad_case() {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    std::fill_n(v.begin(), static_cast<std::size_t>(-1), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_R54_FILL_N_EXPLICIT_SIZE_T_BAD
+int bad_case() {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    std::fill_n<decltype(v.begin()), std::size_t>(v.begin(), -1, std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_R54_UNINIT_MOVE_N_POS_BAD
+int bad_case() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::uninitialized_move_n(src.begin(), 1, dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R54_UNINIT_MOVE_N_SIZE_T_NEG_BAD
+int bad_case() {
+    std::array<std::unique_ptr<int>, 2> src = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> dst;
+    std::uninitialized_move_n(src.begin(), static_cast<std::size_t>(-1), dst.begin());
+    return *src[0];
+}
+#endif
+
+#ifdef TEST_R54_RANGES_FILL_N_POS_BAD
+int bad_case() {
+    std::vector<std::vector<int>> v{{42}};
+    auto it = v[0].begin();
+    std::ranges::fill_n(v.begin(), 1, std::vector<int>{});
+    return *it;
+}
+#endif
+
+// Clean 0-FP controls for both Finding A and Finding B.
+auto ok_bind_controls(int& ref_param, int* ptr_param, std::string_view sv_param, Obj& obj_param) {
+    static int s_val = 9;
+    int x = 42;
+    auto b1 = std::bind_front([x] { return x; });
+    auto b2 = std::bind_front(add_val, x);
+    auto b3 = std::bind_front(add_ref, std::ref(ref_param));
+    auto rw = std::ref(ref_param);
+    auto b4 = std::bind_front(add_ref, std::ref(rw));
+    auto b5 = std::bind_front(add_ptr, ptr_param);
+    auto b6 = std::bind_front(use_sv, sv_param);
+    auto b7 = std::bind_front(add_ref, std::ref(s_val));
+    auto b8 = std::bind_front(add_ptr, &g_val);
+    auto b9 = std::bind_front(std::mem_fn(&Obj::method), std::ref(obj_param));
+    auto b10 = std::bind_front(add_ptr, &x);
+    b10 = std::bind_front(add_ptr, &g_val);
+    return std::make_tuple(b1, b2, b3, b4, b5, b6, b7, b8, b9, b10);
+}
+
+int ok_local_only_bind_and_neg_counts() {
+    int x = 42;
+    auto local_f = std::bind_front([&x] { return x; });
+    auto local_r = std::bind_front(add_ref, std::ref(x));
+    int acc = local_f() + local_r(1);
+
+    // Exact Codex Finding B reproducer and siblings across *_n / ranges::*_n.
+    constexpr int neg_k = -3;
+    std::vector<std::vector<int>> v{{42}, {99}};
+    auto it = v[0].begin();
+    std::fill_n(v.begin(), -1, std::vector<int>{});
+    std::fill_n(v.begin(), neg_k, std::vector<int>{});
+    std::ranges::fill_n(v.begin(), -1, std::vector<int>{});
+    std::generate_n(v.begin(), -1, [] { return std::vector<int>{}; });
+    std::ranges::generate_n(v.begin(), -2, [] { return std::vector<int>{}; });
+    std::uninitialized_fill_n(v.begin(), -1, std::vector<int>{});
+    std::ranges::uninitialized_fill_n(v.begin(), -1, std::vector<int>{});
+    std::destroy_n(v.begin(), -1);
+    std::ranges::destroy_n(v.begin(), -1);
+    std::uninitialized_default_construct_n(v.begin(), -1);
+    std::ranges::uninitialized_default_construct_n(v.begin(), -1);
+    std::uninitialized_value_construct_n(v.begin(), -1);
+    std::ranges::uninitialized_value_construct_n(v.begin(), -1);
+    std::shift_left(v.begin(), v.end(), -1);
+    std::shift_right(v.begin(), v.end(), -1);
+
+    std::vector<std::vector<int>> src{{1}, {2}};
+    std::copy_n(src.begin(), -1, v.begin());
+    std::ranges::copy_n(src.begin(), -1, v.begin());
+    std::uninitialized_copy_n(src.begin(), -1, v.begin());
+    std::ranges::uninitialized_copy_n(src.begin(), -1, v.begin(), v.end());
+
+    std::array<std::unique_ptr<int>, 2> msrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    std::uninitialized_move_n(msrc.begin(), -1, mdst.begin());
+    std::ranges::uninitialized_move_n(msrc.begin(), -2, mdst.begin(), mdst.end());
+
+    return acc + *it + *msrc[0] + *msrc[1] + *mdst[0];
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <functional>\n#include <memory>\n#include <ranges>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        uam_msg = 'use of object after std::move'
+        cases = [
+            ('-DTEST_R54_CODEX_BIND_FRONT_DIRECT_BAD', esc_msg),
+            ('-DTEST_R54_CODEX_BIND_FRONT_LOCAL_BAD', esc_msg),
+            ('-DTEST_R54_BIND_BACK_BAD', esc_msg),
+            ('-DTEST_R54_BIND_BAD', esc_msg),
+            ('-DTEST_R54_NOT_FN_BAD', esc_msg),
+            ('-DTEST_R54_NESTED_BIND_BAD', esc_msg),
+            ('-DTEST_R54_BIND_MOVE_BAD', esc_msg),
+            ('-DTEST_R54_BIND_STD_FUNCTION_BAD', esc_msg),
+            ('-DTEST_R54_BIND_STD_REF_BAD', esc_msg),
+            ('-DTEST_R54_BIND_PTR_BAD', esc_msg),
+            ('-DTEST_R54_BIND_SV_BAD', esc_msg),
+            ('-DTEST_R54_BIND_MEMBER_LOCAL_BAD', esc_msg),
+            ('-DTEST_R54_BIND_MEM_FN_LOCAL_REF_BAD', esc_msg),
+            ('-DTEST_R54_BIND_LOCAL_ARRAY_BAD', esc_msg),
+            ('-DTEST_R54_BIND_PLACEHOLDER_REF_BAD', esc_msg),
+            ('-DTEST_R54_BIND_THIS_BAD', esc_msg),
+            ('-DTEST_R54_BIND_EXPIRED_SCOPE_BAD', esc_msg),
+            ('-DTEST_R54_FILL_N_POS_BAD', inv_msg),
+            ('-DTEST_R54_FILL_N_RUNTIME_BAD', inv_msg),
+            ('-DTEST_R54_FILL_N_SIZE_T_NEG_BAD', inv_msg),
+            ('-DTEST_R54_FILL_N_EXPLICIT_SIZE_T_BAD', inv_msg),
+            ('-DTEST_R54_UNINIT_MOVE_N_POS_BAD', uam_msg),
+            ('-DTEST_R54_UNINIT_MOVE_N_SIZE_T_NEG_BAD', uam_msg),
+            ('-DTEST_R54_RANGES_FILL_N_POS_BAD', inv_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

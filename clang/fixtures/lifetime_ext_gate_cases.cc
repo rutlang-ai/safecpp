@@ -1618,8 +1618,101 @@ reference_wrapper<T> ref(T& x) noexcept {
 }
 
 template <typename T>
+reference_wrapper<T> ref(reference_wrapper<T> x) noexcept {
+    return x;
+}
+
+template <typename T>
 reference_wrapper<const T> cref(const T& x) noexcept {
     return reference_wrapper<const T>(x);
+}
+
+template <typename T>
+reference_wrapper<const T> cref(reference_wrapper<T> x) noexcept {
+    return reference_wrapper<const T>(x.get());
+}
+
+namespace placeholders {
+struct _Ph1 {};
+inline constexpr _Ph1 _1{};
+}  // namespace placeholders
+
+template <typename... Ts>
+struct _Bind_front {
+    int operator()() const { return 0; }
+    int operator()(int) const { return 0; }
+    int operator()(int, int) const { return 0; }
+};
+
+template <typename... Ts>
+struct _Bind_back {
+    int operator()() const { return 0; }
+    int operator()(int) const { return 0; }
+};
+
+template <typename... Ts>
+struct _Bind {
+    int operator()() const { return 0; }
+    int operator()(int) const { return 0; }
+};
+
+template <typename F>
+struct _Not_fn {
+    bool operator()() const { return false; }
+    bool operator()(int) const { return false; }
+};
+
+template <typename PM>
+struct _Mem_fn {
+    template <typename Obj, typename... Args>
+    int operator()(Obj&&, Args&&...) const {
+        return 0;
+    }
+};
+
+template <typename F, typename... Args>
+_Bind_front<F, Args...> bind_front(F&&, Args&&...) {
+    return {};
+}
+
+template <auto Fn, typename... Args>
+_Bind_front<Args...> bind_front(Args&&...) {
+    return {};
+}
+
+template <typename F, typename... Args>
+_Bind_back<F, Args...> bind_back(F&&, Args&&...) {
+    return {};
+}
+
+template <auto Fn, typename... Args>
+_Bind_back<Args...> bind_back(Args&&...) {
+    return {};
+}
+
+template <typename F, typename... Args>
+_Bind<F, Args...> bind(F&&, Args&&...) {
+    return {};
+}
+
+template <typename R, typename F, typename... Args>
+_Bind<R, F, Args...> bind(F&&, Args&&...) {
+    return {};
+}
+
+template <typename F>
+_Not_fn<F> not_fn(F&&) {
+    return {};
+}
+
+template <auto Fn>
+_Not_fn<decltype(Fn)> not_fn() {
+    return {};
+}
+
+template <typename PM>
+_Mem_fn<PM> mem_fn(PM) {
+    return {};
 }
 
 template <typename F, typename... Args>
@@ -2373,6 +2466,18 @@ template <typename FwdIt, typename Size>
 FwdIt destroy_n(FwdIt first, Size) {
     return first;
 }
+template <typename FwdIt, typename Size>
+FwdIt uninitialized_default_construct_n(FwdIt first, Size) {
+    return first;
+}
+template <typename FwdIt, typename Size>
+FwdIt uninitialized_value_construct_n(FwdIt first, Size) {
+    return first;
+}
+template <typename InIt, typename Size, typename FwdIt>
+FwdIt uninitialized_copy_n(InIt, Size, FwdIt d_first) {
+    return d_first;
+}
 template <typename T>
 void destroy_at(T*) {}
 template <typename InIt, typename OutIt1, typename OutIt2, typename Pred>
@@ -2855,7 +2960,7 @@ inline constexpr __shuffle_fn shuffle{};
 
 struct __copy_n_fn {
     template <typename I, typename O>
-    in_out_result<I, O> operator()(I first, size_t, O result) const {
+    in_out_result<I, O> operator()(I first, long, O result) const {
         return {first, result};
     }
 };
@@ -2975,11 +3080,75 @@ inline constexpr __uninitialized_move_fn uninitialized_move{};
 
 struct __uninitialized_move_n_fn {
     template <typename I, typename O, typename OS>
-    in_out_result<I, O> operator()(I first, size_t, O out_first, OS) const {
+    in_out_result<I, O> operator()(I first, long, O out_first, OS) const {
         return {first, out_first};
     }
 };
 inline constexpr __uninitialized_move_n_fn uninitialized_move_n{};
+
+struct __uninitialized_copy_n_fn {
+    template <typename I, typename O, typename OS>
+    in_out_result<I, O> operator()(I first, long, O out_first, OS) const {
+        return {first, out_first};
+    }
+};
+inline constexpr __uninitialized_copy_n_fn uninitialized_copy_n{};
+
+struct __uninitialized_fill_n_fn {
+    template <typename O, typename T>
+    O operator()(O first, long, const T&) const {
+        return first;
+    }
+};
+inline constexpr __uninitialized_fill_n_fn uninitialized_fill_n{};
+
+struct __destroy_n_fn {
+    template <typename O>
+    O operator()(O first, long) const {
+        return first;
+    }
+};
+inline constexpr __destroy_n_fn destroy_n{};
+
+struct __uninitialized_default_construct_n_fn {
+    template <typename O>
+    O operator()(O first, long) const {
+        return first;
+    }
+};
+inline constexpr __uninitialized_default_construct_n_fn uninitialized_default_construct_n{};
+
+struct __uninitialized_value_construct_n_fn {
+    template <typename O>
+    O operator()(O first, long) const {
+        return first;
+    }
+};
+inline constexpr __uninitialized_value_construct_n_fn uninitialized_value_construct_n{};
+
+struct __shift_left_fn {
+    template <typename R>
+    auto operator()(R&& r, long) const {
+        return r.begin();
+    }
+    template <typename I, typename S>
+    I operator()(I first, S, long) const {
+        return first;
+    }
+};
+inline constexpr __shift_left_fn shift_left{};
+
+struct __shift_right_fn {
+    template <typename R>
+    auto operator()(R&& r, long) const {
+        return r.begin();
+    }
+    template <typename I, typename S>
+    I operator()(I first, S, long) const {
+        return first;
+    }
+};
+inline constexpr __shift_right_fn shift_right{};
 
 struct __for_each_fn {
     template <typename R, typename F>
@@ -23996,6 +24165,371 @@ int ok_r53_reverse_move_clean_controls(int n, int i) {
     acc += *v2[0];
 
     return acc;
+}
+
+// --- Round 54: Finding A (standard bind/callable wrapper capture propagation & escape) ---
+
+int r54_add_val(int a, int b) { return a + b; }
+int r54_add_ref(int& a, int b) { return a + b; }
+int r54_read_cref(const int& a, int b) { return a + b; }
+int r54_add_ptr(int* p) { return *p; }
+int r54_use_sv(std::string_view sv) { return static_cast<int>(sv.size()); }
+int r54_use_arr(int* p) { return p[0]; }
+bool r54_pred_ref(int& a) { return a > 0; }
+int r54_g_val = 7;
+
+struct R54Obj {
+    int v = 1;
+    int method(int y) const { return v + y; }
+    auto bad_escape_this_bind_front() {
+        return std::bind_front(&R54Obj::method, this); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R54PtrHolder {
+    int* p;
+};
+int r54_use_holder(R54PtrHolder h) { return *h.p; }
+
+auto bad_r54_codex_bind_front_direct() {
+    int x = 42;
+    return std::bind_front([&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_local_then_return() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_moved() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return std::move(f); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_back_direct() {
+    int x = 42;
+    return std::bind_back([&x](int y) { return x + y; }, 1); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_direct_and_explicit_ret() {
+    int x = 42;
+    return std::bind([&x] { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_explicit_ret_local() {
+    int x = 42;
+    auto f = std::bind<int>([&x] { return x; });
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_not_fn_direct() {
+    int x = 42;
+    return std::not_fn([&x] { return x > 0; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_not_fn_local() {
+    int x = 42;
+    auto f = std::not_fn([&x] { return x > 0; });
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_nested_bind_wrappers() {
+    int x = 42;
+    auto f = std::bind_front([&x](int a, int b) { return x + a + b; }, 1);
+    auto g = std::bind_back(f, 2);
+    return g; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_bound_std_ref() {
+    int x = 42;
+    return std::bind_front(r54_add_ref, std::ref(x)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_bound_std_cref_local() {
+    int x = 42;
+    auto f = std::bind_front(r54_read_cref, std::cref(x));
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_bound_ptr() {
+    int x = 42;
+    return std::bind_front(r54_add_ptr, &x); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_bound_ptr_var() {
+    int x = 42;
+    int* p = &x;
+    auto f = std::bind_front(r54_add_ptr, p);
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_bound_sv() {
+    std::string s = "hi";
+    return std::bind_front(r54_use_sv, std::string_view(s)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_member_local_ptr() {
+    R54Obj obj{10};
+    return std::bind_front(&R54Obj::method, &obj); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_mem_fn_local_ref() {
+    R54Obj obj{10};
+    auto f = std::bind_front(std::mem_fn(&R54Obj::method), std::ref(obj));
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_local_array_decay() {
+    int arr[4] = {1, 2, 3, 4};
+    return std::bind_front(r54_use_arr, arr); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_bound_std_ref_placeholder() {
+    int x = 42;
+    return std::bind(r54_add_ref, std::ref(x), std::placeholders::_1); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_nttp_local_ref() {
+    int x = 42;
+    return std::bind_front<r54_add_ref>(std::ref(x)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_back_nttp_local_ptr() {
+    int x = 42;
+    auto f = std::bind_back<r54_add_ptr>(&x);
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_struct_with_local_ptr() {
+    int x = 42;
+    R54PtrHolder h{&x};
+    return std::bind_front(r54_use_holder, h); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_not_fn_ref_local_callable() {
+    int x = 42;
+    auto pred = [x] { return x > 0; };
+    return std::not_fn(std::ref(pred)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> bad_r54_bind_front_into_std_function() {
+    int x = 42;
+    auto f = std::bind_front([&x] { return x; });
+    return std::function<int()>(f); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_reassign_to_dangling() {
+    auto f = std::bind_front(r54_add_ptr, &r54_g_val);
+    int x = 42;
+    f = std::bind_front(r54_add_ptr, &x);
+    return f; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_r54_bind_front_expired_inner_scope_call() {
+    auto f = std::bind_front(r54_add_ptr, &r54_g_val);
+    {
+        int x = 42;
+        f = std::bind_front(r54_add_ptr, &x);
+    }
+    return f(); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_in_pair_second() {
+    int x = 42;
+    auto p = std::make_pair(1, std::bind_front(r54_add_ref, std::ref(x)));
+    return p.second; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r54_bind_front_byval_param_ref(int x) {
+    return std::bind_front(r54_add_ref, std::ref(x)); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 0-FP controls for Finding A
+auto ok_r54_bind_front_byval_lambda() {
+    int x = 42;
+    return std::bind_front([x] { return x; });
+}
+
+auto ok_r54_bind_front_byval_bound_arg() {
+    int x = 42;
+    return std::bind_front(r54_add_val, x);
+}
+
+auto ok_r54_bind_front_ref_param(int& p) {
+    return std::bind_front(r54_add_ref, std::ref(p));
+}
+
+auto ok_r54_bind_front_ref_wrapper_of_param(int& p) {
+    auto rw = std::ref(p);
+    return std::bind_front(r54_add_ref, std::ref(rw));
+}
+
+auto ok_r54_bind_front_ptr_param(int* p) {
+    return std::bind_front(r54_add_ptr, p);
+}
+
+auto ok_r54_bind_front_sv_param(std::string_view sv) {
+    return std::bind_front(r54_use_sv, sv);
+}
+
+auto ok_r54_bind_front_static_and_global() {
+    static int s = 10;
+    auto f1 = std::bind_front(r54_add_ref, std::ref(s));
+    auto f2 = std::bind_front(r54_add_ptr, &r54_g_val);
+    return std::make_pair(f1, f2);
+}
+
+auto ok_r54_bind_mem_fn_and_nttp(R54Obj& obj) {
+    auto f1 = std::mem_fn(&R54Obj::method);
+    auto f2 = std::bind_front(f1, std::ref(obj));
+    auto f3 = std::bind_front<r54_add_val>(1);
+    auto f4 = std::not_fn<r54_pred_ref>();
+    return std::make_tuple(f1, f2, f3, f4);
+}
+
+int ok_r54_local_only_non_escaping_bind_wrappers() {
+    int x = 42;
+    auto f1 = std::bind_front([&x] { return x; });
+    auto f2 = std::bind_front(r54_add_ref, std::ref(x));
+    auto f3 = std::bind_back([&x](int y) { return x + y; }, 1);
+    auto f4 = std::not_fn([&x] { return x > 0; });
+    return f1() + f2(1) + f3() + (f4() ? 1 : 0);
+}
+
+auto ok_r54_bind_front_reassigned_to_safe() {
+    int x = 42;
+    auto f = std::bind_front(r54_add_ptr, &x);
+    f = std::bind_front(r54_add_ptr, &r54_g_val);
+    return f;
+}
+
+// --- Round 54: Finding B (negative signed counts as no-op in *_n / shift algorithms) ---
+
+int ok_r54_codex_fill_n_negative_count() {
+    std::vector<std::vector<int>> v(1);
+    auto it = v[0].begin();
+    (void)std::fill_n(v.begin(), -1, std::vector<int>{});
+    return *it;
+}
+
+int ok_r54_all_n_algos_negative_and_zero_counts() {
+    constexpr int neg_n = -3;
+    std::vector<std::vector<int>> v(2);
+    auto it = v[0].begin();
+    (void)std::fill_n(v.begin(), neg_n, std::vector<int>{});
+    (void)std::fill_n(std::execution::seq, v.begin(), -2, std::vector<int>{});
+    (void)std::ranges::fill_n(v.begin(), -1, std::vector<int>{});
+    (void)std::generate_n(v.begin(), -1, [] { return std::vector<int>{}; });
+    (void)std::ranges::generate_n(v.begin(), -5, [] { return std::vector<int>{}; });
+    (void)std::uninitialized_fill_n(v.begin(), -1, std::vector<int>{});
+    (void)std::ranges::uninitialized_fill_n(v.begin(), -1, std::vector<int>{});
+    (void)std::destroy_n(v.begin(), -1);
+    (void)std::ranges::destroy_n(v.begin(), -2);
+    (void)std::uninitialized_default_construct_n(v.begin(), -1);
+    (void)std::ranges::uninitialized_default_construct_n(v.begin(), -1);
+    (void)std::uninitialized_value_construct_n(v.begin(), -1);
+    (void)std::ranges::uninitialized_value_construct_n(v.begin(), -1);
+    (void)std::shift_left(v.begin(), v.end(), -1);
+    (void)std::shift_right(v.begin(), v.end(), -1);
+    (void)std::ranges::shift_left(v, -1);
+    (void)std::ranges::shift_right(v, -1);
+
+    std::vector<std::vector<int>> src(2);
+    (void)std::copy_n(src.begin(), -1, v.begin());
+    (void)std::ranges::copy_n(src.begin(), -1, v.begin());
+    (void)std::uninitialized_copy_n(src.begin(), -1, v.begin());
+    (void)std::ranges::uninitialized_copy_n(src.begin(), -1, v.begin(), v.end());
+
+    // Negative count on uninitialized_move_n must neither invalidate dst nor mark src moved-from.
+    std::array<std::unique_ptr<int>, 2> msrc = {std::make_unique<int>(1),
+                                                std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> mdst = {std::make_unique<int>(3),
+                                                std::make_unique<int>(4)};
+    (void)std::uninitialized_move_n(msrc.begin(), -1, mdst.begin());
+    (void)std::ranges::uninitialized_move_n(msrc.begin(), -2, mdst.begin(), mdst.end());
+
+    return *it + *msrc[0] + *msrc[1] + *mdst[0];
+}
+
+int bad_r54_positive_runtime_and_unsigned_counts(int runtime_n) {
+    int acc = 0;
+
+    // Positive count still invalidates.
+    std::vector<std::vector<int>> v1(1);
+    auto it1 = v1[0].begin();
+    (void)std::fill_n(v1.begin(), 1, std::vector<int>{});
+    acc += *it1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Unknown runtime signed count conservatively invalidates.
+    std::vector<std::vector<int>> v2(1);
+    auto it2 = v2[0].begin();
+    (void)std::fill_n(v2.begin(), runtime_n, std::vector<int>{});
+    acc += *it2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Explicit unsigned cast of -1 (SIZE_MAX) is NOT negative -> still invalidates!
+    std::vector<std::vector<int>> v3(1);
+    auto it3 = v3[0].begin();
+    (void)std::fill_n(v3.begin(), static_cast<std::size_t>(-1), std::vector<int>{});
+    acc += *it3; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Unsigned literal -1u (UINT_MAX) is NOT negative -> still invalidates!
+    std::vector<std::vector<int>> v4(1);
+    auto it4 = v4[0].begin();
+    (void)std::fill_n(v4.begin(), -1u, std::vector<int>{});
+    acc += *it4; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Explicit unsigned template parameter Size=size_t converts -1 to SIZE_MAX -> still invalidates!
+    std::vector<std::vector<int>> v5(1);
+    auto it5 = v5[0].begin();
+    (void)std::fill_n<decltype(v5.begin()), std::size_t>(v5.begin(), -1, std::vector<int>{});
+    acc += *it5; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Positive count on uninitialized_default_construct_n / uninitialized_value_construct_n invalidates.
+    std::vector<std::vector<int>> v6(1);
+    auto it6 = v6[0].begin();
+    (void)std::uninitialized_default_construct_n(v6.begin(), 1);
+    acc += *it6; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<int>> v7(1);
+    auto it7 = v7[0].begin();
+    (void)std::uninitialized_value_construct_n(v7.begin(), 1);
+    acc += *it7; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // Positive and runtime counts on uninitialized_move_n still mark src moved-from.
+    std::array<std::unique_ptr<int>, 2> m1 = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> d1;
+    (void)std::uninitialized_move_n(m1.begin(), 1, d1.begin());
+    acc += *m1[0]; // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> m2 = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> d2;
+    (void)std::uninitialized_move_n(m2.begin(), runtime_n, d2.begin());
+    acc += *m2[0]; // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> m3 = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> d3;
+    (void)std::uninitialized_move_n(m3.begin(), static_cast<std::size_t>(-1), d3.begin());
+    acc += *m3[0]; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+std::function<int()> bad_r54_fill_n_negative_does_not_clear_ref_lambda() {
+    int x = 42;
+    std::array<std::function<int()>, 1> cbs;
+    cbs[0] = [&x] { return x; };
+    (void)std::fill_n(cbs.begin(), -1, std::function<int()>([] { return 1; }));
+    return cbs[0]; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int()> ok_r54_fill_n_negative_does_not_inject_ref_lambda() {
+    int x = 42;
+    std::array<std::function<int()>, 1> cbs;
+    cbs[0] = [] { return 1; };
+    (void)std::fill_n(cbs.begin(), -1, [&x] { return x; });
+    return cbs[0];
 }
 
 }  // namespace lifetime_ext_tests

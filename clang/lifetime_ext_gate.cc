@@ -779,6 +779,25 @@ bool is_std_identity_ref_call(const CallExpr* call) {
     return is_std_move_or_forward_call(call) || is_std_as_const_call(call);
 }
 
+bool is_std_bind_wrapper_call(const CallExpr* call) {
+    if (!call) return false;
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (!callee || !callee->isInStdNamespace() || !callee->getIdentifier()) return false;
+    const llvm::StringRef name = callee->getName();
+    return name == "bind" || name == "bind_front" || name == "bind_back" ||
+           name == "not_fn" || name == "mem_fn";
+}
+
+bool is_std_bind_wrapper_record(const CXXRecordDecl* rd) {
+    if (!rd || !rd->isInStdNamespace() || !rd->getIdentifier()) return false;
+    const llvm::StringRef name = rd->getName();
+    return name.starts_with("_Bind") || name.starts_with("__bind") ||
+           name.starts_with("_Not_fn") || name.starts_with("__not_fn") ||
+           name.starts_with("_Mem_fn") || name.starts_with("__mem_fn") ||
+           name.starts_with("__perfect_forward") ||
+           name == "_Front_binder" || name == "_Back_binder";
+}
+
 bool is_std_to_address_call(const CallExpr* call) {
     if (!call || call->getNumArgs() != 1) return false;
     const FunctionDecl* callee = call->getDirectCallee();
@@ -1728,7 +1747,9 @@ bool is_std_first_range_iter_algo_name(llvm::StringRef name, bool is_ranges) {
         name == "remove_if" || name == "unique" || name == "partition" ||
         name == "stable_partition" || name == "rotate" || name == "fill_n" ||
         name == "generate_n" || name == "for_each_n" || name == "shift_left" ||
-        name == "shift_right") {
+        name == "shift_right" || name == "destroy_n" || name == "uninitialized_fill_n" ||
+        name == "uninitialized_default_construct_n" ||
+        name == "uninitialized_value_construct_n") {
         return true;
     }
     if (is_ranges && (name == "equal_range" || name == "find_last" || name == "find_last_if" ||
@@ -7783,7 +7804,9 @@ private:
                name == "forward_like" || name == "as_const" || name == "addressof" ||
                name == "launder" || name == "to_address" || name == "ref" || name == "cref" ||
                name == "tie" || name == "forward_as_tuple" || name == "make_pair" ||
-               name == "make_tuple" || name == "get" || name == "get_if" || name == "any_cast" ||
+               name == "make_tuple" || name == "bind" || name == "bind_front" ||
+               name == "bind_back" || name == "not_fn" || name == "mem_fn" ||
+               name == "get" || name == "get_if" || name == "any_cast" ||
                name == "begin" || name == "end" || name == "rbegin" || name == "rend" ||
                name == "cbegin" || name == "cend" || name == "crbegin" || name == "crend" ||
                name == "data" || name == "cdata" || name == "size" || name == "ssize" ||
@@ -12152,7 +12175,9 @@ private:
         if (is_std_function_record(rd)) return true;
         if (rd->isInStdNamespace() && rd->getIdentifier()) {
             const llvm::StringRef name = rd->getName();
-            if (name == "any" || name == "function_ref") return true;
+            if (name == "any" || name == "function_ref" || is_std_bind_wrapper_record(rd)) {
+                return true;
+            }
             if (name == "basic_string" || name == "basic_string_view" ||
                 name == "allocator" || name == "char_traits" ||
                 name == "default_delete" || name == "less" || name == "greater" ||
@@ -12224,6 +12249,32 @@ private:
         if (step.kind == ContainerStep::Kind::ConstIndex && step.index >= 0 &&
             static_cast<uint64_t>(step.index) <= std::numeric_limits<unsigned>::max()) {
             return static_cast<unsigned>(step.index);
+        }
+        return std::nullopt;
+    }
+
+    // Evaluates a compile-time integral count argument for standard `*_n` / shift algorithms
+    // whose C++ semantics treat nonpositive signed counts (`n <= 0`) as a no-op (0 elements).
+    // Unsigned counts (including explicit/implicit conversions to unsigned types such as
+    // `static_cast<size_t>(-1)` or `-1u`) are NOT negative and retain their unsigned value
+    // (or `std::nullopt` if exceeding `unsigned::max()`).
+    std::optional<unsigned> extract_const_algo_count(const Expr* count_expr) const {
+        if (!count_expr) return std::nullopt;
+        count_expr = strip_place_casts(count_expr);
+        if (!count_expr || count_expr->isValueDependent()) return std::nullopt;
+        if (!count_expr->getType()->isIntegralOrEnumerationType()) return std::nullopt;
+        Expr::EvalResult eval;
+        if (!count_expr->EvaluateAsInt(eval, context)) return std::nullopt;
+        const llvm::APSInt val = eval.Val.getInt();
+        if (val.isSigned() && (val.isNegative() || val.isZero())) {
+            return 0u;
+        }
+        if (val.isZero()) {
+            return 0u;
+        }
+        if (val.getActiveBits() <= 32 &&
+            val.getZExtValue() <= std::numeric_limits<unsigned>::max()) {
+            return static_cast<unsigned>(val.getZExtValue());
         }
         return std::nullopt;
     }
@@ -14998,6 +15049,52 @@ private:
                 return;
             }
         }
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (call->getNumArgs() == 1) {
+                if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
+                    is_std_to_address_call(call)) {
+                    collect_local_borrow_origin_decls(call->getArg(0), st, out, depth + 1);
+                    return;
+                }
+                if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_ref_fn =
+                        callee->isInStdNamespace() && callee->getIdentifier() &&
+                        (callee->getName() == "ref" || callee->getName() == "cref");
+                    if (is_ref_fn && is_std_reference_wrapper_type(call->getArg(0)->getType())) {
+                        collect_local_borrow_origin_decls(call->getArg(0), st, out, depth + 1);
+                        return;
+                    }
+                    const bool is_addr_fn =
+                        is_ref_fn ||
+                        (callee->isInStdNamespace() && callee->getIdentifier() &&
+                         callee->getName() == "addressof") ||
+                        callee->getBuiltinID() == Builtin::BI__builtin_addressof;
+                    if (is_addr_fn) {
+                        ContainerKeyList cks;
+                        extract_container_keys(call->getArg(0), st, cks);
+                        for (const ContainerKey& ck : cks) {
+                            if (is_local_storage_container_key(ck) && ck.base) {
+                                add_local_var(ck.base);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+            if (is_std_reference_wrapper_type(ctor->getType()) && ctor->getNumArgs() == 1 &&
+                !is_std_reference_wrapper_type(ctor->getArg(0)->getType())) {
+                ContainerKeyList cks;
+                extract_container_keys(ctor->getArg(0), st, cks);
+                for (const ContainerKey& ck : cks) {
+                    if (is_local_storage_container_key(ck) && ck.base) {
+                        add_local_var(ck.base);
+                    }
+                }
+                return;
+            }
+        }
         ContainerKeyList origins;
         extract_alias_origins(e, st, origins, is_non_owning_view_type(e->getType()), false);
         for (const ContainerKey& ck : origins) {
@@ -15283,6 +15380,22 @@ private:
                 const CallbackSlotTargetSet targets = resolve_callback_targets(call, st);
                 for (const CallbackSlotTarget& slot : targets.targets) {
                     out.join_from(lookup_slot_callback_lifetime(slot, st));
+                }
+                return out;
+            }
+            if (is_std_bind_wrapper_call(call)) {
+                for (const Expr* arg : call->arguments()) {
+                    out.join_from(extract_expr_callback_lifetime(arg, st, depth + 1));
+                    collect_local_borrow_origin_decls(arg, st, out, depth + 1);
+                    if (bind_arg_decays_local_array(arg, st)) {
+                        ContainerKeyList cks;
+                        extract_container_keys(arg, st, cks);
+                        for (const ContainerKey& ck : cks) {
+                            if (is_local_storage_container_key(ck) && ck.base) {
+                                add_local_var(ck.base);
+                            }
+                        }
+                    }
                 }
                 return out;
             }
@@ -16166,10 +16279,17 @@ private:
                     return expr_borrows_local_storage(call->getArg(0), st, depth + 1);
                 }
                 if (const FunctionDecl* callee = call->getDirectCallee()) {
+                    const bool is_ref_fn =
+                        callee->isInStdNamespace() && callee->getIdentifier() &&
+                        (callee->getName() == "ref" || callee->getName() == "cref");
+                    if (is_ref_fn && is_std_reference_wrapper_type(call->getArg(0)->getType())) {
+                        return expr_borrows_local_storage(call->getArg(0), st, depth + 1);
+                    }
                     const bool is_ref_or_addr =
+                        is_ref_fn ||
                         (callee->isInStdNamespace() && callee->getIdentifier() &&
-                         (callee->getName() == "addressof" || callee->getName() == "ref" ||
-                          callee->getName() == "cref" || callee->getName() == "back_inserter" ||
+                         (callee->getName() == "addressof" ||
+                          callee->getName() == "back_inserter" ||
                           callee->getName() == "front_inserter")) ||
                         callee->getBuiltinID() == Builtin::BI__builtin_addressof;
                     if (is_ref_or_addr) {
@@ -16221,7 +16341,10 @@ private:
                 (rd->getName() == "back_insert_iterator" ||
                  rd->getName() == "front_insert_iterator");
             if ((!cd || !cd->isCopyOrMoveConstructor()) &&
-                (is_std_reference_wrapper_type(ty) || is_std_container_inserter) &&
+                ((is_std_reference_wrapper_type(ty) &&
+                  !(ctor->getNumArgs() == 1 &&
+                    is_std_reference_wrapper_type(ctor->getArg(0)->getType()))) ||
+                 is_std_container_inserter) &&
                 ctor->getNumArgs() == 1 &&
                 expr_refers_to_local_storage(ctor->getArg(0), st, depth + 1)) {
                 return true;
@@ -16232,6 +16355,21 @@ private:
         }
 
         return false;
+    }
+
+    bool bind_arg_decays_local_array(const Expr* arg, const CfgState& st) const {
+        if (!arg) return false;
+        const Expr* stripped = strip_place_casts(arg);
+        if (!stripped) return false;
+        const QualType ty = stripped->getType().getNonReferenceType().getCanonicalType();
+        return !ty.isNull() && ty->isArrayType() && expr_refers_to_local_storage(stripped, st);
+    }
+
+    bool bind_arg_borrows_local_storage(const Expr* arg,
+                                        const CfgState& st,
+                                        unsigned depth = 0) const {
+        if (!arg) return false;
+        return expr_borrows_local_storage(arg, st, depth) || bind_arg_decays_local_array(arg, st);
     }
 
     struct CtorEvalEnv {
@@ -16647,6 +16785,18 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return eval_ctor_expr_capture_tree(call->getArg(0), env, st, visited_ctors,
                                                    depth + 1);
+            }
+            if (is_std_bind_wrapper_call(call)) {
+                for (const Expr* arg : call->arguments()) {
+                    const CaptureStateTree arg_tree =
+                        eval_ctor_expr_capture_tree(arg, env, st, visited_ctors, depth + 1);
+                    if (arg_tree.any_ref_lambda() || arg_tree.any_local_borrow() ||
+                        bind_arg_borrows_local_storage(arg, st)) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+                return out;
             }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
@@ -17582,6 +17732,19 @@ private:
                 return out;
             }
 
+            if (is_std_bind_wrapper_call(call)) {
+                for (const Expr* arg : call->arguments()) {
+                    const CaptureStateTree arg_tree =
+                        extract_expr_capture_tree(arg, st, depth + 1);
+                    if (arg_tree.any_ref_lambda() || arg_tree.any_local_borrow() ||
+                        bind_arg_borrows_local_storage(arg, st)) {
+                        out.has_root_ref_lambda = true;
+                        break;
+                    }
+                }
+                return out;
+            }
+
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef name = callee->getName();
@@ -18093,6 +18256,16 @@ private:
                     }
                     return std::nullopt;
                 }
+            }
+            if (is_std_bind_wrapper_call(call)) {
+                for (const Expr* arg : call->arguments()) {
+                    if (auto found = find_escaping_lambda(arg, st)) return found;
+                    if (extract_expr_capture_tree(arg, st).any_local_borrow() ||
+                        bind_arg_borrows_local_storage(arg, st)) {
+                        return std::make_pair(call->getExprLoc(), call->getSourceRange());
+                    }
+                }
+                return std::nullopt;
             }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
@@ -21176,7 +21349,9 @@ private:
             }
             return targets;
         }
-        if (name == "destroy_n" || name == "uninitialized_fill_n") {
+        if (name == "destroy_n" || name == "uninitialized_fill_n" ||
+            name == "uninitialized_default_construct_n" ||
+            name == "uninitialized_value_construct_n") {
             if (alg.num_args >= 2) {
                 add_overwrite(alg.first_arg);
                 set_if_valid(targets.dst_count_arg, alg.first_arg + 1);
@@ -22326,6 +22501,21 @@ private:
                                                depth + 1);
                 return;
             }
+            if (is_std_bind_wrapper_call(call)) {
+                for (const Expr* arg : call->arguments()) {
+                    CaptureStateTree arg_tree;
+                    CallbackLocalLifetime arg_lt;
+                    eval_algo_callable_return_expr(arg, op_fn, env, st, arg_tree, arg_lt,
+                                                   depth + 1);
+                    if (arg_tree.any_ref_lambda() || arg_tree.any_local_borrow() ||
+                        bind_arg_borrows_local_storage(arg, st)) {
+                        out_tree.has_root_ref_lambda = true;
+                    }
+                    out_lt.join_from(arg_lt);
+                    collect_local_borrow_origin_decls(arg, st, out_lt);
+                }
+                return;
+            }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef cname = callee->getName();
@@ -23197,11 +23387,11 @@ private:
             return;
         }
 
-        // If `fill_n` / `generate_n` / `uninitialized_fill_n` has compile-time count 0,
+        // If `fill_n` / `generate_n` / `uninitialized_fill_n` has compile-time nonpositive count,
         // no elements are written.
         std::optional<unsigned> const_count;
         if (targets.dst_count_arg) {
-            const_count = extract_const_unsigned_index(call->getArg(*targets.dst_count_arg));
+            const_count = extract_const_algo_count(call->getArg(*targets.dst_count_arg));
             if (const_count && *const_count == 0) return;
         }
 
@@ -24985,6 +25175,20 @@ private:
             return true;
         }
 
+        // `shift_left` / `shift_right` perform no writes or moves when `n <= 0`.
+        if (alg.name == "shift_left" || alg.name == "shift_right") {
+            const unsigned n_idx =
+                (alg.is_ranges && targets.dst_is_whole_range) ? (alg.first_arg + 1)
+                                                              : (alg.first_arg + 2);
+            if (n_idx < call->getNumArgs()) {
+                if (const std::optional<unsigned> shift_n =
+                        extract_const_algo_count(call->getArg(n_idx));
+                    shift_n && *shift_n == 0) {
+                    return true;
+                }
+            }
+        }
+
         // Destination range bounds the number of iterations for in-place algorithms and
         // bounded-destination copies/sorts (`uninitialized_copy`, `partial_sort_copy`, etc.).
         if (targets.overwrite_args.size() == 1 &&
@@ -26024,15 +26228,15 @@ private:
         }
         if (targets.overwrite_args.empty() && !targets.moved_src_arg) return;
 
-        // Provably empty iterator ranges, zero-sized ranges, and zero-count operations perform
-        // no writes, no moves, and no capture transfers.
+        // Provably empty iterator ranges, zero-sized ranges, and nonpositive-count operations
+        // perform no writes, no moves, and no capture transfers.
         const std::optional<unsigned> dst_const_count =
             targets.dst_count_arg
-                ? extract_const_unsigned_index(call->getArg(*targets.dst_count_arg))
+                ? extract_const_algo_count(call->getArg(*targets.dst_count_arg))
                 : std::nullopt;
         const std::optional<unsigned> src_const_count =
             targets.src_count_arg
-                ? extract_const_unsigned_index(call->getArg(*targets.src_count_arg))
+                ? extract_const_algo_count(call->getArg(*targets.src_count_arg))
                 : std::nullopt;
         if (is_std_algo_provably_empty_operation(call, alg, targets, dst_const_count,
                                                  src_const_count, st)) {
@@ -29607,7 +29811,8 @@ private:
                             /*allow_ref_wrapper_target=*/true, st);
                     }
                     apply_out_param_effect(callee, i, call->getArg(i), st);
-                    if (!is_ref_tuple_factory && !is_std_exchange && !is_free_iter_swap) {
+                    if (!is_ref_tuple_factory && !is_std_exchange && !is_free_iter_swap &&
+                        !is_std_bind_wrapper_call(call)) {
                         invalidate_mut_ptr_ref_arg(param, call->getArg(i), st);
                     }
                 }

@@ -25931,6 +25931,838 @@ void good_void_param_static_cast_write(SAFECPP_OUT_PARAM void* out) {
 
 }  // namespace r67_out_param_subobject_coverage
 
+namespace r68_out_param_dtor_eh {
+
+struct Guard {
+    Guard() noexcept {}
+    ~Guard() noexcept(false);
+};
+
+struct NoThrowGuard {
+    NoThrowGuard() noexcept {}
+    ~NoThrowGuard() noexcept {}
+};
+
+struct ImplicitNoThrowGuard {
+    ImplicitNoThrowGuard() noexcept {}
+    ~ImplicitNoThrowGuard() {}
+};
+
+struct DefaultedNoThrowGuard {
+    DefaultedNoThrowGuard() noexcept {}
+    ~DefaultedNoThrowGuard() = default;
+};
+
+struct ThrowCtorGuard {
+    ThrowCtorGuard();
+    ~ThrowCtorGuard() noexcept;
+};
+
+struct ThrowBothGuard {
+    ThrowBothGuard();
+    ~ThrowBothGuard() noexcept(false);
+};
+
+struct Wrap {
+    Guard g;
+};
+
+struct DefaultedWrap {
+    Guard g;
+    ~DefaultedWrap() = default;
+};
+
+struct NoThrowWrap {
+    ImplicitNoThrowGuard g;
+};
+
+struct BaseGuard {
+    BaseGuard() noexcept {}
+    ~BaseGuard() noexcept(false);
+};
+
+struct DerivedWrap : BaseGuard {};
+
+struct VirtualThrowingBase {
+    VirtualThrowingBase() noexcept {}
+    virtual ~VirtualThrowingBase() noexcept(false);
+};
+
+struct VirtualNoThrowBase {
+    VirtualNoThrowBase() noexcept {}
+    virtual ~VirtualNoThrowBase() noexcept;
+};
+
+template <bool NoThrow>
+struct TplGuard {
+    TplGuard() noexcept {}
+    ~TplGuard() noexcept(NoThrow);
+};
+
+struct Pair {
+    int a;
+    int b;
+};
+
+struct AbortGuard {
+    AbortGuard() noexcept {}
+    [[noreturn]] ~AbortGuard() noexcept;
+};
+
+struct ThrowNoReturnGuard {
+    ThrowNoReturnGuard() noexcept {}
+    [[noreturn]] ~ThrowNoReturnGuard() noexcept(false);
+};
+
+struct ThrowingRange {
+    int data[2] = {1, 2};
+    ThrowingRange() noexcept {}
+    ~ThrowingRange() noexcept(false);
+    int* begin() noexcept { return data; }
+    int* end() noexcept { return data + 2; }
+};
+
+Guard make_guard() noexcept;
+ImplicitNoThrowGuard make_nt_guard() noexcept;
+Wrap make_wrap() noexcept;
+void take_default_guard(Guard g = Guard()) noexcept;
+void take_default_nt_guard(ImplicitNoThrowGuard g = ImplicitNoThrowGuard()) noexcept;
+void take_throwing_default_arg(int x = (throw 1, 0)) noexcept;
+void take_noexcept_default_arg(bool b = noexcept(ThrowCtorGuard{})) noexcept;
+void take_sizeof_default_arg(decltype(sizeof(int)) n = sizeof(ThrowCtorGuard{})) noexcept;
+void take_requires_default_arg(bool b = requires { ThrowCtorGuard{}; }) noexcept;
+void may_throw_helper();
+
+// --- Positive cases (0 FN: must warn) ---
+
+void bad_codex_repro_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_temp_dtor_before_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        make_guard();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_temp_dtor_same_block_before_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        make_guard();
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void bad_inner_scope_dtor_before_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        {
+            Guard g;
+        }
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void bad_array_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard arr[2];
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_wrap_member_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Wrap w;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_defaulted_wrap_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        DefaultedWrap w;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_derived_base_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        DerivedWrap d;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_tpl_guard_false_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        TplGuard<false> g;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_ref_bound_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        const Guard& r = make_guard();
+        (void)r;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_delete_dtor(SAFECPP_OUT_PARAM int* out, Guard* p) {
+    try {
+        delete p;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_delete_array_dtor(SAFECPP_OUT_PARAM int* out, Guard* p) {
+    try {
+        delete[] p;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_delete_virtual_throwing_dtor(SAFECPP_OUT_PARAM int* out, VirtualThrowingBase* p) {
+    try {
+        delete p;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_throwing_ctor_before_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        ThrowCtorGuard g;
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void bad_throwing_ctor_and_dtor_before_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        ThrowBothGuard g;
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+bool bad_bool_return_false_inner_guard_throws_catch_true(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard inner;
+        return false;
+    } catch (...) {
+        return true;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+bool bad_bool_return_expr_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        return (make_guard(), false);
+    } catch (...) {
+        return true;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void bad_nested_try_uncaught_outer_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        try {
+            Guard g;
+        } catch (int) {
+            *out = 1;
+            return;
+        }
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_nested_try_rethrow_outer_catch_return(SAFECPP_OUT_PARAM int* out) {
+    try {
+        try {
+            Guard g;
+        } catch (...) {
+            throw;
+        }
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+bool bad_outer_guard_destroyed_on_return_from_inner_try(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard outer_g;
+        try {
+            return false;
+        } catch (...) {
+            return false;
+        }
+    } catch (...) {
+        return true;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+void bad_break_destroys_inner_guard(SAFECPP_OUT_PARAM int* out) {
+    for (int i = 0; i < 2; ++i) {
+        try {
+            Guard inner;
+            break;
+        } catch (...) {
+            return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+        }
+    }
+    *out = 1;
+}
+
+void bad_goto_destroys_inner_guard(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard inner;
+        goto done;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+done:
+    *out = 1;
+}
+
+void bad_conditional_branch_temp_dtor(SAFECPP_OUT_PARAM int* out, bool cond) {
+    try {
+        (void)(cond && (make_guard(), true));
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_default_arg_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_default_guard();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_lambda_capture_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        auto lam = [g = Guard()]() noexcept {};
+        (void)lam;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_structured_binding_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        auto [x] = make_wrap();
+        (void)x;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_range_for_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        for (int x : ThrowingRange()) {
+            (void)x;
+        }
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_partial_subobject_before_dtor(SAFECPP_OUT_PARAM Pair* out) {
+    try {
+        Guard g;
+        out->a = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    out->b = 2;
+}
+
+void bad_dtor_in_inner_catch_caught_by_outer(SAFECPP_OUT_PARAM int* out) {
+    try {
+        try {
+            may_throw_helper();
+        } catch (...) {
+            Guard g;
+        }
+        *out = 1;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+}
+
+bool bad_function_try_block_guard_dtor(SAFECPP_OUT_PARAM int* out) try {
+    Guard g;
+    return false;
+} catch (...) {
+    return true;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+}
+
+void bad_noreturn_throwing_dtor_caught(SAFECPP_OUT_PARAM int* out) {
+    try {
+        ThrowNoReturnGuard g;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_if_init_guard_dtor(SAFECPP_OUT_PARAM int* out, bool cond) {
+    try {
+        if (Guard g; cond) {
+            *out = 1;
+            return;
+        }
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_std_array_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        std::array<Guard, 2> arr;
+        (void)arr;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_std_pair_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        std::pair<int, Guard> p;
+        (void)p;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_std_optional_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        std::optional<Guard> og;
+        (void)og;
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+void bad_evaluated_default_arg_throw(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_throwing_default_arg();
+    } catch (...) {
+        return;  // expected-warning {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    }
+    *out = 1;
+}
+
+// --- Negative cases (0 FP: must NOT warn) ---
+
+void good_write_before_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+        *out = 1;
+    } catch (...) {
+        return;
+    }
+}
+
+void good_write_before_guard_decl(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = 1;
+        Guard g;
+    } catch (...) {
+        return;
+    }
+}
+
+void good_nothrow_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        NoThrowGuard g;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_implicit_nothrow_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        ImplicitNoThrowGuard g;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_defaulted_nothrow_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        DefaultedNoThrowGuard g;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_nothrow_wrap_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        NoThrowWrap w;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_tpl_guard_true_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        TplGuard<true> g;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_nothrow_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        make_nt_guard();
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_write_before_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        *out = 1;
+        make_guard();
+    } catch (...) {
+        return;
+    }
+}
+
+void good_delete_nothrow_dtor(SAFECPP_OUT_PARAM int* out, ImplicitNoThrowGuard* p) {
+    try {
+        delete p;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_delete_virtual_nothrow_dtor(SAFECPP_OUT_PARAM int* out, VirtualNoThrowBase* p) {
+    try {
+        delete p;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_std_string_vector_nothrow(SAFECPP_OUT_PARAM int* out) {
+    try {
+        std::string s;
+        std::vector<int> v;
+        (void)s;
+        (void)v;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+bool good_outer_guard_return_not_caught_by_inner_try(SAFECPP_OUT_PARAM int* out) {
+    Guard outer;
+    try {
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+void good_outer_guard_break_not_caught_by_try(SAFECPP_OUT_PARAM int* out) {
+    for (int i = 0; i < 2; ++i) {
+        Guard outer;
+        try {
+            break;
+        } catch (...) {
+            return;
+        }
+    }
+    *out = 1;
+}
+
+void good_outer_guard_goto_not_caught_by_try(SAFECPP_OUT_PARAM int* out) {
+    Guard outer;
+    try {
+        goto done;
+    } catch (...) {
+        return;
+    }
+done:
+    *out = 1;
+}
+
+bool good_outer_try_guard_not_caught_by_inner_catch(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard outer_g;
+        try {
+            return false;
+        } catch (...) {
+            return true;
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+void good_catch_writes_out(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+    } catch (...) {
+        *out = 2;
+        return;
+    }
+    *out = 1;
+}
+
+void good_catch_falls_through_to_write(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+    } catch (...) {
+    }
+    *out = 1;
+}
+
+void good_catch_rethrows(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+    } catch (...) {
+        throw;
+    }
+    *out = 1;
+}
+
+bool good_bool_catch_returns_false(SAFECPP_OUT_PARAM int* out) {
+    try {
+        Guard g;
+        *out = 1;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool good_bool_return_expr_writes_before_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        return (*out = 1, make_guard(), true);
+    } catch (...) {
+        return true;
+    }
+}
+
+void good_partial_subobject_completed_in_catch(SAFECPP_OUT_PARAM Pair* out) {
+    try {
+        Guard g;
+        out->a = 1;
+    } catch (...) {
+        out->b = 2;
+        return;
+    }
+    out->b = 2;
+}
+
+void good_default_arg_nt_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_default_nt_guard();
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_default_arg_outside_and_inside_try_clean(SAFECPP_OUT_PARAM int* out) {
+    take_default_guard();
+    try {
+        *out = 1;
+        take_default_guard();
+    } catch (...) {
+        return;
+    }
+}
+
+void good_function_try_block_writes_before_dtor(SAFECPP_OUT_PARAM int* out) try {
+    Guard g;
+    *out = 1;
+} catch (...) {
+    return;
+}
+
+void good_noreturn_noexcept_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        AbortGuard g;
+    } catch (...) {
+        return;
+    }
+}
+
+void good_early_return_with_local_dtor_no_dup_fallthrough(SAFECPP_OUT_PARAM int* out, bool c) {
+    ImplicitNoThrowGuard g;
+    if (c) {
+        *out = 1;
+        return;
+    }
+    *out = 2;
+}
+
+void good_no_try_throwing_dtor(SAFECPP_OUT_PARAM int* out) {
+    Guard g;
+    *out = 1;
+}
+
+void good_std_optional_nt_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        std::optional<ImplicitNoThrowGuard> og;
+        (void)og;
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunevaluated-expression"
+
+void good_noexcept_uneval_throwing_ctor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        (void)noexcept(ThrowCtorGuard{});
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_noexcept_uneval_throwing_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        (void)noexcept(Guard{});
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_noexcept_uneval_default_arg_throw(SAFECPP_OUT_PARAM int* out) {
+    try {
+        (void)noexcept(take_throwing_default_arg());
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_noexcept_uneval_default_arg_guard_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        (void)noexcept(take_default_guard());
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_noexcept_uneval_delete(SAFECPP_OUT_PARAM int* out, Guard* p) {
+    try {
+        (void)noexcept(delete p);
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_sizeof_uneval_temp_dtor(SAFECPP_OUT_PARAM int* out) {
+    try {
+        (void)sizeof(make_guard());
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_default_arg_noexcept_expr_not_throwing(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_noexcept_default_arg();
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_default_arg_sizeof_expr_not_throwing(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_sizeof_default_arg();
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_default_arg_requires_expr_not_throwing(SAFECPP_OUT_PARAM int* out) {
+    try {
+        take_requires_default_arg();
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+void good_if_constexpr_discarded_guard(SAFECPP_OUT_PARAM int* out) {
+    try {
+        if constexpr (false) {
+            Guard g;
+        }
+    } catch (...) {
+        return;
+    }
+    *out = 1;
+}
+
+#pragma clang diagnostic pop
+
+}  // namespace r68_out_param_dtor_eh
+
 #pragma clang diagnostic pop
 
 

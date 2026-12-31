@@ -2349,12 +2349,21 @@ const Expr* unwrap_addr_of_expr(const Expr* e) {
 }
 
 bool is_nothrow_exception_spec(ExceptionSpecificationType est) {
-    return est == EST_BasicNoexcept || est == EST_NoexceptTrue || est == EST_DynamicNone;
+    return est == EST_BasicNoexcept || est == EST_NoexceptTrue || est == EST_DynamicNone ||
+           est == EST_NoThrow;
 }
 
 bool is_proto_nothrow(const FunctionProtoType* proto) {
     if (!proto) return false;
     return is_nothrow_exception_spec(proto->getExceptionSpecType());
+}
+
+bool func_decl_is_nothrow(const FunctionDecl* decl) {
+    if (!decl) return false;
+    if (const auto* proto = decl->getType()->getAs<FunctionProtoType>()) {
+        return is_proto_nothrow(proto);
+    }
+    return is_nothrow_exception_spec(decl->getExceptionSpecType());
 }
 
 bool is_scalar_or_ptr_type(QualType qt) {
@@ -2478,18 +2487,32 @@ bool call_may_throw(const CallExpr* call) {
 
 bool ctor_may_throw(const CXXConstructExpr* ctor) {
     if (!ctor || !ctor->getConstructor()) return false;
-    return !is_nothrow_exception_spec(ctor->getConstructor()->getExceptionSpecType());
+    return !func_decl_is_nothrow(ctor->getConstructor());
+}
+
+bool dtor_may_throw(ASTContext& context, const CFGImplicitDtor& dtor_elem) {
+    const CXXDestructorDecl* dtor = dtor_elem.getDestructorDecl(context);
+    if (!dtor) return true;
+    return !func_decl_is_nothrow(dtor);
 }
 
 bool expr_has_throwing_call(const Expr* e, unsigned depth = 0) {
     if (!e || depth > 16) return true;
     e = strip_transparent(e);
     if (!e) return false;
+    if (isa<CXXNoexceptExpr, RequiresExpr, ExpressionTraitExpr>(e)) return false;
+    if (const auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(e)) {
+        if (!is_evaluated_vla_sizeof(uett)) return false;
+    }
+    if (const auto* ti = dyn_cast<CXXTypeidExpr>(e)) {
+        if (ti->isTypeOperand() || !ti->isPotentiallyEvaluated()) return false;
+        return true;
+    }
     if (const auto* call = dyn_cast<CallExpr>(e)) {
         if (call_may_throw(call)) return true;
     } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
         if (ctor_may_throw(ctor)) return true;
-    } else if (isa<CXXThrowExpr, CXXNewExpr, CXXDynamicCastExpr, CXXTypeidExpr>(e)) {
+    } else if (isa<CXXThrowExpr, CXXNewExpr, CXXDynamicCastExpr>(e)) {
         return true;
     }
     for (const Stmt* child : e->children()) {
@@ -2568,11 +2591,8 @@ TailEhKind classify_cfg_tail_eh(ASTContext& context, const CFGBlock* b) {
         return TailEhKind::PotentiallyThrowing;
     }
     if (const auto dtor_item = b->back().getAs<CFGImplicitDtor>()) {
-        if (const CXXDestructorDecl* dtor = dtor_item->getDestructorDecl(context);
-            dtor && is_nothrow_exception_spec(dtor->getExceptionSpecType())) {
-            return TailEhKind::NonThrowing;
-        }
-        return TailEhKind::PotentiallyThrowing;
+        return dtor_may_throw(context, *dtor_item) ? TailEhKind::PotentiallyThrowing
+                                                   : TailEhKind::NonThrowing;
     }
     return TailEhKind::PotentiallyThrowing;
 }
@@ -5838,8 +5858,8 @@ public:
         if (!body) return;
 
         CFG::BuildOptions opts;
-        opts.AddImplicitDtors = false;
-        opts.AddTemporaryDtors = false;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = true;
         opts.AddEHEdges = true;
         opts.AddStaticInitBranches = true;
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
@@ -5847,6 +5867,195 @@ public:
 
         const unsigned num_blocks = cfg->getNumBlockIDs();
         if (num_blocks == 0 || num_blocks > 4096) return;
+
+        const bool cxx_exceptions = context.getLangOpts().CXXExceptions;
+        llvm::DenseMap<const CXXTryStmt*, const CFGBlock*> try_dispatch_blocks;
+        if (cxx_exceptions) {
+            for (const CFGBlock* b : *cfg) {
+                if (!b) continue;
+                if (const auto* ts = dyn_cast_or_null<CXXTryStmt>(b->getTerminatorStmt())) {
+                    try_dispatch_blocks[ts] = b;
+                } else if (const auto* ts = dyn_cast_or_null<CXXTryStmt>(b->getLabel())) {
+                    try_dispatch_blocks[ts] = b;
+                }
+            }
+        }
+
+        llvm::DenseMap<const VarDecl*, const CXXTryStmt*> var_to_try;
+        llvm::DenseMap<const Stmt*, const CXXTryStmt*> stmt_to_try;
+        if (cxx_exceptions && !try_dispatch_blocks.empty()) {
+            struct TryScopeCollector : RecursiveASTVisitor<TryScopeCollector> {
+                llvm::DenseMap<const VarDecl*, const CXXTryStmt*>& var_to_try;
+                llvm::DenseMap<const Stmt*, const CXXTryStmt*>& stmt_to_try;
+                llvm::SmallVector<const CXXTryStmt*, 8> try_stack;
+
+                TryScopeCollector(llvm::DenseMap<const VarDecl*, const CXXTryStmt*>& v,
+                                  llvm::DenseMap<const Stmt*, const CXXTryStmt*>& s)
+                    : var_to_try(v), stmt_to_try(s) {}
+
+                bool shouldVisitImplicitCode() const { return true; }
+
+                bool TraverseCXXTryStmt(CXXTryStmt* s) {
+                    if (!s) return true;
+                    if (!try_stack.empty()) stmt_to_try[s] = try_stack.back();
+                    try_stack.push_back(s);
+                    TraverseStmt(s->getTryBlock());
+                    try_stack.pop_back();
+                    for (unsigned i = 0; i < s->getNumHandlers(); ++i) {
+                        TraverseStmt(s->getHandler(i));
+                    }
+                    return true;
+                }
+
+                bool TraverseLambdaExpr(LambdaExpr* e) {
+                    if (!e) return true;
+                    if (!try_stack.empty()) stmt_to_try[e] = try_stack.back();
+                    for (Expr* init : e->capture_inits()) {
+                        TraverseStmt(init);
+                    }
+                    return true;
+                }
+
+                bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* e) {
+                    if (e && !try_stack.empty()) stmt_to_try[e] = try_stack.back();
+                    return true;
+                }
+
+                bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* e) {
+                    if (e && !try_stack.empty()) stmt_to_try[e] = try_stack.back();
+                    return true;
+                }
+
+                bool TraverseRecordDecl(RecordDecl*) { return true; }
+                bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+                bool TraverseFunctionDecl(FunctionDecl*) { return true; }
+                bool TraverseBlockExpr(BlockExpr*) { return true; }
+
+                bool VisitStmt(Stmt* s) {
+                    if (s && !try_stack.empty()) stmt_to_try[s] = try_stack.back();
+                    return true;
+                }
+
+                bool VisitVarDecl(VarDecl* vd) {
+                    if (vd && !try_stack.empty()) {
+                        var_to_try[vd->getCanonicalDecl()] = try_stack.back();
+                    }
+                    return true;
+                }
+            };
+            TryScopeCollector collector(var_to_try, stmt_to_try);
+            collector.TraverseStmt(body);
+        }
+
+        auto find_fallback_stmt_try = [&](const CFGBlock* blk,
+                                          size_t limit_idx) -> const CXXTryStmt* {
+            for (size_t k = limit_idx; k > 0; --k) {
+                if (const auto prev_cs = (*blk)[k - 1].getAs<CFGStmt>()) {
+                    const Stmt* ps = prev_cs->getStmt();
+                    if (unevaluated.count(ps)) return nullptr;
+                    return stmt_to_try.lookup(ps);
+                }
+            }
+            const CFGBlock* cur_blk = blk;
+            for (unsigned hops = 0; hops < 16 && cur_blk; ++hops) {
+                const CFGBlock* next_pred = nullptr;
+                for (const CFGBlock::AdjacentBlock& p : cur_blk->preds()) {
+                    if (const CFGBlock* pb = p.getReachableBlock();
+                        pb && pb->getTerminator().isTemporaryDtorsBranch()) {
+                        next_pred = pb;
+                        break;
+                    }
+                }
+                if (!next_pred) break;
+                for (size_t k = next_pred->size(); k > 0; --k) {
+                    if (const auto prev_cs = (*next_pred)[k - 1].getAs<CFGStmt>()) {
+                        const Stmt* ps = prev_cs->getStmt();
+                        if (unevaluated.count(ps)) return nullptr;
+                        return stmt_to_try.lookup(ps);
+                    }
+                }
+                if (const Stmt* pterm = next_pred->getTerminatorStmt()) {
+                    if (unevaluated.count(pterm)) return nullptr;
+                    if (const CXXTryStmt* ts = stmt_to_try.lookup(pterm)) return ts;
+                }
+                cur_blk = next_pred;
+            }
+            return nullptr;
+        };
+
+        auto find_elem_synthetic_eh_target = [&](const CFGBlock* b,
+                                                 size_t idx) -> const CFGBlock* {
+            if (!cxx_exceptions || try_dispatch_blocks.empty() || !b || idx >= b->size()) {
+                return nullptr;
+            }
+            const CFGElement& elem = (*b)[idx];
+            if (const auto dtor = elem.getAs<CFGImplicitDtor>()) {
+                if (!dtor_may_throw(context, *dtor)) return nullptr;
+                const CXXTryStmt* enclosing_try = nullptr;
+                if (const auto auto_dtor = dtor->getAs<CFGAutomaticObjDtor>()) {
+                    if (const Stmt* trig = auto_dtor->getTriggerStmt();
+                        trig && unevaluated.count(trig)) {
+                        return nullptr;
+                    }
+                    if (const VarDecl* vd = auto_dtor->getVarDecl()) {
+                        enclosing_try = var_to_try.lookup(vd->getCanonicalDecl());
+                    }
+                } else if (const auto temp_dtor = dtor->getAs<CFGTemporaryDtor>()) {
+                    if (const CXXBindTemporaryExpr* bte = temp_dtor->getBindTemporaryExpr()) {
+                        if (unevaluated.count(bte)) return nullptr;
+                        enclosing_try = stmt_to_try.lookup(bte);
+                    }
+                    if (!enclosing_try) {
+                        enclosing_try = find_fallback_stmt_try(b, idx);
+                    }
+                } else if (const auto del_dtor = dtor->getAs<CFGDeleteDtor>()) {
+                    if (const CXXDeleteExpr* de = del_dtor->getDeleteExpr()) {
+                        if (unevaluated.count(de)) return nullptr;
+                        enclosing_try = stmt_to_try.lookup(de);
+                    }
+                }
+                return enclosing_try ? try_dispatch_blocks.lookup(enclosing_try) : nullptr;
+            }
+            if (const auto cs = elem.getAs<CFGStmt>()) {
+                if (unevaluated.count(cs->getStmt())) return nullptr;
+                const Expr* expr = dyn_cast<Expr>(cs->getStmt());
+                if (!expr) return nullptr;
+                const Expr* inner = expr->IgnoreParenImpCasts();
+                if (const auto* cleanups = dyn_cast<ExprWithCleanups>(inner)) {
+                    inner = cleanups->getSubExpr()->IgnoreParenImpCasts();
+                }
+                if (unevaluated.count(inner)) return nullptr;
+                if (const auto* ctor = dyn_cast<CXXConstructExpr>(inner)) {
+                    bool may_throw = ctor_may_throw(ctor);
+                    if (!may_throw) {
+                        for (const Expr* arg : ctor->arguments()) {
+                            if (default_arg_may_throw(arg)) {
+                                may_throw = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!may_throw) return nullptr;
+                    const CXXTryStmt* enclosing_try = stmt_to_try.lookup(ctor);
+                    if (!enclosing_try) enclosing_try = stmt_to_try.lookup(cs->getStmt());
+                    return enclosing_try ? try_dispatch_blocks.lookup(enclosing_try) : nullptr;
+                }
+                if (const auto* call = dyn_cast<CallExpr>(inner)) {
+                    bool default_throws = false;
+                    for (const Expr* arg : call->arguments()) {
+                        if (default_arg_may_throw(arg)) {
+                            default_throws = true;
+                            break;
+                        }
+                    }
+                    if (!default_throws) return nullptr;
+                    const CXXTryStmt* enclosing_try = stmt_to_try.lookup(call);
+                    if (!enclosing_try) enclosing_try = stmt_to_try.lookup(cs->getStmt());
+                    return enclosing_try ? try_dispatch_blocks.lookup(enclosing_try) : nullptr;
+                }
+            }
+            return nullptr;
+        };
 
         llvm::BitVector reachable(num_blocks, false);
         llvm::SmallVector<const CFGBlock*, 64> stack;
@@ -5860,6 +6069,17 @@ public:
                 if (s && !reachable.test(s->getBlockID())) {
                     reachable.set(s->getBlockID());
                     stack.push_back(s);
+                }
+            }
+            if (cxx_exceptions && !try_dispatch_blocks.empty()) {
+                for (size_t i = 0; i < b->size(); ++i) {
+                    if (const CFGBlock* eh_target = find_elem_synthetic_eh_target(b, i)) {
+                        const unsigned tid = eh_target->getBlockID();
+                        if (!reachable.test(tid)) {
+                            reachable.set(tid);
+                            stack.push_back(eh_target);
+                        }
+                    }
                 }
             }
         }
@@ -6001,8 +6221,45 @@ public:
                     pre_tail = cur;
                 }
                 if (cur.terminated) break;
-                if (const auto cs = (*b)[i].getAs<CFGStmt>()) {
+                const CFGElement& elem = (*b)[i];
+                if (const auto cfg_dtor = elem.getAs<CFGImplicitDtor>()) {
+                    if (const CFGBlock* eh_target = find_elem_synthetic_eh_target(b, i)) {
+                        CfgState eh_edge_state = cur;
+                        eh_edge_state.terminated = false;
+                        eh_edge_state.terminated_by_throw = false;
+                        const unsigned tid = eh_target->getBlockID();
+                        if (reachable.test(tid) && join_cfg_state(in_states[tid], eh_edge_state)) {
+                            if (!in_worklist.test(tid)) {
+                                in_worklist.set(tid);
+                                worklist.push_back(eh_target);
+                            }
+                        }
+                    }
+                    if (const CXXDestructorDecl* dtor = cfg_dtor->getDestructorDecl(context);
+                        dtor && dtor->isNoReturn()) {
+                        cur.terminated = true;
+                        if (dtor_may_throw(context, *cfg_dtor)) {
+                            cur.terminated_by_throw = true;
+                        }
+                    }
+                } else if (const auto cs = elem.getAs<CFGStmt>()) {
+                    const CFGBlock* eh_target = find_elem_synthetic_eh_target(b, i);
+                    CfgState pre_elem;
+                    if (eh_target) pre_elem = cur;
                     eval_stmt(cs->getStmt(), cur, false, cfg_stmts, unevaluated, true);
+                    if (eh_target) {
+                        CfgState eh_edge_state = pre_elem;
+                        join_cfg_state(eh_edge_state, cur);
+                        eh_edge_state.terminated = false;
+                        eh_edge_state.terminated_by_throw = false;
+                        const unsigned tid = eh_target->getBlockID();
+                        if (reachable.test(tid) && join_cfg_state(in_states[tid], eh_edge_state)) {
+                            if (!in_worklist.test(tid)) {
+                                in_worklist.set(tid);
+                                worklist.push_back(eh_target);
+                            }
+                        }
+                    }
                 }
             }
             const Stmt* term_stmt = b->getTerminatorStmt();
@@ -6179,6 +6436,14 @@ public:
                 if (cur.terminated) break;
                 if (const auto cs = elem.getAs<CFGStmt>()) {
                     eval_stmt(cs->getStmt(), cur, true, cfg_stmts, unevaluated, true);
+                } else if (const auto cfg_dtor = elem.getAs<CFGImplicitDtor>()) {
+                    if (const CXXDestructorDecl* dtor = cfg_dtor->getDestructorDecl(context);
+                        dtor && dtor->isNoReturn()) {
+                        cur.terminated = true;
+                        if (dtor_may_throw(context, *cfg_dtor)) {
+                            cur.terminated_by_throw = true;
+                        }
+                    }
                 }
             }
         }
@@ -6196,11 +6461,13 @@ public:
                 if (is_try_dispatch_block(pb)) continue;
 
                 bool ends_in_return_or_throw = false;
-                if (!pb->empty()) {
-                    if (const auto cs = pb->back().getAs<CFGStmt>()) {
+                for (auto it = pb->rbegin(); it != pb->rend(); ++it) {
+                    if (it->getAs<CFGImplicitDtor>()) continue;
+                    if (const auto cs = it->getAs<CFGStmt>()) {
                         ends_in_return_or_throw =
                             isa<ReturnStmt>(cs->getStmt()) || isa<CXXThrowExpr>(cs->getStmt());
                     }
+                    break;
                 }
                 if (ends_in_return_or_throw) continue;
 
@@ -17612,7 +17879,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (const CXXRecordDecl* def = rd->getDefinition()) {
             if (const CXXDestructorDecl* dtor = def->getDestructor(); dtor && dtor->isNoReturn()) {
                 st.terminated = true;
-                if (!is_nothrow_exception_spec(dtor->getExceptionSpecType())) {
+                if (!func_decl_is_nothrow(dtor)) {
                     st.terminated_by_throw = true;
                 }
                 return;

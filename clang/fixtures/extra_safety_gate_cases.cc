@@ -24572,6 +24572,321 @@ void good_vla_sizeof_with_ptr_array_opt_access(int n) {
 
 }  // namespace r65_ptr_index_and_vla_sizeof
 
+namespace r66_ctor_init_unevaluated {
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunevaluated-expression"
+#pragma clang diagnostic ignored "-Wvla-cxx-extension"
+
+struct Base {
+    bool b;
+    Base(bool v) : b(v) {}
+};
+
+struct PolyBase {
+    virtual ~PolyBase() = default;
+};
+
+struct NonPoly {
+    int x = 0;
+};
+
+PolyBase* reset_and_pick_poly(std::optional<int>& o, PolyBase* p) {
+    o.reset();
+    return p;
+}
+
+NonPoly* reset_and_pick_nonpoly(std::optional<int>& o, NonPoly* p) {
+    o.reset();
+    return p;
+}
+
+static std::optional<int> g_opt;
+
+// --- Positive (0 FP, safe) tests ---
+
+// Exact Codex reproducer: noexcept(*o) in constructor member initializer.
+struct Test {
+    bool n;
+    Test(std::optional<int> o) : n(noexcept(*o)) {}
+};
+
+struct GoodCtorNoexceptValueAndExpected {
+    bool n1;
+    bool n2;
+    bool n3;
+    bool n4;
+    GoodCtorNoexceptValueAndExpected(std::optional<int> o, std::expected<int, int> e)
+        : n1(noexcept(o.value())),
+          n2(noexcept(*e)),
+          n3(noexcept(e.value())),
+          n4(noexcept(e.error())) {}
+};
+
+struct GoodCtorSizeofAndAlignof {
+    std::size_t s1;
+    std::size_t s2;
+    std::size_t a1;
+    GoodCtorSizeofAndAlignof(std::optional<int> o)
+        : s1(sizeof(*o)), s2(sizeof *o), a1(alignof(decltype(*o))) {}
+};
+
+struct GoodCtorDecltypeAndTypeof {
+    int v1;
+    int v2;
+    int v3;
+    int v4;
+    GoodCtorDecltypeAndTypeof(std::optional<int> o)
+        : v1(std::remove_reference_t<decltype(*o)>{0}),
+          v2(decltype(*o + 0){0}),
+          v3(static_cast<std::remove_reference_t<decltype(*o)>>(0)),
+          v4(__typeof__(*o + 0){0}) {}
+};
+
+struct GoodCtorTypeidNonPoly {
+    const std::type_info* t1;
+    const std::type_info* t2;
+    GoodCtorTypeidNonPoly(std::optional<int> o)
+        : t1(&typeid(*o)), t2(&typeid(decltype(*o))) {}
+};
+
+struct GoodCtorRequires {
+    bool r;
+    GoodCtorRequires(std::optional<int> o) : r(requires { *o; }) {}
+};
+
+struct GoodCtorUnevalBuiltinsAndSelection {
+    int b1;
+    int b2;
+    int b3;
+    int b4;
+    GoodCtorUnevalBuiltinsAndSelection(std::optional<int> o)
+        : b1(__builtin_constant_p(*o)),
+          b2(__builtin_choose_expr(true, 1, *o)),
+          b3(_Generic(*o, int: 1, default: 0)),
+          b4(_Generic(0, double: *o, int: 1)) {}
+};
+
+struct GoodCtorBaseInit : Base {
+    GoodCtorBaseInit(std::optional<int> o) : Base(noexcept(*o)) {}
+};
+
+struct GoodCtorDelegating {
+    bool n;
+    GoodCtorDelegating(bool v) : n(v) {}
+    GoodCtorDelegating(std::optional<int> o) : GoodCtorDelegating(noexcept(*o)) {}
+};
+
+struct GoodCtorFunctionTryBlock {
+    bool n;
+    GoodCtorFunctionTryBlock(std::optional<int> o) try : n(noexcept(*o)) {
+    } catch (...) {
+    }
+};
+
+struct GoodCtorDefaultMemberInit {
+    std::optional<int> o;
+    bool n = noexcept(*o);
+    const std::type_info* t = &typeid(*o);
+    GoodCtorDefaultMemberInit(std::optional<int> in) : o(in) {}
+};
+
+struct GoodCtorDefaultArg {
+    int x;
+    static int pick(bool b = noexcept(*g_opt)) { return b ? 1 : 0; }
+    GoodCtorDefaultArg() : x(pick()) {}
+};
+
+struct GoodCtorCheckedTernary {
+    int x;
+    GoodCtorCheckedTernary(std::optional<int> o) : x(o.has_value() ? *o : 0) {}
+};
+
+struct GoodCtorUnevalSideEffectsPreserved {
+    std::optional<int> o;
+    bool n;
+    const std::type_info* t;
+    bool vla_in_noexcept;
+    int x;
+    GoodCtorUnevalSideEffectsPreserved(int len, NonPoly* p)
+        : o(1),
+          n(noexcept(o.reset())),
+          t(&typeid(*reset_and_pick_nonpoly(o, p))),
+          vla_in_noexcept(noexcept(sizeof(int[(o.reset(), len)]))),
+          x(*o) {}
+};
+
+struct GoodCtorNoexceptCondSeedsOptional {
+    std::optional<int> o;
+    GoodCtorNoexceptCondSeedsOptional(std::optional<int> in) : o(noexcept(*in) ? 1 : 2) {
+        (void)*o;
+    }
+};
+
+struct GoodCtorLambdaInitCaptureUneval {
+    bool n;
+    GoodCtorLambdaInitCaptureUneval(std::optional<int> o)
+        : n([v = noexcept(*o)] { return v; }()) {}
+};
+
+template <typename T>
+struct GoodTmplCtor {
+    bool n;
+    GoodTmplCtor(std::optional<T> o) : n(noexcept(*o)) {}
+};
+
+void good_instantiate_tmpl_ctor(std::optional<int> o) {
+    GoodTmplCtor<int> t(o);
+    (void)t;
+}
+
+void good_fn_body_unevaluated_direct_operands(std::optional<int> o) {
+    bool n1 = noexcept(*o);
+    bool n2 = noexcept(o.value());
+    std::size_t s1 = sizeof(*o);
+    std::size_t s2 = sizeof *o;
+    const std::type_info* t1 = &typeid(*o);
+    bool r1 = requires { *o; };
+    int b1 = __builtin_constant_p(*o);
+    int b2 = __builtin_choose_expr(true, 1, *o);
+    int b3 = _Generic(*o, int: 1, default: 0);
+    (void)n1;
+    (void)n2;
+    (void)s1;
+    (void)s2;
+    (void)t1;
+    (void)r1;
+    (void)b1;
+    (void)b2;
+    (void)b3;
+}
+
+void good_out_param_poly_typeid_evaluated(SAFECPP_OUT_PARAM int* out, PolyBase* p) {
+    (void)typeid(*((*out = 1), p));
+}
+
+// --- Negative (0 FN, unsafe) tests ---
+
+struct BadCtorDirectDeref {
+    int x;
+    BadCtorDirectDeref(std::optional<int> o)
+        : x(*o) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorMixedUnevalAndEval {
+    bool n;
+    int x;
+    BadCtorMixedUnevalAndEval(std::optional<int> o)
+        : n(noexcept(*o)),
+          x(*o) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorExpectedUnwrap {
+    int x;
+    BadCtorExpectedUnwrap(std::expected<int, int> e)
+        : x(*e) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorExpectedValue {
+    int x;
+    BadCtorExpectedValue(std::expected<int, int> e)
+        : x(e.value()) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorVlaSizeofUnwrap {
+    std::size_t sz;
+    BadCtorVlaSizeofUnwrap(std::optional<int> o)
+        : sz(sizeof(int[*o])) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorVlaSizeofReset {
+    std::optional<int> o;
+    std::size_t sz;
+    int x;
+    BadCtorVlaSizeofReset(int len)
+        : o(1),
+          sz(sizeof(int[(o.reset(), len)])),
+          x(*o) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorPolyTypeidReset {
+    std::optional<int> o;
+    const std::type_info* t;
+    int x;
+    BadCtorPolyTypeidReset(PolyBase* p)
+        : o(1),
+          t(&typeid(*reset_and_pick_poly(o, p))),
+          x(*o) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorEvalReset {
+    std::optional<int> o;
+    int dummy;
+    int x;
+    BadCtorEvalReset()
+        : o(1),
+          dummy((o.reset(), 0)),
+          x(*o) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorDefaultMemberInit {
+    std::optional<int> o;
+    int x = *o;
+    BadCtorDefaultMemberInit(std::optional<int> in)  // expected-warning {{unchecked dereference of optional/expected value}}
+        : o(in) {}
+};
+
+struct BadCtorDefaultArg {
+    int x;
+    static int pick(int v = *g_opt) { return v; }
+    BadCtorDefaultArg()
+        : x(pick()) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorChooseSelected {
+    int x;
+    BadCtorChooseSelected(std::optional<int> o)
+        : x(__builtin_choose_expr(false, 1, *o)) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorGenericSelected {
+    int x;
+    BadCtorGenericSelected(std::optional<int> o)
+        : x(_Generic(0, int: *o, default: 1)) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorBaseInit : Base {
+    BadCtorBaseInit(std::optional<int> o)
+        : Base(*o != 0) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+struct BadCtorDelegating {
+    bool n;
+    BadCtorDelegating(bool v) : n(v) {}
+    BadCtorDelegating(std::optional<int> o)
+        : BadCtorDelegating(*o != 0) {}  // expected-warning {{unchecked dereference of optional/expected value}}
+};
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_out_param_noexcept_only(SAFECPP_OUT_PARAM int* out) {
+    bool n = noexcept(*out = 1);
+    (void)n;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_out_param_nonpoly_typeid_only(SAFECPP_OUT_PARAM int* out) {
+    (void)typeid(*out = 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_out_param_builtin_constant_p_only(SAFECPP_OUT_PARAM int* out) {
+    (void)__builtin_constant_p(*out = 1);
+}
+
+#pragma clang diagnostic pop
+
+}  // namespace r66_ctor_init_unevaluated
+
 #pragma clang diagnostic pop
 
 

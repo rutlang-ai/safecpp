@@ -146,6 +146,7 @@ void collect_syntactic_vla_size_exprs(const TypeSourceInfo* tsi,
 
 // Collect all statements inside unevaluated contexts so CFG evaluation ignores them.
 class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtCollector> {
+    const ASTContext& context;
     llvm::DenseSet<const Stmt*>& out;
     bool in_unevaluated = false;
 
@@ -153,6 +154,7 @@ class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtColle
         if (!s) return;
         const bool prev = in_unevaluated;
         in_unevaluated = true;
+        out.insert(s);
         RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseStmt(s);
         in_unevaluated = prev;
     }
@@ -166,7 +168,22 @@ class UnevaluatedStmtCollector : public RecursiveASTVisitor<UnevaluatedStmtColle
     }
 
 public:
-    explicit UnevaluatedStmtCollector(llvm::DenseSet<const Stmt*>& out) : out(out) {}
+    UnevaluatedStmtCollector(const ASTContext& context, llvm::DenseSet<const Stmt*>& out)
+        : context(context), out(out) {}
+
+    void collect_for_function(const FunctionDecl* fn) {
+        if (!fn) return;
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* init : ctor->inits()) {
+                if (init && init->getInit()) {
+                    TraverseStmt(init->getInit());
+                }
+            }
+        }
+        if (Stmt* body = fn->getBody()) {
+            TraverseStmt(body);
+        }
+    }
 
     bool TraverseDecltypeTypeLoc(DecltypeTypeLoc tl, bool traverse_qualifier = true) {
         if (tl.isNull()) return true;
@@ -178,12 +195,32 @@ public:
         return res;
     }
 
+    bool TraverseDecltypeType(DecltypeType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        const bool res = RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseDecltypeType(
+            type, traverse_qualifier);
+        in_unevaluated = prev;
+        return res;
+    }
+
     bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc tl, bool traverse_qualifier = true) {
         if (tl.isNull()) return true;
         const bool prev = in_unevaluated;
         in_unevaluated = true;
         const bool res = RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseTypeOfExprTypeLoc(
             tl, traverse_qualifier);
+        in_unevaluated = prev;
+        return res;
+    }
+
+    bool TraverseTypeOfExprType(TypeOfExprType* type, bool traverse_qualifier = true) {
+        if (!type) return true;
+        const bool prev = in_unevaluated;
+        in_unevaluated = true;
+        const bool res = RecursiveASTVisitor<UnevaluatedStmtCollector>::TraverseTypeOfExprType(
+            type, traverse_qualifier);
         in_unevaluated = prev;
         return res;
     }
@@ -227,6 +264,44 @@ public:
                 mark_type_loc(ti->getTypeOperandSourceInfo());
                 return true;
             }
+        }
+        if (auto* call = dyn_cast<CallExpr>(s)) {
+            if (call->isUnevaluatedBuiltinCall(context)) {
+                mark_subtree(call);
+                return true;
+            }
+        }
+        if (auto* gse = dyn_cast<GenericSelectionExpr>(s)) {
+            if (gse->isExprPredicate()) {
+                mark_subtree(gse->getControllingExpr());
+            } else {
+                mark_type_loc(gse->getControllingType());
+            }
+            for (const GenericSelectionExpr::Association assoc : gse->associations()) {
+                mark_type_loc(assoc.getTypeSourceInfo());
+                if (!gse->isResultDependent() && assoc.isSelected()) {
+                    TraverseStmt(assoc.getAssociationExpr());
+                } else {
+                    mark_subtree(assoc.getAssociationExpr());
+                }
+            }
+            return true;
+        }
+        if (auto* ce = dyn_cast<ChooseExpr>(s)) {
+            if (Expr* cond = ce->getCond()) {
+                TraverseStmt(cond);
+            }
+            if (!ce->isConditionDependent()) {
+                if (Expr* chosen = ce->getChosenSubExpr()) {
+                    TraverseStmt(chosen);
+                }
+                Expr* unselected = ce->isConditionTrue() ? ce->getRHS() : ce->getLHS();
+                mark_subtree(unselected);
+            } else {
+                mark_subtree(ce->getLHS());
+                mark_subtree(ce->getRHS());
+            }
+            return true;
         }
         if (auto* lam = dyn_cast<LambdaExpr>(s)) {
             for (Expr* ci : lam->capture_inits()) {
@@ -3973,7 +4048,8 @@ class OutParamAnalyzer {
                     const unsigned prev_depth = default_expr_depth;
                     ++default_expr_depth;
                     llvm::DenseSet<const Stmt*> sub_uneval;
-                    UnevaluatedStmtCollector(sub_uneval).TraverseStmt(const_cast<Expr*>(sub));
+                    UnevaluatedStmtCollector(context, sub_uneval)
+                        .TraverseStmt(const_cast<Expr*>(sub));
                     eval_stmt(sub, state, /*emit_diag=*/false, cfg_stmts, sub_uneval, false);
                     default_expr_depth = prev_depth;
                 }
@@ -3987,7 +4063,8 @@ class OutParamAnalyzer {
                     const unsigned prev_depth = default_expr_depth;
                     ++default_expr_depth;
                     llvm::DenseSet<const Stmt*> sub_uneval;
-                    UnevaluatedStmtCollector(sub_uneval).TraverseStmt(const_cast<Expr*>(sub));
+                    UnevaluatedStmtCollector(context, sub_uneval)
+                        .TraverseStmt(const_cast<Expr*>(sub));
                     eval_stmt(sub, state, /*emit_diag=*/false, cfg_stmts, sub_uneval, false);
                     default_expr_depth = prev_depth;
                 }
@@ -17493,7 +17570,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         opt_diag_range_override = dae->getSourceRange();
                     }
                     llvm::DenseSet<const Stmt*> sub_uneval;
-                    UnevaluatedStmtCollector(sub_uneval).TraverseStmt(const_cast<Expr*>(sub));
+                    UnevaluatedStmtCollector(context, sub_uneval)
+                        .TraverseStmt(const_cast<Expr*>(sub));
                     check_and_transfer_opt(sub, st, emit_diags, cfg_stmts, sub_uneval, false);
                     opt_default_expr_depth = prev_depth;
                     opt_diag_loc_override = prev_loc;
@@ -17525,7 +17603,8 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
                         opt_diag_range_override = die->getSourceRange();
                     }
                     llvm::DenseSet<const Stmt*> sub_uneval;
-                    UnevaluatedStmtCollector(sub_uneval).TraverseStmt(const_cast<Expr*>(sub));
+                    UnevaluatedStmtCollector(context, sub_uneval)
+                        .TraverseStmt(const_cast<Expr*>(sub));
                     check_and_transfer_opt(sub, st, sub_emit_diags, cfg_stmts, sub_uneval, false);
                     opt_default_expr_depth = prev_depth;
                     opt_diag_loc_override = prev_loc;
@@ -18278,7 +18357,7 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
         if (!body) return;
 
         llvm::DenseSet<const Stmt*> unevaluated_stmts;
-        UnevaluatedStmtCollector(unevaluated_stmts).TraverseStmt(body);
+        UnevaluatedStmtCollector(context, unevaluated_stmts).collect_for_function(fn);
 
         // Check 8: Optional/expected CFG engagement analysis.
         analyze_optional_cfg(fn, body, unevaluated_stmts);

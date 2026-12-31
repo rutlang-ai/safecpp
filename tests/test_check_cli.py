@@ -10452,6 +10452,369 @@ int bad_case() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_round56_decayed_bound_array_real_stl(self):
+        # Round 56: built-in array arguments decay to raw pointers in forwarding wrappers
+        # (`std::bind_front`, `std::bind`, `std::bind_back`, `std::make_pair`, `std::make_tuple`,
+        # `std::any`), whereas `std::array`, by-value struct copies, and by-value lambda array
+        # captures still copy and retain ownership.
+        # Note: keep `_Bind_front::operator()` / `_Bind_back::operator()` non-instantiated under
+        # `-std=c++23` for Ubuntu GCC 14 libstdc++ `forward_like` Clang C++23 compatibility.
+        src = self.root / 'r56_decayed_bound_array.cc'
+        src.write_text('''
+#include <any>
+#include <array>
+#include <functional>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+struct R56Box {
+    std::shared_ptr<std::vector<int>> owners[1];
+};
+
+int ok_round56_safe_cases() {
+    int acc = 0;
+
+    // 0-FP control: std::array is a class type copied by value into bind_front/bind/pair/tuple/any.
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+#if __cplusplus >= 202302L
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_back([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+#endif
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto pr = std::make_pair(owners, 1);
+        owners[0].reset();
+        (void)pr;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto tup = std::make_tuple(owners);
+        owners[0].reset();
+        (void)tup;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::any a = owners;
+        owners[0].reset();
+        (void)a;
+        acc += *it;
+    }
+
+    // 0-FP control: struct containing built-in array copied by value retains ownership.
+    {
+        R56Box box{{std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = box.owners[0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, box);
+        box.owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    // 0-FP control: lambda capturing built-in array by value retains ownership.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([owners]() { return owners[0]->size(); });
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    // 0-FP control: std::move(owners) on built-in array decays to pointer without moving elements.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(owners));
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        (void)std::bind_front([](auto*) {}, std::move(owners));
+        acc += *it;
+    }
+    {
+        std::unique_ptr<std::vector<int>> uowners[1] = {
+            std::make_unique<std::vector<int>>(1, 42)};
+        auto it = uowners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(uowners));
+        (void)keep;
+        acc += *it;
+    }
+
+    return acc;
+}
+
+#ifdef TEST_R56_CODEX_REPRO_BIND_FRONT_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_front([](auto*) {}, owners);
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_BIND_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind([](auto*) {}, owners);
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_BIND_BACK_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_back([](auto*) {}, owners);
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_MAKE_PAIR_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto pr = std::make_pair(owners, 1);
+    owners[0].reset();
+    (void)pr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_MAKE_TUPLE_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto tup = std::make_tuple(owners);
+    owners[0].reset();
+    (void)tup;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_MOVE_ARRAY_BIND_FRONT_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_front([](auto*) {}, std::move(owners));
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_NESTED_BIND_FRONT_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_front(std::bind_front([](auto*) {}, owners));
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_TEMP_BIND_FRONT_IN_MAKE_PAIR_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto pr = std::make_pair(std::bind_front([](auto*) {}, owners), 1);
+    owners[0].reset();
+    (void)pr;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_TEMP_BIND_IN_STD_FUNCTION_BAD
+int bad_case(std::shared_ptr<std::vector<int>> (&owners)[1]) {
+    owners[0] = std::make_shared<std::vector<int>>(1, 42);
+    auto it = owners[0]->begin();
+    std::function<void()> f = std::bind([](auto*) {}, owners);
+    owners[0].reset();
+    (void)f;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_C20_TEMP_BIND_FRONT_IN_STD_FUNCTION_BAD
+int bad_case(std::shared_ptr<std::vector<int>> (&owners)[1]) {
+    owners[0] = std::make_shared<std::vector<int>>(1, 42);
+    auto it = owners[0]->begin();
+    std::function<void()> f = std::bind_front([](auto*) {}, owners);
+    owners[0].reset();
+    (void)f;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_UNIQUE_PTR_ARRAY_BAD
+int bad_case() {
+    std::unique_ptr<std::vector<int>> owners[1] = {
+        std::make_unique<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_front([](auto*) {}, owners);
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_UNIQUE_PTR_MOVE_ARRAY_BAD
+int bad_case() {
+    std::unique_ptr<std::vector<int>> owners[1] = {
+        std::make_unique<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    auto keep = std::bind_front([](auto*) {}, std::move(owners));
+    owners[0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_ANY_CTOR_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    std::any a = owners;
+    owners[0].reset();
+    (void)a;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_ANY_ASSIGN_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1] = {
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    std::any a;
+    a = owners;
+    owners[0].reset();
+    (void)a;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R56_MULTIDIM_ARRAY_BAD
+int bad_case() {
+    std::shared_ptr<std::vector<int>> owners[1][1] = {
+        {std::make_shared<std::vector<int>>(1, 42)}};
+    auto it = owners[0][0]->begin();
+    auto keep = std::bind_front([](auto*) {}, owners);
+    owners[0][0].reset();
+    (void)keep;
+    return *it;
+}
+#endif
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <any>\n#include <array>\n#include <functional>\n#include <memory>\n#include <tuple>\n#include <utility>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases_c23 = [
+            '-DTEST_R56_CODEX_REPRO_BIND_FRONT_BAD',
+            '-DTEST_R56_BIND_BAD',
+            '-DTEST_R56_BIND_BACK_BAD',
+            '-DTEST_R56_MAKE_PAIR_BAD',
+            '-DTEST_R56_MAKE_TUPLE_BAD',
+            '-DTEST_R56_MOVE_ARRAY_BIND_FRONT_BAD',
+            '-DTEST_R56_NESTED_BIND_FRONT_BAD',
+            '-DTEST_R56_TEMP_BIND_FRONT_IN_MAKE_PAIR_BAD',
+            '-DTEST_R56_TEMP_BIND_IN_STD_FUNCTION_BAD',
+            '-DTEST_R56_UNIQUE_PTR_ARRAY_BAD',
+            '-DTEST_R56_UNIQUE_PTR_MOVE_ARRAY_BAD',
+            '-DTEST_R56_ANY_CTOR_BAD',
+            '-DTEST_R56_ANY_ASSIGN_BAD',
+            '-DTEST_R56_MULTIDIM_ARRAY_BAD',
+        ]
+        cases_c20 = [
+            '-DTEST_R56_C20_TEMP_BIND_FRONT_IN_STD_FUNCTION_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, std='c++23', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            with self.subTest(stdlib=label, std='c++20', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define in cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+            for define in cases_c20:
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

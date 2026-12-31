@@ -29,6 +29,27 @@ struct remove_reference<T&&> {
 };
 
 template <typename T>
+struct decay_impl {
+    using type = T;
+};
+template <typename T>
+struct decay_impl<const T> {
+    using type = T;
+};
+template <typename T>
+struct decay_impl<T[]> {
+    using type = T*;
+};
+template <typename T, size_t N>
+struct decay_impl<T[N]> {
+    using type = T*;
+};
+template <typename T>
+struct decay {
+    using type = typename decay_impl<typename remove_reference<T>::type>::type;
+};
+
+template <typename T>
 constexpr typename remove_reference<T>::type&& move(T&& t) noexcept {
     return static_cast<typename remove_reference<T>::type&&>(t);
 }
@@ -239,8 +260,9 @@ struct [[clang::annotate("safecpp.allow_view_field")]] pair {
 };
 
 template <typename T1, typename T2>
-constexpr pair<T1, T2> make_pair(T1 a, T2 b) {
-    return pair<T1, T2>{std::move(a), std::move(b)};
+constexpr pair<typename decay<T1>::type, typename decay<T2>::type> make_pair(T1&& a, T2&& b) {
+    return pair<typename decay<T1>::type, typename decay<T2>::type>{
+        std::forward<T1>(a), std::forward<T2>(b)};
 }
 
 template <size_t I, typename T1, typename T2>
@@ -447,8 +469,8 @@ constexpr auto&& get(tuple<Head, Tail...>&& t) noexcept {
 }
 
 template <typename... Ts>
-constexpr tuple<typename remove_reference<Ts>::type...> make_tuple(Ts&&... args) {
-    return tuple<typename remove_reference<Ts>::type...>(std::forward<Ts>(args)...);
+constexpr tuple<typename decay<Ts>::type...> make_tuple(Ts&&... args) {
+    return tuple<typename decay<Ts>::type...>(std::forward<Ts>(args)...);
 }
 
 template <typename... Ts>
@@ -24877,6 +24899,329 @@ int bad_r55_bind_scope_exit_reassignment_discard_and_move() {
     auto keep12 = std::bind_front(fn, std::move(p12));
     (void)keep12;
     acc += static_cast<int>(p12->size()); // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+// Round 56: built-in array arguments decay to raw pointers in forwarding wrappers
+// (`std::bind_front`, `std::bind`, `std::bind_back`, `std::make_pair`, `std::make_tuple`,
+// `std::any`), whereas `std::array`, by-value struct copies, and by-value lambda array captures
+// still copy and retain ownership.
+struct R56ArrayBox {
+    std::shared_ptr<std::vector<int>> owners[1];
+};
+
+int ok_r56_std_array_and_non_decayed_bind_wrappers() {
+    int acc = 0;
+
+    // 1. std::array is a class type copied by value into bind_front/bind/bind_back/pair/tuple/any.
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_back([](const auto&) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto pr = std::make_pair(owners, 1);
+        owners[0].reset();
+        (void)pr;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto tup = std::make_tuple(owners);
+        owners[0].reset();
+        (void)tup;
+        acc += *it;
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::any a = owners;
+        owners[0].reset();
+        (void)a;
+        acc += *it;
+    }
+
+    // 2. Struct containing built-in array copied by value into bind_front retains ownership.
+    {
+        R56ArrayBox box{{std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = box.owners[0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, box);
+        box.owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    // 3. Lambda capturing built-in array by value (ArrayInitLoopExpr) retains ownership.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([owners]() { return owners[0]->size(); });
+        owners[0].reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    // 4. Passing std::move(owners) on a built-in array decays to a pointer and does NOT move or
+    //    invalidate owners[0], even when the wrapper is kept or discarded.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(owners));
+        (void)keep;
+        acc += *it;
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        (void)std::bind_front([](auto*) {}, std::move(owners));
+        acc += *it;
+    }
+    {
+        std::unique_ptr<std::vector<int>> uowners[1] = {
+            std::make_unique<std::vector<int>>(1, 42)};
+        auto it = uowners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(uowners));
+        (void)keep;
+        acc += *it;
+    }
+
+    // 5. Multidimensional array scalar element owners[0][0] is copied by value.
+    {
+        std::shared_ptr<std::vector<int>> owners[1][1] = {
+            {std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = owners[0][0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, owners[0][0]);
+        owners[0][0].reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    return acc;
+}
+
+int bad_r56_decayed_array_bound_arguments() {
+    int acc = 0;
+
+    // 1. Exact Codex reproducer: built-in array passed to std::bind_front decays to pointer.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 2. std::bind with built-in array.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind([](auto*) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 3. std::bind_back with built-in array.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_back([](auto*) {}, owners);
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 4. std::make_pair and std::make_tuple with built-in array.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto pr = std::make_pair(owners, 1);
+        owners[0].reset();
+        (void)pr;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto tup = std::make_tuple(owners);
+        owners[0].reset();
+        (void)tup;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 5. std::move(owners) on built-in array still decays to pointer.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(owners));
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto pr = std::make_pair(std::move(owners), 1);
+        owners[0].reset();
+        (void)pr;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto tup = std::make_tuple(std::move(owners));
+        owners[0].reset();
+        (void)tup;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 6. Nested bind_front and temporary bind_front into std::function / std::make_pair.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front(std::bind_front([](auto*) {}, owners));
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::function<int()> f = std::bind_front([](auto*) { return 0; }, owners); // expected-warning {{escaping lambda captures local variable or this by reference}}
+        owners[0].reset();
+        (void)f;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto pr = std::make_pair(std::bind_front([](auto*) {}, owners), 1);
+        owners[0].reset();
+        (void)pr;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        auto keep = std::bind_front([](const auto&) {}, std::make_pair(owners, 1));
+        owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 7. unique_ptr built-in array with bind_front (both lvalue and std::move).
+    {
+        std::unique_ptr<std::vector<int>> uowners[1] = {
+            std::make_unique<std::vector<int>>(1, 42)};
+        auto it = uowners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, uowners);
+        uowners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::unique_ptr<std::vector<int>> uowners[1] = {
+            std::make_unique<std::vector<int>>(1, 42)};
+        auto it = uowners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, std::move(uowners));
+        uowners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 8. std::any constructor and assignment decay built-in array to raw pointer.
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::any a = owners;
+        owners[0].reset();
+        (void)a;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1] = {
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        std::any a;
+        a = owners;
+        owners[0].reset();
+        (void)a;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 9. Multidimensional built-in array and member built-in array decay to pointers.
+    {
+        std::shared_ptr<std::vector<int>> owners[1][1] = {
+            {std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = owners[0][0]->begin();
+        auto keep = std::bind_front([](auto*) {}, owners);
+        owners[0][0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::shared_ptr<std::vector<int>> owners[1][1] = {
+            {std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = owners[0][0]->begin();
+        auto keep = std::bind_front([](auto*) {}, owners[0]);
+        owners[0][0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        R56ArrayBox box{{std::make_shared<std::vector<int>>(1, 42)}};
+        auto it = box.owners[0]->begin();
+        auto keep = std::bind_front([](auto*) {}, box.owners);
+        box.owners[0].reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
 
     return acc;
 }

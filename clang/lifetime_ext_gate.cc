@@ -4957,6 +4957,32 @@ private:
         return e;
     }
 
+    // Returns true when `std::decay_t<T>` turns `qt` (a built-in array or function type)
+    // into a non-owning raw pointer rather than copying subobjects by value.
+    static bool decays_to_non_owning_pointer(QualType qt) {
+        if (qt.isNull()) return false;
+        const QualType canon = qt.getNonReferenceType().getCanonicalType();
+        return !canon.isNull() && (canon->isArrayType() || canon->isFunctionType());
+    }
+
+    static bool expr_decays_to_non_owning_pointer(const Expr* e) {
+        if (!e) return false;
+        if (decays_to_non_owning_pointer(e->getType())) return true;
+        const Expr* stripped = strip_smart_ptr_value_wrappers(e);
+        return stripped && decays_to_non_owning_pointer(stripped->getType());
+    }
+
+    static bool is_std_from_range_ctor(const CXXConstructExpr* ctor) {
+        if (!ctor || ctor->getNumArgs() < 2) return false;
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (!cd || cd->getNumParams() < 2) return false;
+        const QualType p0ty =
+            cd->getParamDecl(0)->getType().getNonReferenceType().getCanonicalType();
+        const CXXRecordDecl* p0rd = p0ty.isNull() ? nullptr : p0ty->getAsCXXRecordDecl();
+        return p0rd && p0rd->isInStdNamespace() && p0rd->getIdentifier() &&
+               p0rd->getName() == "from_range_t";
+    }
+
     static const CXXBindTemporaryExpr* extract_bound_temp_expr(const Expr* e) {
         while (e) {
             if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(e)) {
@@ -7056,7 +7082,10 @@ private:
                 !is_same_type_copy_or_move) {
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* arg_i = ctor->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
+                    if (!arg_i || tuple_type_element_is_reference(canon, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     if (dst_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     ContainerKey elem_ck = dst_ck;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -7155,7 +7184,10 @@ private:
                 (callee->getName() == "make_pair" || callee->getName() == "make_tuple")) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
+                    if (!arg_i || tuple_type_element_is_reference(canon, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     if (dst_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     ContainerKey elem_ck = dst_ck;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -7168,7 +7200,10 @@ private:
             if (is_std_bind_wrapper_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i)) continue;
+                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     if (dst_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     ContainerKey elem_ck = dst_ck;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -7226,7 +7261,7 @@ private:
                                                           depth + 1);
                 }
             }
-        } else if (depth > 0 && (is_container_record_type(canon) || canon->isArrayType())) {
+        } else if (depth > 0 && is_container_record_type(canon)) {
             ContainerKeyList src_cks;
             extract_container_keys(stripped, st, src_cks);
             if (!src_cks.empty()) {
@@ -7438,7 +7473,12 @@ private:
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* arg_i = ctor->getArg(i);
                     if (!arg_i || isa<CXXDefaultArgExpr>(arg_i) ||
-                        tuple_type_element_is_reference(ty, i)) {
+                        tuple_type_element_is_reference(ty, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
+                    const QualType elem_ty = extract_tuple_type_element_type(ty, i);
+                    if (!elem_ty.isNull() && is_non_owning_local_storage_type(elem_ty)) {
                         continue;
                     }
                     const ParmVarDecl* cp =
@@ -7453,10 +7493,12 @@ private:
                 bool direct_sp_is_shared = false;
                 const bool direct_sp_elem =
                     container_direct_smart_ptr_elem_info(crd, direct_sp_is_shared);
+                const bool is_from_range = is_std_from_range_ctor(ctor);
                 InsertedSmartPtrCollection col;
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* ca = ctor->getArg(i);
                     if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
+                    if (!is_from_range && expr_decays_to_non_owning_pointer(ca)) continue;
                     const ParmVarDecl* cp =
                         (cd && i < cd->getNumParams()) ? cd->getParamDecl(i) : nullptr;
                     const bool child_moved =
@@ -7508,13 +7550,23 @@ private:
                 (callee->getName() == "make_pair" || callee->getName() == "make_tuple")) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(ty, i)) continue;
+                    if (!arg_i || tuple_type_element_is_reference(ty, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
+                    const QualType elem_ty = extract_tuple_type_element_type(ty, i);
+                    if (!elem_ty.isNull() && is_non_owning_local_storage_type(elem_ty)) {
+                        continue;
+                    }
                     add_expr_subobj(ContainerStep::make_index(i), arg_i, !arg_i->isLValue());
                 }
             } else if (is_std_bind_wrapper_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i)) continue;
+                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     add_expr_subobj(ContainerStep::make_index(i), arg_i, !arg_i->isLValue());
                 }
             }
@@ -8825,7 +8877,10 @@ private:
             if (is_std_bind_wrapper_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* ca = call->getArg(i);
-                    if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
+                    if (!ca || isa<CXXDefaultArgExpr>(ca) ||
+                        expr_decays_to_non_owning_pointer(ca)) {
+                        continue;
+                    }
                     collect_inserted_smart_ptr_states(ca, !ca->isLValue(),
                                                       /*allow_raw_ptr_adopt=*/false,
                                                       raw_adopt_is_shared, st, out, depth + 1);
@@ -8842,6 +8897,7 @@ private:
                         for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                             const Expr* ca = call->getArg(i);
                             if (!ca) continue;
+                            if (!is_ref_tuple && expr_decays_to_non_owning_pointer(ca)) continue;
                             collect_inserted_smart_ptr_states(ca, !ca->isLValue(),
                                                               /*allow_raw_ptr_adopt=*/false,
                                                               raw_adopt_is_shared, st, out,
@@ -8923,13 +8979,17 @@ private:
             const bool wrapper_holds_mut_fn =
                 !is_same_type_copy_or_move && !fn_ctor_mutates &&
                 record_may_contain_mutable_std_function(crd);
+            const bool is_from_range = is_std_from_range_ctor(ctor);
             const size_t start_idx = out.states.size();
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
                 if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
-                if (is_pair_or_tuple_elem_ctor && tuple_type_element_is_reference(ctor_ty, i)) {
-                    continue;
+                if (is_pair_or_tuple_elem_ctor) {
+                    if (tuple_type_element_is_reference(ctor_ty, i)) continue;
+                    const QualType elem_ty = extract_tuple_type_element_type(ctor_ty, i);
+                    if (!elem_ty.isNull() && is_non_owning_local_storage_type(elem_ty)) continue;
                 }
+                if (!is_from_range && expr_decays_to_non_owning_pointer(ca)) continue;
                 const ParmVarDecl* cp = (cd && i < cd->getNumParams()) ? cd->getParamDecl(i)
                                                                        : nullptr;
                 const bool child_moved =
@@ -9719,7 +9779,7 @@ private:
             (rhs && !rhs->isLValue());
 
         InsertedSmartPtrCollection incoming;
-        if (rhs) {
+        if (rhs && !expr_decays_to_non_owning_pointer(rhs)) {
             const Expr* rhs_unwrapped = strip_smart_ptr_value_wrappers(rhs);
             if (const auto ep = st.expr_pointees.find(rhs); ep != st.expr_pointees.end()) {
                 incoming.states.push_back(ep->second);
@@ -9820,10 +9880,11 @@ private:
         }
 
         // Snapshot rhs container subtrees OR inserted elements before destroying lhs.
+        const bool rhs_decays_to_ptr = rhs && expr_decays_to_non_owning_pointer(rhs);
         ContainerKeyList rhs_cks;
         bool rhs_may_unknown = false;
         bool rhs_is_tracked_container = false;
-        if (rhs_src_expr && !isa<InitListExpr>(rhs_src_expr) &&
+        if (!rhs_decays_to_ptr && rhs_src_expr && !isa<InitListExpr>(rhs_src_expr) &&
             !isa<CXXStdInitializerListExpr>(rhs_src_expr) &&
             !isa<CXXConstructExpr>(rhs_src_expr)) {
             extract_container_keys(rhs_src_expr, st, rhs_cks);
@@ -9845,7 +9906,7 @@ private:
         }
 
         InsertedSmartPtrCollection incoming;
-        if (!rhs_is_tracked_container && rhs) {
+        if (!rhs_decays_to_ptr && !rhs_is_tracked_container && rhs) {
             if (const auto ep = st.expr_pointees.find(rhs); ep != st.expr_pointees.end()) {
                 incoming.states.push_back(ep->second);
             } else if (rhs_unwrapped) {
@@ -10147,7 +10208,10 @@ private:
                 !is_same_type_copy_or_move) {
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                     const Expr* arg_i = ctor->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
+                    if (!arg_i || tuple_type_element_is_reference(canon, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     ContainerKey elem_ck = dst_ck;
                     if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -10247,10 +10311,12 @@ private:
             const bool wrapper_holds_mut_fn =
                 !is_same_type_copy_or_move && !fn_ctor_mutates &&
                 record_may_contain_mutable_std_function(crd);
+            const bool is_from_range = is_std_from_range_ctor(ctor);
             InsertedSmartPtrCollection incoming;
             for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                 const Expr* ca = ctor->getArg(i);
                 if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
+                if (!is_from_range && expr_decays_to_non_owning_pointer(ca)) continue;
                 const ParmVarDecl* cp =
                     (cd && i < cd->getNumParams()) ? cd->getParamDecl(i) : nullptr;
                 const bool child_moved =
@@ -10361,7 +10427,10 @@ private:
                 (callee->getName() == "make_pair" || callee->getName() == "make_tuple")) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || tuple_type_element_is_reference(canon, i)) continue;
+                    if (!arg_i || tuple_type_element_is_reference(canon, i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     ContainerKey elem_ck = dst_ck;
                     if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -10374,7 +10443,10 @@ private:
             if (is_std_bind_wrapper_call(call)) {
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* arg_i = call->getArg(i);
-                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i)) continue;
+                    if (!arg_i || isa<CXXDefaultArgExpr>(arg_i) ||
+                        expr_decays_to_non_owning_pointer(arg_i)) {
+                        continue;
+                    }
                     ContainerKey elem_ck = dst_ck;
                     if (elem_ck.steps.size() >= kMaxContainerPathDepth) continue;
                     elem_ck.steps.push_back(ContainerStep::make_index(i));
@@ -10420,7 +10492,7 @@ private:
             return;
         }
 
-        if (depth > 0 && (is_container_record_type(canon) || canon->isArrayType())) {
+        if (depth > 0 && is_container_record_type(canon)) {
             ContainerKeyList src_cks;
             extract_container_keys(stripped, st, src_cks);
             if (!src_cks.empty()) {
@@ -28331,8 +28403,12 @@ private:
             // Check (b)/(e): move-constructor or constructor parameter taking non-const T&&,
             // and SAFECPP_OUT_PARAM restoration / container invalidation.
             if (cd) {
+                const bool is_from_range_ctor = is_std_from_range_ctor(ctor);
                 for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
                     const ParmVarDecl* param = cd->getParamDecl(i);
+                    const bool decays_ctor_arg =
+                        !is_from_range_ctor && rd && rd->isInStdNamespace() &&
+                        expr_decays_to_non_owning_pointer(ctor->getArg(i));
                     const bool consumes =
                         (cd->isMoveConstructor() && i == 0) ||
                         (param && param->getType()->isRValueReferenceType() &&
@@ -28340,22 +28416,25 @@ private:
                     const bool is_user_non_copy_move_ctor =
                         rd && !rd->isInStdNamespace() && !cd->isCopyOrMoveConstructor();
                     if (consumes) {
-                        if (is_std_owning_smart_ptr_record(rd) && i == 0) {
-                            SmartPtrPointeeState temp_sp;
-                            if (resolve_temp_subobject_smart_ptr_state(ctor->getArg(i), st,
-                                                                       temp_sp)) {
-                                st.expr_pointees[ctor->getArg(i)] = std::move(temp_sp);
+                        if (!decays_ctor_arg) {
+                            if (is_std_owning_smart_ptr_record(rd) && i == 0) {
+                                SmartPtrPointeeState temp_sp;
+                                if (resolve_temp_subobject_smart_ptr_state(ctor->getArg(i), st,
+                                                                           temp_sp)) {
+                                    st.expr_pointees[ctor->getArg(i)] = std::move(temp_sp);
+                                }
                             }
-                        }
-                        if (is_user_non_copy_move_ctor && param) {
-                            downgrade_potentially_mutated_call_arg(
-                                ctor->getArg(i), param->getType(),
-                                /*allow_ref_wrapper_target=*/true, st);
-                        }
-                        consume_moved_expr(ctor->getArg(i), st);
-                        if (!is_std_owning_smart_ptr_record(rd) && !is_std_weak_ptr_record(rd)) {
-                            consume_smart_ptr_move_arg(ctor->getArg(i), /*save_expr_pointee=*/true,
-                                                       st);
+                            if (is_user_non_copy_move_ctor && param) {
+                                downgrade_potentially_mutated_call_arg(
+                                    ctor->getArg(i), param->getType(),
+                                    /*allow_ref_wrapper_target=*/true, st);
+                            }
+                            consume_moved_expr(ctor->getArg(i), st);
+                            if (!is_std_owning_smart_ptr_record(rd) &&
+                                !is_std_weak_ptr_record(rd)) {
+                                consume_smart_ptr_move_arg(ctor->getArg(i),
+                                                           /*save_expr_pointee=*/true, st);
+                            }
                         }
                     } else if (param && !param->getType()->isReferenceType()) {
                         consume_temp_smart_ptr_expr(ctor->getArg(i), st);
@@ -29031,9 +29110,16 @@ private:
                     container_direct_smart_ptr_elem_info(mcall_recv_rd, direct_sp_is_shared);
                 const bool recv_holds_mut_fn =
                     record_may_contain_mutable_std_function(mcall_recv_rd);
+                const llvm::StringRef mname_ins =
+                    md->getIdentifier() ? md->getName() : llvm::StringRef();
+                const bool is_range_insert =
+                    mname_ins == "push_range" || mname_ins == "append_range" ||
+                    mname_ins == "prepend_range" || mname_ins == "insert_range" ||
+                    mname_ins == "insert_range_after" || mname_ins == "assign_range";
                 for (unsigned i = 0; i < mcall->getNumArgs(); ++i) {
                     const Expr* arg = mcall->getArg(i);
                     if (!arg || isa<CXXDefaultArgExpr>(arg)) continue;
+                    if (!is_range_insert && expr_decays_to_non_owning_pointer(arg)) continue;
                     const unsigned pidx = i + param_offset;
                     const ParmVarDecl* param =
                         (pidx < md->getNumParams()) ? md->getParamDecl(pidx) : nullptr;
@@ -30016,33 +30102,41 @@ private:
                     const bool is_algo_data_arg =
                         call_algo_targets &&
                         is_std_algo_handled_data_arg(*call_algo_targets, *call_std_alg, i);
+                    const bool decays_bound_arg =
+                        is_owning_forwarding_factory &&
+                        expr_decays_to_non_owning_pointer(call->getArg(i));
                     if (param && param->getType()->isRValueReferenceType() &&
                         !param->getType().getNonReferenceType().isConstQualified() &&
                         !is_ref_tuple_factory) {
-                        if (!is_owning_forwarding_factory && !is_std_exchange && !is_free_swap &&
-                            !is_free_iter_swap && !is_shared_ptr_cast &&
-                            !is_deferred_invoke_recv && !is_deferred_self && !is_algo_data_arg) {
-                            if (call_may_mutate_named_args) {
-                                downgrade_potentially_mutated_call_arg(
-                                    call->getArg(i), param->getType(),
-                                    /*allow_ref_wrapper_target=*/true, st);
-                            } else {
-                                downgrade_temp_smart_ptr_access(call->getArg(i), /*is_arrow=*/false,
-                                                                /*invalidate_old=*/true, st);
+                        if (!decays_bound_arg) {
+                            if (!is_owning_forwarding_factory && !is_std_exchange &&
+                                !is_free_swap && !is_free_iter_swap && !is_shared_ptr_cast &&
+                                !is_deferred_invoke_recv && !is_deferred_self &&
+                                !is_algo_data_arg) {
+                                if (call_may_mutate_named_args) {
+                                    downgrade_potentially_mutated_call_arg(
+                                        call->getArg(i), param->getType(),
+                                        /*allow_ref_wrapper_target=*/true, st);
+                                } else {
+                                    downgrade_temp_smart_ptr_access(call->getArg(i),
+                                                                    /*is_arrow=*/false,
+                                                                    /*invalidate_old=*/true, st);
+                                }
                             }
-                        }
-                        if (!(is_shared_ptr_cast && is_dynamic_ptr_cast)) {
-                            consume_moved_expr(
-                                call->getArg(i), st,
-                                /*consume_temp=*/!is_deferred_invoke_recv && !is_deferred_self);
-                        } else {
-                            consume_temp_smart_ptr_expr(call->getArg(i), st);
-                        }
-                        if (!is_std_exchange && !is_free_swap && !is_free_iter_swap &&
-                            !is_shared_ptr_cast && !is_deferred_invoke_recv && !is_deferred_self &&
-                            !is_algo_data_arg) {
-                            consume_smart_ptr_move_arg(call->getArg(i),
-                                                       is_owning_forwarding_factory, st);
+                            if (!(is_shared_ptr_cast && is_dynamic_ptr_cast)) {
+                                consume_moved_expr(
+                                    call->getArg(i), st,
+                                    /*consume_temp=*/!is_deferred_invoke_recv &&
+                                        !is_deferred_self);
+                            } else {
+                                consume_temp_smart_ptr_expr(call->getArg(i), st);
+                            }
+                            if (!is_std_exchange && !is_free_swap && !is_free_iter_swap &&
+                                !is_shared_ptr_cast && !is_deferred_invoke_recv &&
+                                !is_deferred_self && !is_algo_data_arg) {
+                                consume_smart_ptr_move_arg(call->getArg(i),
+                                                           is_owning_forwarding_factory, st);
+                            }
                         }
                     } else if (param && !param->getType()->isReferenceType()) {
                         if (!is_deferred_self) {
@@ -30439,7 +30533,10 @@ private:
                 InsertedSmartPtrCollection discarded;
                 for (unsigned i = 0; i < call->getNumArgs(); ++i) {
                     const Expr* ca = call->getArg(i);
-                    if (!ca || isa<CXXDefaultArgExpr>(ca)) continue;
+                    if (!ca || isa<CXXDefaultArgExpr>(ca) ||
+                        expr_decays_to_non_owning_pointer(ca)) {
+                        continue;
+                    }
                     collect_inserted_smart_ptr_states(ca, !ca->isLValue(),
                                                       /*allow_raw_ptr_adopt=*/false,
                                                       /*raw_adopt_is_shared=*/false, st, discarded);

@@ -2635,6 +2635,129 @@ class OutParamAnalyzer {
     bool fn_returns_bool = false;
     llvm::SmallVector<const ParmVarDecl*, 4> out_params;
     llvm::SmallVector<std::optional<uint64_t>, 4> out_param_byte_sizes;
+
+    struct ObjectModel {
+        static constexpr uint32_t kInvalidNode = std::numeric_limits<uint32_t>::max();
+        static constexpr uint32_t kEmptyNode = std::numeric_limits<uint32_t>::max() - 1;
+        static constexpr unsigned kMaxNodes = 256;
+        static constexpr uint64_t kMaxExpandedArrayLen = 32;
+
+        enum class NodeKind : uint8_t {
+            Leaf,
+            Product,
+            Union,
+        };
+
+        struct Node {
+            NodeKind kind = NodeKind::Leaf;
+            uint32_t parent = kInvalidNode;
+            uint32_t subtree_end = 0;
+            uint32_t nearest_union = kInvalidNode;
+            llvm::SmallVector<uint32_t, 4> children;
+            std::optional<uint64_t> bit_offset;
+            uint64_t bit_size = 0;
+            const RecordDecl* record_decl = nullptr;
+            const FieldDecl* field_decl = nullptr;
+            const CXXRecordDecl* base_decl = nullptr;
+            bool is_virtual_base = false;
+            bool is_complete_obj = false;
+            bool is_array = false;
+            bool is_std_array = false;
+            uint64_t array_len = 0;
+            uint64_t array_index = 0;
+            uint64_t elem_byte_size = 0;
+        };
+
+        bool is_vacuously_init = false;
+        bool is_void_pointee = false;
+        llvm::SmallVector<Node, 8> nodes;
+
+        bool is_descendant(uint32_t ancestor, uint32_t u) const {
+            return ancestor < nodes.size() && u >= ancestor && u < nodes[ancestor].subtree_end;
+        }
+
+        bool is_strict_descendant(uint32_t ancestor, uint32_t u) const {
+            return ancestor < nodes.size() && u > ancestor && u < nodes[ancestor].subtree_end;
+        }
+
+        uint32_t find_field_child(uint32_t u, const FieldDecl* can_fd) const {
+            if (u >= nodes.size() || !can_fd) return kInvalidNode;
+            for (uint32_t c : nodes[u].children) {
+                if (nodes[c].field_decl == can_fd) return c;
+            }
+            return kInvalidNode;
+        }
+
+        uint32_t find_field_child_by_name(uint32_t u, llvm::StringRef name) const {
+            if (u >= nodes.size()) return kInvalidNode;
+            for (uint32_t c : nodes[u].children) {
+                if (const FieldDecl* fd = nodes[c].field_decl;
+                    fd && fd->getIdentifier() && fd->getName() == name) {
+                    return c;
+                }
+            }
+            return kInvalidNode;
+        }
+
+        uint32_t find_base_child(uint32_t u, const CXXRecordDecl* can_rd, bool is_virtual) const {
+            if (u >= nodes.size() || !can_rd) return kInvalidNode;
+            for (uint32_t c : nodes[u].children) {
+                if (nodes[c].base_decl == can_rd && nodes[c].is_virtual_base == is_virtual) {
+                    return c;
+                }
+            }
+            return kInvalidNode;
+        }
+
+        uint32_t find_array_element_child(uint32_t u, int64_t idx) const {
+            if (u >= nodes.size() || idx < 0) return kInvalidNode;
+            const Node& nd = nodes[u];
+            if (nd.kind != NodeKind::Product || !nd.is_array) return kInvalidNode;
+            const uint64_t uidx = static_cast<uint64_t>(idx);
+            if (uidx >= nd.children.size()) return kInvalidNode;
+            return nd.children[static_cast<size_t>(uidx)];
+        }
+
+        uint32_t step_derived_to_base(uint32_t cur_node, const CastExpr* cast) const {
+            if (!cast || cur_node >= nodes.size()) return kInvalidNode;
+            llvm::SmallVector<const CXXBaseSpecifier*, 8> path(cast->path_begin(),
+                                                               cast->path_end());
+            if (path.empty()) return cur_node;
+            int last_virt = -1;
+            for (int i = 0; i < static_cast<int>(path.size()); ++i) {
+                if (path[i] && path[i]->isVirtual()) {
+                    last_virt = i;
+                }
+            }
+            int start_idx = 0;
+            if (last_virt >= 0) {
+                const CXXRecordDecl* vbase_rd = path[last_virt]->getType()->getAsCXXRecordDecl();
+                if (!vbase_rd) return kInvalidNode;
+                uint32_t comp = cur_node;
+                while (comp != kInvalidNode && !nodes[comp].is_complete_obj) {
+                    comp = nodes[comp].parent;
+                }
+                if (comp == kInvalidNode) return kInvalidNode;
+                cur_node = find_base_child(comp, vbase_rd->getCanonicalDecl(), /*is_virtual=*/true);
+                if (cur_node == kInvalidNode) return kInvalidNode;
+                start_idx = last_virt + 1;
+            }
+            for (int i = start_idx; i < static_cast<int>(path.size()); ++i) {
+                const CXXBaseSpecifier* bs = path[i];
+                if (!bs) return kInvalidNode;
+                const CXXRecordDecl* base_rd = bs->getType()->getAsCXXRecordDecl();
+                if (!base_rd) return kInvalidNode;
+                cur_node = find_base_child(cur_node, base_rd->getCanonicalDecl(),
+                                           /*is_virtual=*/false);
+                if (cur_node == kInvalidNode) return kInvalidNode;
+            }
+            return cur_node;
+        }
+    };
+
+    llvm::SmallVector<ObjectModel, 4> out_param_models;
+    llvm::SmallVector<unsigned, 4> out_param_node_bases;
+    unsigned total_nodes = 0;
     llvm::DenseSet<const Stmt*> cfg_split_ops;
     mutable unsigned default_expr_depth = 0;
 
@@ -2684,15 +2807,18 @@ class OutParamAnalyzer {
             return res;
         }
 
-        CondOutFact lifted_with(const llvm::BitVector& init_mask) const {
+        CondOutFact lifted_with(const llvm::BitVector& init_mask,
+                                const OutParamAnalyzer& analyzer) const {
             CondOutFact res = *this;
             if (res.can_be_true) {
                 res.on_true |= init_mask;
+                analyzer.propagate_flat_upward(res.on_true);
             } else {
                 res.on_true.reset();
             }
             if (res.can_be_false) {
                 res.on_false |= init_mask;
+                analyzer.propagate_flat_upward(res.on_false);
             } else {
                 res.on_false.reset();
             }
@@ -2707,10 +2833,10 @@ class OutParamAnalyzer {
         bool operator!=(const CondOutFact& o) const { return !(*this == o); }
     };
 
-    static CondOutFact join_cond_facts(const CondOutFact& a,
-                                       const llvm::BitVector& init_a,
-                                       const CondOutFact& b,
-                                       const llvm::BitVector& init_b) {
+    CondOutFact join_cond_facts(const CondOutFact& a,
+                                const llvm::BitVector& init_a,
+                                const CondOutFact& b,
+                                const llvm::BitVector& init_b) const {
         const unsigned n = static_cast<unsigned>(init_a.size());
         CondOutFact res;
         res.can_be_true = a.can_be_true || b.can_be_true;
@@ -2718,15 +2844,19 @@ class OutParamAnalyzer {
         if (a.can_be_true && b.can_be_true) {
             res.on_true = a.on_true;
             res.on_true |= init_a;
+            propagate_flat_upward(res.on_true);
             llvm::BitVector tb = b.on_true;
             tb |= init_b;
+            propagate_flat_upward(tb);
             res.on_true &= tb;
         } else if (a.can_be_true) {
             res.on_true = a.on_true;
             res.on_true |= init_a;
+            propagate_flat_upward(res.on_true);
         } else if (b.can_be_true) {
             res.on_true = b.on_true;
             res.on_true |= init_b;
+            propagate_flat_upward(res.on_true);
         } else {
             res.on_true.resize(n, false);
         }
@@ -2734,15 +2864,19 @@ class OutParamAnalyzer {
         if (a.can_be_false && b.can_be_false) {
             res.on_false = a.on_false;
             res.on_false |= init_a;
+            propagate_flat_upward(res.on_false);
             llvm::BitVector fb = b.on_false;
             fb |= init_b;
+            propagate_flat_upward(fb);
             res.on_false &= fb;
         } else if (a.can_be_false) {
             res.on_false = a.on_false;
             res.on_false |= init_a;
+            propagate_flat_upward(res.on_false);
         } else if (b.can_be_false) {
             res.on_false = b.on_false;
             res.on_false |= init_b;
+            propagate_flat_upward(res.on_false);
         } else {
             res.on_false.resize(n, false);
         }
@@ -2769,6 +2903,16 @@ class OutParamAnalyzer {
         bool is_full(uint64_t limit) const {
             if (limit == 0) return true;
             return intervals.size() == 1 && intervals[0].lo == 0 && intervals[0].hi >= limit;
+        }
+
+        bool covers_range(uint64_t lo, uint64_t hi) const {
+            if (lo >= hi) return true;
+            for (const ByteInterval& iv : intervals) {
+                if (iv.hi <= lo) continue;
+                if (iv.lo > lo) return false;
+                return iv.hi >= hi;
+            }
+            return false;
         }
 
         bool add_range(uint64_t lo, uint64_t hi, uint64_t limit) {
@@ -2825,14 +2969,20 @@ class OutParamAnalyzer {
 
     struct AliasTarget {
         unsigned idx = 0;
+        // Subobject node in out_param_models[idx], or ObjectModel::kInvalidNode when not a
+        // typed subobject (e.g., pointer-arithmetic shifted raw byte pointer or bitcast).
+        uint32_t node = ObjectModel::kInvalidNode;
         // Exact non-negative byte offset from the start of out_params[idx], if known.
         std::optional<uint64_t> byte_offset;
-        // True iff valid for whole-object/subobject lvalue writes and non-memop pointer calls.
-        // False for pointer-arithmetic shifted aliases (valid only for memop byte coverage).
-        bool lvalue_alias = true;
+        // True iff this pointer is a decayed array pointer pointing to element 0 of `node`
+        // (an array node, e.g., from `int arr[4]` param or `CK_ArrayToPointerDecay`).
+        bool is_decayed_array_ptr = false;
+
+        bool has_subobject() const { return node != ObjectModel::kInvalidNode; }
 
         bool operator==(const AliasTarget& o) const {
-            return idx == o.idx && byte_offset == o.byte_offset && lvalue_alias == o.lvalue_alias;
+            return idx == o.idx && node == o.node && byte_offset == o.byte_offset &&
+                   is_decayed_array_ptr == o.is_decayed_array_ptr;
         }
         bool operator!=(const AliasTarget& o) const { return !(*this == o); }
     };
@@ -2844,6 +2994,8 @@ class OutParamAnalyzer {
         llvm::SmallVector<OutInitState, 4> out_params;
         // Must-covered byte ranges per out-param when out_params[i] != OutInitState::Init.
         llvm::SmallVector<ByteCoverage, 4> byte_coverage;
+        // Must-initialized subobject nodes per out-param when out_params[i] != OutInitState::Init.
+        llvm::SmallVector<llvm::BitVector, 4> node_init;
         // Must-alias map: canonical VarDecl -> out-param alias target + byte offset.
         // Includes the out-parameters themselves so pointer rebinding invalidates them.
         llvm::DenseMap<const VarDecl*, AliasTarget> aliases;
@@ -2858,141 +3010,249 @@ class OutParamAnalyzer {
         llvm::DenseMap<const VarDecl*, CondOutFact> bool_guards;
         llvm::DenseSet<const VarDecl*> escaped_bool_vars;
         llvm::DenseMap<const Expr*, CondOutFact> expr_guards;
-
-        llvm::BitVector init_mask() const {
-            llvm::BitVector mask(static_cast<unsigned>(out_params.size()), false);
-            for (unsigned i = 0; i < out_params.size(); ++i) {
-                if (out_params[i] == OutInitState::Init) mask.set(i);
-            }
-            return mask;
-        }
-
-        bool join_from(const CfgState& other) {
-            if (!other.visited) return false;
-            if (!visited) {
-                *this = other;
-                terminated = false;
-                terminated_by_throw = false;
-                return true;
-            }
-            bool changed = false;
-            const llvm::BitVector init_a = init_mask();
-            const llvm::BitVector init_b = other.init_mask();
-            const unsigned n = static_cast<unsigned>(out_params.size());
-
-            for (size_t i = 0; i < out_params.size(); ++i) {
-                const OutInitState prev_init = out_params[i];
-                const OutInitState next_init = join_out_init(out_params[i], other.out_params[i]);
-                ByteCoverage next_cov;
-                if (next_init == OutInitState::Init) {
-                    // Both paths fully initialized; OutInitState::Init subsumes byte_coverage.
-                } else if (prev_init == OutInitState::Init) {
-                    next_cov = other.byte_coverage[i];
-                } else if (other.out_params[i] == OutInitState::Init) {
-                    next_cov = byte_coverage[i];
-                } else {
-                    next_cov = ByteCoverage::intersect(byte_coverage[i], other.byte_coverage[i]);
-                }
-                if (next_init != out_params[i]) {
-                    out_params[i] = next_init;
-                    changed = true;
-                }
-                if (next_cov != byte_coverage[i]) {
-                    byte_coverage[i] = std::move(next_cov);
-                    changed = true;
-                }
-            }
-            for (const VarDecl* vd : other.escaped_ptr_vars) {
-                if (escaped_ptr_vars.insert(vd).second) {
-                    changed = true;
-                }
-            }
-            llvm::SmallVector<const VarDecl*, 4> drop_aliases;
-            for (const auto& entry : aliases) {
-                const auto oit = other.aliases.find(entry.first);
-                if (escaped_ptr_vars.count(entry.first) || oit == other.aliases.end() ||
-                    oit->second != entry.second) {
-                    drop_aliases.push_back(entry.first);
-                }
-            }
-            for (const VarDecl* vd : drop_aliases) {
-                aliases.erase(vd);
-                changed = true;
-            }
-            llvm::SmallVector<const UnaryOperator*, 4> drop_postfix_aliases;
-            for (const auto& entry : postfix_expr_aliases) {
-                const auto oit = other.postfix_expr_aliases.find(entry.first);
-                if (oit == other.postfix_expr_aliases.end() || oit->second != entry.second) {
-                    drop_postfix_aliases.push_back(entry.first);
-                }
-            }
-            for (const UnaryOperator* uo : drop_postfix_aliases) {
-                postfix_expr_aliases.erase(uo);
-                changed = true;
-            }
-
-            for (const VarDecl* vd : other.escaped_bool_vars) {
-                if (escaped_bool_vars.insert(vd).second) {
-                    changed = true;
-                }
-            }
-
-            llvm::SmallVector<const VarDecl*, 8> bool_keys;
-            bool_keys.reserve(bool_guards.size() + other.bool_guards.size());
-            for (const auto& entry : bool_guards) bool_keys.push_back(entry.first);
-            for (const auto& entry : other.bool_guards) {
-                if (!bool_guards.count(entry.first)) bool_keys.push_back(entry.first);
-            }
-            for (const VarDecl* vd : bool_keys) {
-                if (escaped_bool_vars.count(vd)) {
-                    if (bool_guards.erase(vd)) changed = true;
-                    continue;
-                }
-                const auto it_a = bool_guards.find(vd);
-                const auto it_b = other.bool_guards.find(vd);
-                const CondOutFact fa =
-                    (it_a != bool_guards.end()) ? it_a->second : CondOutFact::top(n);
-                const CondOutFact fb =
-                    (it_b != other.bool_guards.end()) ? it_b->second : CondOutFact::top(n);
-                CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
-                if (merged.is_top()) {
-                    if (it_a != bool_guards.end()) {
-                        bool_guards.erase(it_a);
-                        changed = true;
-                    }
-                } else if (it_a == bool_guards.end() || it_a->second != merged) {
-                    bool_guards[vd] = std::move(merged);
-                    changed = true;
-                }
-            }
-
-            llvm::SmallVector<const Expr*, 8> expr_keys;
-            expr_keys.reserve(expr_guards.size() + other.expr_guards.size());
-            for (const auto& entry : expr_guards) expr_keys.push_back(entry.first);
-            for (const auto& entry : other.expr_guards) {
-                if (!expr_guards.count(entry.first)) expr_keys.push_back(entry.first);
-            }
-            for (const Expr* ex : expr_keys) {
-                const auto it_a = expr_guards.find(ex);
-                const auto it_b = other.expr_guards.find(ex);
-                const CondOutFact fa =
-                    (it_a != expr_guards.end()) ? it_a->second : CondOutFact::top(n);
-                const CondOutFact fb =
-                    (it_b != other.expr_guards.end()) ? it_b->second : CondOutFact::top(n);
-                CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
-                if (merged.is_top()) {
-                    if (it_a != expr_guards.end()) {
-                        expr_guards.erase(it_a);
-                        changed = true;
-                    }
-                } else if (it_a == expr_guards.end() || it_a->second != merged) {
-                    expr_guards[ex] = std::move(merged);
-                    changed = true;
-                }
-            }
-            return changed;
-        }
     };
+
+    static void propagate_node_init_upward(const ObjectModel& model, llvm::BitVector& cov) {
+        const uint32_t n = static_cast<uint32_t>(model.nodes.size());
+        if (cov.size() < n) return;
+        for (uint32_t i = n; i > 0; --i) {
+            const uint32_t u = i - 1;
+            if (cov.test(u)) continue;
+            const ObjectModel::Node& nd = model.nodes[u];
+            if (nd.kind == ObjectModel::NodeKind::Product && !nd.children.empty()) {
+                bool all = true;
+                for (uint32_t c : nd.children) {
+                    if (!cov.test(c)) {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all) cov.set(u);
+            } else if (nd.kind == ObjectModel::NodeKind::Union && !nd.children.empty()) {
+                for (uint32_t c : nd.children) {
+                    if (cov.test(c)) {
+                        cov.set(u);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    void propagate_flat_upward(llvm::BitVector& flat) const {
+        if (flat.size() < total_nodes) return;
+        for (unsigned pi = 0; pi < out_params.size(); ++pi) {
+            const ObjectModel& model = out_param_models[pi];
+            const unsigned base = out_param_node_bases[pi];
+            const uint32_t n = static_cast<uint32_t>(model.nodes.size());
+            for (uint32_t i = n; i > 0; --i) {
+                const uint32_t u = i - 1;
+                if (flat.test(base + u)) continue;
+                const ObjectModel::Node& nd = model.nodes[u];
+                if (nd.kind == ObjectModel::NodeKind::Product && !nd.children.empty()) {
+                    bool all = true;
+                    for (uint32_t c : nd.children) {
+                        if (!flat.test(base + c)) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if (all) flat.set(base + u);
+                } else if (nd.kind == ObjectModel::NodeKind::Union && !nd.children.empty()) {
+                    for (uint32_t c : nd.children) {
+                        if (flat.test(base + c)) {
+                            flat.set(base + u);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void set_subtree_in_flat_mask(llvm::BitVector& flat, unsigned idx, uint32_t node) const {
+        if (idx >= out_param_models.size()) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (node >= model.nodes.size()) return;
+        const unsigned base = out_param_node_bases[idx];
+        for (uint32_t u = node; u < model.nodes[node].subtree_end; ++u) {
+            flat.set(base + u);
+        }
+        const ObjectModel::Node& target_nd = model.nodes[node];
+        if (!target_nd.is_complete_obj && target_nd.record_decl) {
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(target_nd.record_decl);
+                cxx && cxx->getNumVBases() > 0) {
+                uint32_t comp = target_nd.parent;
+                while (comp != ObjectModel::kInvalidNode && !model.nodes[comp].is_complete_obj) {
+                    comp = model.nodes[comp].parent;
+                }
+                if (comp != ObjectModel::kInvalidNode) {
+                    for (const CXXBaseSpecifier& vb : cxx->vbases()) {
+                        if (const CXXRecordDecl* vrd = vb.getType()->getAsCXXRecordDecl()) {
+                            const uint32_t vnode = model.find_base_child(
+                                comp, vrd->getCanonicalDecl(), /*is_virtual=*/true);
+                            if (vnode != ObjectModel::kInvalidNode) {
+                                for (uint32_t u = vnode; u < model.nodes[vnode].subtree_end; ++u) {
+                                    flat.set(base + u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    llvm::BitVector build_init_mask(const CfgState& state) const {
+        llvm::BitVector mask(total_nodes, false);
+        for (unsigned i = 0; i < out_params.size(); ++i) {
+            const unsigned base = out_param_node_bases[i];
+            const unsigned count = static_cast<unsigned>(out_param_models[i].nodes.size());
+            if (state.out_params[i] == OutInitState::Init) {
+                mask.set(base, base + count);
+            } else if (i < state.node_init.size()) {
+                for (unsigned u : state.node_init[i].set_bits()) {
+                    if (u < count) mask.set(base + u);
+                }
+            }
+        }
+        return mask;
+    }
+
+    bool join_cfg_state(CfgState& dst, const CfgState& other) const {
+        if (!other.visited) return false;
+        if (!dst.visited) {
+            dst = other;
+            dst.terminated = false;
+            dst.terminated_by_throw = false;
+            return true;
+        }
+        bool changed = false;
+        const llvm::BitVector init_a = build_init_mask(dst);
+        const llvm::BitVector init_b = build_init_mask(other);
+        const unsigned n = total_nodes;
+
+        for (size_t i = 0; i < dst.out_params.size(); ++i) {
+            const OutInitState prev_init = dst.out_params[i];
+            const OutInitState next_init = join_out_init(dst.out_params[i], other.out_params[i]);
+            ByteCoverage next_cov;
+            llvm::BitVector next_nodes(out_param_models[i].nodes.size(), false);
+            if (next_init == OutInitState::Init) {
+                // Both paths fully initialized; OutInitState::Init subsumes coverage.
+            } else if (prev_init == OutInitState::Init) {
+                next_cov = other.byte_coverage[i];
+                next_nodes = other.node_init[i];
+            } else if (other.out_params[i] == OutInitState::Init) {
+                next_cov = dst.byte_coverage[i];
+                next_nodes = dst.node_init[i];
+            } else {
+                next_cov = ByteCoverage::intersect(dst.byte_coverage[i], other.byte_coverage[i]);
+                next_nodes = dst.node_init[i];
+                next_nodes &= other.node_init[i];
+            }
+            if (next_init != dst.out_params[i]) {
+                dst.out_params[i] = next_init;
+                changed = true;
+            }
+            if (next_cov != dst.byte_coverage[i]) {
+                dst.byte_coverage[i] = std::move(next_cov);
+                changed = true;
+            }
+            if (next_nodes != dst.node_init[i]) {
+                dst.node_init[i] = std::move(next_nodes);
+                changed = true;
+            }
+        }
+        for (const VarDecl* vd : other.escaped_ptr_vars) {
+            if (dst.escaped_ptr_vars.insert(vd).second) {
+                changed = true;
+            }
+        }
+        llvm::SmallVector<const VarDecl*, 4> drop_aliases;
+        for (const auto& entry : dst.aliases) {
+            const auto oit = other.aliases.find(entry.first);
+            if (dst.escaped_ptr_vars.count(entry.first) || oit == other.aliases.end() ||
+                oit->second != entry.second) {
+                drop_aliases.push_back(entry.first);
+            }
+        }
+        for (const VarDecl* vd : drop_aliases) {
+            dst.aliases.erase(vd);
+            changed = true;
+        }
+        llvm::SmallVector<const UnaryOperator*, 4> drop_postfix_aliases;
+        for (const auto& entry : dst.postfix_expr_aliases) {
+            const auto oit = other.postfix_expr_aliases.find(entry.first);
+            if (oit == other.postfix_expr_aliases.end() || oit->second != entry.second) {
+                drop_postfix_aliases.push_back(entry.first);
+            }
+        }
+        for (const UnaryOperator* uo : drop_postfix_aliases) {
+            dst.postfix_expr_aliases.erase(uo);
+            changed = true;
+        }
+
+        for (const VarDecl* vd : other.escaped_bool_vars) {
+            if (dst.escaped_bool_vars.insert(vd).second) {
+                changed = true;
+            }
+        }
+
+        llvm::SmallVector<const VarDecl*, 8> bool_keys;
+        bool_keys.reserve(dst.bool_guards.size() + other.bool_guards.size());
+        for (const auto& entry : dst.bool_guards) bool_keys.push_back(entry.first);
+        for (const auto& entry : other.bool_guards) {
+            if (!dst.bool_guards.count(entry.first)) bool_keys.push_back(entry.first);
+        }
+        for (const VarDecl* vd : bool_keys) {
+            if (dst.escaped_bool_vars.count(vd)) {
+                if (dst.bool_guards.erase(vd)) changed = true;
+                continue;
+            }
+            const auto it_a = dst.bool_guards.find(vd);
+            const auto it_b = other.bool_guards.find(vd);
+            const CondOutFact fa =
+                (it_a != dst.bool_guards.end()) ? it_a->second : CondOutFact::top(n);
+            const CondOutFact fb =
+                (it_b != other.bool_guards.end()) ? it_b->second : CondOutFact::top(n);
+            CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
+            if (merged.is_top()) {
+                if (it_a != dst.bool_guards.end()) {
+                    dst.bool_guards.erase(it_a);
+                    changed = true;
+                }
+            } else if (it_a == dst.bool_guards.end() || it_a->second != merged) {
+                dst.bool_guards[vd] = std::move(merged);
+                changed = true;
+            }
+        }
+
+        llvm::SmallVector<const Expr*, 8> expr_keys;
+        expr_keys.reserve(dst.expr_guards.size() + other.expr_guards.size());
+        for (const auto& entry : dst.expr_guards) expr_keys.push_back(entry.first);
+        for (const auto& entry : other.expr_guards) {
+            if (!dst.expr_guards.count(entry.first)) expr_keys.push_back(entry.first);
+        }
+        for (const Expr* ex : expr_keys) {
+            const auto it_a = dst.expr_guards.find(ex);
+            const auto it_b = other.expr_guards.find(ex);
+            const CondOutFact fa =
+                (it_a != dst.expr_guards.end()) ? it_a->second : CondOutFact::top(n);
+            const CondOutFact fb =
+                (it_b != other.expr_guards.end()) ? it_b->second : CondOutFact::top(n);
+            CondOutFact merged = join_cond_facts(fa, init_a, fb, init_b);
+            if (merged.is_top()) {
+                if (it_a != dst.expr_guards.end()) {
+                    dst.expr_guards.erase(it_a);
+                    changed = true;
+                }
+            } else if (it_a == dst.expr_guards.end() || it_a->second != merged) {
+                dst.expr_guards[ex] = std::move(merged);
+                changed = true;
+            }
+        }
+        return changed;
+    }
 
     static const Expr* strip_lvalue_wrappers(const Expr* e) {
         while (e) {
@@ -3070,31 +3330,628 @@ class OutParamAnalyzer {
         return static_cast<uint64_t>(sz.getQuantity());
     }
 
-    std::optional<uint64_t> compute_out_param_byte_size(const ParmVarDecl* param) const {
-        if (!param) return std::nullopt;
+    QualType get_out_param_target_type(const ParmVarDecl* param) const {
+        if (!param) return QualType();
         const QualType pt = param->getType();
-        if (pt.isNull()) return std::nullopt;
-        QualType target_ty;
+        if (pt.isNull()) return QualType();
         if (const auto* dt = pt->getAs<DecayedType>()) {
             const QualType orig = dt->getOriginalType();
             if (!orig.isNull() && orig->isConstantArrayType()) {
-                target_ty = orig;
-            } else {
-                const QualType decayed = dt->getDecayedType().getCanonicalType();
-                if (!decayed->isPointerType()) return std::nullopt;
-                target_ty = decayed->getPointeeType();
+                return orig;
             }
-        } else {
-            const QualType can = pt.getCanonicalType();
-            if (can->isReferenceType()) {
-                target_ty = can.getNonReferenceType();
-            } else if (can->isPointerType()) {
-                target_ty = can->getPointeeType();
-            } else {
-                return std::nullopt;
+            const QualType decayed = dt->getDecayedType().getCanonicalType();
+            if (!decayed->isPointerType()) return QualType();
+            return decayed->getPointeeType();
+        }
+        const QualType can = pt.getCanonicalType();
+        if (can->isReferenceType()) {
+            return can.getNonReferenceType();
+        }
+        if (can->isPointerType()) {
+            return can->getPointeeType();
+        }
+        return QualType();
+    }
+
+    bool decompose_std_array_for_out_param(QualType qt,
+                                           QualType& elem_ty,
+                                           uint64_t& count) const {
+        if (qt.isNull() || qt->isDependentType() || qt->isIncompleteType()) return false;
+        qt = qt.getCanonicalType().getUnqualifiedType();
+        const auto* rd = qt->getAsCXXRecordDecl();
+        if (!rd) return false;
+        const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+        if (!ctsd || !ctsd->isInStdNamespace() || !ctsd->getIdentifier() ||
+            ctsd->getName() != "array") {
+            return false;
+        }
+        const TemplateArgumentList& targs = ctsd->getTemplateArgs();
+        if (targs.size() < 2) return false;
+        if (targs[0].getKind() != TemplateArgument::Type ||
+            targs[1].getKind() != TemplateArgument::Integral) {
+            return false;
+        }
+        const llvm::APSInt n_val = targs[1].getAsIntegral();
+        if (n_val.isNegative() || n_val.getActiveBits() > 64) return false;
+        const uint64_t n = n_val.getZExtValue();
+        const QualType et = targs[0].getAsType().getCanonicalType();
+        if (et.isNull() || et->isIncompleteType() || et->isDependentType()) return false;
+        if (n == 0) {
+            elem_ty = et;
+            count = 0;
+            return true;
+        }
+        const auto arr_bytes = get_pointee_byte_size(qt);
+        const auto elem_bytes = get_pointee_byte_size(et);
+        if (!arr_bytes || !elem_bytes || *elem_bytes == 0 ||
+            n > std::numeric_limits<uint64_t>::max() / *elem_bytes ||
+            *arr_bytes != n * *elem_bytes) {
+            return false;
+        }
+        elem_ty = et;
+        count = n;
+        return true;
+    }
+
+    bool is_encapsulated_system_record(const RecordDecl* rd) const {
+        if (!rd || rd->isUnion()) return false;
+        const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+        if (!cxx) return false;
+        if (!context.getSourceManager().isInSystemHeader(rd->getLocation())) return false;
+        if (const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(cxx);
+            ctsd && ctsd->isInStdNamespace() && ctsd->getIdentifier() &&
+            ctsd->getName() == "pair") {
+            return false;
+        }
+        for (const FieldDecl* fd : rd->fields()) {
+            if (fd->isUnnamedBitField()) continue;
+            if (fd->getAccess() != AS_public) return true;
+        }
+        for (const CXXBaseSpecifier& bs : cxx->bases()) {
+            if (bs.getAccessSpecifier() != AS_public) {
+                if (const CXXRecordDecl* base_rd = bs.getType()->getAsCXXRecordDecl();
+                    base_rd && base_rd->isCompleteDefinition() && !base_rd->isEmpty()) {
+                    return true;
+                }
             }
         }
-        return get_pointee_byte_size(target_ty);
+        return false;
+    }
+
+    enum class StdArrayAccessorKind : uint8_t {
+        None,
+        Subscript,
+        At,
+        Front,
+        Back,
+        Data,
+        BeginEnd,
+    };
+
+    static StdArrayAccessorKind classify_std_array_accessor(const FunctionDecl* callee) {
+        const auto* md = dyn_cast_or_null<CXXMethodDecl>(callee);
+        if (!md || !md->isInstance()) return StdArrayAccessorKind::None;
+        const auto* ctsd = dyn_cast_or_null<ClassTemplateSpecializationDecl>(md->getParent());
+        if (!ctsd || !ctsd->isInStdNamespace() || !ctsd->getIdentifier() ||
+            ctsd->getName() != "array") {
+            return StdArrayAccessorKind::None;
+        }
+        if (md->getOverloadedOperator() == OO_Subscript) {
+            return StdArrayAccessorKind::Subscript;
+        }
+        if (const IdentifierInfo* id = md->getIdentifier()) {
+            const llvm::StringRef name = id->getName();
+            if (name == "at") return StdArrayAccessorKind::At;
+            if (name == "front") return StdArrayAccessorKind::Front;
+            if (name == "back") return StdArrayAccessorKind::Back;
+            if (name == "data") return StdArrayAccessorKind::Data;
+            if (name == "begin" || name == "end" || name == "rbegin" || name == "rend" ||
+                name == "cbegin" || name == "cend" || name == "crbegin" || name == "crend") {
+                return StdArrayAccessorKind::BeginEnd;
+            }
+        }
+        return StdArrayAccessorKind::None;
+    }
+
+    static bool is_std_get_on_pair_or_array(const FunctionDecl* callee,
+                                            const Expr* arg0,
+                                            uint64_t& index_out,
+                                            bool& is_array_out) {
+        if (!callee || !arg0 || !callee->isInStdNamespace() || !callee->getIdentifier() ||
+            callee->getName() != "get") {
+            return false;
+        }
+        const TemplateArgumentList* targs = callee->getTemplateSpecializationArgs();
+        if (!targs || targs->size() < 1 || targs->get(0).getKind() != TemplateArgument::Integral) {
+            return false;
+        }
+        const llvm::APSInt iv = targs->get(0).getAsIntegral();
+        if (iv.isNegative() || iv.getActiveBits() > 64) return false;
+        const QualType at = arg0->getType().getNonReferenceType().getCanonicalType().getUnqualifiedType();
+        const auto* ctsd = dyn_cast_or_null<ClassTemplateSpecializationDecl>(at->getAsCXXRecordDecl());
+        if (!ctsd || !ctsd->isInStdNamespace() || !ctsd->getIdentifier()) return false;
+        const llvm::StringRef cname = ctsd->getName();
+        if (cname == "array") {
+            is_array_out = true;
+        } else if (cname == "pair") {
+            is_array_out = false;
+        } else {
+            return false;
+        }
+        index_out = iv.getZExtValue();
+        return true;
+    }
+
+    ObjectModel build_object_model(QualType target_ty) const {
+        ObjectModel model;
+        if (target_ty.isNull()) {
+            ObjectModel::Node root;
+            root.kind = ObjectModel::NodeKind::Leaf;
+            root.subtree_end = 1;
+            root.is_complete_obj = true;
+            model.nodes.push_back(std::move(root));
+            return model;
+        }
+        const QualType can = target_ty.getCanonicalType().getUnqualifiedType();
+        if (can->isVoidType()) {
+            model.is_void_pointee = true;
+        }
+        if (const auto* ctsd =
+                dyn_cast_or_null<ClassTemplateSpecializationDecl>(can->getAsCXXRecordDecl());
+            ctsd && ctsd->isInStdNamespace() && ctsd->getIdentifier() &&
+            ctsd->getName() == "array") {
+            const TemplateArgumentList& targs = ctsd->getTemplateArgs();
+            if (targs.size() >= 2 && targs[1].getKind() == TemplateArgument::Integral &&
+                targs[1].getAsIntegral() == 0) {
+                model.is_vacuously_init = true;
+                ObjectModel::Node dummy;
+                dummy.kind = ObjectModel::NodeKind::Leaf;
+                dummy.bit_offset = uint64_t{0};
+                dummy.bit_size = 0;
+                dummy.is_complete_obj = true;
+                dummy.subtree_end = 1;
+                model.nodes.push_back(std::move(dummy));
+                return model;
+            }
+        }
+        if (can->isDependentType() || can->isVoidType() || can->isIncompleteType() ||
+            can->isFunctionType() || !can->isConstantSizeType()) {
+            ObjectModel::Node root;
+            root.kind = ObjectModel::NodeKind::Leaf;
+            root.bit_offset = uint64_t{0};
+            root.bit_size = 0;
+            root.subtree_end = 1;
+            root.is_complete_obj = true;
+            model.nodes.push_back(std::move(root));
+            return model;
+        }
+
+        auto add_bits = [](std::optional<uint64_t> base,
+                           uint64_t delta) -> std::optional<uint64_t> {
+            if (!base) return std::nullopt;
+            if (delta > std::numeric_limits<uint64_t>::max() - *base) return std::nullopt;
+            return *base + delta;
+        };
+
+        std::function<uint32_t(QualType, std::optional<uint64_t>, bool, bool, uint32_t, uint32_t,
+                               unsigned)>
+            build_node = [&](QualType qt,
+                             std::optional<uint64_t> base_bit,
+                             bool is_complete_obj,
+                             bool is_no_unique_address,
+                             uint32_t parent,
+                             uint32_t nearest_union,
+                             unsigned depth) -> uint32_t {
+            if (model.nodes.size() >= ObjectModel::kMaxNodes) {
+                return ObjectModel::kInvalidNode;
+            }
+            if (qt.isNull()) return ObjectModel::kInvalidNode;
+            qt = qt.getCanonicalType().getUnqualifiedType();
+            if (qt->isDependentType() || qt->isIncompleteType() || !qt->isConstantSizeType()) {
+                const uint32_t u = static_cast<uint32_t>(model.nodes.size());
+                ObjectModel::Node nd;
+                nd.kind = ObjectModel::NodeKind::Leaf;
+                nd.parent = parent;
+                nd.nearest_union = nearest_union;
+                nd.bit_offset = base_bit;
+                nd.bit_size = 0;
+                nd.is_complete_obj = is_complete_obj;
+                nd.subtree_end = u + 1;
+                model.nodes.push_back(std::move(nd));
+                return u;
+            }
+
+            const uint64_t total_bits = context.getTypeSize(qt);
+
+            // 1. Constant-size array or std::array<T, N>
+            QualType arr_elem_ty;
+            uint64_t arr_count = 0;
+            bool is_std_arr = false;
+            bool is_arr = false;
+            if (const auto* cat = context.getAsConstantArrayType(qt)) {
+                arr_elem_ty = cat->getElementType();
+                arr_count = cat->getZExtSize();
+                is_arr = true;
+            } else if (decompose_std_array_for_out_param(qt, arr_elem_ty, arr_count)) {
+                is_std_arr = true;
+                is_arr = true;
+            }
+            if (is_arr) {
+                if (arr_count == 0) {
+                    return ObjectModel::kEmptyNode;
+                }
+                const auto elem_bytes_opt = get_pointee_byte_size(arr_elem_ty);
+                const uint64_t elem_bytes = elem_bytes_opt ? *elem_bytes_opt : 0;
+                const uint64_t elem_bits = context.getTypeSize(arr_elem_ty);
+                const uint32_t u = static_cast<uint32_t>(model.nodes.size());
+                ObjectModel::Node nd;
+                nd.kind = ObjectModel::NodeKind::Product;
+                nd.parent = parent;
+                nd.nearest_union = nearest_union;
+                nd.bit_offset = base_bit;
+                nd.bit_size = total_bits;
+                nd.is_complete_obj = is_complete_obj;
+                nd.is_array = true;
+                nd.is_std_array = is_std_arr;
+                nd.array_len = arr_count;
+                nd.elem_byte_size = elem_bytes;
+                if (is_std_arr) {
+                    if (const RecordDecl* rd = qt->getAsRecordDecl()) {
+                        nd.record_decl = cast<RecordDecl>(rd->getCanonicalDecl());
+                    }
+                }
+                model.nodes.push_back(std::move(nd));
+
+                if (depth > 16 || arr_count > ObjectModel::kMaxExpandedArrayLen) {
+                    // Check if element type is vacuously empty via a quick probe.
+                    const size_t probe_saved = model.nodes.size();
+                    const uint32_t probe =
+                        build_node(arr_elem_ty, base_bit, /*is_complete_obj=*/true,
+                                   /*is_no_unique_address=*/false, u, nearest_union, depth + 1);
+                    model.nodes.resize(probe_saved);
+                    if (probe == ObjectModel::kEmptyNode) {
+                        model.nodes.resize(u);
+                        return ObjectModel::kEmptyNode;
+                    }
+                    model.nodes[u].kind = ObjectModel::NodeKind::Leaf;
+                    model.nodes[u].children.clear();
+                    model.nodes[u].subtree_end = u + 1;
+                    return u;
+                }
+
+                bool overflow = false;
+                for (uint64_t k = 0; k < arr_count; ++k) {
+                    std::optional<uint64_t> elem_off;
+                    if (base_bit && elem_bits > 0 &&
+                        k <= std::numeric_limits<uint64_t>::max() / elem_bits) {
+                        elem_off = add_bits(base_bit, k * elem_bits);
+                    }
+                    const uint32_t c =
+                        build_node(arr_elem_ty, elem_off, /*is_complete_obj=*/true,
+                                   /*is_no_unique_address=*/false, u, nearest_union, depth + 1);
+                    if (k == 0 && c == ObjectModel::kEmptyNode) {
+                        model.nodes.resize(u);
+                        return ObjectModel::kEmptyNode;
+                    }
+                    if (c == ObjectModel::kInvalidNode) {
+                        overflow = true;
+                        break;
+                    }
+                    model.nodes[c].array_index = k;
+                    model.nodes[u].children.push_back(c);
+                }
+                if (overflow) {
+                    model.nodes.resize(u + 1);
+                    model.nodes[u].kind = ObjectModel::NodeKind::Leaf;
+                    model.nodes[u].children.clear();
+                    model.nodes[u].subtree_end = u + 1;
+                    return u;
+                }
+                model.nodes[u].subtree_end = static_cast<uint32_t>(model.nodes.size());
+                return u;
+            }
+
+            // 2. Record (struct / class / union)
+            if (const RecordDecl* rd = qt->getAsRecordDecl()) {
+                rd = rd->getDefinition();
+                if (!rd || !rd->isCompleteDefinition() || rd->isInvalidDecl() ||
+                    rd->isDependentContext() || depth > 16 || is_encapsulated_system_record(rd)) {
+                    const uint32_t u = static_cast<uint32_t>(model.nodes.size());
+                    ObjectModel::Node nd;
+                    nd.kind = ObjectModel::NodeKind::Leaf;
+                    nd.parent = parent;
+                    nd.nearest_union = nearest_union;
+                    nd.bit_offset = base_bit;
+                    uint64_t obj_bits = total_bits;
+                    if (rd && rd->isCompleteDefinition() && !rd->isInvalidDecl() &&
+                        !rd->isDependentContext()) {
+                        const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+                        if (const auto* cxx = dyn_cast<CXXRecordDecl>(rd)) {
+                            if (!is_complete_obj) {
+                                obj_bits =
+                                    static_cast<uint64_t>(context.toBits(layout.getNonVirtualSize()));
+                            } else if (is_no_unique_address) {
+                                obj_bits =
+                                    static_cast<uint64_t>(context.toBits(layout.getDataSize()));
+                            }
+                        }
+                        nd.record_decl = cast<RecordDecl>(rd->getCanonicalDecl());
+                    }
+                    nd.bit_size = obj_bits;
+                    nd.is_complete_obj = is_complete_obj;
+                    nd.subtree_end = u + 1;
+                    model.nodes.push_back(std::move(nd));
+                    return u;
+                }
+
+                const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+                const auto* cxx = dyn_cast<CXXRecordDecl>(rd);
+                uint64_t obj_bits = total_bits;
+                if (cxx) {
+                    if (!is_complete_obj) {
+                        obj_bits =
+                            static_cast<uint64_t>(context.toBits(layout.getNonVirtualSize()));
+                    } else if (is_no_unique_address) {
+                        obj_bits = static_cast<uint64_t>(context.toBits(layout.getDataSize()));
+                    }
+                }
+
+                const uint32_t u = static_cast<uint32_t>(model.nodes.size());
+                ObjectModel::Node nd;
+                nd.kind = rd->isUnion() ? ObjectModel::NodeKind::Union
+                                        : ObjectModel::NodeKind::Product;
+                nd.parent = parent;
+                nd.nearest_union = nearest_union;
+                nd.bit_offset = base_bit;
+                nd.bit_size = obj_bits;
+                nd.record_decl = cast<RecordDecl>(rd->getCanonicalDecl());
+                nd.is_complete_obj = is_complete_obj;
+                model.nodes.push_back(std::move(nd));
+
+                bool overflow = false;
+                if (rd->isUnion()) {
+                    for (const FieldDecl* fd : rd->fields()) {
+                        if (fd->isUnnamedBitField()) continue;
+                        const uint64_t foff_rel = layout.getFieldOffset(fd->getFieldIndex());
+                        const std::optional<uint64_t> foff = add_bits(base_bit, foff_rel);
+                        if (fd->isBitField()) {
+                            const uint64_t bw = fd->getBitWidthValue();
+                            if (bw == 0) continue;
+                            if (model.nodes.size() >= ObjectModel::kMaxNodes) {
+                                overflow = true;
+                                break;
+                            }
+                            const uint32_t c = static_cast<uint32_t>(model.nodes.size());
+                            ObjectModel::Node bf;
+                            bf.kind = ObjectModel::NodeKind::Leaf;
+                            bf.parent = u;
+                            bf.nearest_union = u;
+                            bf.bit_offset = foff;
+                            bf.bit_size = bw;
+                            bf.field_decl = fd->getCanonicalDecl();
+                            bf.is_complete_obj = true;
+                            bf.subtree_end = c + 1;
+                            model.nodes.push_back(std::move(bf));
+                            model.nodes[u].children.push_back(c);
+                            continue;
+                        }
+                        if (fd->getType()->isReferenceType()) continue;
+                        const uint32_t c = build_node(
+                            fd->getType(), foff, /*is_complete_obj=*/true,
+                            fd->hasAttr<NoUniqueAddressAttr>(), u, /*nearest_union=*/u, depth + 1);
+                        if (c == ObjectModel::kInvalidNode) {
+                            overflow = true;
+                            break;
+                        }
+                        if (c == ObjectModel::kEmptyNode) {
+                            // Inside a union, an empty member is still selectable/activatable
+                            // (writing `u.empty = {}` activates it, while writing nothing warns).
+                            if (model.nodes.size() >= ObjectModel::kMaxNodes) {
+                                overflow = true;
+                                break;
+                            }
+                            const uint32_t ec = static_cast<uint32_t>(model.nodes.size());
+                            ObjectModel::Node ef;
+                            ef.kind = ObjectModel::NodeKind::Leaf;
+                            ef.parent = u;
+                            ef.nearest_union = u;
+                            ef.bit_offset = foff;
+                            ef.bit_size =
+                                fd->getType()->isConstantSizeType()
+                                    ? context.getTypeSize(fd->getType())
+                                    : 0;
+                            ef.field_decl = fd->getCanonicalDecl();
+                            ef.is_complete_obj = true;
+                            ef.subtree_end = ec + 1;
+                            model.nodes.push_back(std::move(ef));
+                            model.nodes[u].children.push_back(ec);
+                            continue;
+                        }
+                        model.nodes[c].field_decl = fd->getCanonicalDecl();
+                        model.nodes[u].children.push_back(c);
+                    }
+                } else {
+                    // Non-union struct/class: non-virtual bases, virtual bases (if complete), fields.
+                    if (cxx) {
+                        for (const CXXBaseSpecifier& bs : cxx->bases()) {
+                            if (bs.isVirtual()) continue;
+                            const CXXRecordDecl* base_rd = bs.getType()->getAsCXXRecordDecl();
+                            if (!base_rd) continue;
+                            base_rd = base_rd->getDefinition();
+                            if (!base_rd || !base_rd->isCompleteDefinition() ||
+                                base_rd->isInvalidDecl() || base_rd->isDependentContext()) {
+                                continue;
+                            }
+                            const CharUnits boff = layout.getBaseClassOffset(base_rd);
+                            std::optional<uint64_t> boff_bits;
+                            if (!boff.isNegative()) {
+                                boff_bits = add_bits(base_bit,
+                                                     static_cast<uint64_t>(context.toBits(boff)));
+                            }
+                            const uint32_t c = build_node(
+                                bs.getType(), boff_bits, /*is_complete_obj=*/false,
+                                /*is_no_unique_address=*/false, u, nearest_union, depth + 1);
+                            if (c == ObjectModel::kEmptyNode) continue;
+                            if (c == ObjectModel::kInvalidNode) {
+                                overflow = true;
+                                break;
+                            }
+                            model.nodes[c].base_decl = base_rd->getCanonicalDecl();
+                            model.nodes[c].is_virtual_base = false;
+                            model.nodes[u].children.push_back(c);
+                        }
+                        if (!overflow && is_complete_obj) {
+                            for (const CXXBaseSpecifier& vb : cxx->vbases()) {
+                                const CXXRecordDecl* vbase_rd = vb.getType()->getAsCXXRecordDecl();
+                                if (!vbase_rd) continue;
+                                vbase_rd = vbase_rd->getDefinition();
+                                if (!vbase_rd || !vbase_rd->isCompleteDefinition() ||
+                                    vbase_rd->isInvalidDecl() || vbase_rd->isDependentContext()) {
+                                    continue;
+                                }
+                                // Virtual base offsets are fixed for member subobjects (depth > 0)
+                                // or effectively-final classes; leave unknown for non-final top-level
+                                // pointer/ref params so partial memset cannot guess runtime offsets.
+                                std::optional<uint64_t> vboff_bits;
+                                if (depth > 0 || cxx->isEffectivelyFinal()) {
+                                    const CharUnits vboff = layout.getVBaseClassOffset(vbase_rd);
+                                    if (!vboff.isNegative()) {
+                                        vboff_bits = add_bits(
+                                            base_bit,
+                                            static_cast<uint64_t>(context.toBits(vboff)));
+                                    }
+                                }
+                                const uint32_t c = build_node(
+                                    vb.getType(), vboff_bits, /*is_complete_obj=*/false,
+                                    /*is_no_unique_address=*/false, u, nearest_union, depth + 1);
+                                if (c == ObjectModel::kEmptyNode) continue;
+                                if (c == ObjectModel::kInvalidNode) {
+                                    overflow = true;
+                                    break;
+                                }
+                                model.nodes[c].base_decl = vbase_rd->getCanonicalDecl();
+                                model.nodes[c].is_virtual_base = true;
+                                model.nodes[u].children.push_back(c);
+                            }
+                        }
+                    }
+                    if (!overflow) {
+                        for (const FieldDecl* fd : rd->fields()) {
+                            if (fd->isUnnamedBitField()) continue;
+                            const uint64_t foff_rel = layout.getFieldOffset(fd->getFieldIndex());
+                            const std::optional<uint64_t> foff = add_bits(base_bit, foff_rel);
+                            if (fd->isBitField()) {
+                                const uint64_t bw = fd->getBitWidthValue();
+                                if (bw == 0) continue;
+                                if (model.nodes.size() >= ObjectModel::kMaxNodes) {
+                                    overflow = true;
+                                    break;
+                                }
+                                const uint32_t c = static_cast<uint32_t>(model.nodes.size());
+                                ObjectModel::Node bf;
+                                bf.kind = ObjectModel::NodeKind::Leaf;
+                                bf.parent = u;
+                                bf.nearest_union = nearest_union;
+                                bf.bit_offset = foff;
+                                bf.bit_size = bw;
+                                bf.field_decl = fd->getCanonicalDecl();
+                                bf.is_complete_obj = true;
+                                bf.subtree_end = c + 1;
+                                model.nodes.push_back(std::move(bf));
+                                model.nodes[u].children.push_back(c);
+                                continue;
+                            }
+                            if (fd->getType()->isReferenceType()) {
+                                if (model.nodes.size() >= ObjectModel::kMaxNodes) {
+                                    overflow = true;
+                                    break;
+                                }
+                                const uint32_t c = static_cast<uint32_t>(model.nodes.size());
+                                ObjectModel::Node rf;
+                                rf.kind = ObjectModel::NodeKind::Leaf;
+                                rf.parent = u;
+                                rf.nearest_union = nearest_union;
+                                rf.bit_offset = foff;
+                                rf.bit_size = context.getTypeSize(context.VoidPtrTy);
+                                rf.field_decl = fd->getCanonicalDecl();
+                                rf.is_complete_obj = true;
+                                rf.subtree_end = c + 1;
+                                model.nodes.push_back(std::move(rf));
+                                model.nodes[u].children.push_back(c);
+                                continue;
+                            }
+                            const uint32_t c =
+                                build_node(fd->getType(), foff, /*is_complete_obj=*/true,
+                                           fd->hasAttr<NoUniqueAddressAttr>(), u, nearest_union,
+                                           depth + 1);
+                            if (c == ObjectModel::kEmptyNode) continue;
+                            if (c == ObjectModel::kInvalidNode) {
+                                overflow = true;
+                                break;
+                            }
+                            model.nodes[c].field_decl = fd->getCanonicalDecl();
+                            model.nodes[u].children.push_back(c);
+                        }
+                    }
+                }
+
+                if (overflow) {
+                    model.nodes.resize(u + 1);
+                    model.nodes[u].kind = ObjectModel::NodeKind::Leaf;
+                    model.nodes[u].children.clear();
+                    model.nodes[u].subtree_end = u + 1;
+                    return u;
+                }
+                if (model.nodes[u].children.empty()) {
+                    if (u == 0 && cxx && cxx->isDynamicClass()) {
+                        model.nodes[u].kind = ObjectModel::NodeKind::Leaf;
+                        model.nodes[u].subtree_end = u + 1;
+                        return u;
+                    }
+                    model.nodes.resize(u);
+                    return ObjectModel::kEmptyNode;
+                }
+                model.nodes[u].subtree_end = static_cast<uint32_t>(model.nodes.size());
+                return u;
+            }
+
+            // 3. Scalar / primitive / pointer / enum / vector / complex leaf
+            const uint32_t u = static_cast<uint32_t>(model.nodes.size());
+            ObjectModel::Node nd;
+            nd.kind = ObjectModel::NodeKind::Leaf;
+            nd.parent = parent;
+            nd.nearest_union = nearest_union;
+            nd.bit_offset = base_bit;
+            nd.bit_size = total_bits;
+            nd.is_complete_obj = is_complete_obj;
+            nd.subtree_end = u + 1;
+            model.nodes.push_back(std::move(nd));
+            return u;
+        };
+
+        const uint32_t root = build_node(can, uint64_t{0}, /*is_complete_obj=*/true,
+                                         /*is_no_unique_address=*/false,
+                                         ObjectModel::kInvalidNode, ObjectModel::kInvalidNode,
+                                         /*depth=*/0);
+        if (root == ObjectModel::kEmptyNode) {
+            model.is_vacuously_init = true;
+            ObjectModel::Node dummy;
+            dummy.kind = ObjectModel::NodeKind::Leaf;
+            dummy.bit_offset = uint64_t{0};
+            dummy.bit_size = 0;
+            dummy.is_complete_obj = true;
+            dummy.subtree_end = 1;
+            model.nodes.push_back(std::move(dummy));
+        } else if (root == ObjectModel::kInvalidNode || model.nodes.empty()) {
+            ObjectModel::Node fallback;
+            fallback.kind = ObjectModel::NodeKind::Leaf;
+            fallback.bit_offset = uint64_t{0};
+            fallback.bit_size = context.getTypeSize(can);
+            fallback.is_complete_obj = true;
+            fallback.subtree_end = 1;
+            model.nodes.push_back(std::move(fallback));
+        }
+        return model;
     }
 
     std::optional<int64_t> eval_const_int64(const Expr* e) const {
@@ -3163,6 +4020,72 @@ class OutParamAnalyzer {
         return total_off;
     }
 
+    std::optional<AliasTarget> step_pointer_offset(const AliasTarget& base_loc,
+                                                   int64_t sign,
+                                                   std::optional<int64_t> idx_val,
+                                                   QualType elem_ty) const {
+        if (base_loc.idx >= out_param_models.size()) return std::nullopt;
+        const ObjectModel& model = out_param_models[base_loc.idx];
+        const auto elem_sz = get_pointee_byte_size(elem_ty);
+
+        std::optional<uint64_t> new_off;
+        if (base_loc.byte_offset && idx_val && elem_sz) {
+            new_off = add_scaled_offset(*base_loc.byte_offset, sign, *idx_val, *elem_sz);
+        }
+
+        uint32_t new_node = ObjectModel::kInvalidNode;
+        if (idx_val && base_loc.has_subobject() && base_loc.node < model.nodes.size()) {
+            const __int128 signed_delta =
+                static_cast<__int128>(sign) * static_cast<__int128>(*idx_val);
+            if (signed_delta >= std::numeric_limits<int64_t>::min() &&
+                signed_delta <= std::numeric_limits<int64_t>::max()) {
+                const int64_t delta = static_cast<int64_t>(signed_delta);
+                const ObjectModel::Node& nd = model.nodes[base_loc.node];
+                if (base_loc.is_decayed_array_ptr) {
+                    new_node = model.find_array_element_child(base_loc.node, delta);
+                } else if (delta == 0) {
+                    new_node = base_loc.node;
+                } else if (nd.parent != ObjectModel::kInvalidNode) {
+                    const ObjectModel::Node& pnd = model.nodes[nd.parent];
+                    if (pnd.kind == ObjectModel::NodeKind::Product && pnd.is_array) {
+                        const __int128 target_idx =
+                            static_cast<__int128>(nd.array_index) + static_cast<__int128>(delta);
+                        if (target_idx >= 0 &&
+                            target_idx < static_cast<__int128>(pnd.children.size())) {
+                            new_node = pnd.children[static_cast<size_t>(target_idx)];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (new_node == ObjectModel::kInvalidNode && !new_off) return std::nullopt;
+        return AliasTarget{base_loc.idx, new_node, new_off, /*is_decayed_array_ptr=*/false};
+    }
+
+    std::optional<AliasTarget> step_std_array_element(const AliasTarget& arr_loc,
+                                                      std::optional<int64_t> idx_val) const {
+        if (arr_loc.idx >= out_param_models.size() || !arr_loc.has_subobject()) {
+            return std::nullopt;
+        }
+        const ObjectModel& model = out_param_models[arr_loc.idx];
+        if (arr_loc.node >= model.nodes.size()) return std::nullopt;
+        const ObjectModel::Node& nd = model.nodes[arr_loc.node];
+        if (!nd.is_std_array) return std::nullopt;
+
+        std::optional<uint64_t> new_off;
+        if (arr_loc.byte_offset && idx_val && nd.elem_byte_size > 0) {
+            new_off = add_scaled_offset(*arr_loc.byte_offset, /*sign=*/1, *idx_val,
+                                        nd.elem_byte_size);
+        }
+        uint32_t new_node = ObjectModel::kInvalidNode;
+        if (idx_val) {
+            new_node = model.find_array_element_child(arr_loc.node, *idx_val);
+        }
+        if (new_node == ObjectModel::kInvalidNode && !new_off) return std::nullopt;
+        return AliasTarget{arr_loc.idx, new_node, new_off, /*is_decayed_array_ptr=*/false};
+    }
+
     std::optional<AliasTarget> resolve_out_param_lvalue(const CfgState& state,
                                                         const Expr* expr,
                                                         unsigned depth = 0) const {
@@ -3179,7 +4102,9 @@ class OutParamAnalyzer {
             if (ck == CK_BitCast || ck == CK_LValueBitCast || ck == CK_AddressSpaceConversion) {
                 auto loc = resolve_out_param_lvalue(state, sub, depth + 1);
                 if (!loc) return std::nullopt;
-                loc->lvalue_alias = false;
+                loc->node = ObjectModel::kInvalidNode;
+                loc->is_decayed_array_ptr = false;
+                if (!loc->byte_offset) return std::nullopt;
                 return loc;
             }
             if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
@@ -3197,6 +4122,11 @@ class OutParamAnalyzer {
                         loc->byte_offset = std::nullopt;
                     }
                 }
+                if (loc->has_subobject()) {
+                    loc->node = out_param_models[loc->idx].step_derived_to_base(loc->node, cast);
+                }
+                loc->is_decayed_array_ptr = false;
+                if (!loc->has_subobject() && !loc->byte_offset) return std::nullopt;
                 return loc;
             }
             return std::nullopt;
@@ -3211,7 +4141,12 @@ class OutParamAnalyzer {
             return std::nullopt;
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
-            return resolve_out_param_ptr(state, uo->getSubExpr(), depth + 1);
+            auto loc = resolve_out_param_ptr(state, uo->getSubExpr(), depth + 1);
+            if (!loc) return std::nullopt;
+            if (loc->is_decayed_array_ptr) {
+                return step_pointer_offset(*loc, /*sign=*/1, int64_t{0}, cur->getType());
+            }
+            return loc;
         }
         if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
             const Expr* stripped_base = strip_lvalue_wrappers(ase->getBase());
@@ -3221,46 +4156,120 @@ class OutParamAnalyzer {
                                 ? resolve_out_param_ptr(state, ase->getBase(), depth + 1)
                                 : resolve_out_param_lvalue(state, ase->getBase(), depth + 1);
             if (!base_loc) return std::nullopt;
-
+            if (!base_is_ptr && base_loc->has_subobject() &&
+                out_param_models[base_loc->idx].nodes[base_loc->node].is_array) {
+                base_loc->is_decayed_array_ptr = true;
+            }
             const auto idx_val = eval_const_int64(ase->getIdx());
-            const auto elem_sz = get_pointee_byte_size(ase->getType());
-            std::optional<uint64_t> new_off;
-            if (base_loc->byte_offset && idx_val && elem_sz) {
-                new_off =
-                    add_scaled_offset(*base_loc->byte_offset, /*sign=*/1, *idx_val, *elem_sz);
-            }
-            bool new_lvalue_alias = base_loc->lvalue_alias;
-            if (base_is_ptr) {
-                new_lvalue_alias = base_loc->lvalue_alias && idx_val && *idx_val == 0;
-            }
-            if (!new_lvalue_alias && !new_off) return std::nullopt;
-            return AliasTarget{base_loc->idx, new_off, new_lvalue_alias};
+            return step_pointer_offset(*base_loc, /*sign=*/1, idx_val, ase->getType());
         }
         if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+            const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+            if (!fd) return std::nullopt;
+            if (fd->getType()->isReferenceType()) return std::nullopt;
+
             auto base_loc = me->isArrow()
                                 ? resolve_out_param_ptr(state, me->getBase(), depth + 1)
                                 : resolve_out_param_lvalue(state, me->getBase(), depth + 1);
             if (!base_loc) return std::nullopt;
+            if (me->isArrow() && base_loc->is_decayed_array_ptr) {
+                const QualType pty = me->getBase()->getType().getCanonicalType();
+                const QualType elem_ty = pty->isPointerType() ? pty->getPointeeType() : QualType();
+                base_loc = step_pointer_offset(*base_loc, /*sign=*/1, int64_t{0}, elem_ty);
+                if (!base_loc) return std::nullopt;
+            }
 
             std::optional<uint64_t> new_off;
-            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
-                if (base_loc->byte_offset && !fd->isBitField()) {
-                    const RecordDecl* rd = fd->getParent();
-                    if (rd && !rd->isDependentType() && !rd->isInvalidDecl() &&
-                        rd->isCompleteDefinition()) {
-                        const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
-                        const uint64_t bit_off = layout.getFieldOffset(fd->getFieldIndex());
-                        if (bit_off % 8 == 0) {
-                            const uint64_t byte_off = bit_off / 8;
-                            if (byte_off <=
-                                std::numeric_limits<uint64_t>::max() - *base_loc->byte_offset) {
-                                new_off = *base_loc->byte_offset + byte_off;
-                            }
+            if (base_loc->byte_offset && !fd->isBitField()) {
+                const RecordDecl* rd = fd->getParent();
+                if (rd && !rd->isDependentType() && !rd->isInvalidDecl() &&
+                    rd->isCompleteDefinition()) {
+                    const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+                    const uint64_t bit_off = layout.getFieldOffset(fd->getFieldIndex());
+                    if (bit_off % 8 == 0) {
+                        const uint64_t byte_off = bit_off / 8;
+                        if (byte_off <=
+                            std::numeric_limits<uint64_t>::max() - *base_loc->byte_offset) {
+                            new_off = *base_loc->byte_offset + byte_off;
                         }
                     }
                 }
             }
-            return AliasTarget{base_loc->idx, new_off, base_loc->lvalue_alias};
+            uint32_t new_node = ObjectModel::kInvalidNode;
+            if (base_loc->has_subobject()) {
+                new_node = out_param_models[base_loc->idx].find_field_child(
+                    base_loc->node, fd->getCanonicalDecl());
+            }
+            if (new_node == ObjectModel::kInvalidNode && !new_off) return std::nullopt;
+            return AliasTarget{base_loc->idx, new_node, new_off, /*is_decayed_array_ptr=*/false};
+        }
+        if (const auto* op = dyn_cast<CXXOperatorCallExpr>(cur)) {
+            if (op->getOperator() == OO_Subscript && op->getNumArgs() == 2 &&
+                classify_std_array_accessor(op->getDirectCallee()) ==
+                    StdArrayAccessorKind::Subscript) {
+                auto base_loc = resolve_out_param_lvalue(state, op->getArg(0), depth + 1);
+                if (!base_loc) return std::nullopt;
+                return step_std_array_element(*base_loc, eval_const_int64(op->getArg(1)));
+            }
+            return std::nullopt;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cur)) {
+            const StdArrayAccessorKind ak = classify_std_array_accessor(mcall->getMethodDecl());
+            if (ak == StdArrayAccessorKind::At || ak == StdArrayAccessorKind::Front ||
+                ak == StdArrayAccessorKind::Back) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (!obj) return std::nullopt;
+                const bool obj_is_ptr = obj->getType()->isPointerType();
+                auto base_loc = obj_is_ptr ? resolve_out_param_ptr(state, obj, depth + 1)
+                                           : resolve_out_param_lvalue(state, obj, depth + 1);
+                if (!base_loc) return std::nullopt;
+                if (obj_is_ptr && base_loc->is_decayed_array_ptr) {
+                    base_loc = step_pointer_offset(*base_loc, /*sign=*/1, int64_t{0},
+                                                   obj->getType()->getPointeeType());
+                    if (!base_loc) return std::nullopt;
+                }
+                if (!base_loc->has_subobject()) return std::nullopt;
+                const ObjectModel::Node& nd = out_param_models[base_loc->idx].nodes[base_loc->node];
+                if (!nd.is_std_array) return std::nullopt;
+                if (ak == StdArrayAccessorKind::At) {
+                    if (mcall->getNumArgs() != 1) return std::nullopt;
+                    return step_std_array_element(*base_loc, eval_const_int64(mcall->getArg(0)));
+                }
+                if (ak == StdArrayAccessorKind::Front) {
+                    return step_std_array_element(*base_loc, int64_t{0});
+                }
+                if (nd.array_len == 0) return std::nullopt;
+                return step_std_array_element(*base_loc, static_cast<int64_t>(nd.array_len - 1));
+            }
+            return std::nullopt;
+        }
+        if (const auto* call = dyn_cast<CallExpr>(cur)) {
+            uint64_t get_idx = 0;
+            bool is_arr = false;
+            if (call->getNumArgs() == 1 &&
+                is_std_get_on_pair_or_array(call->getDirectCallee(), call->getArg(0), get_idx,
+                                            is_arr)) {
+                auto base_loc = resolve_out_param_lvalue(state, call->getArg(0), depth + 1);
+                if (!base_loc || !base_loc->has_subobject()) return std::nullopt;
+                if (is_arr) {
+                    if (get_idx > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        return std::nullopt;
+                    }
+                    return step_std_array_element(*base_loc, static_cast<int64_t>(get_idx));
+                }
+                const llvm::StringRef fname = (get_idx == 0) ? "first" : "second";
+                if (get_idx > 1) return std::nullopt;
+                const ObjectModel& model = out_param_models[base_loc->idx];
+                const uint32_t child = model.find_field_child_by_name(base_loc->node, fname);
+                if (child == ObjectModel::kInvalidNode) return std::nullopt;
+                std::optional<uint64_t> child_off;
+                if (const auto bo = model.nodes[child].bit_offset; bo && *bo % 8 == 0) {
+                    child_off = *bo / 8;
+                }
+                return AliasTarget{base_loc->idx, child, child_off,
+                                   /*is_decayed_array_ptr=*/false};
+            }
+            return std::nullopt;
         }
         return std::nullopt;
     }
@@ -3276,12 +4285,36 @@ class OutParamAnalyzer {
             const CastKind ck = cast->getCastKind();
             const Expr* sub = cast->getSubExpr();
             if (ck == CK_ArrayToPointerDecay) {
-                return resolve_out_param_lvalue(state, sub, depth + 1);
+                auto loc = resolve_out_param_lvalue(state, sub, depth + 1);
+                if (!loc) return std::nullopt;
+                if (loc->has_subobject() &&
+                    out_param_models[loc->idx].nodes[loc->node].is_array) {
+                    loc->is_decayed_array_ptr = true;
+                }
+                return loc;
             }
             auto loc = resolve_out_param_ptr(state, sub, depth + 1);
             if (!loc) return std::nullopt;
-            if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_BitCast ||
-                ck == CK_AddressSpaceConversion) {
+            if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_AddressSpaceConversion) {
+                return loc;
+            }
+            if (ck == CK_BitCast) {
+                const QualType dst_ty = cast->getType().getCanonicalType();
+                const QualType src_ty = sub ? sub->getType().getCanonicalType() : QualType();
+                const bool dst_is_void_ptr =
+                    dst_ty->isPointerType() && dst_ty->getPointeeType()->isVoidType();
+                const bool src_is_void_ptr =
+                    src_ty->isPointerType() && src_ty->getPointeeType()->isVoidType();
+                const bool same_pointee =
+                    dst_ty->isPointerType() && src_ty->isPointerType() &&
+                    dst_ty->getPointeeType().getUnqualifiedType() ==
+                        src_ty->getPointeeType().getUnqualifiedType();
+                if (!dst_is_void_ptr && !same_pointee &&
+                    !(src_is_void_ptr && out_param_models[loc->idx].is_void_pointee)) {
+                    loc->node = ObjectModel::kInvalidNode;
+                    loc->is_decayed_array_ptr = false;
+                }
+                if (!loc->has_subobject() && !loc->byte_offset) return std::nullopt;
                 return loc;
             }
             if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
@@ -3297,10 +4330,21 @@ class OutParamAnalyzer {
                         loc->byte_offset = std::nullopt;
                     }
                 }
+                if (loc->has_subobject()) {
+                    if (loc->is_decayed_array_ptr) {
+                        loc->node = out_param_models[loc->idx].find_array_element_child(
+                            loc->node, 0);
+                        loc->is_decayed_array_ptr = false;
+                    }
+                    if (loc->has_subobject()) {
+                        loc->node = out_param_models[loc->idx].step_derived_to_base(loc->node,
+                                                                                    cast);
+                    }
+                }
+                if (!loc->has_subobject() && !loc->byte_offset) return std::nullopt;
                 return loc;
             }
-            loc->byte_offset = std::nullopt;
-            return loc;
+            return std::nullopt;
         }
         if (const auto* bo = dyn_cast<BinaryOperator>(cur)) {
             const BinaryOperatorKind op = bo->getOpcode();
@@ -3320,19 +4364,39 @@ class OutParamAnalyzer {
                     sign = 1;
                 }
                 if (ptr_expr && idx_expr) {
-                    if (const auto base_loc = resolve_out_param_ptr(state, ptr_expr, depth + 1);
-                        base_loc && base_loc->byte_offset) {
+                    if (const auto base_loc = resolve_out_param_ptr(state, ptr_expr, depth + 1)) {
                         const QualType pty = ptr_expr->getType().getCanonicalType();
-                        if (const auto elem_sz = get_pointee_byte_size(pty->getPointeeType())) {
-                            if (const auto idx_val = eval_const_int64(idx_expr)) {
-                                if (const auto new_off = add_scaled_offset(
-                                        *base_loc->byte_offset, sign, *idx_val, *elem_sz)) {
-                                    return AliasTarget{base_loc->idx, *new_off,
-                                                       /*lvalue_alias=*/false};
-                                }
-                            }
-                        }
+                        const auto idx_val = eval_const_int64(idx_expr);
+                        return step_pointer_offset(*base_loc, sign, idx_val,
+                                                   pty->getPointeeType());
                     }
+                }
+            }
+            return std::nullopt;
+        }
+        if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(cur)) {
+            const StdArrayAccessorKind ak = classify_std_array_accessor(mcall->getMethodDecl());
+            const bool is_begin_ptr =
+                ak == StdArrayAccessorKind::BeginEnd && mcall->getMethodDecl() &&
+                mcall->getMethodDecl()->getIdentifier() &&
+                mcall->getMethodDecl()->getName() == "begin" &&
+                mcall->getType().getCanonicalType()->isPointerType();
+            if (ak == StdArrayAccessorKind::Data || is_begin_ptr) {
+                const Expr* obj = mcall->getImplicitObjectArgument();
+                if (!obj) return std::nullopt;
+                const bool obj_is_ptr = obj->getType()->isPointerType();
+                auto base_loc = obj_is_ptr ? resolve_out_param_ptr(state, obj, depth + 1)
+                                           : resolve_out_param_lvalue(state, obj, depth + 1);
+                if (!base_loc) return std::nullopt;
+                if (obj_is_ptr && base_loc->is_decayed_array_ptr) {
+                    base_loc = step_pointer_offset(*base_loc, /*sign=*/1, int64_t{0},
+                                                   obj->getType()->getPointeeType());
+                    if (!base_loc) return std::nullopt;
+                }
+                if (base_loc->has_subobject() &&
+                    out_param_models[base_loc->idx].nodes[base_loc->node].is_std_array) {
+                    base_loc->is_decayed_array_ptr = true;
+                    return base_loc;
                 }
             }
             return std::nullopt;
@@ -3360,29 +4424,17 @@ class OutParamAnalyzer {
                 if (vt->isPointerType() ||
                     (vt->isReferenceType() && vt.getNonReferenceType()->isArrayType())) {
                     const auto it = state.aliases.find(v->getCanonicalDecl());
-                    if (it != state.aliases.end()) return it->second;
+                    if (it != state.aliases.end()) {
+                        AliasTarget res = it->second;
+                        if (vt->isReferenceType() && vt.getNonReferenceType()->isArrayType() &&
+                            res.has_subobject() &&
+                            out_param_models[res.idx].nodes[res.node].is_array) {
+                            res.is_decayed_array_ptr = true;
+                        }
+                        return res;
+                    }
                 }
             }
-        }
-        return std::nullopt;
-    }
-
-    std::optional<unsigned> match_out_param_lvalue(const CfgState& state,
-                                                   const Expr* expr,
-                                                   unsigned depth = 0) const {
-        if (const auto loc = resolve_out_param_lvalue(state, expr, depth);
-            loc && loc->lvalue_alias) {
-            return loc->idx;
-        }
-        return std::nullopt;
-    }
-
-    std::optional<unsigned> match_out_param_ptr(const CfgState& state,
-                                                const Expr* expr,
-                                                unsigned depth = 0) const {
-        if (const auto loc = resolve_out_param_ptr(state, expr, depth);
-            loc && loc->lvalue_alias) {
-            return loc->idx;
         }
         return std::nullopt;
     }
@@ -3393,17 +4445,168 @@ class OutParamAnalyzer {
         if (idx < state.byte_coverage.size()) {
             state.byte_coverage[idx].clear();
         }
+        if (idx < state.node_init.size()) {
+            state.node_init[idx].reset();
+        }
+    }
+
+    void mark_node_init(CfgState& state, unsigned idx, uint32_t node) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        if (state.out_params[idx] == OutInitState::Init) return;
+        const ObjectModel& model = out_param_models[idx];
+        if (node == ObjectModel::kInvalidNode || node >= model.nodes.size()) return;
+
+        auto& cov = state.node_init[idx];
+        if (cov.size() != model.nodes.size()) {
+            cov.resize(model.nodes.size(), false);
+        }
+
+        const std::optional<uint64_t> obj_sz = out_param_byte_sizes[idx];
+        auto mark_subtree = [&](uint32_t root_sub) {
+            for (uint32_t u = root_sub; u < model.nodes[root_sub].subtree_end; ++u) {
+                if (cov.test(u)) continue;
+                cov.set(u);
+                const ObjectModel::Node& nd = model.nodes[u];
+                if (nd.kind == ObjectModel::NodeKind::Leaf && obj_sz && *obj_sz > 0 &&
+                    nd.bit_offset && nd.bit_size > 0 && (*nd.bit_offset % 8 == 0) &&
+                    (nd.bit_size % 8 == 0)) {
+                    const uint64_t lo = *nd.bit_offset / 8;
+                    const uint64_t len = nd.bit_size / 8;
+                    if (lo < *obj_sz) {
+                        const uint64_t hi = (len >= *obj_sz - lo) ? *obj_sz : (lo + len);
+                        state.byte_coverage[idx].add_range(lo, hi, *obj_sz);
+                    }
+                }
+            }
+        };
+
+        mark_subtree(node);
+
+        // Writing an entire non-complete base class subobject whose class has virtual bases
+        // also initializes its virtual base subobject(s) in the enclosing complete object.
+        const ObjectModel::Node& target_nd = model.nodes[node];
+        if (!target_nd.is_complete_obj && target_nd.record_decl) {
+            if (const auto* cxx = dyn_cast<CXXRecordDecl>(target_nd.record_decl);
+                cxx && cxx->getNumVBases() > 0) {
+                uint32_t comp = target_nd.parent;
+                while (comp != ObjectModel::kInvalidNode && !model.nodes[comp].is_complete_obj) {
+                    comp = model.nodes[comp].parent;
+                }
+                if (comp != ObjectModel::kInvalidNode) {
+                    for (const CXXBaseSpecifier& vb : cxx->vbases()) {
+                        if (const CXXRecordDecl* vrd = vb.getType()->getAsCXXRecordDecl()) {
+                            const uint32_t vnode = model.find_base_child(
+                                comp, vrd->getCanonicalDecl(), /*is_virtual=*/true);
+                            if (vnode != ObjectModel::kInvalidNode) {
+                                mark_subtree(vnode);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        propagate_node_init_upward(model, cov);
+        if (cov.test(0)) {
+            mark_out_param_init(state, idx);
+        }
+    }
+
+    void apply_byte_coverage_to_nodes(CfgState& state, unsigned idx, uint32_t target_node) const {
+        if (idx >= state.out_params.size() || idx >= out_param_models.size()) return;
+        if (state.out_params[idx] == OutInitState::Init) return;
+        const ObjectModel& model = out_param_models[idx];
+        const ByteCoverage& bc = state.byte_coverage[idx];
+
+        if (const auto obj_sz = out_param_byte_sizes[idx]; obj_sz && bc.is_full(*obj_sz)) {
+            mark_out_param_init(state, idx);
+            return;
+        }
+
+        auto& cov = state.node_init[idx];
+        if (cov.size() != model.nodes.size()) {
+            cov.resize(model.nodes.size(), false);
+        }
+
+        auto covers_bits = [&](uint64_t bit_off, uint64_t bit_size) -> bool {
+            if (bit_size == 0) return false;
+            if (bit_size > std::numeric_limits<uint64_t>::max() - bit_off) return false;
+            const uint64_t end_bit = bit_off + bit_size;
+            const uint64_t byte_lo = bit_off / 8;
+            const uint64_t byte_hi = (end_bit + 7) / 8;
+            return bc.covers_range(byte_lo, byte_hi);
+        };
+
+        bool any_new = false;
+        for (uint32_t u = 0; u < model.nodes.size(); ++u) {
+            if (cov.test(u)) continue;
+            const ObjectModel::Node& nd = model.nodes[u];
+            if (!nd.bit_offset || nd.bit_size == 0) continue;
+            if (nd.kind == ObjectModel::NodeKind::Leaf) {
+                bool allowed = (nd.nearest_union == ObjectModel::kInvalidNode);
+                if (!allowed && target_node != ObjectModel::kInvalidNode) {
+                    allowed = model.is_strict_descendant(nd.nearest_union, target_node) &&
+                              (model.is_descendant(target_node, u) ||
+                               model.is_descendant(u, target_node));
+                }
+                if (allowed && covers_bits(*nd.bit_offset, nd.bit_size)) {
+                    cov.set(u);
+                    any_new = true;
+                }
+            } else if (nd.kind == ObjectModel::NodeKind::Union) {
+                bool allowed = (nd.nearest_union == ObjectModel::kInvalidNode);
+                if (!allowed && target_node != ObjectModel::kInvalidNode) {
+                    allowed = model.is_strict_descendant(nd.nearest_union, target_node) &&
+                              (model.is_descendant(target_node, u) ||
+                               model.is_descendant(u, target_node));
+                }
+                if (allowed && covers_bits(*nd.bit_offset, nd.bit_size)) {
+                    cov.set(u);
+                    any_new = true;
+                }
+            }
+        }
+        if (any_new) {
+            propagate_node_init_upward(model, cov);
+            if (cov.test(0)) {
+                mark_out_param_init(state, idx);
+            }
+        }
     }
 
     void mark_lvalue_written(CfgState& state, const Expr* lhs) const {
-        if (const auto idx = match_out_param_lvalue(state, lhs)) {
-            mark_out_param_init(state, *idx);
+        const auto loc = resolve_out_param_lvalue(state, lhs);
+        if (!loc) return;
+        if (loc->has_subobject()) {
+            mark_node_init(state, loc->idx, loc->node);
+            return;
+        }
+        // Fallback for unexpanded array elements / overflowed giant structs / raw byte stores:
+        // record exact byte coverage without falsely promoting the whole enclosing object.
+        if (loc->byte_offset && lhs) {
+            const unsigned idx = loc->idx;
+            if (idx >= state.out_params.size() || state.out_params[idx] == OutInitState::Init) {
+                return;
+            }
+            const auto obj_sz = out_param_byte_sizes[idx];
+            const auto lhs_sz = get_pointee_byte_size(lhs->getType());
+            if (obj_sz && *obj_sz > 0 && lhs_sz && *lhs_sz > 0 && *loc->byte_offset < *obj_sz) {
+                const uint64_t lo = *loc->byte_offset;
+                const uint64_t hi =
+                    (*lhs_sz >= *obj_sz - lo) ? *obj_sz : (lo + *lhs_sz);
+                if (state.byte_coverage[idx].add_range(lo, hi, *obj_sz)) {
+                    mark_out_param_init(state, idx);
+                } else {
+                    apply_byte_coverage_to_nodes(state, idx, ObjectModel::kInvalidNode);
+                }
+            }
         }
     }
 
     void mark_ptr_written(CfgState& state, const Expr* ptr) const {
-        if (const auto idx = match_out_param_ptr(state, ptr)) {
-            mark_out_param_init(state, *idx);
+        const auto loc = resolve_out_param_ptr(state, ptr);
+        if (loc && loc->has_subobject()) {
+            mark_node_init(state, loc->idx, loc->node);
         }
     }
 
@@ -3444,8 +4647,18 @@ class OutParamAnalyzer {
         if (offset >= limit) return;
 
         if (!const_bytes) {
-            // Runtime/non-constant length: credit full initialization only when writing
-            // from offset 0 without a known upper bound smaller than the object extent.
+            // Runtime/non-constant length: when targeting a strict subobject (e.g.,
+            // `std::memset(out->buf, 0, n)` or `std::memset(&out->a, 0, n)`), credit only
+            // that subobject rather than the whole enclosing out-parameter.
+            if (loc->has_subobject() && loc->node != 0) {
+                const ObjectModel::Node& nd = out_param_models[idx].nodes[loc->node];
+                const uint64_t sub_bytes = (nd.bit_size + 7) / 8;
+                if (!max_bytes_bound || *max_bytes_bound >= sub_bytes) {
+                    mark_node_init(state, idx, loc->node);
+                }
+                return;
+            }
+            // Writing to the whole object from offset 0 without a known smaller upper bound.
             if (offset == 0 && (!max_bytes_bound || *max_bytes_bound >= limit)) {
                 mark_out_param_init(state, idx);
             }
@@ -3456,7 +4669,9 @@ class OutParamAnalyzer {
         const uint64_t hi = (write_len >= limit - offset) ? limit : (offset + write_len);
         if (state.byte_coverage[idx].add_range(offset, hi, limit)) {
             mark_out_param_init(state, idx);
+            return;
         }
+        apply_byte_coverage_to_nodes(state, idx, loc->node);
     }
 
     void invalidate_ptr_alias(CfgState& state,
@@ -3607,7 +4822,7 @@ class OutParamAnalyzer {
                                    const llvm::DenseSet<const Stmt*>* cfg_stmts = nullptr,
                                    bool at_cfg_terminator = false,
                                    unsigned depth = 0) const {
-        const unsigned n = static_cast<unsigned>(out_params.size());
+        const unsigned n = total_nodes;
         if (!expr || depth > 24) return CondOutFact::top(n);
 
         const Expr* cur = strip_bool_wrappers(expr);
@@ -3690,6 +4905,20 @@ class OutParamAnalyzer {
         return CondOutFact::top(n);
     }
 
+    void apply_flat_node_mask(CfgState& state, const llvm::BitVector& flat) const {
+        for (unsigned i = 0; i < out_params.size(); ++i) {
+            if (state.out_params[i] == OutInitState::Init) continue;
+            const unsigned base = out_param_node_bases[i];
+            const unsigned count = static_cast<unsigned>(out_param_models[i].nodes.size());
+            for (unsigned u = 0; u < count; ++u) {
+                if (flat.test(base + u) && !state.node_init[i].test(u)) {
+                    mark_node_init(state, i, u);
+                    if (state.out_params[i] == OutInitState::Init) break;
+                }
+            }
+        }
+    }
+
     bool refine_cond_branch(const Expr* cond,
                             bool branch_truth,
                             CfgState& state,
@@ -3698,14 +4927,10 @@ class OutParamAnalyzer {
             eval_cond_out_fact(cond, state, &cfg_stmts, /*at_cfg_terminator=*/true);
         if (branch_truth) {
             if (!fact.can_be_true) return false;
-            for (unsigned idx : fact.on_true.set_bits()) {
-                mark_out_param_init(state, idx);
-            }
+            apply_flat_node_mask(state, fact.on_true);
         } else {
             if (!fact.can_be_false) return false;
-            for (unsigned idx : fact.on_false.set_bits()) {
-                mark_out_param_init(state, idx);
-            }
+            apply_flat_node_mask(state, fact.on_false);
         }
         return true;
     }
@@ -3728,7 +4953,19 @@ class OutParamAnalyzer {
                 }
                 return;
             }
-            if (n == "move" || n == "forward") return;
+            if (n == "move" || n == "forward" || n == "destroy_at" || n == "destroy" ||
+                n == "destroy_n") {
+                return;
+            }
+            uint64_t get_idx = 0;
+            bool is_arr = false;
+            if (args.size() == 1 && is_std_get_on_pair_or_array(callee, args[0], get_idx, is_arr)) {
+                return;
+            }
+        }
+
+        if (classify_std_array_accessor(callee) != StdArrayAccessorKind::None) {
+            return;
         }
 
         if (callee && callee->getIdentifier() && is_global_or_std_free_function(callee)) {
@@ -3852,7 +5089,7 @@ class OutParamAnalyzer {
         }
 
         const bool callee_returns_bool = callee && callee->getReturnType()->isBooleanType();
-        llvm::BitVector cond_on_true(static_cast<unsigned>(out_params.size()), false);
+        llvm::BitVector cond_on_true(total_nodes, false);
 
         auto get_param_type = [&](unsigned param_idx) -> QualType {
             if (callee && param_idx < callee->getNumParams()) {
@@ -3876,8 +5113,9 @@ class OutParamAnalyzer {
                 if (can_pt->isLValueReferenceType() &&
                     !can_pt.getNonReferenceType().isConstQualified()) {
                     if (is_cond_out_param) {
-                        if (const auto idx = match_out_param_lvalue(state, arg)) {
-                            cond_on_true.set(*idx);
+                        if (const auto loc = resolve_out_param_lvalue(state, arg);
+                            loc && loc->has_subobject()) {
+                            set_subtree_in_flat_mask(cond_on_true, loc->idx, loc->node);
                         }
                     } else {
                         mark_lvalue_written(state, arg);
@@ -3891,8 +5129,9 @@ class OutParamAnalyzer {
                 } else if (can_pt->isPointerType() &&
                            !can_pt->getPointeeType().isConstQualified()) {
                     if (is_cond_out_param) {
-                        if (const auto idx = match_out_param_ptr(state, arg)) {
-                            cond_on_true.set(*idx);
+                        if (const auto loc = resolve_out_param_ptr(state, arg);
+                            loc && loc->has_subobject()) {
+                            set_subtree_in_flat_mask(cond_on_true, loc->idx, loc->node);
                         }
                     } else {
                         mark_ptr_written(state, arg);
@@ -3913,7 +5152,8 @@ class OutParamAnalyzer {
         }
 
         if (call_expr && cond_on_true.any()) {
-            CondOutFact fact = CondOutFact::top(static_cast<unsigned>(out_params.size()));
+            propagate_flat_upward(cond_on_true);
+            CondOutFact fact = CondOutFact::top(total_nodes);
             fact.on_true = std::move(cond_on_true);
             state.expr_guards[call_expr] = std::move(fact);
         }
@@ -3992,12 +5232,12 @@ class OutParamAnalyzer {
         return std::nullopt;
     }
 
-    static void merge_branch_states(CfgState& dst, const CfgState& a, const CfgState& b) {
+    void merge_branch_states(CfgState& dst, const CfgState& a, const CfgState& b) const {
         const bool a_live = !a.terminated;
         const bool b_live = !b.terminated;
         if (a_live && b_live) {
             dst = a;
-            dst.join_from(b);
+            join_cfg_state(dst, b);
             dst.terminated = false;
             dst.terminated_by_throw = false;
         } else if (a_live) {
@@ -4006,7 +5246,7 @@ class OutParamAnalyzer {
             dst = b;
         } else if (a.terminated_by_throw && b.terminated_by_throw) {
             dst = a;
-            dst.join_from(b);
+            join_cfg_state(dst, b);
             dst.terminated = true;
             dst.terminated_by_throw = true;
         } else if (a.terminated_by_throw) {
@@ -4100,7 +5340,7 @@ class OutParamAnalyzer {
                             out_loc = resolve_out_param_lvalue(state, moved);
                         }
                     }
-                    if (out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                    if (out_loc && (out_loc->has_subobject() || out_loc->byte_offset)) {
                         state.aliases[cv] = *out_loc;
                     } else {
                         state.aliases.erase(cv);
@@ -4110,7 +5350,7 @@ class OutParamAnalyzer {
                            !vt->getPointeeType().isConstQualified()) {
                     if (!state.escaped_ptr_vars.count(cv)) {
                         if (const auto out_loc = resolve_out_param_ptr(state, init);
-                            out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                            out_loc && (out_loc->has_subobject() || out_loc->byte_offset)) {
                             state.aliases[cv] = *out_loc;
                         } else {
                             state.aliases.erase(cv);
@@ -4157,7 +5397,7 @@ class OutParamAnalyzer {
                                 !state.escaped_ptr_vars.count(cv)) {
                                 if (const auto out_loc =
                                         resolve_out_param_ptr(state, bop->getRHS());
-                                    out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                                    out_loc && (out_loc->has_subobject() || out_loc->byte_offset)) {
                                     state.aliases[cv] = *out_loc;
                                 } else {
                                     state.aliases.erase(cv);
@@ -4205,21 +5445,13 @@ class OutParamAnalyzer {
                             if (vt->isPointerType() && !vt.isConstQualified() &&
                                 !state.escaped_ptr_vars.count(cv)) {
                                 if (const auto it = state.aliases.find(cv);
-                                    it != state.aliases.end() && it->second.byte_offset) {
+                                    it != state.aliases.end()) {
                                     const int64_t sign = (op == BO_SubAssign) ? -1 : 1;
-                                    if (const auto delta = eval_const_int64(bop->getRHS())) {
-                                        if (const auto elem_sz =
-                                                get_pointee_byte_size(vt->getPointeeType())) {
-                                            if (const auto new_off = add_scaled_offset(
-                                                    *it->second.byte_offset, sign, *delta,
-                                                    *elem_sz)) {
-                                                shifted_var = cv;
-                                                shifted_alias = AliasTarget{
-                                                    it->second.idx, *new_off,
-                                                    /*lvalue_alias=*/(*delta == 0 &&
-                                                                      it->second.lvalue_alias)};
-                                            }
-                                        }
+                                    const auto delta = eval_const_int64(bop->getRHS());
+                                    if (const auto next_loc = step_pointer_offset(
+                                            it->second, sign, delta, vt->getPointeeType())) {
+                                        shifted_var = cv;
+                                        shifted_alias = *next_loc;
                                     }
                                 }
                             }
@@ -4317,16 +5549,12 @@ class OutParamAnalyzer {
                         if (vt->isPointerType() && !vt.isConstQualified() &&
                             !state.escaped_ptr_vars.count(cv)) {
                             if (const auto it = state.aliases.find(cv);
-                                it != state.aliases.end() && it->second.byte_offset) {
+                                it != state.aliases.end()) {
                                 const int64_t sign = uo->isIncrementOp() ? 1 : -1;
-                                if (const auto elem_sz =
-                                        get_pointee_byte_size(vt->getPointeeType())) {
-                                    if (const auto new_off = add_scaled_offset(
-                                            *it->second.byte_offset, sign, /*index=*/1, *elem_sz)) {
-                                        shifted_var = cv;
-                                        shifted_alias = AliasTarget{it->second.idx, *new_off,
-                                                                    /*lvalue_alias=*/false};
-                                    }
+                                if (const auto next_loc = step_pointer_offset(
+                                        it->second, sign, int64_t{1}, vt->getPointeeType())) {
+                                    shifted_var = cv;
+                                    shifted_alias = *next_loc;
                                 }
                             }
                         }
@@ -4339,7 +5567,7 @@ class OutParamAnalyzer {
                 }
                 erase_bool_guard(state, uo->getSubExpr());
                 if (is_postfix_ptr) {
-                    if (pre_alias && (pre_alias->lvalue_alias || pre_alias->byte_offset)) {
+                    if (pre_alias && (pre_alias->has_subobject() || pre_alias->byte_offset)) {
                         state.postfix_expr_aliases[uo] = *pre_alias;
                     } else {
                         state.postfix_expr_aliases.erase(uo);
@@ -4377,13 +5605,67 @@ class OutParamAnalyzer {
             if (state.terminated) return;
             const CXXMethodDecl* method = mcall->getMethodDecl();
             handle_call_args(mcall, method, nullptr, args, state);
-            if (obj && method && !method->isConst()) {
-                mark_lvalue_written(state, obj);
-                mark_ptr_written(state, obj);
+            if (obj && method && !method->isConst() &&
+                classify_std_array_accessor(method) == StdArrayAccessorKind::None) {
+                if (obj->getType()->isPointerType()) {
+                    if (auto loc = resolve_out_param_ptr(state, obj)) {
+                        if (loc->is_decayed_array_ptr) {
+                            loc = step_pointer_offset(*loc, /*sign=*/1, int64_t{0},
+                                                      obj->getType()->getPointeeType());
+                        }
+                        if (loc && loc->has_subobject()) {
+                            mark_node_init(state, loc->idx, loc->node);
+                        }
+                    }
+                } else {
+                    mark_lvalue_written(state, obj);
+                }
             }
             if (is_noreturn_call(mcall)) {
                 state.terminated = true;
                 if (call_may_throw(mcall)) state.terminated_by_throw = true;
+            }
+            return;
+        }
+
+        if (const auto* ne = dyn_cast<CXXNewExpr>(stmt)) {
+            for (const Expr* parg : ne->placement_arguments()) {
+                eval_stmt(parg, state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
+            }
+            if (const Expr* init = ne->getInitializer()) {
+                eval_stmt(init, state, emit_diag, cfg_stmts, unevaluated, false);
+                if (state.terminated) return;
+            }
+            if (ne->getNumPlacementArgs() == 1 && !ne->isArray() && ne->getOperatorNew() &&
+                ne->getOperatorNew()->isReservedGlobalPlacementOperator()) {
+                const Expr* dst = ne->getPlacementArg(0);
+                const QualType alloc_ty = ne->getAllocatedType();
+                bool initializes_value =
+                    ne->getInitializationStyle() != CXXNewInitializationStyle::None;
+                if (!initializes_value && !alloc_ty.isNull()) {
+                    if (const CXXRecordDecl* rd = alloc_ty->getAsCXXRecordDecl();
+                        rd && rd->isCompleteDefinition() && !rd->hasTrivialDefaultConstructor()) {
+                        initializes_value = true;
+                    }
+                }
+                if (initializes_value && dst) {
+                    if (const auto loc = resolve_out_param_ptr(state, dst)) {
+                        const auto alloc_sz = get_pointee_byte_size(alloc_ty);
+                        if (loc->has_subobject()) {
+                            const ObjectModel::Node& nd =
+                                out_param_models[loc->idx].nodes[loc->node];
+                            const uint64_t node_bytes = (nd.bit_size + 7) / 8;
+                            if (node_bytes == 0 || (alloc_sz && *alloc_sz >= node_bytes)) {
+                                mark_node_init(state, loc->idx, loc->node);
+                            } else if (alloc_sz) {
+                                mark_memop_written(state, dst, *alloc_sz);
+                            }
+                        } else if (alloc_sz) {
+                            mark_memop_written(state, dst, *alloc_sz);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -4485,9 +5767,12 @@ class OutParamAnalyzer {
                         eval_cond_out_fact(ret->getRetValue(), state, &cfg_stmts,
                                            /*at_cfg_terminator=*/false);
                     if (ret_fact.can_be_true) {
+                        llvm::BitVector combined = build_init_mask(state);
+                        combined |= ret_fact.on_true;
+                        propagate_flat_upward(combined);
                         for (unsigned i = 0; i < out_params.size(); ++i) {
                             if (state.out_params[i] != OutInitState::Init &&
-                                !ret_fact.on_true.test(i)) {
+                                !combined.test(out_param_node_bases[i])) {
                                 report_fn(ret->getReturnLoc(),
                                           ret->getSourceRange(),
                                           kOutParamUninit,
@@ -4535,11 +5820,17 @@ public:
         fn_returns_bool = ret_ty->isBooleanType();
         if (!fn_returns_void && !fn_returns_bool) return;
 
+        total_nodes = 0;
         for (unsigned i = 0; i < fn->getNumParams(); ++i) {
             if (!has_out_param_annotation(fn, i)) continue;
             const ParmVarDecl* p = fn->getParamDecl(i);
+            const QualType target_ty = get_out_param_target_type(p);
             out_params.push_back(p);
-            out_param_byte_sizes.push_back(compute_out_param_byte_size(p));
+            out_param_byte_sizes.push_back(get_pointee_byte_size(target_ty));
+            out_param_node_bases.push_back(total_nodes);
+            ObjectModel model = build_object_model(target_ty);
+            total_nodes += static_cast<unsigned>(model.nodes.size());
+            out_param_models.push_back(std::move(model));
         }
         if (out_params.empty()) return;
 
@@ -4661,9 +5952,22 @@ public:
         in_states[entry_bid].visited = true;
         in_states[entry_bid].out_params.assign(out_params.size(), OutInitState::Uninit);
         in_states[entry_bid].byte_coverage.assign(out_params.size(), ByteCoverage{});
+        in_states[entry_bid].node_init.reserve(out_params.size());
         for (unsigned i = 0; i < out_params.size(); ++i) {
+            in_states[entry_bid].node_init.emplace_back(out_param_models[i].nodes.size(), false);
+            if (out_param_models[i].is_vacuously_init) {
+                in_states[entry_bid].out_params[i] = OutInitState::Init;
+            }
+            const QualType pt = out_params[i]->getType();
+            bool decayed_arr = false;
+            if (const auto* dt = pt->getAs<DecayedType>()) {
+                const QualType orig = dt->getOriginalType();
+                if (!orig.isNull() && orig->isConstantArrayType()) {
+                    decayed_arr = true;
+                }
+            }
             in_states[entry_bid].aliases[out_params[i]->getCanonicalDecl()] =
-                AliasTarget{i, uint64_t{0}, /*lvalue_alias=*/true};
+                AliasTarget{i, /*node=*/0, uint64_t{0}, decayed_arr};
         }
 
         llvm::BitVector in_worklist(num_blocks, false);
@@ -4671,7 +5975,7 @@ public:
         worklist.push_back(&cfg->getEntry());
         in_worklist.set(entry_bid);
 
-        const unsigned num_out = static_cast<unsigned>(out_params.size());
+        const unsigned num_fact_bits = total_nodes;
         const unsigned max_steps = num_blocks * 16 + 64;
         unsigned steps = 0;
         while (!worklist.empty() && steps < max_steps) {
@@ -4732,7 +6036,7 @@ public:
                             eh_state = cur;
                         } else {
                             eh_state = pre_tail;
-                            eh_state.join_from(cur);
+                            join_cfg_state(eh_state, cur);
                         }
                     } else {
                         eh_state = cur;
@@ -4780,20 +6084,22 @@ public:
                                 dyn_cast_or_null<BinaryOperator>(first_stmt->getStmt());
                             merge_bo && (merge_bo->getOpcode() == BO_LAnd ||
                                          merge_bo->getOpcode() == BO_LOr)) {
-                            const llvm::BitVector imask = edge_state.init_mask();
+                            const llvm::BitVector imask = build_init_mask(edge_state);
                             const auto* term_bo = dyn_cast_or_null<BinaryOperator>(term_stmt);
-                            CondOutFact mfact = CondOutFact::top(num_out);
+                            CondOutFact mfact = CondOutFact::top(num_fact_bits);
                             if (cond_branch && term_bo == merge_bo &&
                                 term_bo->getOpcode() == BO_LAnd && idx == 1) {
-                                mfact = CondOutFact::always_false(num_out).lifted_with(imask);
+                                mfact = CondOutFact::always_false(num_fact_bits)
+                                            .lifted_with(imask, *this);
                             } else if (cond_branch && term_bo == merge_bo &&
                                        term_bo->getOpcode() == BO_LOr && idx == 0) {
-                                mfact = CondOutFact::always_true(num_out).lifted_with(imask);
+                                mfact = CondOutFact::always_true(num_fact_bits)
+                                            .lifted_with(imask, *this);
                             } else {
                                 mfact = eval_cond_out_fact(merge_bo->getRHS(), edge_state,
                                                            &cfg_stmts,
                                                            /*at_cfg_terminator=*/true)
-                                            .lifted_with(imask);
+                                            .lifted_with(imask, *this);
                             }
                             if (!mfact.is_top()) {
                                 edge_state.expr_guards[merge_bo] = std::move(mfact);
@@ -4818,22 +6124,23 @@ public:
                             in_false = pred_id < info.false_arm_blocks.size() &&
                                        info.false_arm_blocks.test(pred_id);
                         }
-                        const llvm::BitVector imask = edge_state.init_mask();
+                        const llvm::BitVector imask = build_init_mask(edge_state);
                         auto eval_true_arm = [&]() -> CondOutFact {
                             if (const auto* bco =
                                     dyn_cast<BinaryConditionalOperator>(merge_aco)) {
-                                return CondOutFact::always_true(num_out).lifted_with(imask);
+                                return CondOutFact::always_true(num_fact_bits)
+                                    .lifted_with(imask, *this);
                             }
                             return eval_cond_out_fact(merge_aco->getTrueExpr(), edge_state,
                                                       &cfg_stmts, /*at_cfg_terminator=*/true)
-                                .lifted_with(imask);
+                                .lifted_with(imask, *this);
                         };
                         auto eval_false_arm = [&]() -> CondOutFact {
                             return eval_cond_out_fact(merge_aco->getFalseExpr(), edge_state,
                                                       &cfg_stmts, /*at_cfg_terminator=*/true)
-                                .lifted_with(imask);
+                                .lifted_with(imask, *this);
                         };
-                        CondOutFact arm_fact = CondOutFact::top(num_out);
+                        CondOutFact arm_fact = CondOutFact::top(num_fact_bits);
                         if (in_true && !in_false) {
                             arm_fact = eval_true_arm();
                         } else if (in_false && !in_true) {
@@ -4851,7 +6158,7 @@ public:
                 }
 
                 const unsigned sid = s->getBlockID();
-                if (in_states[sid].join_from(edge_state)) {
+                if (join_cfg_state(in_states[sid], edge_state)) {
                     if (!in_worklist.test(sid)) {
                         in_worklist.set(sid);
                         worklist.push_back(s);

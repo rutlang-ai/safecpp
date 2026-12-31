@@ -7901,7 +7901,9 @@ void out_void_ref_alias_passed_to_nonconst_callee(SAFECPP_OUT_PARAM int& out) {
 
 void out_void_member_alias_written(SAFECPP_OUT_PARAM UnpaddedPair* out) {
     int& ra = out->a;
+    int& rb = out->b;
     ra = 1;
+    rb = 2;
 }
 
 void out_void_ptr_alias_both_branches(bool cond, SAFECPP_OUT_PARAM int* out) {
@@ -14608,6 +14610,10 @@ void good_r39_struct_field_bool_and_ptr_refs(SAFECPP_OUT_PARAM R39BoolPtrPair* a
                                              SAFECPP_OUT_PARAM R39BoolPtrPair* b) {
     bool& fb = a->flag;
     fb = true;
+    int*& fa = a->ptr;
+    fa = nullptr;
+    bool& fbb = b->flag;
+    fbb = false;
     int*& fp = b->ptr;
     fp = nullptr;
 }
@@ -24886,6 +24892,1044 @@ void bad_out_param_builtin_constant_p_only(SAFECPP_OUT_PARAM int* out) {
 #pragma clang diagnostic pop
 
 }  // namespace r66_ctor_init_unevaluated
+
+// ============================================================================
+// Round-67: SAFECPP_OUT_PARAM subobject / member coverage tracking
+// (PRRT_kwDOWaTJHM7KsJIF)
+// ============================================================================
+namespace r67_out_param_subobject_coverage {
+
+struct Pair {
+    int a;
+    int b;
+};
+
+struct Single {
+    int a;
+};
+
+struct PaddedTrail {
+    int a;
+    char b;
+};
+
+struct PaddedInterior {
+    char a;
+    int b;
+};
+
+struct Inner {
+    int x;
+    int y;
+};
+
+struct Outer {
+    Inner inner;
+    int other;
+};
+
+struct SubWithMethod {
+    int v;
+    void reset() { v = 0; }
+    int read() const { return v; }
+};
+
+struct OuterWithMethod {
+    SubWithMethod sub;
+    int other;
+};
+
+struct WithStatic {
+    static int s;
+    int a;
+    int b;
+};
+int WithStatic::s = 0;
+
+struct WithRef {
+    int& ref;
+    int val;
+};
+
+struct WithConst {
+    const int id;
+    int val;
+};
+
+class WithPrivate {
+    int priv;
+
+public:
+    int pub;
+    void init_all() {
+        priv = 1;
+        pub = 2;
+    }
+};
+
+struct Empty {};
+
+struct OnlyEmpty {
+    Empty e1;
+    [[no_unique_address]] Empty e2;
+};
+
+struct WithEmptyBaseAndNua : Empty {
+    [[no_unique_address]] Empty tag;
+    int a;
+    int b;
+};
+
+struct PaddedBase {
+    int x;
+    char c;
+};
+
+struct PackedNua {
+    [[no_unique_address]] PaddedBase p;
+    char d;
+};
+
+struct OnlyUnnamedBits {
+    unsigned : 4;
+    unsigned : 0;
+};
+
+struct BitFields {
+    unsigned a : 3;
+    unsigned : 5;
+    unsigned b : 4;
+    unsigned : 0;
+    unsigned c : 4;
+};
+
+struct PolyEmpty {
+    virtual ~PolyEmpty() = default;
+    void touch() {}
+};
+
+struct PolyPair {
+    virtual ~PolyPair() = default;
+    int a;
+    int b;
+};
+
+struct DerivedFromPolyEmpty : PolyEmpty {
+    int a;
+};
+
+struct Base {
+    int b;
+    void init_base() { b = 1; }
+};
+
+struct Derived : Base {
+    int d;
+};
+
+struct BaseA {
+    int a;
+};
+
+struct BaseB {
+    int b;
+};
+
+struct MultiDerived : BaseA, BaseB {
+    int d;
+};
+
+struct SharedBase {
+    int x;
+};
+
+struct LeftBase : SharedBase {};
+struct RightBase : SharedBase {};
+struct BothBases : LeftBase, RightBase {};
+
+struct VBase {
+    int v;
+};
+
+struct VLeft : virtual VBase {
+    int l;
+};
+
+struct VRight : virtual VBase {
+    int r;
+};
+
+struct Diamond : VLeft, VRight {
+    int d;
+};
+
+union ScalarUnion {
+    int i;
+    double d;
+};
+
+union CharDoubleUnion {
+    char c;
+    double d;
+};
+
+union UnionWithEmpty {
+    Empty e;
+    int a;
+};
+
+union UnionWithPair {
+    Pair p;
+    double d;
+};
+
+struct TaggedAnonUnion {
+    int tag;
+    union {
+        int i;
+        double d;
+    };
+};
+
+struct TaggedNamedUnion {
+    int tag;
+    CharDoubleUnion u;
+};
+
+struct WithSmallArray {
+    int arr[2];
+    int x;
+};
+
+struct WithBigArray {
+    char big_buf[64];
+    int len;
+};
+
+struct WithStdMembers {
+    std::string s;
+    std::vector<int> v;
+    int x;
+};
+
+void fill_int_out(SAFECPP_OUT_PARAM int* p);
+void fill_int_ref(int& r);
+void fill_pair_out(SAFECPP_OUT_PARAM Pair* p);
+void fill_base_out(SAFECPP_OUT_PARAM Base* b);
+void fill_base_a(BaseA* a);
+void fill_base_b(BaseB* b);
+void fill_buf(char* buf);
+void fill_void(void* p);
+bool try_fill_int(SAFECPP_OUT_PARAM int* p);
+bool try_fill_double(SAFECPP_OUT_PARAM double* p);
+
+// --- Positive cases (MUST warn: 0 FN) ---
+
+// Exact Codex reproducer from PRRT_kwDOWaTJHM7KsJIF.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_codex_repro_pair_partial(SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_deref_dot_partial(SAFECPP_OUT_PARAM Pair* out) {
+    (*out).a = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_zero_index_partial(SAFECPP_OUT_PARAM Pair* out) {
+    out[0].a = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_ref_partial(SAFECPP_OUT_PARAM Pair& out) {
+    out.a = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_second_field_only(SAFECPP_OUT_PARAM Pair* out) {
+    out->b = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_member_ref_alias_partial(SAFECPP_OUT_PARAM Pair* out) {
+    int& ra = out->a;
+    ra = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_member_ptr_alias_partial(SAFECPP_OUT_PARAM Pair* out) {
+    int* pa = &out->a;
+    *pa = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_member_rref_alias_partial(SAFECPP_OUT_PARAM Pair* out) {
+    int&& ra = std::move(out->a);
+    ra = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_pass_member_to_out_param(SAFECPP_OUT_PARAM Pair* out) {
+    fill_int_out(&out->a);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_pass_member_ref_to_helper(SAFECPP_OUT_PARAM Pair* out) {
+    fill_int_ref(out->a);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_pass_member_void_ptr(SAFECPP_OUT_PARAM Pair* out) {
+    fill_void(&out->a);
+}
+
+bool bad_pair_bool_cond_single_member(SAFECPP_OUT_PARAM Pair* out) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return try_fill_int(&out->a);
+}
+
+bool bad_pair_bool_cond_or_members(SAFECPP_OUT_PARAM Pair* out) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return try_fill_int(&out->a) || try_fill_int(&out->b);
+}
+
+bool bad_pair_bool_cond_if_missing_b(SAFECPP_OUT_PARAM Pair* out) {
+    if (!try_fill_int(&out->a)) return false;
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+bool bad_pair_bool_cross_branch_missing(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    bool ok = false;
+    if (cond) {
+        out->a = 1;
+        ok = try_fill_int(&out->b);
+    } else {
+        ok = try_fill_int(&out->a);
+    }
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return ok;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_construct_at_field_only(SAFECPP_OUT_PARAM Pair* out) {
+    std::construct_at(&out->a, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_placement_new_field_only(SAFECPP_OUT_PARAM Pair* out) {
+    new (&out->a) int(1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_placement_new_default_uninit(SAFECPP_OUT_PARAM Pair* out) {
+    new (out) Pair;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_destroy_at_only(SAFECPP_OUT_PARAM Pair* out) {
+    std::destroy_at(out);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nested_missing_inner_y(SAFECPP_OUT_PARAM Outer* out) {
+    out->inner.x = 1;
+    out->other = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nested_missing_other(SAFECPP_OUT_PARAM Outer* out) {
+    out->inner = {1, 2};
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_subobject_method_only(SAFECPP_OUT_PARAM OuterWithMethod* out) {
+    out->sub.reset();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_static_member_write_only(SAFECPP_OUT_PARAM WithStatic* out) {
+    out->s = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ref_member_write_through(SAFECPP_OUT_PARAM WithRef* out) {
+    out->ref = 1;
+    out->val = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_const_member_missing(SAFECPP_OUT_PARAM WithConst* out) {
+    out->val = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_private_member_missing(SAFECPP_OUT_PARAM WithPrivate* out) {
+    out->pub = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_missing_base(SAFECPP_OUT_PARAM Derived* out) {
+    out->d = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_missing_derived_field(SAFECPP_OUT_PARAM Derived* out) {
+    out->b = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_base_helper_only(SAFECPP_OUT_PARAM Derived* out) {
+    fill_base_out(out);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_base_method_only(SAFECPP_OUT_PARAM Derived* out) {
+    out->init_base();
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_derived_base_assign_only(SAFECPP_OUT_PARAM Derived* out) {
+    *static_cast<Base*>(out) = Base{1};
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_multi_derived_missing_base_b(SAFECPP_OUT_PARAM MultiDerived* out) {
+    fill_base_a(out);
+    out->d = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_repeated_base_only_left(SAFECPP_OUT_PARAM BothBases* out) {
+    out->LeftBase::x = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_diamond_missing_vbase(SAFECPP_OUT_PARAM Diamond* out) {
+    out->l = 1;
+    out->r = 2;
+    out->d = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_diamond_missing_left(SAFECPP_OUT_PARAM Diamond* out) {
+    out->v = 1;
+    out->r = 2;
+    out->d = 3;
+}
+
+// [[no_unique_address]] tail-padding reuse: assigning `out->p` must NOT mark `out->d` written.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_nua_tail_padding_reuse(SAFECPP_OUT_PARAM PackedNua* out) {
+    out->p = PaddedBase{1, 'a'};
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_bitfield_missing_c(SAFECPP_OUT_PARAM BitFields* out) {
+    out->a = 1;
+    out->b = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_poly_pair_missing_b(SAFECPP_OUT_PARAM PolyPair* out) {
+    out->a = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_poly_empty_unwritten(SAFECPP_OUT_PARAM PolyEmpty* out) {
+    (void)out;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_union_unwritten(SAFECPP_OUT_PARAM ScalarUnion* out) {
+    (void)out;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_union_with_empty_unwritten(SAFECPP_OUT_PARAM UnionWithEmpty* out) {
+    (void)out;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_union_struct_member_partial(SAFECPP_OUT_PARAM UnionWithPair* out) {
+    out->p.a = 1;
+}
+
+bool bad_union_struct_member_partial_bool(SAFECPP_OUT_PARAM UnionWithPair* out) {
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return try_fill_int(&out->p.a);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_union_partial_memset_whole_ptr(SAFECPP_OUT_PARAM CharDoubleUnion* out) {
+    std::memset(out, 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_anon_union_missing_union(SAFECPP_OUT_PARAM TaggedAnonUnion* out) {
+    out->tag = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_anon_union_missing_tag(SAFECPP_OUT_PARAM TaggedAnonUnion* out) {
+    out->i = 42;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_tagged_named_union_partial_memset(SAFECPP_OUT_PARAM TaggedNamedUnion* out) {
+    out->tag = 1;
+    std::memset(&out->u, 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_struct_array_elem0_only(SAFECPP_OUT_PARAM WithSmallArray* out) {
+    out->arr[0] = 1;
+    out->x = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_decayed_array_elem0_only(SAFECPP_OUT_PARAM int arr[4]) {
+    arr[0] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_decayed_array_deref_only(SAFECPP_OUT_PARAM int arr[4]) {
+    *arr = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_decayed_array_elem0_helper_only(SAFECPP_OUT_PARAM int arr[4]) {
+    fill_int_out(&arr[0]);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ref_array_missing_last(SAFECPP_OUT_PARAM int (&arr)[4]) {
+    arr[0] = 1;
+    arr[1] = 2;
+    arr[2] = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ptr_array_elem0_only(SAFECPP_OUT_PARAM int (*arr)[4]) {
+    (*arr)[0] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ref_array_dynamic_index(SAFECPP_OUT_PARAM int (&arr)[4], int i) {
+    arr[i] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_2d_array_missing_elem(SAFECPP_OUT_PARAM int (&mat)[2][2]) {
+    mat[0][0] = 1;
+    mat[0][1] = 2;
+    mat[1][0] = 3;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_big_array_elem0_only(SAFECPP_OUT_PARAM WithBigArray* out) {
+    out->big_buf[0] = 'a';
+    out->len = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_big_array_dynamic_memset_missing_len(SAFECPP_OUT_PARAM WithBigArray* out, size_t n) {
+    std::memset(out->big_buf, 0, n);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_pair_array_arrow_only_elem0(SAFECPP_OUT_PARAM Pair arr[2]) {
+    arr->a = 1;
+    arr->b = 2;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_subscript_only_elem0(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    (*out)[0] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_at_only_elem0(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    out->at(0) = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_front_only(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    out->front() = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_data_elem0_only(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    out->data()[0] = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_array_get0_only(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    std::get<0>(*out) = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_pair_first_only(SAFECPP_OUT_PARAM std::pair<int, int>* out) {
+    out->first = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_pair_get0_only(SAFECPP_OUT_PARAM std::pair<int, int>* out) {
+    std::get<0>(*out) = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_std_members_missing_x(SAFECPP_OUT_PARAM WithStdMembers* out) {
+    out->s = "hi";
+    out->v.push_back(1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_bitcast_int_write_on_pair(SAFECPP_OUT_PARAM Pair* out) {
+    *reinterpret_cast<int*>(out) = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_bitcast_via_void_write_on_pair(SAFECPP_OUT_PARAM Pair* out) {
+    void* vp = out;
+    *static_cast<int*>(vp) = 1;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_bitcast_helper_call_on_pair(SAFECPP_OUT_PARAM Pair* out) {
+    fill_int_out(reinterpret_cast<int*>(out));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_branch_missing_b_one_side(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    if (cond) {
+        out->b = 2;
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_branch_disjoint_fields(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    if (cond) {
+        out->a = 1;
+    } else {
+        out->b = 2;
+    }
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_ternary_missing_b_on_false(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    cond ? (out->b = 2) : (out->a = 3);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_two_pairs_second_partial(SAFECPP_OUT_PARAM Pair* out1, SAFECPP_OUT_PARAM Pair* out2) {
+    out1->a = 1;
+    out1->b = 2;
+    out2->a = 3;
+}
+
+template <typename T>
+void templ_write_a_only(SAFECPP_OUT_PARAM T* out) {
+    out->a = 1;
+}
+
+// expected-warning@-4 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void trigger_templ_write_a_only(Single* s, Pair* p) {
+    templ_write_a_only<Single>(s);
+    templ_write_a_only<Pair>(p);
+}
+
+// --- Negative cases (MUST NOT warn: 0 FP) ---
+
+void good_pair_both_fields(SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    out->b = 2;
+}
+
+void good_pair_deref_dot_both(SAFECPP_OUT_PARAM Pair* out) {
+    (*out).a = 1;
+    (*out).b = 2;
+}
+
+void good_pair_zero_index_both(SAFECPP_OUT_PARAM Pair* out) {
+    out[0].a = 1;
+    out[0].b = 2;
+}
+
+void good_pair_ref_both(SAFECPP_OUT_PARAM Pair& out) {
+    out.a = 1;
+    out.b = 2;
+}
+
+void good_pair_whole_assign(SAFECPP_OUT_PARAM Pair* out) {
+    *out = Pair{1, 2};
+}
+
+void good_pair_construct_at(SAFECPP_OUT_PARAM Pair* out) {
+    std::construct_at(out, 1, 2);
+}
+
+void good_pair_construct_at_both_fields(SAFECPP_OUT_PARAM Pair* out) {
+    std::construct_at(&out->a, 1);
+    std::construct_at(&out->b, 2);
+}
+
+void good_pair_placement_new_init(SAFECPP_OUT_PARAM Pair* out) {
+    new (out) Pair{1, 2};
+}
+
+void good_pair_placement_new_value_init(SAFECPP_OUT_PARAM Pair* out) {
+    new (out) Pair{};
+}
+
+void good_pair_whole_helper(SAFECPP_OUT_PARAM Pair* out) {
+    fill_pair_out(out);
+}
+
+void good_pair_both_field_helpers(SAFECPP_OUT_PARAM Pair* out) {
+    fill_int_out(&out->a);
+    fill_int_out(&out->b);
+}
+
+void good_pair_member_aliases(SAFECPP_OUT_PARAM Pair* out) {
+    int& ra = out->a;
+    int* pb = &out->b;
+    ra = 1;
+    *pb = 2;
+}
+
+bool good_pair_bool_pre_b_then_try_a(SAFECPP_OUT_PARAM Pair* out) {
+    out->b = 2;
+    return try_fill_int(&out->a);
+}
+
+bool good_pair_bool_and_both(SAFECPP_OUT_PARAM Pair* out) {
+    return try_fill_int(&out->a) && try_fill_int(&out->b);
+}
+
+bool good_pair_bool_if_chain(SAFECPP_OUT_PARAM Pair* out) {
+    if (!try_fill_int(&out->a)) return false;
+    if (!try_fill_int(&out->b)) return false;
+    return true;
+}
+
+bool good_pair_bool_cross_branch_symmetric(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    bool ok = false;
+    if (cond) {
+        out->a = 1;
+        ok = try_fill_int(&out->b);
+    } else {
+        out->b = 2;
+        ok = try_fill_int(&out->a);
+    }
+    return ok;
+}
+
+bool good_pair_partial_then_false(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    if (!cond) return false;
+    out->b = 2;
+    return true;
+}
+
+void good_nested_all_fields(SAFECPP_OUT_PARAM Outer* out) {
+    out->inner.x = 1;
+    out->inner.y = 2;
+    out->other = 3;
+}
+
+void good_nested_subobj_plus_other(SAFECPP_OUT_PARAM Outer* out) {
+    out->inner = {1, 2};
+    out->other = 3;
+}
+
+void good_subobject_method_plus_other(SAFECPP_OUT_PARAM OuterWithMethod* out) {
+    out->sub.reset();
+    out->other = 3;
+}
+
+void good_padded_structs_fields_only(SAFECPP_OUT_PARAM PaddedTrail* t,
+                                     SAFECPP_OUT_PARAM PaddedInterior* p) {
+    t->a = 1;
+    t->b = 'x';
+    p->a = 'y';
+    p->b = 2;
+}
+
+void good_mixed_memset_and_field(SAFECPP_OUT_PARAM PaddedInterior* out) {
+    std::memset(&out->a, 0, sizeof(out->a));
+    out->b = 42;
+}
+
+void good_mixed_dynamic_memset_and_field(SAFECPP_OUT_PARAM WithBigArray* out, size_t n) {
+    std::memset(out->big_buf, 0, n);
+    out->len = 0;
+}
+
+void good_const_member_construct_at(SAFECPP_OUT_PARAM WithConst* out) {
+    std::construct_at(out, 1, 2);
+}
+
+void good_private_member_method(SAFECPP_OUT_PARAM WithPrivate* out) {
+    out->init_all();
+}
+
+void good_empty_noop(SAFECPP_OUT_PARAM Empty* out) {
+    (void)out;
+}
+
+void good_empty_assign(SAFECPP_OUT_PARAM Empty* out) {
+    *out = {};
+}
+
+void good_only_empty_fields(SAFECPP_OUT_PARAM OnlyEmpty* out) {
+    (void)out;
+}
+
+void good_with_empty_base_and_nua(SAFECPP_OUT_PARAM WithEmptyBaseAndNua* out) {
+    out->a = 1;
+    out->b = 2;
+}
+
+void good_nua_tail_padding_all(SAFECPP_OUT_PARAM PackedNua* out) {
+    out->p = PaddedBase{1, 'a'};
+    out->d = 'd';
+}
+
+void good_unnamed_bitfields_only(SAFECPP_OUT_PARAM OnlyUnnamedBits* out) {
+    (void)out;
+}
+
+void good_bitfields_complete(SAFECPP_OUT_PARAM BitFields* out) {
+    out->a = 1;
+    out->b = 2;
+    out->c = 3;
+}
+
+void good_poly_pair_fields(SAFECPP_OUT_PARAM PolyPair* out) {
+    out->a = 1;
+    out->b = 2;
+}
+
+void good_poly_empty_assign(SAFECPP_OUT_PARAM PolyEmpty* out) {
+    *out = {};
+}
+
+void good_poly_empty_method(SAFECPP_OUT_PARAM PolyEmpty* out) {
+    out->touch();
+}
+
+void good_derived_from_poly_empty(SAFECPP_OUT_PARAM DerivedFromPolyEmpty* out) {
+    out->a = 1;
+}
+
+void good_derived_both_fields(SAFECPP_OUT_PARAM Derived* out) {
+    out->b = 1;
+    out->d = 2;
+}
+
+void good_derived_base_helper_plus_d(SAFECPP_OUT_PARAM Derived* out) {
+    fill_base_out(out);
+    out->d = 2;
+}
+
+void good_multi_derived_all(SAFECPP_OUT_PARAM MultiDerived* out) {
+    fill_base_a(out);
+    fill_base_b(out);
+    out->d = 3;
+}
+
+void good_repeated_base_both(SAFECPP_OUT_PARAM BothBases* out) {
+    out->LeftBase::x = 1;
+    out->RightBase::x = 2;
+}
+
+void good_diamond_all_fields(SAFECPP_OUT_PARAM Diamond* out) {
+    out->v = 1;
+    out->l = 2;
+    out->r = 3;
+    out->d = 4;
+}
+
+void good_diamond_vleft_assign_plus_rest(SAFECPP_OUT_PARAM Diamond* out) {
+    *static_cast<VLeft*>(out) = VLeft{};
+    out->r = 3;
+    out->d = 4;
+}
+
+void good_union_single_member(SAFECPP_OUT_PARAM ScalarUnion* out) {
+    out->i = 42;
+}
+
+void good_union_empty_member_activated(SAFECPP_OUT_PARAM UnionWithEmpty* out) {
+    out->e = {};
+}
+
+void good_union_pair_member_complete(SAFECPP_OUT_PARAM UnionWithPair* out) {
+    out->p.a = 1;
+    out->p.b = 2;
+}
+
+void good_union_member_memset(SAFECPP_OUT_PARAM CharDoubleUnion* out) {
+    std::memset(&out->c, 0, sizeof(out->c));
+}
+
+void good_union_whole_memset(SAFECPP_OUT_PARAM CharDoubleUnion* out) {
+    std::memset(out, 0, sizeof(*out));
+}
+
+void good_tagged_anon_union_complete(SAFECPP_OUT_PARAM TaggedAnonUnion* out) {
+    out->tag = 0;
+    out->i = 42;
+}
+
+void good_tagged_anon_union_branch_then_tag(bool cond, SAFECPP_OUT_PARAM TaggedAnonUnion* out) {
+    if (cond) {
+        out->i = 42;
+    } else {
+        out->d = 3.14;
+    }
+    out->tag = cond ? 0 : 1;
+}
+
+bool good_union_bool_cond_single(SAFECPP_OUT_PARAM ScalarUnion* out) {
+    return try_fill_int(&out->i);
+}
+
+bool good_tagged_union_bool_cond_ternary(bool cond, SAFECPP_OUT_PARAM TaggedAnonUnion* out) {
+    out->tag = cond ? 0 : 1;
+    return cond ? try_fill_int(&out->i) : try_fill_double(&out->d);
+}
+
+void good_struct_small_array_all(SAFECPP_OUT_PARAM WithSmallArray* out) {
+    out->arr[0] = 1;
+    out->arr[1] = 2;
+    out->x = 3;
+}
+
+void good_decayed_array_all(SAFECPP_OUT_PARAM int arr[4]) {
+    arr[0] = 1;
+    arr[1] = 2;
+    arr[2] = 3;
+    arr[3] = 4;
+}
+
+void good_ref_array_ptr_walk(SAFECPP_OUT_PARAM int (&arr)[2]) {
+    int* p = arr;
+    *p++ = 1;
+    *p = 2;
+}
+
+void good_ptr_array_all(SAFECPP_OUT_PARAM int (*arr)[2]) {
+    (*arr)[0] = 1;
+    (*arr)[1] = 2;
+}
+
+void good_2d_array_all(SAFECPP_OUT_PARAM int (&mat)[2][2]) {
+    mat[0][0] = 1;
+    mat[0][1] = 2;
+    mat[1][0] = 3;
+    mat[1][1] = 4;
+}
+
+void good_big_array_memset_plus_len(SAFECPP_OUT_PARAM WithBigArray* out) {
+    std::memset(out->big_buf, 0, sizeof(out->big_buf));
+    out->len = 0;
+}
+
+void good_big_array_helper_plus_len(SAFECPP_OUT_PARAM WithBigArray* out) {
+    fill_buf(out->big_buf);
+    out->len = 0;
+}
+
+void good_pair_array_both_elems(SAFECPP_OUT_PARAM Pair arr[2]) {
+    arr->a = 1;
+    arr->b = 2;
+    (arr + 1)->a = 3;
+    (arr + 1)->b = 4;
+}
+
+void good_std_array_zero_len(SAFECPP_OUT_PARAM std::array<int, 0>* out) {
+    (void)out;
+}
+
+void good_std_array_all_subscript(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    (*out)[0] = 1;
+    (*out)[1] = 2;
+}
+
+void good_std_array_front_back(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    out->front() = 1;
+    out->back() = 2;
+}
+
+void good_std_array_fill(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    out->fill(0);
+}
+
+void good_std_array_data_memset(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    std::memset(out->data(), 0, sizeof(*out));
+}
+
+void good_std_array_get_all(SAFECPP_OUT_PARAM std::array<int, 2>* out) {
+    std::get<0>(*out) = 1;
+    std::get<1>(*out) = 2;
+}
+
+void good_std_pair_both(SAFECPP_OUT_PARAM std::pair<int, int>* out) {
+    out->first = 1;
+    out->second = 2;
+}
+
+void good_std_pair_get_both(SAFECPP_OUT_PARAM std::pair<int, int>* out) {
+    std::get<0>(*out) = 1;
+    std::get<1>(*out) = 2;
+}
+
+void good_std_members_all(SAFECPP_OUT_PARAM WithStdMembers* out) {
+    out->s = "hi";
+    out->v.push_back(1);
+    out->x = 2;
+}
+
+void good_branch_split_remaining(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    if (cond) {
+        out->b = 2;
+    } else {
+        out->b = 3;
+    }
+}
+
+void good_branch_whole_vs_partial_then_complete(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    if (cond) {
+        *out = Pair{1, 2};
+    } else {
+        out->a = 1;
+    }
+    out->b = 2;
+}
+
+void good_whole_assign_after_partial(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    if (cond) {
+        out->a = 1;
+    }
+    *out = Pair{1, 2};
+}
+
+void good_ternary_completes_both_arms(bool cond, SAFECPP_OUT_PARAM Pair* out) {
+    out->a = 1;
+    cond ? (out->b = 2) : (out->b = 3);
+}
+
+void good_void_param_static_cast_write(SAFECPP_OUT_PARAM void* out) {
+    *static_cast<int*>(out) = 1;
+}
+
+}  // namespace r67_out_param_subobject_coverage
 
 #pragma clang diagnostic pop
 

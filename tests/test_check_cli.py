@@ -6018,6 +6018,391 @@ void bad_non_deferred_policies_still_warn_unwaited() {
         if probe.returncode == 0:
             run_suite(['-stdlib=libc++'])
 
+    def test_concurrency_r70_deferred_async_nontrivial_dtor_real_stl(self) -> None:
+        src = self.root / 'r70_deferred_async_nontrivial_dtor.cc'
+        src.write_text('''\
+#include <array>
+#include <functional>
+#include <future>
+#include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+static int g_global = 0;
+void may_throw();
+
+struct Cleanup {
+    int* p;
+    ~Cleanup() {
+        if (p) ++*p;
+    }
+};
+
+struct TrivialView {
+    int* p;
+};
+
+struct TrivialRefToCleanup {
+    Cleanup& ref;
+};
+
+struct FunctorWithDtor {
+    int& r;
+    ~FunctorWithDtor() { ++r; }
+    void operator()() {}
+};
+
+struct FunctorCtorWithDtor {
+    int& r;
+    explicit FunctorCtorWithDtor(int& x) : r(x) {}
+    ~FunctorCtorWithDtor() { ++r; }
+    void operator()() {}
+};
+
+template <typename F>
+struct ScopeGuard {
+    F fn;
+    ~ScopeGuard() { fn(); }
+};
+
+struct MemberDeferredHolder {
+    std::future<void> f;
+
+    void ok_member_waited_trivial() {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+        f.wait();
+    }
+
+    void ok_member_get_nontrivial() {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+        f.get();
+    }
+#ifdef TEST_BAD_R70
+    void bad_member_waited_nontrivial() {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+        f.wait();
+    }
+#endif
+};
+
+// --- 0-FP controls ---
+
+void ok_trivial_captures_unexecuted() {
+    std::future<void> f1, f2, f3, f4;
+    {
+        int local = 0;
+        int* p = &local;
+        TrivialView v{&local};
+        Cleanup c{&local};
+        TrivialRefToCleanup tr{c};
+        f1 = std::async(std::launch::deferred, [&local] { ++local; });
+        f2 = std::async(std::launch::deferred, [p] { ++*p; });
+        f3 = std::async(std::launch::deferred, [v] { ++*v.p; });
+        f4 = std::async(std::launch::deferred, [tr] { (void)tr.ref; });
+    }
+}
+
+void ok_mixed_string_and_trivial_ref_unexecuted() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        std::string msg = "ok";
+        f1 = std::async(std::launch::deferred, [msg, &local] {
+            (void)msg;
+            ++local;
+        });
+        f2 = std::async(std::launch::deferred, [](std::string, int&) {}, msg, std::ref(local));
+    }
+}
+
+void ok_future_dies_before_local_and_temp_future() {
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto f = std::async(std::launch::deferred, [c] {});
+        (void)f;
+    }
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto f = std::async(std::launch::deferred, [c] {});
+        may_throw();
+        f.get();
+    }
+    {
+        int local = 0;
+        Cleanup c{&local};
+        (void)std::async(std::launch::deferred, [c] {});
+    }
+}
+
+void ok_cleanup_global_or_overwritten_to_global() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        Cleanup c1{&g_global};
+        Cleanup c2{&local};
+        c2.p = &g_global;
+        f1 = std::async(std::launch::deferred, [c1] {});
+        f2 = std::async(std::launch::deferred, [c2] {});
+        f3 = std::async(std::launch::deferred, std::bind([](Cleanup) {}, c2));
+    }
+}
+
+void ok_unique_future_get_or_reset_before_local_dies() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            f.get();
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            f = {};
+        }
+    }
+    {
+        std::optional<std::future<void>> opt;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            opt.emplace(std::async(std::launch::deferred, [c] {}));
+            opt.reset();
+        }
+    }
+    {
+        std::vector<std::future<void>> vec;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            vec.push_back(std::async(std::launch::deferred, [c] {}));
+            vec.clear();
+        }
+    }
+}
+
+void ok_cref_and_trivial_bind_unexecuted() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [](const Cleanup&) {}, std::cref(c));
+        f2 = std::async(std::launch::deferred, std::bind([](int&) {}, std::ref(local)));
+    }
+}
+
+std::future<void> ok_wait_then_return_trivial_deferred() {
+    int local = 0;
+    auto f = std::async(std::launch::deferred, [&local] { ++local; });
+    f.wait();
+    return f;
+}
+
+#ifdef TEST_BAD_R70
+// --- 0-FN cases (26 warnings) ---
+
+void bad_codex_repro_deferred_cleanup() {
+    std::future<void> f;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+    }
+}
+
+void bad_init_and_move_captures() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [c = Cleanup{&local}] {});
+        f2 = std::async(std::launch::deferred, [c = std::move(c)] {});
+    }
+}
+
+void bad_bound_arguments() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [](Cleanup) {}, c);
+        f2 = std::async(std::launch::deferred, [](Cleanup) {}, Cleanup{&local});
+        f3 = std::async(std::launch::deferred, [](Cleanup) {}, std::move(c));
+    }
+}
+
+void bad_functors_with_dtor() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        FunctorWithDtor fn1{local};
+        FunctorCtorWithDtor fn2(local);
+        f1 = std::async(std::launch::deferred, fn1);
+        f2 = std::async(std::launch::deferred, fn2);
+    }
+}
+
+void bad_bind_and_std_function() {
+    std::future<void> f1, f2, f3, f4;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto b = std::bind([](Cleanup) {}, c);
+        std::function<void()> fn_var;
+        fn_var = [c] {};
+        f1 = std::async(std::launch::deferred, std::bind([](Cleanup) {}, c));
+        f2 = std::async(std::launch::deferred, b);
+        f3 = std::async(std::launch::deferred, std::function<void()>([c] {}));
+        f4 = std::async(std::launch::deferred, fn_var);
+    }
+}
+
+void bad_reversed_order_and_unwind() {
+    {
+        std::future<void> f;
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+        }
+        may_throw();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+        may_throw();
+        f.get();
+    }
+}
+
+void bad_shared_future_and_wait_retains_state() {
+    {
+        std::shared_future<void> sf;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            sf = std::async(std::launch::deferred, [c] {}).share();
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            f.wait();
+        }
+    }
+    {
+        std::shared_future<void> sf;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            sf = std::async(std::launch::deferred, [c] {}).share();
+            sf.get();
+        }
+    }
+}
+
+std::future<void> bad_wait_then_return_nontrivial() {
+    int local = 0;
+    Cleanup c{&local};
+    auto f = std::async(std::launch::deferred, [c] {});
+    f.wait();
+    return f;
+}
+
+void bad_reset_after_local_dies_and_stl_wrappers() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+        }
+        f = {};
+    }
+    {
+        std::future<void> f1, f2, f3;
+        {
+            int local = 0;
+            std::optional<Cleanup> opt{Cleanup{&local}};
+            std::vector<Cleanup> vec;
+            vec.push_back(Cleanup{&local});
+            auto tup = std::make_tuple(Cleanup{&local});
+            f1 = std::async(std::launch::deferred, [opt] {});
+            f2 = std::async(std::launch::deferred, [vec] {});
+            f3 = std::async(std::launch::deferred, [tup] {});
+        }
+    }
+}
+
+void bad_scope_guard_and_unique_ptr_deleter() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            auto g = ScopeGuard{[&local] { ++local; }};
+            f = std::async(std::launch::deferred, [](auto) {}, g);
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            auto del = [&local](int* p) {
+                ++local;
+                delete p;
+            };
+            std::unique_ptr<int, decltype(del)> up(new int(1), del);
+            f = std::async(std::launch::deferred, [up = std::move(up)] {});
+        }
+    }
+}
+#endif
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src, '--', *extra_flags)
+            out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                                   '--', *extra_flags, '-DTEST_BAD_R70')
+            self.assertIn('concurrency=26', out_bad)
+            self.assertIn('stack address or local reference passed across thread boundary', out_bad)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <future>\n#include <memory>\n#include <optional>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

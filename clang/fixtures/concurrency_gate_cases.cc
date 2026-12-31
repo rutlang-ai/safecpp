@@ -365,6 +365,12 @@ template <typename T>
 struct optional {
     T* _M_ptr = nullptr;
     bool engaged = false;
+    template <typename... Args>
+    T& emplace(Args&&...) noexcept {
+        engaged = true;
+        return *_M_ptr;
+    }
+    void reset() noexcept { engaged = false; }
 };
 
 template <typename T, typename E>
@@ -22634,23 +22640,24 @@ using ::puts;
 template <typename F, typename... Bound>
 struct __r61_binder {
     F fn;
+    tuple<typename remove_reference<Bound>::type...> bound;
     template <typename... Args>
     void operator()(Args&&...) const {}
 };
 
 template <typename F, typename... Bound>
 __r61_binder<F, Bound...> bind(F&& f, Bound&&...) {
-    return {static_cast<F&&>(f)};
+    return {static_cast<F&&>(f), {}};
 }
 
 template <typename F, typename... Bound>
 __r61_binder<F, Bound...> bind_front(F&& f, Bound&&...) {
-    return {static_cast<F&&>(f)};
+    return {static_cast<F&&>(f), {}};
 }
 
 template <typename F, typename... Bound>
 __r61_binder<F, Bound...> bind_back(F&& f, Bound&&...) {
-    return {static_cast<F&&>(f)};
+    return {static_cast<F&&>(f), {}};
 }
 
 template <typename PM>
@@ -25831,5 +25838,430 @@ void bad_non_deferred_policies_still_warn_unwaited() {
 }
 
 }  // namespace r69_deferred_async_unexecuted_lifetime
+
+// ---------------------------------------------------------------------------
+// Regression tests (r70): preserve destruction-time lifetime checks for
+// deferred std::async tasks whose stored callable or arguments have
+// non-trivial destructors, while keeping 0 FP for trivially destructible
+// captures/arguments and properly scoped/released futures.
+// ---------------------------------------------------------------------------
+namespace r70_deferred_async_nontrivial_dtor {
+
+static int g_global = 0;
+void may_throw();
+void consume_cleanup(struct Cleanup);
+
+struct Cleanup {
+    int* p;
+    ~Cleanup() {
+        if (p) ++*p;
+    }
+};
+
+struct TrivialView {
+    int* p;
+};
+
+struct TrivialRefToCleanup {
+    Cleanup& ref;
+};
+
+struct NonTrivialOwned {
+    int v = 0;
+    ~NonTrivialOwned() {}
+};
+
+struct FunctorWithDtor {
+    int& r;
+    ~FunctorWithDtor() { ++r; }
+    void operator()() {}
+};
+
+struct FunctorCtorWithDtor {
+    int& r;
+    explicit FunctorCtorWithDtor(int& x) : r(x) {}
+    ~FunctorCtorWithDtor() { ++r; }
+    void operator()() {}
+};
+
+template <typename F>
+struct ScopeGuard {
+    F fn;
+    ~ScopeGuard() { fn(); }
+};
+
+struct MemberDeferredHolder {
+    std::future<void> f;
+
+    void ok_member_waited_trivial() {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+        f.wait();
+    }
+
+    void ok_member_get_nontrivial() {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {});
+        f.get();
+    }
+
+    void bad_member_waited_nontrivial_still_owned_at_exit() {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f.wait();
+    }
+};
+
+template <typename T>
+void deferred_template_helper() {
+    std::future<void> f;
+    {
+        int local = 0;
+        T obj{&local};
+        f = std::async(std::launch::deferred, [obj] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void instantiate_deferred_template() {
+    deferred_template_helper<TrivialView>();
+    deferred_template_helper<Cleanup>();
+}
+
+// --- Negative tests (0 FP) ---
+
+void ok_trivial_captures_unexecuted() {
+    std::future<void> f1, f2, f3, f4;
+    {
+        int local = 0;
+        int* p = &local;
+        TrivialView v{&local};
+        Cleanup c{&local};
+        TrivialRefToCleanup tr{c};
+        f1 = std::async(std::launch::deferred, [&local] { ++local; });
+        f2 = std::async(std::launch::deferred, [p] { ++*p; });
+        f3 = std::async(std::launch::deferred, [v] { ++*v.p; });
+        f4 = std::async(std::launch::deferred, [tr] { (void)tr.ref; });
+    }
+}
+
+void ok_mixed_nontrivial_nonborrowing_and_trivial_ref_unexecuted() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        NonTrivialOwned owned{1};
+        f1 = std::async(std::launch::deferred, [owned, &local] {
+            (void)owned;
+            ++local;
+        });
+        f2 = std::async(std::launch::deferred, [](NonTrivialOwned, int&) {}, owned,
+                        std::ref(local));
+    }
+}
+
+void ok_future_dies_before_local_and_temporary_future() {
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto f = std::async(std::launch::deferred, [c] {});
+        (void)f;
+    }
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto f = std::async(std::launch::deferred, [c] {});
+        may_throw();
+        f.get();
+    }
+    {
+        int local = 0;
+        Cleanup c{&local};
+        (void)std::async(std::launch::deferred, [c] {});
+    }
+}
+
+void ok_cleanup_borrows_global_or_overwritten_to_global() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        Cleanup c1{&g_global};
+        Cleanup c2{&local};
+        c2.p = &g_global;
+        f1 = std::async(std::launch::deferred, [c1] {});
+        f2 = std::async(std::launch::deferred, [c2] {});
+        f3 = std::async(std::launch::deferred, std::bind(consume_cleanup, c2));
+    }
+}
+
+void ok_unique_future_get_or_reset_before_local_dies() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            f.get();
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            std::invoke(&std::future<void>::get, f);
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {});
+            f = {};
+        }
+    }
+    {
+        std::optional<std::future<void>> opt;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            opt.emplace(std::async(std::launch::deferred, [c] {}));
+            opt.reset();
+        }
+    }
+    {
+        std::vector<std::future<void>> vec;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            vec.push_back(std::async(std::launch::deferred, [c] {}));
+            vec.clear();
+        }
+    }
+    {
+        std::shared_future<void> sf1, sf2;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            sf1 = std::async(std::launch::deferred, [c] {}).share();
+            sf2 = sf1;
+            sf1 = {};
+            sf2 = {};
+        }
+    }
+}
+
+void ok_cref_to_cleanup_and_trivial_bind_unexecuted() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [](const Cleanup&) {}, std::cref(c));
+        f2 = std::async(std::launch::deferred, std::bind([](int&) {}, std::ref(local)));
+    }
+}
+
+std::future<void> ok_wait_then_return_trivial_deferred() {
+    int local = 0;
+    auto f = std::async(std::launch::deferred, [&local] { ++local; });
+    f.wait();
+    return f;
+}
+
+void ok_loop_future_declared_after_local() {
+    for (int i = 0; i < 2; ++i) {
+        int local = i;
+        Cleanup c{&local};
+        auto f = std::async(std::launch::deferred, [c] {});
+        (void)f;
+    }
+}
+
+// --- Positive tests (0 FN) ---
+
+void bad_codex_repro_deferred_cleanup_capture() {
+    std::future<void> f;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void bad_init_capture_and_move_capture() {
+    std::future<void> f1, f2;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [c = Cleanup{&local}] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f2 = std::async(std::launch::deferred, [c = std::move(c)] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void bad_bound_nontrivial_arguments() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f1 = std::async(std::launch::deferred, [](Cleanup) {}, c); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f2 = std::async(std::launch::deferred, [](Cleanup) {}, Cleanup{&local}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f3 = std::async(std::launch::deferred, [](Cleanup) {}, std::move(c)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void bad_functors_with_nontrivial_dtor() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        FunctorWithDtor fn1{local};
+        FunctorCtorWithDtor fn2(local);
+        f1 = std::async(std::launch::deferred, fn1); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f2 = std::async(std::launch::deferred, fn2); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f3 = std::async(std::launch::deferred, FunctorWithDtor{local}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void bad_bind_and_std_function_nontrivial() {
+    std::future<void> f1, f2, f3, f4;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        auto b = std::bind([](Cleanup) {}, c);
+        std::function<void()> fn_var = [c] {};
+        f1 = std::async(std::launch::deferred, std::bind([](Cleanup) {}, c)); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f2 = std::async(std::launch::deferred, b); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f3 = std::async(std::launch::deferred, std::function<void()>([c] {})); // expected-warning {{stack address or local reference passed across thread boundary}}
+        f4 = std::async(std::launch::deferred, fn_var); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+}
+
+void bad_reversed_decl_order_and_unwind() {
+    {
+        std::future<void> f;
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        may_throw();
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        may_throw();
+        f.get();
+    }
+}
+
+void bad_wait_does_not_destroy_shared_state() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+            f.wait();
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+            std::invoke(&std::future<void>::wait, f);
+        }
+    }
+    {
+        std::shared_future<void> sf1, sf2;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            sf1 = std::async(std::launch::deferred, [c] {}).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+            sf2 = sf1;
+            sf1.get();
+        }
+    }
+}
+
+std::future<void> bad_wait_then_return_nontrivial_deferred() {
+    int local = 0;
+    Cleanup c{&local};
+    auto f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+    f.wait();
+    return f;
+}
+
+void bad_reset_after_local_dies_and_loop_reiteration() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        f = {};
+    }
+    {
+        std::future<void> f;
+        for (int i = 0; i < 2; ++i) {
+            int local = i;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [c] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+}
+
+void bad_scope_guard_unique_ptr_deleter_and_nested_lambda() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            auto g = ScopeGuard{[&local] { ++local; }};
+            f = std::async(std::launch::deferred, [](auto) {}, g); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            auto del = [&local](int* p) {
+                ++local;
+                delete p;
+            };
+            std::unique_ptr<int, decltype(del)> up(new int(1), del);
+            f = std::async(std::launch::deferred, [up = std::move(up)] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            auto inner = [c] {};
+            f = std::async(std::launch::deferred, inner); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            Cleanup c{&local};
+            f = std::async(std::launch::deferred, [inner = [c] {}] {}); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+}
+
+}  // namespace r70_deferred_async_nontrivial_dtor
 
 #pragma clang diagnostic pop

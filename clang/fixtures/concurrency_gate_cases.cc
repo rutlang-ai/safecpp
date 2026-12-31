@@ -20769,4 +20769,541 @@ void eh_nested_lambda_temp_and_moved_ok(std::mutex& m, std::mutex& m2) {
 
 }  // namespace r55_eh_mutex
 
+// ---------------------------------------------------------------------------
+// Round 56: throwing implicit destructors in exceptional-exit checks
+// ---------------------------------------------------------------------------
+namespace r56_eh_implicit_dtor {
+
+struct ThrowDtor {
+    ~ThrowDtor() noexcept(false) { throw 42; }
+};
+
+struct ExtThrowDtor {
+    ~ExtThrowDtor() noexcept(false);
+};
+
+struct SafeDtor {
+    ~SafeDtor() {}
+};
+
+struct EmptyNoexceptFalseDtor {
+    ~EmptyNoexceptFalseDtor() noexcept(false) {}
+};
+
+struct WrapThrowDtor {
+    ThrowDtor x;
+};
+
+struct WrapExplicitDefaultThrowDtor {
+    ThrowDtor x;
+    ~WrapExplicitDefaultThrowDtor() = default;
+};
+
+struct WrapEmptyBodyThrowMember {
+    ThrowDtor x;
+    ~WrapEmptyBodyThrowMember() noexcept(false) {}
+};
+
+struct WrapBaseThrowDtor : ThrowDtor {};
+
+struct WrapExtThrowDtor {
+    ExtThrowDtor x;
+};
+
+struct SafeWrapDtor {
+    SafeDtor x;
+};
+
+struct EmptyNoexceptFalseWrap {
+    EmptyNoexceptFalseDtor x;
+};
+
+struct NoexceptWrapThrowing {
+    ThrowDtor x;
+    ~NoexceptWrapThrowing() noexcept {}
+};
+
+struct NonPolyBase {
+    ~NonPolyBase() {}
+};
+
+struct DerivedThrowMember : NonPolyBase {
+    ThrowDtor x;
+};
+
+struct PolyNoexceptFalseBase {
+    virtual ~PolyNoexceptFalseBase() noexcept(false) {}
+};
+
+struct PolySafeBase {
+    virtual ~PolySafeBase() = default;
+};
+
+struct UnlockGuard {
+    std::mutex& m;
+    ~UnlockGuard() { m.unlock(); }
+};
+
+int use_x_noexcept(const ThrowDtor&) noexcept { return 1; }
+void take_throwing_temp_default(int = use_x_noexcept(ThrowDtor{})) noexcept {}
+void may_throw();
+
+void helper_throwing_local_dtor() {
+    ThrowDtor x;
+    (void)x;
+}
+
+void helper_throwing_temp_dtor() {
+    (void)ThrowDtor{};
+}
+
+void helper_catching_local_dtor() {
+    try {
+        ThrowDtor x;
+        (void)x;
+    } catch (...) {
+    }
+}
+
+// --- Positive tests (leaks / double-locks MUST be diagnosed) ---
+
+// Exact Codex reproducer: throwing automatic destructor between lock/unlock.
+void eh_dtor_auto_repro_bad(std::mutex& m) {
+    m.lock();
+    { ThrowDtor x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Multi-line block: diagnostic lands on closing brace where destruction runs.
+void eh_dtor_auto_multiline_bad(std::mutex& m) {
+    m.lock();
+    {
+        ThrowDtor x;
+        (void)x;
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Lock acquired inside x's scope and unlocked after x's scope.
+void eh_dtor_lock_inside_scope_bad(std::mutex& m) {
+    {
+        ThrowDtor x;
+        (void)x;
+        m.lock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Throwing temporary destructor between lock/unlock.
+void eh_dtor_temp_bad(std::mutex& m) {
+    m.lock();
+    (void)ThrowDtor{}; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Conditional throwing temporary destructor.
+void eh_dtor_cond_temp_bad(std::mutex& m, bool cond) {
+    m.lock();
+    cond ? (void)ThrowDtor{} : (void)0; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Array of throwing-destructor elements (1D, 2D, and array temporary).
+void eh_dtor_array_bad(std::mutex& m) {
+    m.lock();
+    { ThrowDtor arr[2]; (void)arr; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_array_2d_bad(std::mutex& m) {
+    m.lock();
+    { ThrowDtor arr[2][3]; (void)arr; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_array_temp_bad(std::mutex& m) {
+    using Arr = ThrowDtor[2];
+    m.lock();
+    (void)Arr{}; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Wrapper structs whose defaulted/empty/base destructors inherit throwing member/base dtors.
+void eh_dtor_wrap_default_bad(std::mutex& m) {
+    m.lock();
+    { WrapThrowDtor w; (void)w; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_wrap_explicit_default_bad(std::mutex& m) {
+    m.lock();
+    { WrapExplicitDefaultThrowDtor w; (void)w; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_wrap_empty_body_bad(std::mutex& m) {
+    m.lock();
+    { WrapEmptyBodyThrowMember w; (void)w; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_wrap_base_bad(std::mutex& m) {
+    m.lock();
+    { WrapBaseThrowDtor w; (void)w; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Extern noexcept(false) destructor (direct and wrapped).
+void eh_dtor_extern_bad(std::mutex& m) {
+    m.lock();
+    { ExtThrowDtor x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_wrap_extern_bad(std::mutex& m) {
+    m.lock();
+    { WrapExtThrowDtor w; (void)w; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Lifetime-extended temporaries bound to references (direct and non-polymorphic base).
+void eh_dtor_ref_lifetime_ext_bad(std::mutex& m) {
+    m.lock();
+    { const ThrowDtor& r = ThrowDtor{}; (void)r; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_ref_base_lifetime_ext_bad(std::mutex& m) {
+    m.lock();
+    { const NonPolyBase& r = DerivedThrowMember{}; (void)r; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Typed catch does not catch all exceptions from throwing automatic/temporary dtor.
+void eh_dtor_typed_catch_auto_bad(std::mutex& m) {
+    m.lock();
+    try { // expected-warning {{mutex locked without matching unlock on exit path}}
+        ThrowDtor x;
+        (void)x;
+    } catch (double) {
+        m.unlock();
+    }
+    m.unlock();
+}
+
+void eh_dtor_typed_catch_temp_bad(std::mutex& m) {
+    m.lock();
+    try { // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)ThrowDtor{};
+    } catch (double) {
+        m.unlock();
+    }
+    m.unlock();
+}
+
+// Catch-all forgets to unlock after throwing automatic destructor.
+void eh_dtor_catch_all_forgets_unlock_bad(std::mutex& m) {
+    m.lock();
+    try {
+        ThrowDtor x;
+        (void)x;
+    } catch (...) {
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// Guard outside try stays alive when throwing dtor inside try enters catch -> double lock!
+void eh_dtor_guard_outside_try_double_lock_bad(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    try {
+        ThrowDtor x;
+        (void)x;
+    } catch (...) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+// Variable declared OUTSIDE try is NOT protected by try when destroyed after try or on break.
+void eh_dtor_outer_var_after_try_bad(std::mutex& m) {
+    m.lock();
+    {
+        ThrowDtor x;
+        (void)x;
+        try {
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_outer_var_break_from_try_bad(std::mutex& m, bool cond) {
+    m.lock();
+    for (int i = 0; i < 1; ++i) {
+        ThrowDtor outer;
+        (void)outer;
+        try {
+            if (cond) break; // expected-warning {{mutex locked without matching unlock on exit path}}
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// if init-statement variable with throwing destructor.
+void eh_dtor_if_init_bad(std::mutex& m, bool cond) {
+    m.lock();
+    if (ThrowDtor x; cond) {
+        (void)x;
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Exception parameter with throwing destructor destroyed when leaving catch.
+void eh_dtor_catch_param_bad(std::mutex& m) {
+    try {
+        may_throw();
+    } catch (ThrowDtor ex) {
+        (void)ex;
+        m.lock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Explicit destructor call and delete (must emit 1 warning, no duplicate from CFGDeleteDtor).
+void eh_dtor_explicit_call_bad(std::mutex& m, ThrowDtor* p) {
+    m.lock();
+    p->~ThrowDtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_delete_bad(std::mutex& m, ThrowDtor* p) {
+    m.lock();
+    delete p; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_delete_poly_noexcept_false_bad(std::mutex& m, PolyNoexceptFalseBase* p) {
+    m.lock();
+    delete p; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Helper functions whose local or temporary destructors throw.
+void eh_dtor_helper_local_bad(std::mutex& m) {
+    m.lock();
+    helper_throwing_local_dtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_dtor_helper_temp_bad(std::mutex& m) {
+    m.lock();
+    helper_throwing_temp_dtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Default argument temporary with throwing destructor (also called twice: inside & outside try).
+void eh_dtor_default_arg_temp_bad(std::mutex& m) {
+    m.lock();
+    try {
+        take_throwing_temp_default();
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    take_throwing_temp_default(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Member destructor inside a noexcept(false) destructor that fails to unlock (1 warning, no dup).
+struct EhDtorMemberLeakBad {
+    ThrowDtor x;
+    std::mutex& m;
+    ~EhDtorMemberLeakBad() noexcept(false) {
+        m.lock();
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+// By-value parameter temporary destroyed in caller with manual lock held.
+void take_throw_dtor_by_val(ThrowDtor p) noexcept { (void)p; }
+void eh_dtor_by_val_param_bad(std::mutex& m, const ThrowDtor& x) {
+    m.lock();
+    take_throw_dtor_by_val(x); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Throwing temporary destructor in constructor member initializer (uncaught vs function-try-block).
+struct EhDtorCtorInitTempBad {
+    int a;
+    explicit EhDtorCtorInitTempBad(std::mutex& m)
+        : a((m.lock(), use_x_noexcept(ThrowDtor{}))) { // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+};
+
+struct EhDtorCtorInitTempFnTryOk {
+    int a;
+    explicit EhDtorCtorInitTempFnTryOk(std::mutex& m) try
+        : a((m.lock(), use_x_noexcept(ThrowDtor{}))) {
+        m.unlock();
+    } catch (...) {
+        m.unlock();
+    }
+};
+
+// --- Negative tests (clean code MUST NOT warn) ---
+
+// catch(...) catches throwing automatic/temporary destructor and unlocks.
+void eh_dtor_try_catch_all_auto_ok(std::mutex& m) {
+    m.lock();
+    try {
+        ThrowDtor x;
+        (void)x;
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+void eh_dtor_try_catch_all_temp_ok(std::mutex& m) {
+    m.lock();
+    try {
+        (void)ThrowDtor{};
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// Variable declared INSIDE try destroyed by break is caught by that try's catch(...).
+void eh_dtor_inner_var_break_from_try_ok(std::mutex& m, bool cond) {
+    m.lock();
+    for (int i = 0; i < 1; ++i) {
+        try {
+            ThrowDtor inner;
+            (void)inner;
+            if (cond) break;
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+    }
+    m.unlock();
+}
+
+// RAII guard unwinds cleanly regardless of declaration order relative to ThrowDtor.
+void eh_dtor_raii_guard_before_ok(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    {
+        ThrowDtor x;
+        (void)x;
+    }
+}
+
+void eh_dtor_raii_guard_after_ok(std::mutex& m) {
+    ThrowDtor x;
+    (void)x;
+    std::lock_guard<std::mutex> lk(m);
+}
+
+void eh_dtor_custom_unlocker_ok(std::mutex& m) {
+    m.lock();
+    UnlockGuard g{m};
+    {
+        ThrowDtor x;
+        (void)x;
+    }
+}
+
+// Guard declared INSIDE try is unwound before catch when ThrowDtor throws -> re-lock is safe!
+void eh_dtor_guard_inside_try_relock_ok(std::mutex& m) {
+    try {
+        std::lock_guard<std::mutex> lk(m);
+        ThrowDtor x;
+        (void)x;
+    } catch (...) {
+        m.lock();
+        m.unlock();
+    }
+}
+
+// Manual unlock happens BEFORE ThrowDtor runs at scope exit.
+void eh_dtor_unlocked_before_scope_exit_ok(std::mutex& m) {
+    m.lock();
+    ThrowDtor x;
+    (void)x;
+    m.unlock();
+}
+
+// Temporary adopting guard unwinds cleanly in either order with ThrowDtor temporary.
+void eh_dtor_temp_guard_order_ok(std::mutex& m) {
+    {
+        m.lock();
+        (void)(std::unique_lock<std::mutex>(m, std::adopt_lock), (void)ThrowDtor{}, 0);
+    }
+    {
+        m.lock();
+        (void)((void)ThrowDtor{}, std::unique_lock<std::mutex>(m, std::adopt_lock), 0);
+    }
+}
+
+// Implicitly noexcept destructors, empty noexcept(false) bodies, noexcept wrappers, and safe delete.
+void eh_dtor_nonthrowing_ok(std::mutex& m, PolySafeBase* psb) {
+    m.lock();
+    { SafeDtor x; (void)x; }
+    { SafeWrapDtor w; (void)w; }
+    { EmptyNoexceptFalseDtor x; (void)x; }
+    { EmptyNoexceptFalseWrap w; (void)w; }
+    { NoexceptWrapThrowing w; (void)w; }
+    { PolyNoexceptFalseBase b; (void)b; }
+    delete psb;
+    helper_catching_local_dtor();
+    m.unlock();
+}
+
+// Enclosing noexcept function terminates instead of leaking to caller.
+void eh_dtor_noexcept_fn_ok(std::mutex& m) noexcept {
+    m.lock();
+    { ThrowDtor x; (void)x; }
+    m.unlock();
+}
+
+// Default argument throwing temporary caught by try/catch(...).
+void eh_dtor_default_arg_temp_caught_ok(std::mutex& m) {
+    m.lock();
+    try {
+        take_throwing_temp_default();
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// Member destructor inside destructors that properly unlock beforehand.
+struct EhDtorMemberCleanNoexceptFalse {
+    ThrowDtor x;
+    std::mutex& m;
+    ~EhDtorMemberCleanNoexceptFalse() noexcept(false) {
+        m.lock();
+        m.unlock();
+    }
+};
+
+struct EhDtorMemberCleanNoexcept {
+    ThrowDtor x;
+    std::mutex& m;
+    ~EhDtorMemberCleanNoexcept() noexcept {
+        m.lock();
+        m.unlock();
+    }
+};
+
+}  // namespace r56_eh_implicit_dtor
+
 #pragma clang diagnostic pop

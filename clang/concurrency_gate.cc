@@ -4550,6 +4550,26 @@ bool is_std_async_call(const ASTContext& ctx, const CallExpr* call) {
     return false;
 }
 
+bool is_deferred_only_async_call(const ASTContext& ctx, const CallExpr* call) {
+    if (!call) return false;
+    const auto targets = resolve_call_targets(ctx, call);
+    if (targets.empty()) return false;
+    bool saw_async = false;
+    for (const ResolvedCallTarget& target : targets) {
+        const FunctionDecl* fn = target.callee;
+        if (!fn || !fn->getIdentifier() || fn->getName() != "async" ||
+            !is_in_std_namespace(fn->getDeclContext())) {
+            return false;
+        }
+        saw_async = true;
+        if (call->getNumArgs() < target.arg_offset + 2 ||
+            !is_provably_deferred_launch(ctx, call->getArg(target.arg_offset))) {
+            return false;
+        }
+    }
+    return saw_async;
+}
+
 // Fast pre-check to skip async-future CFG construction when a function never
 // calls std::async.
 class AsyncCallDetector : public RecursiveASTVisitor<AsyncCallDetector> {
@@ -11837,6 +11857,11 @@ struct AsyncCfgState {
     // Async CallExprs that have been re-executed while an older dynamic
     // instance of the same CallExpr was still live in some slot (e.g. loops).
     llvm::SmallPtrSet<const CallExpr*, 4> multi_instance_tasks;
+    // For deferred-only std::async tasks: local variables whose lifetime ended
+    // (or was unwound via an EH edge) while the task was still held in a slot.
+    // Unioned across CFG joins; transferred into `dying_vars` only if a later
+    // `.wait()` / `.get()` (or unknown const-ref consumer) may execute the task.
+    std::map<const CallExpr*, llvm::SmallPtrSet<const VarDecl*, 4>> dead_vars_for_task;
     std::map<const Expr*, ResolvedFutureSlot> expr_aliases;
     std::map<const VarDecl*, ResolvedFutureSlot> ref_aliases;
     llvm::SmallPtrSet<const VarDecl*, 8> escaped_vars;
@@ -11896,6 +11921,13 @@ struct AsyncCfgState {
         }
         for (const CallExpr* c : other.multi_instance_tasks) {
             if (multi_instance_tasks.insert(c).second) changed = true;
+        }
+        for (const auto& [c, vars] : other.dead_vars_for_task) {
+            if (vars.empty()) continue;
+            auto& dst = dead_vars_for_task[c];
+            for (const VarDecl* vd : vars) {
+                if (dst.insert(vd).second) changed = true;
+            }
         }
         for (const auto& [e, alias] : other.expr_aliases) {
             if (!alias.is_valid()) continue;
@@ -12150,8 +12182,10 @@ void extract_async_rhs(const ASTContext& ctx,
         if (cd && (is_std_future_record(cd->getParent()) ||
                    is_std_value_wrapper_record(cd->getParent()) ||
                    is_std_record_named(cd->getParent(), "reference_wrapper"))) {
+            const bool arg_cond =
+                is_conditional || is_std_record_named(cd->getParent(), "reference_wrapper");
             for (const Expr* arg : ctor->arguments()) {
-                extract_async_rhs(ctx, arg, state, out, is_conditional, depth + 1);
+                extract_async_rhs(ctx, arg, state, out, arg_cond, depth + 1);
             }
         }
         return;
@@ -12167,6 +12201,11 @@ void extract_async_rhs(const ASTContext& ctx,
             if ((name == "move" || name == "forward" || name == "get") &&
                 call->getNumArgs() == 1) {
                 extract_async_rhs(ctx, call->getArg(0), state, out, is_conditional, depth + 1);
+                return;
+            }
+            if ((name == "ref" || name == "cref") && call->getNumArgs() == 1) {
+                extract_async_rhs(ctx, call->getArg(0), state, out, /*is_conditional=*/true,
+                                  depth + 1);
                 return;
             }
             if (name == "make_pair" || name == "make_tuple" || name == "make_optional") {
@@ -16865,6 +16904,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseMap<const CXXConstructExpr*, TaskLifetimeInfo> thread_lifetime_info;
     llvm::SmallPtrSet<const CXXConstructExpr*, 16> stack_checked_jthread_ctors;
     llvm::DenseMap<const CallExpr*, AsyncEscapeInfo> async_escape_info;
+    llvm::DenseMap<const CallExpr*, bool> deferred_async_call_cache;
     llvm::SmallPtrSet<const CallExpr*, 16> stack_checked_async_calls;
     llvm::DenseMap<const FunctionDecl*, LocalLifetimeMap> fn_lifetime_maps;
     llvm::DenseMap<const Stmt*, const FunctionDecl*> spawn_enclosing_fn;
@@ -28528,10 +28568,39 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    bool is_deferred_only_async_call_cached(const CallExpr* call) {
+        if (!call) return false;
+        auto [it, inserted] = deferred_async_call_cache.try_emplace(call, false);
+        if (inserted) {
+            it->second = is_deferred_only_async_call(context, call);
+        }
+        return it->second;
+    }
+
+    void record_deferred_async_wait_or_get(const Expr* recv,
+                                           const AsyncCfgState& state,
+                                           bool collect) {
+        if (!collect || !recv || state.dead_vars_for_task.empty()) return;
+        AsyncRhsInfo rhs;
+        extract_async_rhs(context, recv, state, rhs, /*is_conditional=*/true);
+        for (const CallExpr* c : rhs.tasks) {
+            if (!is_deferred_only_async_call_cached(c)) continue;
+            if (auto it = state.dead_vars_for_task.find(c);
+                it != state.dead_vars_for_task.end()) {
+                auto& dying = async_escape_info[c].lifetime.dying_vars;
+                for (const VarDecl* vd : it->second) {
+                    dying.insert(vd);
+                }
+            }
+        }
+    }
+
     void complete_async_future_wait_or_get(const Expr* recv,
                                            bool may_invalidate_unique,
-                                           AsyncCfgState& state) {
+                                           AsyncCfgState& state,
+                                           bool collect) {
         if (!recv) return;
+        record_deferred_async_wait_or_get(recv, state, collect);
         const CallExpr* def_task = resolve_definite_async_task(context, recv, state);
         if (def_task && !state.multi_instance_tasks.count(def_task)) {
             for (auto it = state.slot_tasks.begin(); it != state.slot_tasks.end();) {
@@ -28550,6 +28619,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     ++it;
                 }
             }
+            state.dead_vars_for_task.erase(def_task);
         }
         ResolvedFutureSlot slot = resolve_async_slot(context, recv, state);
         if (slot.is_exact_unique_future() || slot.is_exact_shared_future()) {
@@ -28569,31 +28639,42 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             } else if (k.base_var) {
                 for (const CallExpr* c : tasks) {
+                    if (is_deferred_only_async_call_cached(c)) continue;
                     async_escape_info[c].lifetime.live_owners.insert(k.base_var);
                 }
             }
         }
     }
 
-    void record_async_var_lifetime_end(const AsyncCfgState& cur, const VarDecl* canon) {
+    void record_async_var_lifetime_end(AsyncCfgState& cur, const VarDecl* canon, bool collect) {
         if (!canon || cur.slot_tasks.empty()) return;
         for (const auto& [k, tasks] : cur.slot_tasks) {
             if (tasks.empty()) continue;
             if (!k.base_this && k.base_var == canon) {
                 // The future owner itself is being destroyed while still holding
-                // unwaited tasks: record it as a live owner so any local that does
-                // not strictly outlive `canon` (including trivial locals whose
-                // CFGLifetimeEnds Clang emits after `~canon()`) is checked.
+                // unwaited tasks: for potentially-async tasks, record it as a live
+                // owner so any local that does not strictly outlive `canon`
+                // (including trivial locals whose CFGLifetimeEnds Clang emits after
+                // `~canon()`) is checked. For deferred-only tasks, destroying a
+                // local future discards the task without executing the callable.
+                if (!collect) continue;
                 for (const CallExpr* c : tasks) {
+                    if (is_deferred_only_async_call_cached(c)) continue;
                     async_escape_info[c].lifetime.live_owners.insert(canon);
                 }
             } else {
                 // Another local variable `canon` is ending its lifetime while
                 // `tasks` are still live in slot `k` (local owner or `this` field).
-                // Record `canon` specifically rather than the owner so an unrelated
-                // scope ending before `.wait()`/`.get()` does not taint other locals.
+                // For potentially-async tasks, record `canon` immediately in
+                // `dying_vars`. For deferred-only tasks, accumulate `canon` in the
+                // CFG state so it is only reported if a later `.wait()` / `.get()`
+                // executes the task.
                 for (const CallExpr* c : tasks) {
-                    async_escape_info[c].lifetime.dying_vars.insert(canon);
+                    if (is_deferred_only_async_call_cached(c)) {
+                        cur.dead_vars_for_task[c].insert(canon);
+                    } else if (collect) {
+                        async_escape_info[c].lifetime.dying_vars.insert(canon);
+                    }
                 }
             }
         }
@@ -28999,7 +29080,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 // unless passed by `const std::future<T>&`.
                 invalidate_this_field_definite_tasks(state);
                 for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
-                    if (param_is_const_unique_future_lval_ref(cd, i)) continue;
+                    if (param_is_const_unique_future_lval_ref(cd, i)) {
+                        record_deferred_async_wait_or_get(ctor->getArg(i), state, collect);
+                        continue;
+                    }
                     AsyncRhsInfo rhs;
                     extract_async_rhs(context, ctor->getArg(i), state, rhs);
                     for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
@@ -29119,11 +29203,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 // still live in any tracked slot (e.g. across a loop back-edge),
                 // mark it multi-instance so waiting on one copy does not clear
                 // other copies that may hold a different dynamic instance.
+                bool already_live_in_slot = false;
                 for (const auto& [k, tasks] : state.slot_tasks) {
                     if (tasks.count(call)) {
+                        already_live_in_slot = true;
                         state.multi_instance_tasks.insert(call);
                         break;
                     }
+                }
+                if (!already_live_in_slot) {
+                    state.dead_vars_for_task.erase(call);
                 }
                 // Invalidate stale definite-task bindings pointing to an older
                 // dynamic instance of `call` before introducing the fresh one.
@@ -29156,7 +29245,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (is_std_future_record(parent) && md->getIdentifier()) {
                         const llvm::StringRef mname = md->getName();
                         if (mname == "get" || mname == "wait") {
-                            complete_async_future_wait_or_get(recv, mname == "get", state);
+                            complete_async_future_wait_or_get(recv, mname == "get", state, collect);
                             return;
                         }
                         if (mname == "valid" || mname == "wait_for" || mname == "wait_until") {
@@ -29307,9 +29396,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     // Unknown member call on a tracked local receiver: if non-const or
                     // shared_future/container, receiver's tasks may escape.
                     ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
-                    if (recv_slot.is_valid() &&
-                        (!md->isConst() || !recv_slot.is_exact_unique_future())) {
-                        mark_async_slot_escaped(recv_slot.key, state, collect);
+                    if (recv_slot.is_valid()) {
+                        if (!md->isConst() || !recv_slot.is_exact_unique_future()) {
+                            mark_async_slot_escaped(recv_slot.key, state, collect);
+                        } else {
+                            record_deferred_async_wait_or_get(recv, state, collect);
+                        }
                     }
                 }
             }
@@ -29334,6 +29426,88 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
 
+            if (const auto* pmf_bo = dyn_cast_or_null<BinaryOperator>(
+                    strip_wrappers(call->getCallee()));
+                pmf_bo &&
+                (pmf_bo->getOpcode() == BO_PtrMemD || pmf_bo->getOpcode() == BO_PtrMemI)) {
+                const Expr* pmf_recv = pmf_bo->getLHS();
+                const auto pmf_targets = resolve_constant_callees(context, call);
+                if (!pmf_targets.empty()) {
+                    bool all_safe_future_methods = true;
+                    bool all_wait_or_get = true;
+                    bool any_wait_or_get = false;
+                    bool any_get = false;
+                    bool any_share = false;
+                    bool all_share = true;
+                    for (const FunctionDecl* fn : pmf_targets) {
+                        const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+                        if (!md || !md->getIdentifier() ||
+                            !is_std_future_record(md->getParent())) {
+                            all_safe_future_methods = false;
+                            break;
+                        }
+                        const llvm::StringRef mname = md->getName();
+                        if (mname == "share") {
+                            any_share = true;
+                            all_wait_or_get = false;
+                        } else if (mname == "get" || mname == "wait") {
+                            all_share = false;
+                            any_wait_or_get = true;
+                            if (mname == "get") any_get = true;
+                        } else if (mname == "valid" || mname == "wait_for" ||
+                                   mname == "wait_until") {
+                            all_share = false;
+                            all_wait_or_get = false;
+                        } else {
+                            all_safe_future_methods = false;
+                            break;
+                        }
+                    }
+                    if (all_safe_future_methods && pmf_recv) {
+                        if (any_share) {
+                            if (any_wait_or_get) {
+                                record_deferred_async_wait_or_get(pmf_recv, state, collect);
+                            }
+                            const CallExpr* def =
+                                all_share
+                                    ? resolve_definite_async_task(context, pmf_recv, state)
+                                    : nullptr;
+                            AsyncRhsInfo rhs;
+                            extract_async_rhs(context, pmf_recv, state, rhs);
+                            for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                                state.slot_tasks.erase(moved);
+                                state.definite_slot_task.erase(moved);
+                            }
+                            if (!rhs.tasks.empty()) {
+                                state.expr_tasks[call] = std::move(rhs.tasks);
+                            } else {
+                                state.expr_tasks.erase(call);
+                            }
+                            if (def) {
+                                state.definite_expr_task[call] = def;
+                            } else {
+                                state.definite_expr_task.erase(call);
+                            }
+                        } else if (all_wait_or_get) {
+                            complete_async_future_wait_or_get(pmf_recv, any_get, state, collect);
+                        } else if (any_wait_or_get) {
+                            record_deferred_async_wait_or_get(pmf_recv, state, collect);
+                        }
+                        return;
+                    }
+                }
+                if (pmf_recv) {
+                    AsyncRhsInfo recv_rhs;
+                    extract_async_rhs(context, pmf_recv, state, recv_rhs,
+                                      /*is_conditional=*/true);
+                    mark_async_tasks_escaped(recv_rhs.tasks, collect);
+                    ResolvedFutureSlot recv_slot = resolve_async_slot(context, pmf_recv, state);
+                    if (recv_slot.is_valid()) {
+                        mark_async_slot_escaped(recv_slot.key, state, collect);
+                    }
+                }
+            }
+
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() &&
                 is_in_std_namespace(callee->getDeclContext())) {
@@ -29346,6 +29520,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (!targets.empty()) {
                         bool all_safe_future_methods = true;
                         bool all_wait_or_get = true;
+                        bool any_wait_or_get = false;
                         bool any_get = false;
                         bool any_share = false;
                         bool all_share = true;
@@ -29364,6 +29539,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 recv_expr = t.receiver;
                             } else if (mname == "get" || mname == "wait") {
                                 all_share = false;
+                                any_wait_or_get = true;
                                 if (mname == "get") any_get = true;
                                 recv_expr = t.receiver;
                             } else if (mname == "valid" || mname == "wait_for" ||
@@ -29377,6 +29553,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                         if (all_safe_future_methods) {
                             if (any_share && recv_expr) {
+                                if (any_wait_or_get) {
+                                    record_deferred_async_wait_or_get(recv_expr, state, collect);
+                                }
                                 const CallExpr* def =
                                     all_share
                                         ? resolve_definite_async_task(context, recv_expr, state)
@@ -29398,7 +29577,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     state.definite_expr_task.erase(call);
                                 }
                             } else if (all_wait_or_get && recv_expr) {
-                                complete_async_future_wait_or_get(recv_expr, any_get, state);
+                                complete_async_future_wait_or_get(recv_expr, any_get, state,
+                                                                  collect);
+                            } else if (any_wait_or_get && recv_expr) {
+                                record_deferred_async_wait_or_get(recv_expr, state, collect);
                             }
                             return;
                         }
@@ -29581,6 +29763,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                 const unsigned pidx = i - arg_offset;
                 if (callee && param_is_const_unique_future_lval_ref(callee, pidx)) {
+                    record_deferred_async_wait_or_get(call->getArg(i), state, collect);
                     continue;
                 }
                 AsyncRhsInfo arg_rhs;
@@ -29658,11 +29841,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const VarDecl* vd = dtor->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
                 const FutureSlotKey lk = FutureSlotKey::make_local(canon);
-                if (collect && !cur.slot_tasks.empty()) {
-                    if (context.getLangOpts().CXXExceptions && implicit_dtor_may_throw(*dtor)) {
+                if (!cur.slot_tasks.empty()) {
+                    if (collect && context.getLangOpts().CXXExceptions &&
+                        implicit_dtor_may_throw(*dtor)) {
                         record_async_live_at_exit_or_throw(cur);
                     }
-                    record_async_var_lifetime_end(cur, canon);
+                    record_async_var_lifetime_end(cur, canon, collect);
                 }
                 cur.slot_tasks.erase(lk);
                 cur.definite_slot_task.erase(lk);
@@ -29674,8 +29858,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (const VarDecl* vd = life->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
                 const FutureSlotKey lk = FutureSlotKey::make_local(canon);
-                if (collect && !cur.slot_tasks.empty()) {
-                    record_async_var_lifetime_end(cur, canon);
+                if (!cur.slot_tasks.empty()) {
+                    record_async_var_lifetime_end(cur, canon, collect);
                 }
                 cur.slot_tasks.erase(lk);
                 cur.definite_slot_task.erase(lk);
@@ -29836,6 +30020,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     it = eh_state.slot_tasks.erase(it);
                 } else {
                     ++it;
+                }
+            }
+            if (!eh_state.slot_tasks.empty()) {
+                for (const auto& [vd, tries] : var_try_scopes) {
+                    if (!vd || !llvm::is_contained(tries, target_try)) continue;
+                    for (const auto& [k, tasks] : eh_state.slot_tasks) {
+                        for (const CallExpr* c : tasks) {
+                            if (is_deferred_only_async_call_cached(c)) {
+                                eh_state.dead_vars_for_task[c].insert(vd);
+                            }
+                        }
+                    }
                 }
             }
             for (auto it = eh_state.definite_slot_task.begin();

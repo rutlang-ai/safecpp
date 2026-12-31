@@ -5745,6 +5745,279 @@ std::future<void> bad_escaping_future_param(int param) {
         if probe.returncode == 0:
             run_suite(['-stdlib=libc++'])
 
+    def test_concurrency_r69_deferred_async_unexecuted_lifetime_real_stl(self) -> None:
+        src = self.root / 'r69_deferred_async_lifetime.cc'
+        src.write_text('''\
+#include <chrono>
+#include <functional>
+#include <future>
+#include <optional>
+#include <utility>
+#include <vector>
+
+static std::future<void> g_fut;
+void may_throw();
+void inspect_const_future(const std::future<void>& f);
+
+// --- 0-FP cases: unexecuted deferred tasks and safe waits ---
+
+void ok_codex_repro_unwaited_deferred() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+}
+
+void ok_reversed_decl_order_unwaited_deferred() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::deferred, [&local] { ++local; });
+}
+
+void ok_throw_before_wait_deferred() {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::deferred, [&local] { ++local; });
+    may_throw();
+    f.wait();
+}
+
+void ok_early_return_before_wait_deferred(bool cond) {
+    std::future<void> f;
+    int local = 0;
+    f = std::async(std::launch::deferred, [&local] { ++local; });
+    if (cond) return;
+    f.wait();
+}
+
+void ok_shared_future_unwaited_deferred() {
+    std::shared_future<void> sf, sf2;
+    {
+        int local = 0;
+        sf = std::async(std::launch::deferred, [&local] { ++local; }).share();
+        sf2 = sf;
+    }
+}
+
+void ok_wait_for_after_local_dies_deferred() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+    (void)f.wait_for(std::chrono::seconds(0));
+}
+
+void ok_stack_prov_ptr_unwaited_deferred() {
+    std::future<void> f;
+    int local = 0;
+    int* p = &local;
+    f = std::async(std::launch::deferred, [p] { ++*p; });
+}
+
+void ok_waited_while_local_alive_deferred() {
+    {
+        int local = 0;
+        auto f = std::async(std::launch::deferred, [&local] { ++local; });
+        f.wait();
+    }
+}
+
+void ok_outer_local_survives_inner_dies_deferred() {
+    int outer = 0;
+    std::future<void> f;
+    {
+        int inner = 0;
+        f = std::async(std::launch::deferred, [&outer] { ++outer; });
+        (void)inner;
+    }
+    f.wait();
+}
+
+void ok_loop_local_future_deferred(bool cond) {
+    for (int i = 0; i < 2; ++i) {
+        std::future<void> f;
+        int local = i;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+        if (cond) f.wait();
+    }
+}
+
+void ok_try_catch_unwaited_deferred() {
+    std::future<void> f;
+    try {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+        may_throw();
+    } catch (...) {
+    }
+}
+
+#ifdef TEST_BAD_R69
+// --- 0-FN cases: deferred tasks executed after local death, escaping, or non-deferred ---
+
+void bad_deferred_wait_after_local_dies() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+    f.wait();
+}
+
+void bad_deferred_get_after_local_dies() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+    f.get();
+}
+
+void bad_deferred_invoke_wait_get_cref_after_local_dies() {
+    std::future<void> f1, f2, f3;
+    {
+        int local = 0;
+        f1 = std::async(std::launch::deferred, [&local] { ++local; });
+        f2 = std::async(std::launch::deferred, [&local] { ++local; });
+        f3 = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+    std::invoke(&std::future<void>::wait, f1);
+    std::invoke(&std::future<void>::get, f2);
+    std::invoke(&std::future<void>::wait, std::cref(f3));
+}
+
+void bad_deferred_shared_future_copy_wait_after_local_dies() {
+    std::shared_future<void> sf, sf2;
+    {
+        int local = 0;
+        sf = std::async(std::launch::deferred, [&local] { ++local; }).share();
+        sf2 = sf;
+    }
+    sf2.wait();
+}
+
+std::future<void> bad_deferred_direct_return() {
+    int local = 0;
+    return std::async(std::launch::deferred, [&local] { ++local; });
+}
+
+std::future<void> bad_deferred_local_return() {
+    int local = 0;
+    auto f = std::async(std::launch::deferred, [&local] { ++local; });
+    return f;
+}
+
+void bad_deferred_global_and_out_param(std::future<void>& out_fut) {
+    int local = 0;
+    g_fut = std::async(std::launch::deferred, [&local] { ++local; });
+    out_fut = std::async(std::launch::deferred, [&local] { ++local; });
+}
+
+void bad_deferred_stack_prov_ptr_waited_after_local_dies() {
+    std::future<void> f;
+    {
+        int local = 0;
+        int* p = &local;
+        f = std::async(std::launch::deferred, [p] { ++*p; });
+    }
+    f.wait();
+}
+
+void bad_deferred_loop_reiteration_wait_after_prev_local_dies() {
+    std::future<void> f;
+    for (int i = 0; i < 2; ++i) {
+        int local = i;
+        if (i == 0) f = std::async(std::launch::deferred, [&local] { ++local; });
+        if (i == 1) f.wait();
+    }
+}
+
+void bad_deferred_try_catch_wait_in_catch() {
+    std::future<void> f;
+    try {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+        may_throw();
+    } catch (...) {
+        f.wait();
+    }
+}
+
+void bad_deferred_const_ref_inspect_after_local_dies() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::deferred, [&local] { ++local; });
+    }
+    inspect_const_future(f);
+}
+
+void bad_deferred_vector_and_optional_waited_after_local_dies() {
+    std::vector<std::future<void>> v;
+    std::optional<std::future<void>> opt;
+    {
+        int local = 0;
+        v.push_back(std::async(std::launch::deferred, [&local] { ++local; }));
+        opt.emplace(std::async(std::launch::deferred, [&local] { ++local; }));
+    }
+    v[0].wait();
+    opt->wait();
+}
+
+void bad_non_deferred_policies_still_warn_unwaited() {
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            f = std::async(std::launch::async, [&local] { ++local; });
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            f = std::async([&local] { ++local; });
+        }
+    }
+    {
+        std::future<void> f;
+        {
+            int local = 0;
+            f = std::async(std::launch::async | std::launch::deferred, [&local] { ++local; });
+        }
+    }
+    {
+        std::launch runtime_pol = std::launch::deferred;
+        std::future<void> f;
+        {
+            int local = 0;
+            f = std::async(runtime_pol, [&local] { ++local; });
+        }
+    }
+}
+#endif
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src, '--', *extra_flags)
+            out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                                   '--', *extra_flags, '-DTEST_BAD_R69')
+            self.assertIn('concurrency=20', out_bad)
+            self.assertIn('stack address or local reference passed across thread boundary', out_bad)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <future>\n#include <optional>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

@@ -2477,6 +2477,7 @@ class OutParamAnalyzer {
     bool fn_returns_void = false;
     bool fn_returns_bool = false;
     llvm::SmallVector<const ParmVarDecl*, 4> out_params;
+    llvm::SmallVector<std::optional<uint64_t>, 4> out_param_byte_sizes;
     llvm::DenseSet<const Stmt*> cfg_split_ops;
     mutable unsigned default_expr_depth = 0;
 
@@ -2591,20 +2592,110 @@ class OutParamAnalyzer {
         return res;
     }
 
+    struct ByteInterval {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+
+        bool operator==(const ByteInterval& o) const { return lo == o.lo && hi == o.hi; }
+        bool operator!=(const ByteInterval& o) const { return !(*this == o); }
+    };
+
+    struct ByteCoverage {
+        // Sorted, disjoint, coalesced half-open byte intervals [lo, hi) in [0, obj_size).
+        llvm::SmallVector<ByteInterval, 4> intervals;
+
+        void clear() { intervals.clear(); }
+
+        bool operator==(const ByteCoverage& o) const { return intervals == o.intervals; }
+        bool operator!=(const ByteCoverage& o) const { return intervals != o.intervals; }
+
+        bool is_full(uint64_t limit) const {
+            if (limit == 0) return true;
+            return intervals.size() == 1 && intervals[0].lo == 0 && intervals[0].hi >= limit;
+        }
+
+        bool add_range(uint64_t lo, uint64_t hi, uint64_t limit) {
+            if (limit == 0) return true;
+            if (lo >= limit || lo >= hi) return is_full(limit);
+            if (hi > limit) hi = limit;
+
+            llvm::SmallVector<ByteInterval, 4> next;
+            next.reserve(intervals.size() + 1);
+            bool inserted = false;
+            for (const ByteInterval& iv : intervals) {
+                if (iv.hi < lo) {
+                    next.push_back(iv);
+                } else if (hi < iv.lo) {
+                    if (!inserted) {
+                        next.push_back({lo, hi});
+                        inserted = true;
+                    }
+                    next.push_back(iv);
+                } else {
+                    lo = std::min(lo, iv.lo);
+                    hi = std::max(hi, iv.hi);
+                }
+            }
+            if (!inserted) {
+                next.push_back({lo, hi});
+            }
+            if (next.size() > 32) {
+                next.resize(32);
+            }
+            intervals = std::move(next);
+            return is_full(limit);
+        }
+
+        static ByteCoverage intersect(const ByteCoverage& a, const ByteCoverage& b) {
+            ByteCoverage res;
+            size_t i = 0;
+            size_t j = 0;
+            while (i < a.intervals.size() && j < b.intervals.size()) {
+                const uint64_t lo = std::max(a.intervals[i].lo, b.intervals[j].lo);
+                const uint64_t hi = std::min(a.intervals[i].hi, b.intervals[j].hi);
+                if (lo < hi) {
+                    res.intervals.push_back({lo, hi});
+                }
+                if (a.intervals[i].hi < b.intervals[j].hi) {
+                    ++i;
+                } else {
+                    ++j;
+                }
+            }
+            return res;
+        }
+    };
+
+    struct AliasTarget {
+        unsigned idx = 0;
+        // Exact non-negative byte offset from the start of out_params[idx], if known.
+        std::optional<uint64_t> byte_offset;
+        // True iff valid for whole-object/subobject lvalue writes and non-memop pointer calls.
+        // False for pointer-arithmetic shifted aliases (valid only for memop byte coverage).
+        bool lvalue_alias = true;
+
+        bool operator==(const AliasTarget& o) const {
+            return idx == o.idx && byte_offset == o.byte_offset && lvalue_alias == o.lvalue_alias;
+        }
+        bool operator!=(const AliasTarget& o) const { return !(*this == o); }
+    };
+
     struct CfgState {
         bool visited = false;
         bool terminated = false;
         bool terminated_by_throw = false;
         llvm::SmallVector<OutInitState, 4> out_params;
-        // Must-alias map: canonical VarDecl -> out_params index.
+        // Must-covered byte ranges per out-param when out_params[i] != OutInitState::Init.
+        llvm::SmallVector<ByteCoverage, 4> byte_coverage;
+        // Must-alias map: canonical VarDecl -> out-param alias target + byte offset.
         // Includes the out-parameters themselves so pointer rebinding invalidates them.
-        llvm::DenseMap<const VarDecl*, unsigned> aliases;
+        llvm::DenseMap<const VarDecl*, AliasTarget> aliases;
         // Pointer variables whose address was taken or that were bound to a non-const
         // reference/capture; a surviving alias may rebind them indirectly later.
         llvm::DenseSet<const VarDecl*> escaped_ptr_vars;
         // Must-alias map for evaluated postfix ++/-- pointer expressions:
-        // UnaryOperator -> out_params index of the pointer's pre-mutation value.
-        llvm::DenseMap<const UnaryOperator*, unsigned> postfix_expr_aliases;
+        // UnaryOperator -> out-param target of the pointer's pre-mutation value.
+        llvm::DenseMap<const UnaryOperator*, AliasTarget> postfix_expr_aliases;
         // Conditional out-param initialization facts tracked on boolean variables
         // (e.g. `bool ok = try_fill(p);`) and evaluated boolean expressions.
         llvm::DenseMap<const VarDecl*, CondOutFact> bool_guards;
@@ -2633,9 +2724,24 @@ class OutParamAnalyzer {
             const unsigned n = static_cast<unsigned>(out_params.size());
 
             for (size_t i = 0; i < out_params.size(); ++i) {
-                const OutInitState next = join_out_init(out_params[i], other.out_params[i]);
-                if (next != out_params[i]) {
-                    out_params[i] = next;
+                const OutInitState prev_init = out_params[i];
+                const OutInitState next_init = join_out_init(out_params[i], other.out_params[i]);
+                ByteCoverage next_cov;
+                if (next_init == OutInitState::Init) {
+                    // Both paths fully initialized; OutInitState::Init subsumes byte_coverage.
+                } else if (prev_init == OutInitState::Init) {
+                    next_cov = other.byte_coverage[i];
+                } else if (other.out_params[i] == OutInitState::Init) {
+                    next_cov = byte_coverage[i];
+                } else {
+                    next_cov = ByteCoverage::intersect(byte_coverage[i], other.byte_coverage[i]);
+                }
+                if (next_init != out_params[i]) {
+                    out_params[i] = next_init;
+                    changed = true;
+                }
+                if (next_cov != byte_coverage[i]) {
+                    byte_coverage[i] = std::move(next_cov);
                     changed = true;
                 }
             }
@@ -2766,6 +2872,18 @@ class OutParamAnalyzer {
         return e;
     }
 
+    static const Expr* strip_parens_and_cleanups(const Expr* e) {
+        while (e) {
+            e = e->IgnoreParens();
+            if (const auto* clean = dyn_cast<ExprWithCleanups>(e)) {
+                e = clean->getSubExpr();
+                continue;
+            }
+            break;
+        }
+        return e;
+    }
+
     static const Expr* unwrap_xvalue_move_or_forward(const Expr* expr) {
         const Expr* cur = strip_lvalue_wrappers(expr);
         const Expr* unwrapped = nullptr;
@@ -2785,76 +2903,294 @@ class OutParamAnalyzer {
         return unwrapped;
     }
 
-    std::optional<unsigned> match_out_param_lvalue(const CfgState& state,
-                                                   const Expr* expr,
-                                                   unsigned depth = 0) const {
-        if (depth > 16) return std::nullopt;
-        const Expr* cur = strip_lvalue_wrappers(expr);
-        while (cur) {
-            if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
-                if (const auto* v = dyn_cast<VarDecl>(dre->getDecl())) {
-                    if (v->getType()->isReferenceType()) {
-                        const auto it = state.aliases.find(v->getCanonicalDecl());
-                        if (it != state.aliases.end()) return it->second;
-                    }
-                }
+    std::optional<uint64_t> get_pointee_byte_size(QualType ty) const {
+        if (ty.isNull() || ty->isDependentType() || ty->isVoidType() || ty->isIncompleteType() ||
+            ty->isFunctionType() || !ty->isConstantSizeType()) {
+            return std::nullopt;
+        }
+        const CharUnits sz = context.getTypeSizeInChars(ty);
+        if (sz.isNegative()) return std::nullopt;
+        return static_cast<uint64_t>(sz.getQuantity());
+    }
+
+    std::optional<uint64_t> compute_out_param_byte_size(const ParmVarDecl* param) const {
+        if (!param) return std::nullopt;
+        const QualType pt = param->getType();
+        if (pt.isNull()) return std::nullopt;
+        QualType target_ty;
+        if (const auto* dt = pt->getAs<DecayedType>()) {
+            const QualType orig = dt->getOriginalType();
+            if (!orig.isNull() && orig->isConstantArrayType()) {
+                target_ty = orig;
+            } else {
+                const QualType decayed = dt->getDecayedType().getCanonicalType();
+                if (!decayed->isPointerType()) return std::nullopt;
+                target_ty = decayed->getPointeeType();
+            }
+        } else {
+            const QualType can = pt.getCanonicalType();
+            if (can->isReferenceType()) {
+                target_ty = can.getNonReferenceType();
+            } else if (can->isPointerType()) {
+                target_ty = can->getPointeeType();
+            } else {
                 return std::nullopt;
             }
-            if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
-                return match_out_param_ptr(state, uo->getSubExpr(), depth + 1);
+        }
+        return get_pointee_byte_size(target_ty);
+    }
+
+    std::optional<int64_t> eval_const_int64(const Expr* e) const {
+        if (!e || e->isValueDependent() || e->isTypeDependent()) return std::nullopt;
+        Expr::EvalResult res;
+        if (!e->EvaluateAsInt(res, context)) return std::nullopt;
+        const llvm::APSInt& v = res.Val.getInt();
+        if (v.isSigned()) {
+            if (v.getSignificantBits() > 64) return std::nullopt;
+            return v.getSExtValue();
+        }
+        if (v.getActiveBits() > 63) return std::nullopt;
+        return static_cast<int64_t>(v.getZExtValue());
+    }
+
+    std::optional<uint64_t> eval_const_count(const Expr* e) const {
+        if (!e || e->isValueDependent() || e->isTypeDependent()) return std::nullopt;
+        Expr::EvalResult res;
+        if (!e->EvaluateAsInt(res, context)) return std::nullopt;
+        const llvm::APSInt& v = res.Val.getInt();
+        if (v.isNonPositive()) return uint64_t{0};
+        return v.getLimitedValue();
+    }
+
+    static std::optional<uint64_t> add_scaled_offset(uint64_t base_off,
+                                                     int64_t sign,
+                                                     int64_t index,
+                                                     uint64_t elem_size) {
+        if (elem_size == 0 || index == 0) return base_off;
+        const __int128 delta = static_cast<__int128>(sign) * static_cast<__int128>(index) *
+                               static_cast<__int128>(elem_size);
+        const __int128 res = static_cast<__int128>(base_off) + delta;
+        if (res < 0 || res > static_cast<__int128>(std::numeric_limits<uint64_t>::max())) {
+            return std::nullopt;
+        }
+        return static_cast<uint64_t>(res);
+    }
+
+    std::optional<uint64_t> get_derived_to_base_offset(const CastExpr* cast) const {
+        if (!cast) return std::nullopt;
+        const Expr* sub = cast->getSubExpr();
+        if (!sub) return std::nullopt;
+        QualType sub_ty = sub->getType();
+        if (sub_ty.isNull()) return std::nullopt;
+        sub_ty = sub_ty.getNonReferenceType();
+        if (sub_ty->isPointerType()) {
+            sub_ty = sub_ty->getPointeeType();
+        }
+        const CXXRecordDecl* cur_rd = sub_ty->getAsCXXRecordDecl();
+        uint64_t total_off = 0;
+        for (const CXXBaseSpecifier* bs : cast->path()) {
+            if (!bs || bs->isVirtual()) return std::nullopt;
+            const CXXRecordDecl* base_rd = bs->getType()->getAsCXXRecordDecl();
+            if (!cur_rd || !base_rd || cur_rd->isDependentType() || cur_rd->isInvalidDecl() ||
+                !cur_rd->isCompleteDefinition()) {
+                return std::nullopt;
             }
-            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
-                if (const auto idx = match_out_param_ptr(state, ase->getBase(), depth + 1)) {
-                    const Expr* stripped_base = strip_lvalue_wrappers(ase->getBase());
-                    const bool base_is_ptr =
-                        stripped_base &&
-                        stripped_base->getType().getCanonicalType()->isPointerType();
-                    if (!base_is_ptr) {
-                        return idx;
+            const ASTRecordLayout& layout = context.getASTRecordLayout(cur_rd);
+            const CharUnits off = layout.getBaseClassOffset(base_rd);
+            if (off.isNegative()) return std::nullopt;
+            const uint64_t q = static_cast<uint64_t>(off.getQuantity());
+            if (q > std::numeric_limits<uint64_t>::max() - total_off) return std::nullopt;
+            total_off += q;
+            cur_rd = base_rd;
+        }
+        return total_off;
+    }
+
+    std::optional<AliasTarget> resolve_out_param_lvalue(const CfgState& state,
+                                                        const Expr* expr,
+                                                        unsigned depth = 0) const {
+        if (!expr || depth > 16) return std::nullopt;
+        const Expr* cur = strip_parens_and_cleanups(expr);
+        if (!cur) return std::nullopt;
+
+        if (const auto* cast = dyn_cast<CastExpr>(cur)) {
+            const CastKind ck = cast->getCastKind();
+            const Expr* sub = cast->getSubExpr();
+            if (ck == CK_NoOp || ck == CK_ArrayToPointerDecay) {
+                return resolve_out_param_lvalue(state, sub, depth + 1);
+            }
+            if (ck == CK_BitCast || ck == CK_LValueBitCast || ck == CK_AddressSpaceConversion) {
+                auto loc = resolve_out_param_lvalue(state, sub, depth + 1);
+                if (!loc) return std::nullopt;
+                loc->lvalue_alias = false;
+                return loc;
+            }
+            if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                auto loc = resolve_out_param_lvalue(state, sub, depth + 1);
+                if (!loc) return std::nullopt;
+                if (loc->byte_offset) {
+                    if (const auto base_off = get_derived_to_base_offset(cast)) {
+                        if (*base_off <=
+                            std::numeric_limits<uint64_t>::max() - *loc->byte_offset) {
+                            loc->byte_offset = *loc->byte_offset + *base_off;
+                        } else {
+                            loc->byte_offset = std::nullopt;
+                        }
+                    } else {
+                        loc->byte_offset = std::nullopt;
                     }
-                    const Expr* idx_expr = ase->getIdx();
-                    if (idx_expr && !idx_expr->isValueDependent() && !idx_expr->isTypeDependent()) {
-                        Expr::EvalResult eval_res;
-                        if (idx_expr->EvaluateAsInt(eval_res, context) &&
-                            eval_res.Val.getInt().isZero()) {
-                            return idx;
+                }
+                return loc;
+            }
+            return std::nullopt;
+        }
+        if (const auto* dre = dyn_cast<DeclRefExpr>(cur)) {
+            if (const auto* v = dyn_cast<VarDecl>(dre->getDecl())) {
+                if (v->getType()->isReferenceType()) {
+                    const auto it = state.aliases.find(v->getCanonicalDecl());
+                    if (it != state.aliases.end()) return it->second;
+                }
+            }
+            return std::nullopt;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(cur); uo && uo->getOpcode() == UO_Deref) {
+            return resolve_out_param_ptr(state, uo->getSubExpr(), depth + 1);
+        }
+        if (const auto* ase = dyn_cast<ArraySubscriptExpr>(cur)) {
+            const Expr* stripped_base = strip_lvalue_wrappers(ase->getBase());
+            const bool base_is_ptr =
+                stripped_base && stripped_base->getType().getCanonicalType()->isPointerType();
+            auto base_loc = base_is_ptr
+                                ? resolve_out_param_ptr(state, ase->getBase(), depth + 1)
+                                : resolve_out_param_lvalue(state, ase->getBase(), depth + 1);
+            if (!base_loc) return std::nullopt;
+
+            const auto idx_val = eval_const_int64(ase->getIdx());
+            const auto elem_sz = get_pointee_byte_size(ase->getType());
+            std::optional<uint64_t> new_off;
+            if (base_loc->byte_offset && idx_val && elem_sz) {
+                new_off =
+                    add_scaled_offset(*base_loc->byte_offset, /*sign=*/1, *idx_val, *elem_sz);
+            }
+            bool new_lvalue_alias = base_loc->lvalue_alias;
+            if (base_is_ptr) {
+                new_lvalue_alias = base_loc->lvalue_alias && idx_val && *idx_val == 0;
+            }
+            if (!new_lvalue_alias && !new_off) return std::nullopt;
+            return AliasTarget{base_loc->idx, new_off, new_lvalue_alias};
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(cur)) {
+            auto base_loc = me->isArrow()
+                                ? resolve_out_param_ptr(state, me->getBase(), depth + 1)
+                                : resolve_out_param_lvalue(state, me->getBase(), depth + 1);
+            if (!base_loc) return std::nullopt;
+
+            std::optional<uint64_t> new_off;
+            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl())) {
+                if (base_loc->byte_offset && !fd->isBitField()) {
+                    const RecordDecl* rd = fd->getParent();
+                    if (rd && !rd->isDependentType() && !rd->isInvalidDecl() &&
+                        rd->isCompleteDefinition()) {
+                        const ASTRecordLayout& layout = context.getASTRecordLayout(rd);
+                        const uint64_t bit_off = layout.getFieldOffset(fd->getFieldIndex());
+                        if (bit_off % 8 == 0) {
+                            const uint64_t byte_off = bit_off / 8;
+                            if (byte_off <=
+                                std::numeric_limits<uint64_t>::max() - *base_loc->byte_offset) {
+                                new_off = *base_loc->byte_offset + byte_off;
+                            }
                         }
                     }
-                    return std::nullopt;
                 }
-                cur = strip_lvalue_wrappers(ase->getBase());
-                continue;
             }
-            if (const auto* me = dyn_cast<MemberExpr>(cur)) {
-                if (me->isArrow()) {
-                    return match_out_param_ptr(state, me->getBase(), depth + 1);
-                }
-                cur = strip_lvalue_wrappers(me->getBase());
-                continue;
-            }
-            break;
+            return AliasTarget{base_loc->idx, new_off, base_loc->lvalue_alias};
         }
         return std::nullopt;
     }
 
-    std::optional<unsigned> match_out_param_ptr(const CfgState& state,
-                                                const Expr* expr,
-                                                unsigned depth = 0) const {
-        if (depth > 16) return std::nullopt;
-        const Expr* cur = strip_ptr_casts(expr);
+    std::optional<AliasTarget> resolve_out_param_ptr(const CfgState& state,
+                                                     const Expr* expr,
+                                                     unsigned depth = 0) const {
+        if (!expr || depth > 16) return std::nullopt;
+        const Expr* cur = strip_parens_and_cleanups(expr);
         if (!cur) return std::nullopt;
 
+        if (const auto* cast = dyn_cast<CastExpr>(cur)) {
+            const CastKind ck = cast->getCastKind();
+            const Expr* sub = cast->getSubExpr();
+            if (ck == CK_ArrayToPointerDecay) {
+                return resolve_out_param_lvalue(state, sub, depth + 1);
+            }
+            auto loc = resolve_out_param_ptr(state, sub, depth + 1);
+            if (!loc) return std::nullopt;
+            if (ck == CK_NoOp || ck == CK_LValueToRValue || ck == CK_BitCast ||
+                ck == CK_AddressSpaceConversion) {
+                return loc;
+            }
+            if (ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase) {
+                if (loc->byte_offset) {
+                    if (const auto base_off = get_derived_to_base_offset(cast)) {
+                        if (*base_off <=
+                            std::numeric_limits<uint64_t>::max() - *loc->byte_offset) {
+                            loc->byte_offset = *loc->byte_offset + *base_off;
+                        } else {
+                            loc->byte_offset = std::nullopt;
+                        }
+                    } else {
+                        loc->byte_offset = std::nullopt;
+                    }
+                }
+                return loc;
+            }
+            loc->byte_offset = std::nullopt;
+            return loc;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(cur)) {
+            const BinaryOperatorKind op = bo->getOpcode();
+            if ((op == BO_Add || op == BO_Sub) && cur->getType()->isPointerType()) {
+                const Expr* lhs = bo->getLHS();
+                const Expr* rhs = bo->getRHS();
+                const Expr* ptr_expr = nullptr;
+                const Expr* idx_expr = nullptr;
+                int64_t sign = 1;
+                if (lhs && lhs->getType()->isPointerType()) {
+                    ptr_expr = lhs;
+                    idx_expr = rhs;
+                    sign = (op == BO_Sub) ? -1 : 1;
+                } else if (op == BO_Add && rhs && rhs->getType()->isPointerType()) {
+                    ptr_expr = rhs;
+                    idx_expr = lhs;
+                    sign = 1;
+                }
+                if (ptr_expr && idx_expr) {
+                    if (const auto base_loc = resolve_out_param_ptr(state, ptr_expr, depth + 1);
+                        base_loc && base_loc->byte_offset) {
+                        const QualType pty = ptr_expr->getType().getCanonicalType();
+                        if (const auto elem_sz = get_pointee_byte_size(pty->getPointeeType())) {
+                            if (const auto idx_val = eval_const_int64(idx_expr)) {
+                                if (const auto new_off = add_scaled_offset(
+                                        *base_loc->byte_offset, sign, *idx_val, *elem_sz)) {
+                                    return AliasTarget{base_loc->idx, *new_off,
+                                                       /*lvalue_alias=*/false};
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return std::nullopt;
+        }
         if (const auto* call = dyn_cast<CallExpr>(cur)) {
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier() &&
                     callee->getName() == "addressof" && call->getNumArgs() == 1) {
-                    return match_out_param_lvalue(state, call->getArg(0), depth + 1);
+                    return resolve_out_param_lvalue(state, call->getArg(0), depth + 1);
                 }
             }
         }
         if (const auto* uo = dyn_cast<UnaryOperator>(cur)) {
             if (uo->getOpcode() == UO_AddrOf) {
-                return match_out_param_lvalue(state, uo->getSubExpr(), depth + 1);
+                return resolve_out_param_lvalue(state, uo->getSubExpr(), depth + 1);
             }
             if (uo->isPostfix()) {
                 const auto it = state.postfix_expr_aliases.find(uo);
@@ -2874,15 +3210,95 @@ class OutParamAnalyzer {
         return std::nullopt;
     }
 
+    std::optional<unsigned> match_out_param_lvalue(const CfgState& state,
+                                                   const Expr* expr,
+                                                   unsigned depth = 0) const {
+        if (const auto loc = resolve_out_param_lvalue(state, expr, depth);
+            loc && loc->lvalue_alias) {
+            return loc->idx;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<unsigned> match_out_param_ptr(const CfgState& state,
+                                                const Expr* expr,
+                                                unsigned depth = 0) const {
+        if (const auto loc = resolve_out_param_ptr(state, expr, depth);
+            loc && loc->lvalue_alias) {
+            return loc->idx;
+        }
+        return std::nullopt;
+    }
+
+    static void mark_out_param_init(CfgState& state, unsigned idx) {
+        if (idx >= state.out_params.size()) return;
+        state.out_params[idx] = OutInitState::Init;
+        if (idx < state.byte_coverage.size()) {
+            state.byte_coverage[idx].clear();
+        }
+    }
+
     void mark_lvalue_written(CfgState& state, const Expr* lhs) const {
         if (const auto idx = match_out_param_lvalue(state, lhs)) {
-            state.out_params[*idx] = OutInitState::Init;
+            mark_out_param_init(state, *idx);
         }
     }
 
     void mark_ptr_written(CfgState& state, const Expr* ptr) const {
         if (const auto idx = match_out_param_ptr(state, ptr)) {
-            state.out_params[*idx] = OutInitState::Init;
+            mark_out_param_init(state, *idx);
+        }
+    }
+
+    void mark_memop_written(CfgState& state,
+                            const Expr* dst_arg,
+                            std::optional<uint64_t> const_bytes,
+                            std::optional<uint64_t> max_bytes_bound = std::nullopt) const {
+        if (!dst_arg) return;
+        const auto loc = resolve_out_param_ptr(state, dst_arg);
+        if (!loc || !loc->byte_offset) return;
+        const unsigned idx = loc->idx;
+        const uint64_t offset = *loc->byte_offset;
+        if (idx >= state.out_params.size()) return;
+        if (state.out_params[idx] == OutInitState::Init) return;
+
+        if ((const_bytes && *const_bytes == 0) ||
+            (max_bytes_bound && *max_bytes_bound == 0)) {
+            return;
+        }
+
+        const std::optional<uint64_t> obj_size = out_param_byte_sizes[idx];
+        if (!obj_size) {
+            // Unknown pointee extent (e.g., void* or incomplete type): preserve
+            // positive/dynamic length semantics at offset 0 only.
+            if (offset == 0) {
+                mark_out_param_init(state, idx);
+            }
+            return;
+        }
+
+        const uint64_t limit = *obj_size;
+        if (limit == 0) {
+            if (offset == 0) {
+                mark_out_param_init(state, idx);
+            }
+            return;
+        }
+        if (offset >= limit) return;
+
+        if (!const_bytes) {
+            // Runtime/non-constant length: credit full initialization only when writing
+            // from offset 0 without a known upper bound smaller than the object extent.
+            if (offset == 0 && (!max_bytes_bound || *max_bytes_bound >= limit)) {
+                mark_out_param_init(state, idx);
+            }
+            return;
+        }
+
+        const uint64_t write_len = *const_bytes;
+        const uint64_t hi = (write_len >= limit - offset) ? limit : (offset + write_len);
+        if (state.byte_coverage[idx].add_range(offset, hi, limit)) {
+            mark_out_param_init(state, idx);
         }
     }
 
@@ -3126,12 +3542,12 @@ class OutParamAnalyzer {
         if (branch_truth) {
             if (!fact.can_be_true) return false;
             for (unsigned idx : fact.on_true.set_bits()) {
-                state.out_params[idx] = OutInitState::Init;
+                mark_out_param_init(state, idx);
             }
         } else {
             if (!fact.can_be_false) return false;
             for (unsigned idx : fact.on_false.set_bits()) {
-                state.out_params[idx] = OutInitState::Init;
+                mark_out_param_init(state, idx);
             }
         }
         return true;
@@ -3160,28 +3576,108 @@ class OutParamAnalyzer {
 
         if (callee && callee->getIdentifier() && is_global_or_std_free_function(callee)) {
             const llvm::StringRef name = callee->getName();
-            const bool is_bzero = (name == "bzero" || name == "__builtin_bzero");
-            if (is_bzero || name == "memset" || name == "__builtin_memset" ||
-                name == "memcpy" || name == "__builtin_memcpy" || name == "memmove" ||
-                name == "__builtin_memmove") {
-                const unsigned len_idx = is_bzero ? 1 : 2;
-                if (args.size() > len_idx && args[0] && args[len_idx]) {
-                    const Expr* len_arg = args[len_idx];
-                    bool zero_or_nonpositive = false;
-                    if (!len_arg->isValueDependent() && !len_arg->isTypeDependent()) {
-                        Expr::EvalResult eval_res;
-                        if (len_arg->EvaluateAsInt(eval_res, context)) {
-                            zero_or_nonpositive = eval_res.Val.getInt().isNonPositive();
-                        }
+            if (name == "memcmp" || name == "__builtin_memcmp" || name == "wmemcmp" ||
+                name == "__builtin_wmemcmp") {
+                return;
+            }
+
+            auto handle_scaled_memop = [&](const Expr* dst_arg, const Expr* count_arg,
+                                           uint64_t unit_bytes,
+                                           const Expr* destsz_arg = nullptr) {
+                if (!dst_arg || !count_arg || unit_bytes == 0) return;
+                const std::optional<uint64_t> c_count = eval_const_count(count_arg);
+                std::optional<uint64_t> c_destsz;
+                if (destsz_arg) {
+                    c_destsz = eval_const_count(destsz_arg);
+                }
+                auto scale_bytes = [&](uint64_t cnt) -> uint64_t {
+                    if (cnt == 0) return 0;
+                    if (cnt > std::numeric_limits<uint64_t>::max() / unit_bytes) {
+                        return std::numeric_limits<uint64_t>::max();
                     }
-                    if (!zero_or_nonpositive) {
-                        mark_ptr_written(state, args[0]);
+                    return cnt * unit_bytes;
+                };
+                std::optional<uint64_t> const_bytes;
+                std::optional<uint64_t> max_bound;
+                if (destsz_arg) {
+                    if ((c_destsz && *c_destsz == 0) || (c_count && *c_count == 0)) {
+                        const_bytes = 0;
+                    } else if (c_destsz && c_count) {
+                        if (*c_count > *c_destsz) {
+                            // Annex K runtime constraint violation: do not credit initialization.
+                            const_bytes = 0;
+                        } else {
+                            const_bytes = scale_bytes(*c_count);
+                        }
+                    } else if (c_count) {
+                        const_bytes = scale_bytes(*c_count);
+                    } else if (c_destsz) {
+                        max_bound = scale_bytes(*c_destsz);
+                    }
+                } else if (c_count) {
+                    const_bytes = scale_bytes(*c_count);
+                }
+                mark_memop_written(state, dst_arg, const_bytes, max_bound);
+            };
+
+            if (name == "bzero" || name == "explicit_bzero" || name == "__builtin_bzero") {
+                if (args.size() >= 2) {
+                    handle_scaled_memop(args[0], args[1], /*unit_bytes=*/1);
+                }
+                return;
+            }
+            if (name == "memset" || name == "__builtin_memset" ||
+                name == "__builtin___memset_chk" || name == "memcpy" ||
+                name == "__builtin_memcpy" || name == "__builtin___memcpy_chk" ||
+                name == "memmove" || name == "__builtin_memmove" ||
+                name == "__builtin___memmove_chk") {
+                if (args.size() >= 3) {
+                    handle_scaled_memop(args[0], args[2], /*unit_bytes=*/1);
+                }
+                return;
+            }
+            if (name == "memset_s" || name == "memcpy_s" || name == "memmove_s") {
+                if (args.size() >= 4) {
+                    handle_scaled_memop(args[0], args[3], /*unit_bytes=*/1, args[1]);
+                }
+                return;
+            }
+            if (name == "wmemset" || name == "__builtin_wmemset" || name == "wmemcpy" ||
+                name == "__builtin_wmemcpy" || name == "wmemmove" ||
+                name == "__builtin_wmemmove") {
+                if (args.size() >= 3) {
+                    const CharUnits wchar_sz = context.getTypeSizeInChars(context.WCharTy);
+                    if (wchar_sz.isPositive()) {
+                        handle_scaled_memop(args[0], args[2],
+                                            static_cast<uint64_t>(wchar_sz.getQuantity()));
                     }
                 }
                 return;
             }
-            if (name == "memcmp" || name == "__builtin_memcmp") {
+            if (name == "wmemcpy_s" || name == "wmemmove_s") {
+                if (args.size() >= 4) {
+                    const CharUnits wchar_sz = context.getTypeSizeInChars(context.WCharTy);
+                    if (wchar_sz.isPositive()) {
+                        handle_scaled_memop(args[0], args[3],
+                                            static_cast<uint64_t>(wchar_sz.getQuantity()),
+                                            args[1]);
+                    }
+                }
                 return;
+            }
+            if (callee->isInStdNamespace() && args.size() == 3 &&
+                (name == "fill_n" || name == "copy_n")) {
+                const unsigned dst_idx = (name == "fill_n") ? 0 : 2;
+                const Expr* dst_arg = args[dst_idx];
+                if (dst_arg) {
+                    const QualType dt = dst_arg->getType().getCanonicalType();
+                    if (dt->isPointerType()) {
+                        if (const auto elem_sz = get_pointee_byte_size(dt->getPointeeType())) {
+                            handle_scaled_memop(dst_arg, args[1], *elem_sz);
+                            return;
+                        }
+                    }
+                }
             }
         }
 
@@ -3437,16 +3933,16 @@ class OutParamAnalyzer {
                     } else if (vt.getNonReferenceType()->isBooleanType()) {
                         escape_bool_var(state, init);
                     }
-                    std::optional<unsigned> out_idx;
+                    std::optional<AliasTarget> out_loc;
                     if (vt->isLValueReferenceType()) {
-                        out_idx = match_out_param_lvalue(state, init);
+                        out_loc = resolve_out_param_lvalue(state, init);
                     } else if (vt->isRValueReferenceType()) {
                         if (const Expr* moved = unwrap_xvalue_move_or_forward(init)) {
-                            out_idx = match_out_param_lvalue(state, moved);
+                            out_loc = resolve_out_param_lvalue(state, moved);
                         }
                     }
-                    if (out_idx) {
-                        state.aliases[cv] = *out_idx;
+                    if (out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                        state.aliases[cv] = *out_loc;
                     } else {
                         state.aliases.erase(cv);
                     }
@@ -3454,8 +3950,9 @@ class OutParamAnalyzer {
                 } else if (init && vt->isPointerType() &&
                            !vt->getPointeeType().isConstQualified()) {
                     if (!state.escaped_ptr_vars.count(cv)) {
-                        if (const auto out_idx = match_out_param_ptr(state, init)) {
-                            state.aliases[cv] = *out_idx;
+                        if (const auto out_loc = resolve_out_param_ptr(state, init);
+                            out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                            state.aliases[cv] = *out_loc;
                         } else {
                             state.aliases.erase(cv);
                         }
@@ -3499,9 +3996,10 @@ class OutParamAnalyzer {
                         if (vt->isPointerType()) {
                             if (!vt->getPointeeType().isConstQualified() &&
                                 !state.escaped_ptr_vars.count(cv)) {
-                                if (const auto out_idx =
-                                        match_out_param_ptr(state, bop->getRHS())) {
-                                    state.aliases[cv] = *out_idx;
+                                if (const auto out_loc =
+                                        resolve_out_param_ptr(state, bop->getRHS());
+                                    out_loc && (out_loc->lvalue_alias || out_loc->byte_offset)) {
+                                    state.aliases[cv] = *out_loc;
                                 } else {
                                     state.aliases.erase(cv);
                                 }
@@ -3536,7 +4034,43 @@ class OutParamAnalyzer {
                 eval_stmt(bop->getLHS(), state, emit_diag, cfg_stmts, unevaluated, false);
                 if (state.terminated) return;
                 mark_lvalue_written(state, bop->getLHS());
+                const VarDecl* shifted_var = nullptr;
+                std::optional<AliasTarget> shifted_alias;
+                const BinaryOperatorKind op = bop->getOpcode();
+                if (op == BO_AddAssign || op == BO_SubAssign) {
+                    const Expr* lhs_stripped = strip_lvalue_wrappers(bop->getLHS());
+                    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(lhs_stripped)) {
+                        if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
+                            const QualType vt = var->getType().getCanonicalType();
+                            const VarDecl* cv = var->getCanonicalDecl();
+                            if (vt->isPointerType() && !vt.isConstQualified() &&
+                                !state.escaped_ptr_vars.count(cv)) {
+                                if (const auto it = state.aliases.find(cv);
+                                    it != state.aliases.end() && it->second.byte_offset) {
+                                    const int64_t sign = (op == BO_SubAssign) ? -1 : 1;
+                                    if (const auto delta = eval_const_int64(bop->getRHS())) {
+                                        if (const auto elem_sz =
+                                                get_pointee_byte_size(vt->getPointeeType())) {
+                                            if (const auto new_off = add_scaled_offset(
+                                                    *it->second.byte_offset, sign, *delta,
+                                                    *elem_sz)) {
+                                                shifted_var = cv;
+                                                shifted_alias = AliasTarget{
+                                                    it->second.idx, *new_off,
+                                                    /*lvalue_alias=*/(*delta == 0 &&
+                                                                      it->second.lvalue_alias)};
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 erase_ptr_alias(state, bop->getLHS());
+                if (shifted_var && shifted_alias) {
+                    state.aliases[shifted_var] = *shifted_alias;
+                }
                 erase_bool_guard(state, bop->getLHS());
                 return;
             }
@@ -3610,15 +4144,43 @@ class OutParamAnalyzer {
             if (uo->isIncrementDecrementOp()) {
                 const bool is_postfix_ptr =
                     uo->isPostfix() && uo->getType().getCanonicalType()->isPointerType();
-                std::optional<unsigned> pre_alias;
+                std::optional<AliasTarget> pre_alias;
                 if (is_postfix_ptr) {
-                    pre_alias = match_out_param_ptr(state, uo->getSubExpr());
+                    pre_alias = resolve_out_param_ptr(state, uo->getSubExpr());
+                }
+                const VarDecl* shifted_var = nullptr;
+                std::optional<AliasTarget> shifted_alias;
+                const Expr* sub_stripped = strip_lvalue_wrappers(uo->getSubExpr());
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(sub_stripped)) {
+                    if (const auto* var = dyn_cast<VarDecl>(dre->getDecl())) {
+                        const QualType vt = var->getType().getCanonicalType();
+                        const VarDecl* cv = var->getCanonicalDecl();
+                        if (vt->isPointerType() && !vt.isConstQualified() &&
+                            !state.escaped_ptr_vars.count(cv)) {
+                            if (const auto it = state.aliases.find(cv);
+                                it != state.aliases.end() && it->second.byte_offset) {
+                                const int64_t sign = uo->isIncrementOp() ? 1 : -1;
+                                if (const auto elem_sz =
+                                        get_pointee_byte_size(vt->getPointeeType())) {
+                                    if (const auto new_off = add_scaled_offset(
+                                            *it->second.byte_offset, sign, /*index=*/1, *elem_sz)) {
+                                        shifted_var = cv;
+                                        shifted_alias = AliasTarget{it->second.idx, *new_off,
+                                                                    /*lvalue_alias=*/false};
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 mark_lvalue_written(state, uo->getSubExpr());
                 erase_ptr_alias(state, uo->getSubExpr());
+                if (shifted_var && shifted_alias) {
+                    state.aliases[shifted_var] = *shifted_alias;
+                }
                 erase_bool_guard(state, uo->getSubExpr());
                 if (is_postfix_ptr) {
-                    if (pre_alias) {
+                    if (pre_alias && (pre_alias->lvalue_alias || pre_alias->byte_offset)) {
                         state.postfix_expr_aliases[uo] = *pre_alias;
                     } else {
                         state.postfix_expr_aliases.erase(uo);
@@ -3801,7 +4363,9 @@ public:
 
         for (unsigned i = 0; i < fn->getNumParams(); ++i) {
             if (!has_out_param_annotation(fn, i)) continue;
-            out_params.push_back(fn->getParamDecl(i));
+            const ParmVarDecl* p = fn->getParamDecl(i);
+            out_params.push_back(p);
+            out_param_byte_sizes.push_back(compute_out_param_byte_size(p));
         }
         if (out_params.empty()) return;
 
@@ -3922,8 +4486,10 @@ public:
         std::vector<CfgState> out_states(num_blocks);
         in_states[entry_bid].visited = true;
         in_states[entry_bid].out_params.assign(out_params.size(), OutInitState::Uninit);
+        in_states[entry_bid].byte_coverage.assign(out_params.size(), ByteCoverage{});
         for (unsigned i = 0; i < out_params.size(); ++i) {
-            in_states[entry_bid].aliases[out_params[i]->getCanonicalDecl()] = i;
+            in_states[entry_bid].aliases[out_params[i]->getCanonicalDecl()] =
+                AliasTarget{i, uint64_t{0}, /*lvalue_alias=*/true};
         }
 
         llvm::BitVector in_worklist(num_blocks, false);

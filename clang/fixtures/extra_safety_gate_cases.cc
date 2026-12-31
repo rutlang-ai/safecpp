@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <expected>
 #include <forward_list>
@@ -23730,6 +23731,506 @@ void test_evaluated_controls_still_warn(bool flag, PolyNoVirt* poly_bad) {
 }
 
 }  // namespace r63_unevaluated_operands
+
+// ============================================================================
+// Round-64: SAFECPP_OUT_PARAM byte-coverage checks for memory operations
+// ============================================================================
+extern "C" {
+int memset_s(void* dest, size_t destsz, int ch, size_t count);
+int memcpy_s(void* dest, size_t destsz, const void* src, size_t count);
+int memmove_s(void* dest, size_t destsz, const void* src, size_t count);
+}
+
+namespace r64_out_param_memop_coverage {
+
+struct BigStruct {
+    int a;
+    int b;
+    int c;
+    int d;
+};
+
+struct PaddedStruct {
+    char a;
+    int b;
+};
+
+struct HolderWithBuf {
+    char buf[8];
+    int x;
+};
+
+struct BaseA {
+    int a;
+};
+
+struct BaseB {
+    int b;
+};
+
+struct MultiDerived : BaseA, BaseB {
+    int d;
+};
+
+static_assert(sizeof(int) >= 4);
+static_assert(sizeof(BigStruct) == 16);
+static_assert(sizeof(PaddedStruct) >= 8);
+static_assert(sizeof(wchar_t) < sizeof(uint64_t));
+
+// --- Positive cases (MUST warn) ---
+
+// Exact Codex reproducer: 1-byte memset on multi-byte int*.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_codex_repro_memset_1(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_memcpy(SAFECPP_OUT_PARAM int* out, const void* src) {
+    std::memcpy(out, src, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_memmove(SAFECPP_OUT_PARAM int* out, const void* src) {
+    std::memmove(out, src, 3);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_bzero(SAFECPP_OUT_PARAM int* out) {
+    bzero(out, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_explicit_bzero(SAFECPP_OUT_PARAM int* out) {
+    explicit_bzero(out, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_builtin_memset(SAFECPP_OUT_PARAM int* out) {
+    __builtin_memset(out, 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_builtin_memcpy(SAFECPP_OUT_PARAM int* out, const void* src) {
+    __builtin_memcpy(out, src, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_builtin_memmove(SAFECPP_OUT_PARAM int* out, const void* src) {
+    __builtin_memmove(out, src, 3);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_builtin_bzero(SAFECPP_OUT_PARAM int* out) {
+    __builtin_bzero(out, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_ref_memset(SAFECPP_OUT_PARAM int& out) {
+    std::memset(&out, 0, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_partial_ref_addressof_memcpy(SAFECPP_OUT_PARAM int& out, const void* src) {
+    std::memcpy(std::addressof(out), src, 3);
+}
+
+bool bad_bool_partial_memset(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, 1);
+    // expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+    return true;
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_big_struct_partial(SAFECPP_OUT_PARAM BigStruct* out) {
+    std::memset(out, 0, 4);
+}
+
+// Classic bug: sizeof(ptr) instead of sizeof(*ptr) when sizeof(BigStruct) > sizeof(void*).
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_big_struct_sizeof_ptr(SAFECPP_OUT_PARAM BigStruct* out) {
+    constexpr size_t kPtrSize = sizeof(out);
+    std::memset(out, 0, kPtrSize);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_padded_struct_1(SAFECPP_OUT_PARAM PaddedStruct* out) {
+    std::memset(out, 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_padded_struct_4(SAFECPP_OUT_PARAM PaddedStruct* out) {
+    std::memset(out, 0, 4);
+}
+
+// Non-zero offset writes leave leading byte(s) uninitialized.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_partial(SAFECPP_OUT_PARAM int* out) {
+    std::memset(reinterpret_cast<char*>(out) + 1, 0, sizeof(int) - 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_full_len_still_misses_byte0(SAFECPP_OUT_PARAM int* out) {
+    std::memset(reinterpret_cast<char*>(out) + 1, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_commutative_add(SAFECPP_OUT_PARAM int* out) {
+    std::memset(1 + reinterpret_cast<char*>(out), 0, sizeof(int) - 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_std_byte(SAFECPP_OUT_PARAM int* out) {
+    std::memset(reinterpret_cast<std::byte*>(out) + 1, 0, sizeof(int) - 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_ptr_plus_1(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out + 1, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_offset_subscript_1(SAFECPP_OUT_PARAM int* out) {
+    std::memset(&out[1], 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_void_ptr_nonzero_offset(SAFECPP_OUT_PARAM void* out) {
+    std::memset(static_cast<char*>(out) + 1, 0, 4);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_void_ptr_zero_len(SAFECPP_OUT_PARAM void* out) {
+    std::memset(out, 0, 0);
+}
+
+// Struct subobject partial writes.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_struct_first_field_only(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    std::memset(&out->a, 0, sizeof(out->a));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_struct_second_field_only(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    std::memset(&out->b, 0, sizeof(out->b));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_struct_second_field_dynamic_len(SAFECPP_OUT_PARAM UnpaddedPair* out, size_t n) {
+    std::memset(&out->b, 0, n);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_struct_array_member_only(SAFECPP_OUT_PARAM HolderWithBuf* out) {
+    std::memset(out->buf, 0, sizeof(out->buf));
+}
+
+// Multiple inheritance: casting to second base has non-zero offset!
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_multi_base_second_cast(SAFECPP_OUT_PARAM MultiDerived* out) {
+    std::memset(static_cast<BaseB*>(out), 0, sizeof(MultiDerived));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_multi_base_field_only(SAFECPP_OUT_PARAM MultiDerived& out) {
+    std::memset(&out.b, 0, sizeof(out.b));
+}
+
+// Array out-parameters with partial byte count.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_array_ptr_partial(SAFECPP_OUT_PARAM int (*arr)[4]) {
+    std::memset(arr, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_array_ptr_deref_partial(SAFECPP_OUT_PARAM int (*arr)[4]) {
+    std::memset(*arr, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_array_ref_partial(SAFECPP_OUT_PARAM int (&arr)[4]) {
+    std::memset(arr, 0, sizeof(int));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_array_decayed_partial(SAFECPP_OUT_PARAM int arr[4]) {
+    std::memset(arr, 0, sizeof(int));
+}
+
+// Piecewise incomplete coverage & CFG merge.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_piecewise_gap(SAFECPP_OUT_PARAM int* out, const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memcpy(p, src, 1);
+    std::memcpy(p + 2, src + 2, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_piecewise_add_assign_short(SAFECPP_OUT_PARAM int* out, const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memcpy(p, src, 2);
+    p += 2;
+    std::memcpy(p, src + 2, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_piecewise_branch_missing_low_bytes(bool cond,
+                                            SAFECPP_OUT_PARAM int* out,
+                                            const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    if (cond) {
+        std::memcpy(p, src, 2);
+    }
+    std::memcpy(p + 2, src + 2, 2);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_piecewise_postinc_short(SAFECPP_OUT_PARAM int* out) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memset(p++, 0, 1);
+    std::memset(p++, 0, 1);
+    std::memset(p++, 0, 1);
+}
+
+// Annex K partial / constraint-violating calls.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_memset_s_partial(SAFECPP_OUT_PARAM int* out) {
+    memset_s(out, sizeof(*out), 0, 1);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_memset_s_small_destsz_dynamic_count(SAFECPP_OUT_PARAM int* out, size_t n) {
+    memset_s(out, 2, 0, n);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_memcpy_s_count_gt_destsz(SAFECPP_OUT_PARAM int* out, const int* src) {
+    memcpy_s(out, 2, src, sizeof(*out));
+}
+
+// Wide-char partial write (1 wchar_t < sizeof(uint64_t)).
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_wmemset_partial(SAFECPP_OUT_PARAM uint64_t* out) {
+    std::wmemset(reinterpret_cast<wchar_t*>(out), L'\0', 1);
+}
+
+// std::fill_n / std::copy_n partial or source-only calls.
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_fill_n_partial_bytes(SAFECPP_OUT_PARAM int* out) {
+    std::fill_n(reinterpret_cast<char*>(out), 1, '\0');
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_fill_n_zero(SAFECPP_OUT_PARAM int* out) {
+    std::fill_n(out, 0, 0);
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_copy_n_partial_bytes(SAFECPP_OUT_PARAM int* out, const char* src) {
+    std::copy_n(src, 2, reinterpret_cast<char*>(out));
+}
+
+// expected-warning@+1 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void bad_copy_n_out_is_src(SAFECPP_OUT_PARAM int* out, int* other) {
+    std::copy_n(out, 1, other);
+}
+
+// Template: warns when instantiated with int (sizeof == 4 > 1), clean for char (sizeof == 1).
+template <typename T>
+void templ_memset_one(SAFECPP_OUT_PARAM T* out) {
+    std::memset(out, 0, 1);
+}
+
+// expected-warning@-4 {{SAFECPP_OUT_PARAM parameter may be left uninitialized on return}}
+void trigger_templ_memset_one(char* c, int* i) {
+    templ_memset_one<char>(c);
+    templ_memset_one<int>(i);
+}
+
+// --- Negative cases (MUST NOT warn) ---
+
+void good_memset_sizeof_int(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, sizeof(*out));
+}
+
+void good_memcpy_sizeof_int(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memcpy(out, src, sizeof(*src));
+}
+
+void good_memmove_sizeof_int(SAFECPP_OUT_PARAM int* out, const int* src) {
+    std::memmove(out, src, sizeof(*out));
+}
+
+void good_bzero_sizeof_int(SAFECPP_OUT_PARAM int* out) {
+    bzero(out, sizeof(*out));
+}
+
+void good_explicit_bzero_sizeof_int(SAFECPP_OUT_PARAM int* out) {
+    explicit_bzero(out, sizeof(*out));
+}
+
+void good_builtin_ops_full(SAFECPP_OUT_PARAM int* a,
+                           SAFECPP_OUT_PARAM int* b,
+                           SAFECPP_OUT_PARAM int* c,
+                           SAFECPP_OUT_PARAM int* d,
+                           const int* src) {
+    __builtin_memset(a, 0, sizeof(*a));
+    __builtin_memcpy(b, src, sizeof(*b));
+    __builtin_memmove(c, src, sizeof(*c));
+    __builtin_bzero(d, sizeof(*d));
+}
+
+void good_char_memset_1(SAFECPP_OUT_PARAM char* out) {
+    std::memset(out, 0, 1);
+}
+
+void good_uint8_memset_1(SAFECPP_OUT_PARAM uint8_t* out) {
+    std::memset(out, 0, 1);
+}
+
+void good_bool_memset_1(SAFECPP_OUT_PARAM bool* out) {
+    std::memset(out, 0, 1);
+}
+
+void good_void_ptr_memset_1(SAFECPP_OUT_PARAM void* out) {
+    std::memset(out, 0, 1);
+}
+
+void good_void_ptr_memset_dynamic(SAFECPP_OUT_PARAM void* out, size_t n) {
+    std::memset(out, 0, n);
+}
+
+void good_ref_memset_full(SAFECPP_OUT_PARAM int& out) {
+    std::memset(&out, 0, sizeof(out));
+}
+
+void good_ref_addressof_memcpy_full(SAFECPP_OUT_PARAM int& out, const int* src) {
+    std::memcpy(std::addressof(out), src, sizeof(out));
+}
+
+bool good_bool_full_memset(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, sizeof(*out));
+    return true;
+}
+
+bool good_bool_partial_returns_false(SAFECPP_OUT_PARAM int* out) {
+    std::memset(out, 0, 1);
+    return false;
+}
+
+void good_big_struct_full(SAFECPP_OUT_PARAM BigStruct* out) {
+    std::memset(out, 0, sizeof(BigStruct));
+}
+
+void good_padded_struct_full(SAFECPP_OUT_PARAM PaddedStruct* out) {
+    std::memset(out, 0, sizeof(*out));
+}
+
+void good_piecewise_full(SAFECPP_OUT_PARAM int* out, const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memcpy(p, src, 2);
+    std::memcpy(p + 2, src + 2, 2);
+}
+
+void good_piecewise_add_assign_full(SAFECPP_OUT_PARAM int* out, const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memcpy(p, src, 2);
+    p += 2;
+    std::memcpy(p, src + 2, 2);
+}
+
+void good_piecewise_out_of_order(SAFECPP_OUT_PARAM int* out) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memset(p, 0, 1);
+    std::memset(p + 2, 0, 2);
+    std::memset(p + 1, 0, 1);
+}
+
+void good_piecewise_postinc_full(SAFECPP_OUT_PARAM int* out) {
+    char* p = reinterpret_cast<char*>(out);
+    std::memset(p++, 0, 1);
+    std::memset(p++, 0, 1);
+    std::memset(p++, 0, 1);
+    std::memset(p++, 0, 1);
+}
+
+void good_piecewise_branch_both_cover_low(bool cond,
+                                          SAFECPP_OUT_PARAM int* out,
+                                          const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    if (cond) {
+        std::memcpy(p, src, 2);
+    } else {
+        std::memset(p, 0, 2);
+    }
+    std::memcpy(p + 2, src + 2, 2);
+}
+
+void good_piecewise_branch_init_plus_partial(bool cond,
+                                             SAFECPP_OUT_PARAM int* out,
+                                             const char* src) {
+    char* p = reinterpret_cast<char*>(out);
+    if (cond) {
+        *out = 42;
+    } else {
+        std::memcpy(p, src, 2);
+    }
+    std::memcpy(p + 2, src + 2, 2);
+}
+
+void good_struct_both_fields_memset(SAFECPP_OUT_PARAM UnpaddedPair* out) {
+    std::memset(&out->a, 0, sizeof(out->a));
+    std::memset(&out->b, 0, sizeof(out->b));
+}
+
+void good_multi_base_all_pieces(SAFECPP_OUT_PARAM MultiDerived* out) {
+    std::memset(static_cast<BaseA*>(out), 0, sizeof(BaseA));
+    std::memset(static_cast<BaseB*>(out), 0, sizeof(BaseB));
+    std::memset(&out->d, 0, sizeof(out->d));
+}
+
+void good_array_ptr_full(SAFECPP_OUT_PARAM int (*arr)[4]) {
+    std::memset(arr, 0, sizeof(*arr));
+}
+
+void good_array_ptr_deref_full(SAFECPP_OUT_PARAM int (*arr)[4]) {
+    std::memset(*arr, 0, sizeof(*arr));
+}
+
+void good_array_ref_full(SAFECPP_OUT_PARAM int (&arr)[4]) {
+    std::memset(arr, 0, sizeof(arr));
+}
+
+void good_array_decayed_full(SAFECPP_OUT_PARAM int arr[4]) {
+    std::memset(arr, 0, sizeof(int) * 4);
+}
+
+void good_annex_k_full(SAFECPP_OUT_PARAM int* a,
+                       SAFECPP_OUT_PARAM int* b,
+                       SAFECPP_OUT_PARAM int* c,
+                       SAFECPP_OUT_PARAM int* d,
+                       const int* src,
+                       size_t n) {
+    memset_s(a, sizeof(*a), 0, sizeof(*a));
+    memcpy_s(b, sizeof(*b), src, sizeof(*src));
+    memmove_s(c, sizeof(*c), src, sizeof(*src));
+    memset_s(d, sizeof(*d), 0, n);
+}
+
+void good_wmemset_full(SAFECPP_OUT_PARAM uint64_t* out) {
+    std::wmemset(reinterpret_cast<wchar_t*>(out), L'\0', sizeof(*out) / sizeof(wchar_t));
+}
+
+void good_fill_n_and_copy_n_full(SAFECPP_OUT_PARAM int* a,
+                                 SAFECPP_OUT_PARAM int* b,
+                                 SAFECPP_OUT_PARAM int* c,
+                                 const int* src) {
+    std::fill_n(a, 1, 0);
+    std::copy_n(src, 1, b);
+    std::fill_n(reinterpret_cast<char*>(c), sizeof(*c), '\0');
+}
+
+}  // namespace r64_out_param_memop_coverage
 
 #pragma clang diagnostic pop
 

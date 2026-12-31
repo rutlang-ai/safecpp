@@ -1771,6 +1771,9 @@ Ret invoke_r(F&& f, Args&&... args) {
     }
 }
 
+template <typename F, typename Tuple>
+void apply(F&&, Tuple&&) {}
+
 struct nullopt_t {
     explicit constexpr nullopt_t(int) {}
 };
@@ -2588,6 +2591,22 @@ template <typename InIt, typename Pred>
 int count_if(InIt, InIt, Pred) {
     return 0;
 }
+template <typename InIt, typename Pred>
+bool all_of(InIt, InIt, Pred) {
+    return true;
+}
+template <typename InIt, typename Pred>
+bool any_of(InIt, InIt, Pred) {
+    return false;
+}
+template <typename InIt, typename Pred>
+bool none_of(InIt, InIt, Pred) {
+    return true;
+}
+template <typename InIt, typename T, typename BinaryOp>
+T accumulate(InIt, InIt, T init, BinaryOp) {
+    return init;
+}
 template <typename InIt1, typename InIt2, typename OutIt>
 OutIt set_union(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
     return d_first;
@@ -2770,12 +2789,15 @@ struct __copy_fn {
 inline constexpr __copy_fn copy{};
 
 struct __transform_fn {
-    template <typename R, typename O, typename Op>
-    auto operator()(R&& r, O result, Op) const {
+    template <typename R, typename O, typename Op, typename Proj = int>
+    requires (!requires(O& r2) { r2.begin(); })
+    auto operator()(R&& r, O result, Op, Proj = {}) const {
         return in_out_result<decltype(r.begin()), O>{r.begin(), result};
     }
-    template <typename R1, typename R2, typename O, typename Op>
-    auto operator()(R1&& r1, R2&& r2, O result, Op) const {
+    template <typename R1, typename R2, typename O, typename Op, typename Proj1 = int,
+              typename Proj2 = int>
+    requires requires(R2& r2) { r2.begin(); }
+    auto operator()(R1&& r1, R2&& r2, O result, Op, Proj1 = {}, Proj2 = {}) const {
         return in_in_out_result<decltype(r1.begin()), decltype(r2.begin()), O>{
             r1.begin(), r2.begin(), result};
     }
@@ -2916,12 +2938,14 @@ struct __reverse_fn {
 inline constexpr __reverse_fn reverse{};
 
 struct __sort_fn {
-    template <typename I, typename S>
-    I operator()(I first, S) const {
+    template <typename I, typename S, typename Comp = int, typename Proj = int>
+    requires (!requires(I& rr) { rr.begin(); })
+    I operator()(I first, S, Comp = {}, Proj = {}) const {
         return first;
     }
-    template <typename R>
-    auto operator()(R&& r) const {
+    template <typename R, typename Comp = int, typename Proj = int>
+    requires requires(R& rr) { rr.begin(); }
+    auto operator()(R&& r, Comp = {}, Proj = {}) const {
         return r.begin();
     }
 };
@@ -3226,11 +3250,31 @@ inline constexpr __for_each_n_fn for_each_n{};
 
 struct __count_if_fn {
     template <typename R, typename Pred, typename Proj = __identity_fn>
+    requires requires(R& rr) { rr.begin(); }
     int operator()(R&&, Pred, Proj = {}) const {
+        return 0;
+    }
+    template <typename I, typename S, typename Pred, typename Proj = __identity_fn>
+    requires (!requires(I& rr) { rr.begin(); })
+    int operator()(I, S, Pred, Proj = {}) const {
         return 0;
     }
 };
 inline constexpr __count_if_fn count_if{};
+
+struct __any_of_fn {
+    template <typename R, typename Pred, typename Proj = __identity_fn>
+    requires requires(R& rr) { rr.begin(); }
+    bool operator()(R&&, Pred, Proj = {}) const {
+        return false;
+    }
+    template <typename I, typename S, typename Pred, typename Proj = __identity_fn>
+    requires (!requires(I& rr) { rr.begin(); })
+    bool operator()(I, S, Pred, Proj = {}) const {
+        return false;
+    }
+};
+inline constexpr __any_of_fn any_of{};
 
 struct __minmax_element_fn {
     template <typename R>
@@ -3248,8 +3292,8 @@ struct __mismatch_fn {
 };
 inline constexpr __mismatch_fn mismatch{};
 
-template <typename R, typename Pred>
-auto find_if(R&& r, Pred) {
+template <typename R, typename Pred, typename Proj = __identity_fn>
+auto find_if(R&& r, Pred, Proj = {}) {
     return r.begin();
 }
 
@@ -26185,6 +26229,382 @@ int bad_r58_for_each_mutable_callback_invalidation() {
         auto it = p->begin();
         (void)std::ranges::count_if(input,
                                     [q = std::move(p)](int) mutable { q.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    return acc;
+}
+
+// =========================================================================
+// Round 59: By-reference smart-pointer & container capture mutation effects
+// across all invoked standard algorithms, std::ranges::* CPOs (including
+// projections), std::erase_if, std::invoke / std::invoke_r / std::apply,
+// and direct callable invocations (with provably-empty and read-only 0-FP).
+// =========================================================================
+
+struct R59PlainBox {
+    int val;
+    R59PlainBox& operator=(const R59PlainBox& o) {
+        val = o.val;
+        return *this;
+    }
+};
+
+int ok_r59_algorithm_by_ref_capture_safe(std::shared_ptr<std::vector<int>>& param_p) {
+    std::vector<int> input{1, 2};
+    std::vector<int> empty;
+    std::vector<int> out(2);
+    int acc = 0;
+
+    // 1. Read-only [&p] across algorithms, ranges CPOs (including proj), invoke, apply.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { return p->size() > 0; });
+        (void)std::find_if(input.begin(), input.end(), [&p](int) { return p.get() != nullptr; });
+        (void)std::any_of(input.begin(), input.end(), [&p](int) { return p->size() == 1; });
+        (void)std::all_of(input.begin(), input.end(), [&p](int) { return p->size() > 0; });
+        (void)std::none_of(input.begin(), input.end(), [&p](int) { return p->empty(); });
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [&p](int x) { return x + static_cast<int>(p->size()); });
+        std::sort(input.begin(), input.end(),
+                  [&p](int a, int b) { return a + static_cast<int>(p->size()) < b; });
+        (void)std::accumulate(input.begin(), input.end(), 0,
+                              [&p](int s, int x) { return s + x + static_cast<int>(p->size()); });
+        (void)std::ranges::count_if(input, [&p](int) { return p->size() > 0; });
+        (void)std::ranges::transform(input, out.begin(), [](int x) { return x; },
+                                     [&p](int x) { return x + static_cast<int>(p->size()); });
+        (void)std::erase_if(out, [&p](int) { return p->empty(); });
+        (void)std::invoke([&p]() { return p->size(); });
+        std::apply([&p](int) { (void)p->size(); }, std::make_tuple(1));
+        acc += *it;
+    }
+
+    // 2. Surviving shared_ptr p2 keeps pointee alive when [&p] resets p.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+        (void)std::ranges::count_if(input, [&p](int) { p.reset(); return true; });
+        (void)std::invoke([&p]() { p.reset(); });
+        (void)p2;
+        acc += *it;
+    }
+
+    // 3. Provably empty ranges (empty container, begin..begin, generate_n 0/-1, erase_if empty).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(empty.begin(), empty.end(), [&p](int) { p.reset(); return true; });
+        (void)std::count_if(input.begin(), input.begin(), [&p](int) { p.reset(); return true; });
+        (void)std::find_if(empty.begin(), empty.end(), [&p](int) { p.reset(); return true; });
+        (void)std::transform(empty.begin(), empty.end(), out.begin(),
+                             [&p](int x) { p.reset(); return x; });
+        (void)std::transform(input.begin(), input.begin(), out.begin(),
+                             [&p](int x) { p.reset(); return x; });
+        std::generate(empty.begin(), empty.end(), [&p]() { p.reset(); return 1; });
+        (void)std::generate_n(out.begin(), 0, [&p]() { p.reset(); return 1; });
+        (void)std::generate_n(out.begin(), -1, [&p]() { p.reset(); return 1; });
+        std::sort(empty.begin(), empty.end(), [&p](int a, int b) { p.reset(); return a < b; });
+        (void)std::accumulate(empty.begin(), empty.end(), 0,
+                              [&p](int s, int x) { p.reset(); return s + x; });
+        (void)std::ranges::count_if(empty, [&p](int) { p.reset(); return true; });
+        (void)std::ranges::count_if(input.begin(), input.begin(),
+                                    [&p](int) { p.reset(); return true; });
+        (void)std::ranges::transform(empty, out.begin(), [](int x) { return x; },
+                                     [&p](int x) { p.reset(); return x; });
+        (void)std::ranges::for_each(empty, [](int) {}, [&p](int x) { p.reset(); return x; });
+        (void)std::erase_if(empty, [&p](int) { p.reset(); return true; });
+        acc += *it;
+    }
+
+    // 4. std::ref(mut_fn) on provably empty range does not invoke mut_fn.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); return true; };
+        (void)std::count_if(empty.begin(), empty.end(), std::ref(fn));
+        (void)std::ranges::count_if(empty, std::ref(fn));
+        acc += *it;
+    }
+
+    // 5. Wrapper factory construction (bind_front, bind_back, not_fn, std::function) does NOT invoke.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto w1 = std::bind_front([&p](int) { p.reset(); return true; });
+        auto w2 = std::bind_back([&p](int) { p.reset(); return true; });
+        auto w3 = std::not_fn([&p](int) { p.reset(); return true; });
+        (void)w1;
+        (void)w2;
+        (void)w3;
+        acc += *it;
+    }
+    {
+        auto pit = param_p->begin();
+        std::function<bool(int)> w4 = [&param_p](int) { param_p.reset(); return true; };
+        (void)w4;
+        acc += *pit;
+    }
+
+    // 6. Algorithms storing a lambda as data (std::fill, std::replace_if new_val) do NOT invoke it.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::function<void()>> cbs(1);
+        std::fill(cbs.begin(), cbs.end(), [&p]() { p.reset(); });
+        std::replace_if(cbs.begin(), cbs.end(), [](const std::function<void()>&) { return true; },
+                        [&p]() { p.reset(); });
+        acc += *it;
+    }
+
+    // 7. Read-only [&v] container capture, list::push_back, and plain struct *p = S{...}.
+    {
+        std::vector<int> v{10, 20};
+        auto vit = v.begin();
+        (void)std::count_if(input.begin(), input.end(), [&v](int) { return !v.empty(); });
+        acc += *vit;
+
+        std::list<int> lst;
+        lst.push_back(10);
+        auto lit = lst.begin();
+        (void)std::count_if(input.begin(), input.end(), [&lst](int x) { lst.push_back(x); return true; });
+        acc += *lit;
+
+        auto pb = std::make_shared<R59PlainBox>(R59PlainBox{7});
+        int* pval = &pb->val;
+        (void)std::count_if(input.begin(), input.end(),
+                            [&pb](int x) { *pb = R59PlainBox{x}; return true; });
+        acc += *pval;
+    }
+
+    return acc;
+}
+
+int bad_r59_algorithm_by_ref_capture_invalidation() {
+    std::vector<int> input{1};
+    std::vector<int> input2{1, 2};
+    std::vector<int> out(2);
+    int acc = 0;
+
+    // 1. Exact Codex reproducer: std::count_if with [&p] resetting shared_ptr.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 2. find_if, find_if_not, any_of, all_of, none_of with [&p], [&r = p], [&], unique_ptr.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::find_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::find_if_not(input.begin(), input.end(), [&r = p](int) { r.reset(); return false; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::any_of(input.begin(), input.end(), [&](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        (void)std::all_of(input.begin(), input.end(), [&up](int) { up.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::none_of(input.begin(), input.end(), [&p](int) { p.reset(); return false; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 3. transform, copy_if, remove_if, generate, generate_n, sort, accumulate, partition, erase_if.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [&p](int x) { p.reset(); return x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                           [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<int> work{1};
+        (void)std::remove_if(work.begin(), work.end(), [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::generate(out.begin(), out.end(), [&p]() { p.reset(); return 1; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::generate_n(out.begin(), 1, [&p]() { p.reset(); return 1; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::sort(input2.begin(), input2.end(),
+                  [&p](int a, int b) { p.reset(); return a < b; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::accumulate(input.begin(), input.end(), 0,
+                              [&p](int s, int x) { p.reset(); return s + x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        // Single-element partition still invokes its predicate even though permutation is a no-op!
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<int> one{1};
+        (void)std::partition(one.begin(), one.end(), [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<int> work{1};
+        (void)std::erase_if(work, [&p](int) { p.reset(); return false; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 4. std::ranges::* CPOs (predicates, comparators, AND projections).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::count_if(input, [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::find_if(input, [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::any_of(input, [&p](int) { p.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::transform(input, out.begin(), [](int x) { return x; },
+                                     [&p](int x) { p.reset(); return x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::for_each(input, [](int) {}, [&p](int x) { p.reset(); return x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::sort(input2, {}, [&p](int x) { p.reset(); return x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 5. Named local lambda, std::ref(fn), std::not_fn(fn), std::bind_front(fn).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [&p](int) { p.reset(); return true; };
+        (void)std::count_if(input.begin(), input.end(), fn);
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [&p](int) { p.reset(); return true; };
+        (void)std::count_if(input.begin(), input.end(), std::ref(fn));
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            std::not_fn([&p](int) { p.reset(); return false; }));
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto w = std::bind_front([&p](int) { p.reset(); return true; });
+        (void)std::count_if(input.begin(), input.end(), w);
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 6. std::invoke, std::invoke_r, std::apply.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::invoke([&p]() { p.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::invoke_r<void>([&p]() { p.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::apply([&p](int) { p.reset(); }, std::make_tuple(1));
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 7. Surviving shared_ptr p2 keeps pointee alive until p2.reset().
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+        acc += *it;
+        p2.reset();
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 8. Pointee container mutation (p->clear()) and direct container mutation ([&v] v.clear()).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { p->clear(); return true; });
+        (void)p2;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::vector<int> v{1, 2};
+        auto it = v.begin();
+        (void)std::count_if(input.begin(), input.end(), [&v](int) { v.clear(); return true; });
         acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     }
 

@@ -11626,6 +11626,490 @@ int bad_case() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_real_stl_r59_algorithm_by_ref_capture_mutation(self):
+        src = self.root / 'r59_algo_by_ref_capture_mutation.cc'
+        src.write_text('''
+#include <algorithm>
+#include <functional>
+#include <list>
+#include <memory>
+#include <numeric>
+#include <ranges>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+// --- Negative (0-FP) controls ---
+int safe_cases(std::shared_ptr<std::vector<int>>& param_p) {
+    std::vector<int> input{1, 2};
+    std::vector<int> empty;
+    std::vector<int> out(2);
+    int acc = 0;
+
+    // 1. Read-only [&p] predicates across algorithms, ranges CPOs (including proj), invoke/apply.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { return p->size() > 0; });
+        (void)std::find_if(input.begin(), input.end(), [&p](int) { return p != nullptr; });
+        (void)std::any_of(input.begin(), input.end(), [&p](int) { return p->size() == 1; });
+        (void)std::all_of(input.begin(), input.end(), [&p](int) { return p->size() > 0; });
+        (void)std::none_of(input.begin(), input.end(), [&p](int) { return p->empty(); });
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [&p](int x) { return x + static_cast<int>(p->size()); });
+        std::sort(input.begin(), input.end(),
+                  [&p](int a, int b) { return a + static_cast<int>(p->size()) < b; });
+        (void)std::accumulate(input.begin(), input.end(), 0,
+                              [&p](int s, int x) { return s + x + static_cast<int>(p->size()); });
+        (void)std::ranges::count_if(input, [&p](int) { return p->size() > 0; });
+        (void)std::ranges::transform(input, out.begin(), [](int x) { return x; },
+                                     [&p](int x) { return x + static_cast<int>(p->size()); });
+        (void)std::erase_if(out, [&p](int) { return p->empty(); });
+        (void)std::invoke([&p]() { return p->size(); });
+        std::apply([&p](int) { (void)p->size(); }, std::make_tuple(1));
+        acc += *it;
+    }
+
+    // 2. Surviving shared_ptr p2 keeps pointee alive when [&p] resets p.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+        (void)std::ranges::count_if(input, [&p](int) { p.reset(); return true; });
+        (void)std::invoke([&p]() { p.reset(); });
+        (void)p2;
+        acc += *it;
+    }
+
+    // 3. Provably empty ranges (empty, begin..begin, generate_n 0/-1, erase_if empty).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(empty.begin(), empty.end(), [&p](int) { p.reset(); return true; });
+        (void)std::count_if(input.begin(), input.begin(), [&p](int) { p.reset(); return true; });
+        (void)std::find_if(empty.begin(), empty.end(), [&p](int) { p.reset(); return true; });
+        (void)std::transform(empty.begin(), empty.end(), out.begin(),
+                             [&p](int x) { p.reset(); return x; });
+        (void)std::transform(input.begin(), input.begin(), out.begin(),
+                             [&p](int x) { p.reset(); return x; });
+        std::generate(empty.begin(), empty.end(), [&p]() { p.reset(); return 1; });
+        (void)std::generate_n(out.begin(), 0, [&p]() { p.reset(); return 1; });
+        (void)std::generate_n(out.begin(), -1, [&p]() { p.reset(); return 1; });
+        std::sort(empty.begin(), empty.end(), [&p](int a, int b) { p.reset(); return a < b; });
+        (void)std::accumulate(empty.begin(), empty.end(), 0,
+                              [&p](int s, int x) { p.reset(); return s + x; });
+        (void)std::ranges::count_if(empty, [&p](int) { p.reset(); return true; });
+        (void)std::ranges::count_if(input.begin(), input.begin(),
+                                    [&p](int) { p.reset(); return true; });
+        (void)std::ranges::transform(empty, out.begin(), [](int x) { return x; },
+                                     [&p](int x) { p.reset(); return x; });
+        (void)std::ranges::for_each(empty, [](int) {}, [&p](int x) { p.reset(); return x; });
+        (void)std::erase_if(empty, [&p](int) { p.reset(); return true; });
+        acc += *it;
+    }
+
+    // 4. std::ref(mut_fn) on provably empty range.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); return true; };
+        (void)std::count_if(empty.begin(), empty.end(), std::ref(fn));
+        (void)std::ranges::count_if(empty, std::ref(fn));
+        acc += *it;
+    }
+
+    // 5. Wrapper factory construction without invocation (bind_front, not_fn, std::function).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto w1 = std::bind_front([&p](int) { p.reset(); return true; });
+        auto w2 = std::not_fn([&p](int) { p.reset(); return true; });
+        (void)w1;
+        (void)w2;
+        acc += *it;
+    }
+    {
+        auto pit = param_p->begin();
+        std::function<bool(int)> w3 = [&param_p](int) { param_p.reset(); return true; };
+        (void)w3;
+        acc += *pit;
+    }
+
+    // 6. Data/value lambdas in std::fill / std::replace_if are stored, not invoked.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::vector<std::function<void()>> cbs(1);
+        std::fill(cbs.begin(), cbs.end(), [&p]() { p.reset(); });
+        std::replace_if(cbs.begin(), cbs.end(), [](const std::function<void()>&) { return true; },
+                        [&p]() { p.reset(); });
+        acc += *it;
+    }
+
+    // 7. Read-only [&v] and iterator-stable list::push_back.
+    {
+        std::vector<int> v{10, 20};
+        auto vit = v.begin();
+        (void)std::count_if(input.begin(), input.end(), [&v](int) { return !v.empty(); });
+        acc += *vit;
+
+        std::list<int> lst{10, 20};
+        auto lit = lst.begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [&lst](int x) { lst.push_back(x); return true; });
+        acc += *lit;
+    }
+
+    return acc;
+}
+
+// --- Positive (0-FN) cases ---
+#ifdef TEST_R59_CODEX_COUNT_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_FIND_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::find_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_ANY_OF_IMPLICIT_REF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::any_of(input.begin(), input.end(), [&](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_ALL_OF_INIT_REF_UNIQUE_BAD
+int bad_case() {
+    auto up = std::make_unique<std::vector<int>>(1, 42);
+    auto it = up->begin();
+    std::vector<int> input{1};
+    (void)std::all_of(input.begin(), input.end(), [&r = up](int) { r.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_NONE_OF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::none_of(input.begin(), input.end(), [&p](int) { p.reset(); return false; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_TRANSFORM_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1}, out(1);
+    (void)std::transform(input.begin(), input.end(), out.begin(),
+                         [&p](int x) { p.reset(); return x; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_COPY_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1}, out(1);
+    (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                       [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_REMOVE_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::remove_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_GENERATE_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> out(1);
+    std::generate(out.begin(), out.end(), [&p]() { p.reset(); return 1; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_GENERATE_N_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> out(1);
+    (void)std::generate_n(out.begin(), 1, [&p]() { p.reset(); return 1; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_SORT_COMP_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{2, 1};
+    std::sort(input.begin(), input.end(), [&p](int a, int b) { p.reset(); return a < b; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_ACCUMULATE_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::accumulate(input.begin(), input.end(), 0,
+                          [&p](int s, int x) { p.reset(); return s + x; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_PARTITION_SINGLE_ELEM_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> one{1};
+    (void)std::partition(one.begin(), one.end(), [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_ERASE_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> work{1};
+    (void)std::erase_if(work, [&p](int) { p.reset(); return false; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_RANGES_COUNT_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::ranges::count_if(input, [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_RANGES_FIND_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::ranges::find_if(input, [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_RANGES_ANY_OF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::ranges::any_of(input, [&p](int) { p.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_RANGES_TRANSFORM_PROJ_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1}, out(1);
+    (void)std::ranges::transform(input, out.begin(), [](int x) { return x; },
+                                 [&p](int x) { p.reset(); return x; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_RANGES_FOR_EACH_PROJ_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::ranges::for_each(input, [](int) {}, [&p](int x) { p.reset(); return x; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_NAMED_LAMBDA_AND_REF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto fn = [&p](int) { p.reset(); return true; };
+    (void)std::count_if(input.begin(), input.end(), std::ref(fn));
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_NOT_FN_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(),
+                        std::not_fn([&p](int) { p.reset(); return false; }));
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_INVOKE_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::invoke([&p]() { p.reset(); });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_APPLY_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::apply([&p](int) { p.reset(); }, std::make_tuple(1));
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_SHARED_COPY_THEN_RESET_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto p2 = p;
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(), [&p](int) { p.reset(); return true; });
+    int ok = *it;
+    p2.reset();
+    return ok + *it;
+}
+#endif
+
+#ifdef TEST_R59_POINTEE_CLEAR_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto p2 = p;
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(), [&p](int) { p->clear(); return true; });
+    (void)p2;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_CONTAINER_CLEAR_BAD
+int bad_case() {
+    std::vector<int> v{1, 2};
+    auto it = v.begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(), [&v](int) { v.clear(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R59_C20_BIND_FRONT_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto w = std::bind_front([&p](int) { p.reset(); return true; });
+    (void)std::count_if(input.begin(), input.end(), w);
+    return *it;
+}
+#endif
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <functional>\n#include <memory>\n#include <numeric>\n#include <ranges>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases_c23 = [
+            '-DTEST_R59_CODEX_COUNT_IF_BAD',
+            '-DTEST_R59_FIND_IF_BAD',
+            '-DTEST_R59_ANY_OF_IMPLICIT_REF_BAD',
+            '-DTEST_R59_ALL_OF_INIT_REF_UNIQUE_BAD',
+            '-DTEST_R59_NONE_OF_BAD',
+            '-DTEST_R59_TRANSFORM_BAD',
+            '-DTEST_R59_COPY_IF_BAD',
+            '-DTEST_R59_REMOVE_IF_BAD',
+            '-DTEST_R59_GENERATE_BAD',
+            '-DTEST_R59_GENERATE_N_BAD',
+            '-DTEST_R59_SORT_COMP_BAD',
+            '-DTEST_R59_ACCUMULATE_BAD',
+            '-DTEST_R59_PARTITION_SINGLE_ELEM_BAD',
+            '-DTEST_R59_ERASE_IF_BAD',
+            '-DTEST_R59_RANGES_COUNT_IF_BAD',
+            '-DTEST_R59_RANGES_FIND_IF_BAD',
+            '-DTEST_R59_RANGES_ANY_OF_BAD',
+            '-DTEST_R59_RANGES_TRANSFORM_PROJ_BAD',
+            '-DTEST_R59_RANGES_FOR_EACH_PROJ_BAD',
+            '-DTEST_R59_NAMED_LAMBDA_AND_REF_BAD',
+            '-DTEST_R59_NOT_FN_BAD',
+            '-DTEST_R59_INVOKE_BAD',
+            '-DTEST_R59_APPLY_BAD',
+            '-DTEST_R59_SHARED_COPY_THEN_RESET_BAD',
+            '-DTEST_R59_POINTEE_CLEAR_BAD',
+            '-DTEST_R59_CONTAINER_CLEAR_BAD',
+        ]
+        cases_c20 = [
+            '-DTEST_R59_C20_BIND_FRONT_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, std='c++23', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            with self.subTest(stdlib=label, std='c++20', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define in cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+            for define in cases_c20:
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

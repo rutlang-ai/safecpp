@@ -1206,8 +1206,8 @@ void syslog(int, const char*, ...);
 
 }  // extern "C"
 
-[[noreturn]] void fatal_abort();
-void do_work();
+[[noreturn]] void fatal_abort() noexcept;
+void do_work() noexcept;
 
 // ===========================================================================
 // Check (a): Cross-thread Send/Sync & stack-pointer boundary checks
@@ -4449,12 +4449,12 @@ SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_bad(int) {
     kR10ConstOps.log("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
     (g_r10_mutex.*kR10MutexLock)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
 
-    std::invoke(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-    std::invoke(*local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-    std::invoke(kR10UnsafeHelper); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{mutex locked without matching unlock on exit path}}
+    std::invoke(*local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{mutex locked without matching unlock on exit path}}
+    std::invoke(kR10UnsafeHelper); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{mutex locked without matching unlock on exit path}}
     std::invoke(kR10MutexLock, g_r10_mutex); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{double lock of non-recursive mutex on same path}}
-    (void)std::invoke_r<int>(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
-    sig_r10_helper_calls_invoke(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke_r<int>(local_unsafe, "unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{mutex locked without matching unlock on exit path}}
+    sig_r10_helper_calls_invoke(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}} expected-warning {{mutex locked without matching unlock on exit path}}
 } // expected-warning {{mutex locked without matching unlock on exit path}}
 
 SAFECPP_SIGNAL_HANDLER void sig_r10_const_fptr_ok(int) {
@@ -8144,13 +8144,13 @@ void test_r23_materialized_temporary_escape_ok(const int& param_ref) {
 
 namespace {
 
-void r24_clear_bool_ref(bool& b) { b = false; }
+void r24_clear_bool_ref(bool& b) noexcept { b = false; }
 void r24_clear_bool_ptr(bool* b) { *b = false; }
 void r24_clear_bool_rref(bool&& b) { b = false; }
 void r24_clear_int_ref(int& r) { r = 0; }
 void r24_clear_int_ptr(int* r) { *r = 0; }
 void r24_log_bool_val(bool b) { (void)b; }
-void r24_log_bool_cref(const bool& b) { (void)b; }
+void r24_log_bool_cref(const bool& b) noexcept { (void)b; }
 void r24_log_bool_cptr(const bool* b) { (void)b; }
 void r24_log_int_val(int r) { (void)r; }
 void r24_log_int_cref(const int& r) { (void)r; }
@@ -8356,7 +8356,7 @@ void test_r24_try_lock_pred_ref_box_aggregate_bad(std::mutex& m) {
 
 void test_r24_try_lock_pred_fn_ptr_non_const_ref_bad(std::mutex& m) {
     bool ok = m.try_lock();
-    void (*fp)(bool&) = &r24_clear_bool_ref;
+    void (*fp)(bool&) noexcept = &r24_clear_bool_ref;
     fp(ok);
     if (ok) m.unlock();
 } // expected-warning {{mutex locked without matching unlock on exit path}}
@@ -8452,7 +8452,7 @@ void test_r24_try_lock_pred_const_observers_ok(std::mutex& m, std::mutex& a, std
         (void)cobs;
         R24BoolConstRefBox box{ok};
         (void)box;
-        void (*fp)(const bool&) = &r24_log_bool_cref;
+        void (*fp)(const bool&) noexcept = &r24_log_bool_cref;
         fp(ok);
         auto by_val = [ok]() { r24_log_bool_val(ok); };
         by_val();
@@ -20116,5 +20116,657 @@ void test_r53_non_signal_handler_clean() {
 
 thread_local int r53_ext_then_const = 42;
 thread_local int r53_ext_then_dyn = r52_init();
+
+// ===========================================================================
+// Round 55 regressions (IC_kwDOWaTJHM8AAAAB6xBp_g):
+// Include exceptional exits and scoped RAII unwinding in mutex leak analysis
+// ===========================================================================
+
+namespace r55_eh_mutex {
+
+void may_throw();
+int may_throw_int();
+void no_throw() noexcept;
+[[noreturn]] void throw_error();
+
+void trivial_local_helper(int& x) { ++x; }
+
+void wrapper_calling_may_throw() { may_throw(); }
+
+void safe_catching_helper() {
+    try {
+        may_throw();
+    } catch (...) {
+    }
+}
+
+void rethrow_helper() {
+    try {
+        may_throw();
+    } catch (...) {
+        throw;
+    }
+}
+
+void take_throwing_default(int = may_throw_int()) noexcept {}
+
+struct ThrowingCtor {
+    ThrowingCtor();
+    ~ThrowingCtor() noexcept {}
+};
+
+struct NoThrowCtor {
+    NoThrowCtor() noexcept {}
+    ~NoThrowCtor() noexcept {}
+};
+
+struct PolyBase {
+    virtual ~PolyBase() = default;
+    virtual void v_may_throw() {}
+    virtual void v_no_throw() noexcept {}
+};
+
+struct PolyDerived : PolyBase {};
+
+struct UnlockGuard {
+    std::mutex& m;
+    ~UnlockGuard() { m.unlock(); }
+};
+
+struct SharedUnlockGuard {
+    std::shared_mutex& m;
+    explicit SharedUnlockGuard(std::shared_mutex& mtx) : m(mtx) {}
+    ~SharedUnlockGuard() { m.unlock_shared(); }
+};
+
+struct DismissablePtrGuard {
+    std::mutex* m;
+    void dismiss() { m = nullptr; }
+    ~DismissablePtrGuard() {
+        if (m) m->unlock();
+    }
+};
+
+template <typename F>
+struct ScopeGuard {
+    F fn;
+    ~ScopeGuard() { fn(); }
+};
+template <typename F>
+ScopeGuard(F) -> ScopeGuard<F>;
+
+struct CondGuardBad {
+    std::mutex& m;
+    bool active;
+    ~CondGuardBad() {
+        if (active) m.unlock();
+    }
+};
+
+struct EarlyReturnGuardBad {
+    std::mutex& m;
+    bool skip;
+    ~EarlyReturnGuardBad() {
+        if (skip) return;
+        m.unlock();
+    }
+};
+
+// --- Positive tests (leaks / double-locks MUST be diagnosed) ---
+
+// Exact Codex reproducer: throwing call between manual lock/unlock.
+void eh_manual_lock_may_throw_bad(std::mutex& m) {
+    m.lock();
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Typed catch does not catch all exception types.
+void eh_typed_catch_escapes_bad(std::mutex& m) {
+    m.lock();
+    try { // expected-warning {{mutex locked without matching unlock on exit path}}
+        may_throw();
+    } catch (int) {
+        m.unlock();
+    }
+    m.unlock();
+}
+
+// Catch-all forgets to unlock before falling through.
+void eh_catch_all_forgets_unlock_bad(std::mutex& m) {
+    m.lock();
+    try {
+        may_throw();
+    } catch (...) {
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// Catch-all throws before unlocking.
+void eh_catch_all_throws_before_unlock_bad(std::mutex& m) {
+    m.lock();
+    try {
+        may_throw();
+    } catch (...) {
+        may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// Released unique_lock no longer protects against throwing calls.
+void eh_released_unique_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m);
+    (void)lk.release();
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Conditionally released unique_lock leaks on the released branch.
+void eh_cond_released_unique_lock_bad(std::mutex& m, bool cond) {
+    std::unique_lock<std::mutex> lk(m);
+    if (cond) {
+        (void)lk.release();
+    }
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    if (!lk.owns_lock()) {
+        m.unlock();
+    }
+}
+
+// Multiple mutexes: one guarded, one manual -> manual mutex still leaks on throw.
+void eh_partial_manual_guard_bad(std::mutex& m1, std::mutex& m2) {
+    m1.lock();
+    std::lock_guard<std::mutex> lk2(m2);
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m1.unlock();
+}
+
+// Loop catch breaking out without unlocking leaks.
+void eh_loop_catch_break_leak_bad(std::mutex& m, int n) {
+    for (int i = 0; i < n; ++i) {
+        m.lock();
+        try {
+            may_throw();
+        } catch (...) {
+            break;
+        }
+        m.unlock();
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// Conditional temporary adopting guard: false branch leaves mutex unprotected on throw.
+void eh_cond_temp_guard_bad(std::mutex& m, bool cond) {
+    m.lock();
+    (void)(cond ? (void)std::unique_lock<std::mutex>(m, std::adopt_lock) : (void)0),
+        may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Deferred unique_lock does not unlock manual lock during unwinding.
+void eh_deferred_unique_lock_bad(std::mutex& m) {
+    std::unique_lock<std::mutex> lk(m, std::defer_lock);
+    m.lock();
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Explicit throw leaks manual lock.
+void eh_explicit_throw_bad(std::mutex& m) {
+    m.lock();
+    throw 1; // expected-warning {{mutex locked without matching unlock on exit path}}
+}
+
+// Throwing operator new leaks manual lock.
+void eh_new_expr_bad(std::mutex& m) {
+    m.lock();
+    int* p = new int(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)p;
+    m.unlock();
+}
+
+// nothrow new with throwing constructor still leaks manual lock.
+void eh_nothrow_new_throwing_ctor_bad(std::mutex& m) {
+    m.lock();
+    ThrowingCtor* p = new (std::nothrow) ThrowingCtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)p;
+    m.unlock();
+}
+
+// Throwing stack constructor leaks manual lock.
+void eh_throwing_ctor_bad(std::mutex& m) {
+    m.lock();
+    ThrowingCtor obj; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)obj;
+    m.unlock();
+}
+
+// dynamic_cast to reference may throw std::bad_cast.
+void eh_dynamic_cast_ref_bad(std::mutex& m, PolyBase& b) {
+    m.lock();
+    auto& d = dynamic_cast<PolyDerived&>(b); // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)d;
+    m.unlock();
+}
+
+// typeid of dereferenced potentially-null polymorphic pointer may throw std::bad_typeid.
+void eh_typeid_poly_ptr_bad(std::mutex& m, PolyBase* p) {
+    m.lock();
+    (void)typeid(*p); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Defined helper that transitively calls may_throw() leaks manual lock.
+void eh_wrapper_throwing_bad(std::mutex& m) {
+    m.lock();
+    wrapper_calling_may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Defined helper that rethrows leaks manual lock.
+void eh_rethrow_helper_bad(std::mutex& m) {
+    m.lock();
+    rethrow_helper(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Non-noexcept [[noreturn]] function may throw and leak.
+void eh_noreturn_may_throw_bad(std::mutex& m, bool err) {
+    m.lock();
+    if (err) {
+        throw_error(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    }
+    m.unlock();
+}
+
+// Throwing default argument leaks manual lock even when callee is noexcept.
+void eh_throwing_default_arg_bad(std::mutex& m) {
+    m.lock();
+    take_throwing_default(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Virtual non-noexcept call may throw in override.
+void eh_virtual_call_bad(std::mutex& m, PolyBase& b) {
+    m.lock();
+    b.v_may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Indirect non-noexcept function pointer call may throw.
+void eh_fn_ptr_call_bad(std::mutex& m, void (*fp)()) {
+    m.lock();
+    fp(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// shared_mutex lock_shared leaked across throwing call.
+void eh_shared_mutex_bad(std::shared_mutex& sm) {
+    sm.lock_shared();
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    sm.unlock_shared();
+}
+
+// try_lock branch leaked across throwing call.
+void eh_try_lock_branch_bad(std::mutex& m) {
+    if (m.try_lock()) {
+        may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+// Recursive mutex depth 2 with only 1 RAII guard still leaks 1 level on throw.
+void eh_recursive_partial_guard_bad(std::recursive_mutex& rm) {
+    rm.lock();
+    rm.lock();
+    std::lock_guard<std::recursive_mutex> lk(rm, std::adopt_lock);
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    rm.unlock();
+}
+
+// Guard declared OUTSIDE try is still alive in catch -> double lock!
+void eh_guard_outside_try_double_lock_bad(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    try {
+        may_throw();
+    } catch (...) {
+        m.lock(); // expected-warning {{double lock of non-recursive mutex on same path}}
+        m.unlock();
+    }
+}
+
+// noexcept function catching internally and returning without unlocking still leaks!
+void eh_noexcept_fn_caught_leak_bad(std::mutex& m) noexcept {
+    m.lock();
+    try {
+        may_throw();
+    } catch (...) {
+    }
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// Custom pointer unlocker dismissed before may_throw() leaks.
+void eh_custom_ptr_guard_dismissed_bad(std::mutex& m) {
+    m.lock();
+    DismissablePtrGuard g{&m};
+    g.dismiss();
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Conditional custom guard is not guaranteed to unlock on throw.
+void eh_custom_cond_guard_bad(std::mutex& m, bool flag) {
+    m.lock();
+    CondGuardBad g{m, flag};
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Early-return custom guard is not guaranteed to unlock on throw.
+void eh_custom_early_return_guard_bad(std::mutex& m, bool skip) {
+    m.lock();
+    EarlyReturnGuardBad g{m, skip};
+    may_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Nested try with inner catch(...) rethrowing to outer catch(...) that unlocks.
+void eh_nested_rethrow_to_outer_ok(std::mutex& m) {
+    m.lock();
+    try {
+        try {
+            may_throw();
+        } catch (...) {
+            throw;
+        }
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// Function-try-block catch forgets to unlock.
+void eh_func_try_leak_bad(std::mutex& m) try {
+    m.lock();
+    may_throw();
+    m.unlock();
+} catch (...) {
+} // expected-warning {{mutex locked without matching unlock on exit path}}
+
+// Constructor member initializer throws with manual lock held (no function-try-block).
+struct EhCtorInitLeakBad {
+    int x;
+    explicit EhCtorInitLeakBad(std::mutex& m) : x((m.lock(), may_throw_int())) { // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+};
+
+// --- Negative tests (clean exception-safe code MUST NOT warn) ---
+
+// catch-all unlocks and rethrows.
+void eh_catch_all_unlock_rethrow_ok(std::mutex& m) {
+    m.lock();
+    try {
+        may_throw();
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// catch-all unlocks and returns.
+void eh_catch_all_unlock_return_ok(std::mutex& m) {
+    m.lock();
+    try {
+        may_throw();
+    } catch (...) {
+        m.unlock();
+        return;
+    }
+    m.unlock();
+}
+
+// RAII lock_guard unwinds on throw.
+void eh_lock_guard_ok(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    may_throw();
+}
+
+// RAII lock_guard unwinds on explicit throw.
+void eh_lock_guard_explicit_throw_ok(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    throw 1;
+}
+
+// Adopted unique_lock unwinds on throw.
+void eh_adopted_unique_lock_ok(std::mutex& m) {
+    m.lock();
+    std::unique_lock<std::mutex> lk(m, std::adopt_lock);
+    may_throw();
+}
+
+// Branch adopting lock vs unlocking immediately.
+void eh_branch_adopt_or_unlock_ok(std::mutex& m, bool cond) {
+    m.lock();
+    if (cond) {
+        std::lock_guard<std::mutex> lk(m, std::adopt_lock);
+        may_throw();
+    } else {
+        m.unlock();
+    }
+}
+
+// noexcept call between lock/unlock.
+void eh_noexcept_call_ok(std::mutex& m) {
+    m.lock();
+    no_throw();
+    m.unlock();
+}
+
+// Non-throwing arithmetic and trivial local helper between lock/unlock.
+void eh_nonthrowing_ops_and_helper_ok(std::mutex& m) {
+    m.lock();
+    int x = 1 + 2;
+    trivial_local_helper(x);
+    safe_catching_helper();
+    m.unlock();
+}
+
+// Balanced manual lock/unlock with no throwing ops.
+void eh_direct_lock_unlock_ok(std::mutex& m) {
+    m.lock();
+    m.unlock();
+}
+
+// nothrow new, placement new, and noexcept ctor do not throw.
+void eh_nothrow_new_and_ctor_ok(std::mutex& m, void* buf) {
+    m.lock();
+    int* p1 = new (std::nothrow) int(1);
+    int* p2 = new (buf) int(2);
+    NoThrowCtor obj;
+    (void)p1;
+    (void)p2;
+    (void)obj;
+    m.unlock();
+}
+
+// dynamic_cast to pointer, typeid on reference/non-null, noexcept virtual, noexcept fp.
+void eh_nonthrowing_casts_and_calls_ok(std::mutex& m, PolyBase& b, void (*nfp)() noexcept) {
+    m.lock();
+    auto* d = dynamic_cast<PolyDerived*>(&b);
+    (void)d;
+    (void)typeid(b);
+    b.v_no_throw();
+    nfp();
+    m.unlock();
+}
+
+// noexcept function without try terminates on uncaught exception rather than returning leaked.
+void eh_noexcept_fn_ok(std::mutex& m) noexcept {
+    m.lock();
+    may_throw();
+    m.unlock();
+}
+
+// Guard declared INSIDE try is unwound before catch -> re-locking in catch is safe!
+void eh_guard_inside_try_relock_in_catch_ok(std::mutex& m) {
+    try {
+        std::lock_guard<std::mutex> lk(m);
+        may_throw();
+    } catch (...) {
+        m.lock();
+        m.unlock();
+    }
+}
+
+// Nested try blocks: inner catch keeps lk alive; outer catch unwinds lk and unlocks m1.
+void eh_nested_try_scoped_unwind_ok(std::mutex& m1, std::mutex& m2) {
+    m1.lock();
+    try {
+        std::lock_guard<std::mutex> lk(m2);
+        try {
+            may_throw();
+        } catch (int) {
+        }
+    } catch (...) {
+        m1.unlock();
+        throw;
+    }
+    m1.unlock();
+}
+
+// try block with only throwing `new` (no CallExpr) reaches catch(...) and unlocks.
+void eh_try_only_new_ok(std::mutex& m) {
+    m.lock();
+    try {
+        int* p = new int(1);
+        (void)p;
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+    m.unlock();
+}
+
+// Non-noexcept [[noreturn]] caught by catch(...) and unlocked.
+void eh_noreturn_caught_ok(std::mutex& m) {
+    m.lock();
+    try {
+        throw_error();
+    } catch (...) {
+        m.unlock();
+        throw;
+    }
+}
+
+// shared_lock and recursive_mutex with matching guards unwind cleanly.
+void eh_shared_and_recursive_guards_ok(std::shared_mutex& sm, std::recursive_mutex& rm) {
+    {
+        std::shared_lock<std::shared_mutex> sl(sm);
+        may_throw();
+    }
+    {
+        rm.lock();
+        std::lock_guard<std::recursive_mutex> g1(rm, std::adopt_lock);
+        rm.lock();
+        std::lock_guard<std::recursive_mutex> g2(rm, std::adopt_lock);
+        may_throw();
+    }
+}
+
+// Custom RAII unlockers (UnlockGuard, SharedUnlockGuard, DismissablePtrGuard, ScopeGuard).
+void eh_custom_raii_unlockers_ok(std::mutex& m, std::shared_mutex& sm) {
+    {
+        m.lock();
+        UnlockGuard g{m};
+        may_throw();
+    }
+    {
+        sm.lock_shared();
+        SharedUnlockGuard g(sm);
+        may_throw();
+    }
+    {
+        m.lock();
+        DismissablePtrGuard g{&m};
+        may_throw();
+    }
+    {
+        m.lock();
+        ScopeGuard g{[&]() { m.unlock(); }};
+        may_throw();
+    }
+}
+
+// Function-try-block unlocking in catch(...).
+void eh_func_try_ok(std::mutex& m) try {
+    m.lock();
+    may_throw();
+    m.unlock();
+} catch (...) {
+    m.unlock();
+    throw;
+}
+
+// Constructor function-try-block unlocking in catch(...).
+struct EhCtorTryOk {
+    int x;
+    explicit EhCtorTryOk(std::mutex& m) try : x((m.lock(), may_throw_int())) {
+        m.unlock();
+    } catch (...) {
+        m.unlock();
+    }
+};
+
+// Loop catch unlocking and continuing is clean.
+void eh_loop_catch_continue_ok(std::mutex& m, int n) {
+    for (int i = 0; i < n; ++i) {
+        m.lock();
+        try {
+            may_throw();
+        } catch (...) {
+            m.unlock();
+            continue;
+        }
+        m.unlock();
+    }
+}
+
+// Nested unique_lock, lambda-captured unique_lock, temporary adopting guard, and
+// by-value move into throwing callee outside/inside try all unwind cleanly.
+void consume_lock_may_throw(std::unique_lock<std::mutex> lk);
+
+void eh_nested_lambda_temp_and_moved_ok(std::mutex& m, std::mutex& m2) {
+    {
+        std::unique_lock<std::mutex> inner(m, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+        may_throw();
+    }
+    {
+        auto task = [lk = std::unique_lock<std::mutex>(m)] {};
+        (void)task;
+        may_throw();
+    }
+    {
+        m.lock();
+        (void)(std::unique_lock<std::mutex>(m, std::adopt_lock), may_throw(), 0);
+    }
+    {
+        std::unique_lock<std::mutex> lk(m);
+        try {
+            consume_lock_may_throw(std::move(lk));
+        } catch (...) {
+            m.lock();
+            m.unlock();
+        }
+    }
+    {
+        std::scoped_lock<std::mutex, std::mutex> sl(m, m2);
+        may_throw();
+    }
+}
+
+}  // namespace r55_eh_mutex
 
 #pragma clang diagnostic pop

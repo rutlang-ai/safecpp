@@ -4159,6 +4159,210 @@ SAFECPP_SIGNAL_HANDLER void test_r51_real_stdio_posix_bad(int, std::FILE* fp, st
                 '--', '-stdlib=libc++', '-DTEST_BAD_R51_STDIO_POSIX')
             self.assertIn('concurrency=15', out_stdio_libcxx)
 
+    def test_concurrency_gate_r55_real_stl_exceptional_exits(self) -> None:
+        r55_src = self.root / 'r55_real_stl_eh.cc'
+        r55_src.write_text('''
+#include <mutex>
+#include <new>
+#include <shared_mutex>
+#include <stdexcept>
+#include <utility>
+
+void r55_may_throw();
+void r55_no_throw() noexcept;
+
+struct R55UnlockGuard {
+    std::mutex& m;
+    ~R55UnlockGuard() { m.unlock(); }
+};
+
+template <typename F>
+struct R55ScopeGuard {
+    F fn;
+    ~R55ScopeGuard() { fn(); }
+};
+template <typename F>
+R55ScopeGuard(F) -> R55ScopeGuard<F>;
+
+void test_r55_real_clean_ok(std::mutex& m, std::mutex& m2, std::shared_mutex& sm,
+                            std::recursive_mutex& rm, void* buf, bool cond) {
+    {
+        std::lock_guard<std::mutex> lk(m);
+        r55_may_throw();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> lk(m, std::adopt_lock);
+        r55_may_throw();
+    }
+    {
+        std::scoped_lock lk(m, m2);
+        r55_may_throw();
+    }
+    {
+        std::shared_lock<std::shared_mutex> sl(sm);
+        r55_may_throw();
+    }
+    {
+        rm.lock();
+        std::lock_guard<std::recursive_mutex> g1(rm, std::adopt_lock);
+        rm.lock();
+        std::lock_guard<std::recursive_mutex> g2(rm, std::adopt_lock);
+        r55_may_throw();
+    }
+    {
+        m.lock();
+        r55_no_throw();
+        int* p1 = new (std::nothrow) int(1);
+        int* p2 = new (buf) int(2);
+        (void)p1;
+        (void)p2;
+        m.unlock();
+    }
+    {
+        m.lock();
+        if (cond) {
+            std::lock_guard<std::mutex> lk(m, std::adopt_lock);
+            r55_may_throw();
+        } else {
+            m.unlock();
+        }
+    }
+    {
+        m.lock();
+        R55UnlockGuard g{m};
+        r55_may_throw();
+    }
+    {
+        m.lock();
+        R55ScopeGuard g{[&]() { m.unlock(); }};
+        r55_may_throw();
+    }
+    {
+        sm.lock_shared();
+        sm.unlock_shared();
+    }
+#if defined(__cpp_exceptions)
+    {
+        m.lock();
+        try {
+            r55_may_throw();
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+        m.unlock();
+    }
+    {
+        try {
+            std::lock_guard<std::mutex> lk(m);
+            r55_may_throw();
+        } catch (...) {
+            m.lock();
+            m.unlock();
+        }
+    }
+#endif
+}
+
+void test_r55_real_noexcept_clean_ok(std::mutex& m) noexcept {
+    m.lock();
+    r55_may_throw();
+    m.unlock();
+}
+
+#ifdef TEST_BAD_R55_EH_MANUAL
+void test_r55_real_manual_throw_bad(std::mutex& m) {
+    m.lock();
+    r55_may_throw();
+    m.unlock();
+}
+#endif
+
+#ifdef TEST_BAD_R55_EH_ALL
+void test_r55_real_eh_all_bad(std::mutex& m, std::shared_mutex& sm) {
+    // 1. Direct manual lock + throwing call.
+    {
+        m.lock();
+        r55_may_throw();
+        m.unlock();
+    }
+    // 2. Typed catch does not catch non-matching exceptions.
+    {
+        m.lock();
+        try {
+            r55_may_throw();
+        } catch (const std::runtime_error&) {
+            m.unlock();
+        }
+        m.unlock();
+    }
+    // 3. Released unique_lock leaks across throwing call.
+    {
+        std::unique_lock<std::mutex> lk(m);
+        (void)lk.release();
+        r55_may_throw();
+        m.unlock();
+    }
+    // 4. Throwing operator new leaks manual lock.
+    {
+        m.lock();
+        int* p = new int(1);
+        (void)p;
+        m.unlock();
+    }
+    // 5. shared_mutex lock_shared leaks across throwing call.
+    {
+        sm.lock_shared();
+        r55_may_throw();
+        sm.unlock_shared();
+    }
+    // 6. try_lock branch leaks across throwing call.
+    {
+        if (m.try_lock()) {
+            r55_may_throw();
+            m.unlock();
+        }
+    }
+}
+
+void test_r55_real_explicit_throw_bad(std::mutex& m) {
+    // 7. Explicit throw leaks manual lock.
+    m.lock();
+    throw std::runtime_error("boom");
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r55_src)
+        # Under -fno-exceptions, manual lock + r55_may_throw() + unlock has no exceptional exit.
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                     '--', '-fno-exceptions', '-DTEST_BAD_R55_EH_MANUAL')
+        out_manual = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                                  '--', '-DTEST_BAD_R55_EH_MANUAL')
+        self.assertIn('concurrency=1', out_manual)
+        self.assertIn('mutex locked without matching unlock on exit path', out_manual)
+        out_all = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                               '--', '-DTEST_BAD_R55_EH_ALL')
+        self.assertIn('concurrency=7', out_all)
+        self.assertIn('mutex locked without matching unlock on exit path', out_all)
+
+        # Also verify against libc++ when installed.
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <mutex>\n#include <shared_mutex>\n#include <stdexcept>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                         '--', '-stdlib=libc++')
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                         '--', '-stdlib=libc++', '-fno-exceptions', '-DTEST_BAD_R55_EH_MANUAL')
+            out_all_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r55_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R55_EH_ALL')
+            self.assertIn('concurrency=7', out_all_libcxx)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

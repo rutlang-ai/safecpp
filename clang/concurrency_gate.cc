@@ -23333,14 +23333,115 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
+    static bool is_std_lock_guard_of_std_mutexes(const CXXRecordDecl* rd, unsigned depth = 0) {
+        if (!rd || !is_std_lock_guard_record(rd) || depth > 4) return false;
+        const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+        if (!ctsd) return false;
+        const TemplateArgumentList& targs = ctsd->getTemplateArgs();
+        if (targs.size() == 0) return false;
+        auto check_type = [depth](QualType ty) {
+            if (ty.isNull()) return false;
+            bool is_rec = false;
+            if (is_std_mutex_type(ty, is_rec)) return true;
+            const CXXRecordDecl* inner = ty.getNonReferenceType()->getAsCXXRecordDecl();
+            return inner && is_unique_or_shared_lock_record(inner) &&
+                   is_std_lock_guard_of_std_mutexes(inner, depth + 1);
+        };
+        for (unsigned i = 0; i < targs.size(); ++i) {
+            const TemplateArgument& ta = targs[i];
+            if (ta.getKind() == TemplateArgument::Type) {
+                if (!check_type(ta.getAsType())) return false;
+            } else if (ta.getKind() == TemplateArgument::Pack) {
+                for (const TemplateArgument& p : ta.getPackAsArray()) {
+                    if (p.getKind() != TemplateArgument::Type || !check_type(p.getAsType())) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool is_std_mutex_or_std_guard_type(QualType ty) {
+        if (ty.isNull()) return false;
+        bool is_rec = false;
+        if (is_std_mutex_type(ty, is_rec)) return true;
+        const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+        return rd && is_unique_or_shared_lock_record(rd) &&
+               is_std_lock_guard_of_std_mutexes(rd, 0);
+    }
+
+    static bool is_std_unique_lock_locking_ctor(const FunctionDecl* fn) {
+        const auto* cd = dyn_cast_or_null<CXXConstructorDecl>(fn);
+        if (!cd || cd->getNumParams() != 1 || cd->isCopyOrMoveConstructor()) return false;
+        return is_std_record_named(cd->getParent(), "unique_lock");
+    }
+
+    static bool is_std_unique_lock_lock_method(const CXXMethodDecl* md) {
+        return md && md->getIdentifier() && md->getName() == "lock" && md->getNumParams() == 0 &&
+               is_std_record_named(md->getParent(), "unique_lock");
+    }
+
+    static bool is_std_throw_system_error_fn(const FunctionDecl* fn) {
+        return fn && fn->getIdentifier() && fn->getName() == "__throw_system_error" &&
+               is_in_std_namespace(fn->getDeclContext());
+    }
+
+    enum class UniqueLockCtorMode : uint8_t {
+        None = 0,
+        InCtor = 1,
+        InCtorLockMethod = 2,
+    };
+
     static bool is_known_nonthrowing_std_fn(const FunctionDecl* fn) {
         if (!fn) return false;
-        if (fn->getBuiltinID() != 0) return true;
+        if (fn->getBuiltinID() != 0 &&
+            (!fn->getIdentifier() || fn->getName() != "__builtin_operator_new")) {
+            return true;
+        }
         if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
             if (const CXXRecordDecl* parent = md->getParent()) {
                 bool is_rec = false;
-                if (is_std_mutex_record(parent, is_rec) || is_std_lock_guard_record(parent)) {
+                if (is_std_mutex_record(parent, is_rec)) {
                     return true;
+                }
+                if (is_std_lock_guard_record(parent)) {
+                    if (const auto* cd = dyn_cast<CXXConstructorDecl>(md)) {
+                        if (cd->getNumParams() == 0 || cd->isCopyOrMoveConstructor()) {
+                            return true;
+                        }
+                        for (const ParmVarDecl* p : cd->parameters()) {
+                            bool is_adopt = false;
+                            bool is_defer = false;
+                            bool is_try = false;
+                            if (p &&
+                                is_lock_tag_type(p->getType(), is_adopt, is_defer, is_try) &&
+                                (is_adopt || is_defer)) {
+                                return true;
+                            }
+                        }
+                        return is_std_lock_guard_of_std_mutexes(parent);
+                    }
+                    if (isa<CXXConversionDecl>(md)) {
+                        return true;
+                    }
+                    if (md->getIdentifier()) {
+                        const llvm::StringRef n = md->getName();
+                        if (n == "owns_lock" || n == "mutex" || n == "release" || n == "swap") {
+                            return true;
+                        }
+                        if (is_std_lock_guard_of_std_mutexes(parent) &&
+                            (n == "lock" || n == "try_lock" || n == "try_lock_for" ||
+                             n == "try_lock_until" || n == "unlock")) {
+                            return true;
+                        }
+                    }
+                    if (isa<CXXDestructorDecl>(md) || md->isMoveAssignmentOperator()) {
+                        return is_std_lock_guard_of_std_mutexes(parent);
+                    }
+                    return false;
                 }
                 if (is_std_record_named(parent, "reference_wrapper")) {
                     if (md->getOverloadedOperator() == OO_Call) return false;
@@ -23373,10 +23474,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (fn->getIdentifier()) {
             const llvm::StringRef n = fn->getName();
             if (is_in_std_namespace(fn->getDeclContext())) {
-                if (n == "move" || n == "forward" || n == "forward_like" ||
-                    n == "move_if_noexcept" || n == "as_const" || n == "ref" || n == "cref" ||
-                    n == "addressof" || n == "to_address" || n == "abort" || n == "exit" ||
-                    n == "_Exit" || n == "quick_exit" || n == "terminate") {
+                if (fn->getNumParams() == 1 &&
+                    (n == "move" || n == "forward" || n == "forward_like" ||
+                     n == "move_if_noexcept" || n == "as_const" || n == "ref" || n == "cref" ||
+                     n == "addressof" || n == "to_address")) {
+                    return true;
+                }
+                if (n == "abort" || n == "exit" || n == "_Exit" || n == "quick_exit" ||
+                    n == "terminate") {
                     return true;
                 }
             } else if (fn->isExternC() || fn->getDeclContext()->isTranslationUnit()) {
@@ -23755,9 +23860,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             if (!may_throw) {
+                const UniqueLockCtorMode body_ul_mode =
+                    (ctor_def && is_std_unique_lock_locking_ctor(ctor_def))
+                        ? UniqueLockCtorMode::InCtor
+                        : UniqueLockCtorMode::None;
                 may_throw = stmt_may_throw_impl(def->getBody(), empty_cfg_stmts, /*is_top=*/true,
                                                 active, depth + 1, /*default_depth=*/0,
-                                                /*respect_catch_all=*/true);
+                                                /*respect_catch_all=*/true, /*fwd_depth=*/0,
+                                                /*invoke_override=*/nullptr, body_ul_mode);
             }
             if (!may_throw && dtor_def) {
                 may_throw =
@@ -23916,12 +24026,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                              unsigned depth,
                              unsigned fwd_depth = 0,
                              const InvokeTargetOverride* invoke_override = nullptr,
-                             bool* consumed_override = nullptr) {
+                             bool* consumed_override = nullptr,
+                             UniqueLockCtorMode ul_mode = UniqueLockCtorMode::None) {
         if (!call) return false;
         if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
             if (const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce)) {
                 if (fn_is_declared_nothrow(md) || is_known_nonthrowing_std_fn(md)) return false;
                 if (!is_virtual_call_devirtualized(mce, md)) return true;
+                if (ul_mode == UniqueLockCtorMode::InCtor &&
+                    is_std_unique_lock_lock_method(md)) {
+                    const FunctionDecl* lock_def = nullptr;
+                    if (!md->hasBody(lock_def) || !lock_def || !lock_def->getBody() ||
+                        lock_def->hasAttr<WeakAttr>() || depth >= 6) {
+                        return true;
+                    }
+                    const FunctionDecl* lock_canon = md->getCanonicalDecl();
+                    if (!active.insert(lock_canon).second) return false;
+                    const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+                    const bool lock_throws = stmt_may_throw_impl(
+                        lock_def->getBody(), empty_cfg_stmts, /*is_top=*/true, active, depth + 1,
+                        /*default_depth=*/0, /*respect_catch_all=*/true, /*fwd_depth=*/0,
+                        /*invoke_override=*/nullptr, UniqueLockCtorMode::InCtorLockMethod);
+                    active.erase(lock_canon);
+                    return lock_throws;
+                }
                 if (invoke_override &&
                     is_std_invoke_forwarding_fn(md, invoke_override->allow_ref_wrapper_hop)) {
                     if (consumed_override) *consumed_override = true;
@@ -23967,14 +24095,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         const FunctionDecl* callee = call->getDirectCallee();
         if (callee) {
+            if (ul_mode == UniqueLockCtorMode::InCtorLockMethod &&
+                is_std_throw_system_error_fn(callee)) {
+                return false;
+            }
             if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext())) {
                 const llvm::StringRef fname = callee->getName();
                 if ((fname == "lock" || fname == "try_lock") && call->getNumArgs() >= 2) {
                     bool all_std_lockables = true;
                     for (const Expr* arg : call->arguments()) {
-                        bool is_rec = false;
-                        if (!arg || (!is_std_mutex_type(arg->getType(), is_rec) &&
-                                     !is_unique_or_shared_lock_type(arg->getType()))) {
+                        if (!arg || !is_std_mutex_or_std_guard_type(arg->getType())) {
                             all_std_lockables = false;
                             break;
                         }
@@ -24033,7 +24163,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                              unsigned default_depth,
                              bool respect_catch_all,
                              unsigned fwd_depth = 0,
-                             const InvokeTargetOverride* invoke_override = nullptr) {
+                             const InvokeTargetOverride* invoke_override = nullptr,
+                             UniqueLockCtorMode ul_mode = UniqueLockCtorMode::None) {
         if (!s) return false;
         if (!is_top && cfg_stmts.count(s)) return false;
         if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
@@ -24050,14 +24181,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!ce->isConditionDependent()) {
                 return stmt_may_throw_impl(ce->getChosenSubExpr(), cfg_stmts, false, active, depth,
                                            default_depth, respect_catch_all, fwd_depth,
-                                           invoke_override);
+                                           invoke_override, ul_mode);
             }
         }
         if (const auto* gse = dyn_cast<GenericSelectionExpr>(s)) {
             if (!gse->isResultDependent()) {
                 return stmt_may_throw_impl(gse->getResultExpr(), cfg_stmts, false, active, depth,
                                            default_depth, respect_catch_all, fwd_depth,
-                                           invoke_override);
+                                           invoke_override, ul_mode);
             }
         }
         if (const auto* is = dyn_cast<IfStmt>(s)) {
@@ -24067,26 +24198,26 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return active_branch != nullptr &&
                        stmt_may_throw_impl(active_branch, cfg_stmts, false, active, depth,
                                            default_depth, respect_catch_all, fwd_depth,
-                                           invoke_override);
+                                           invoke_override, ul_mode);
             }
             if (is->isConstexpr()) {
                 if (std::optional<const Stmt*> active_branch = is->getNondiscardedCase(context)) {
                     if (const Stmt* init = is->getInit();
                         init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
                                                     default_depth, respect_catch_all, fwd_depth,
-                                                    invoke_override)) {
+                                                    invoke_override, ul_mode)) {
                         return true;
                     }
                     if (const DeclStmt* cond_var = is->getConditionVariableDeclStmt();
                         cond_var && stmt_may_throw_impl(cond_var, cfg_stmts, false, active, depth,
                                                         default_depth, respect_catch_all, fwd_depth,
-                                                        invoke_override)) {
+                                                        invoke_override, ul_mode)) {
                         return true;
                     }
                     return *active_branch != nullptr &&
                            stmt_may_throw_impl(*active_branch, cfg_stmts, false, active, depth,
                                                default_depth, respect_catch_all, fwd_depth,
-                                               invoke_override);
+                                               invoke_override, ul_mode);
                 }
             }
         }
@@ -24111,7 +24242,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (const Expr* init = vd->getInit();
                             init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
                                                         default_depth, respect_catch_all, fwd_depth,
-                                                        invoke_override)) {
+                                                        invoke_override, ul_mode)) {
                             return true;
                         }
                     }
@@ -24128,7 +24259,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             for (const Expr* init : le->capture_inits()) {
                 if (init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
                                                 default_depth, respect_catch_all, fwd_depth,
-                                                invoke_override)) {
+                                                invoke_override, ul_mode)) {
                     return true;
                 }
             }
@@ -24138,13 +24269,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (default_depth > 8) return false;
             return stmt_may_throw_impl(dae->getExpr(), cfg_stmts, false, active, depth,
                                        default_depth + 1, respect_catch_all, fwd_depth,
-                                       invoke_override);
+                                       invoke_override, ul_mode);
         }
         if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
             if (default_depth > 8) return false;
             return stmt_may_throw_impl(die->getExpr(), cfg_stmts, false, active, depth,
                                        default_depth + 1, respect_catch_all, fwd_depth,
-                                       invoke_override);
+                                       invoke_override, ul_mode);
         }
         if (respect_catch_all) {
             if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
@@ -24158,7 +24289,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (!has_catch_all &&
                     stmt_may_throw_impl(ts->getTryBlock(), cfg_stmts, false, active, depth,
                                         default_depth, respect_catch_all, fwd_depth,
-                                        invoke_override)) {
+                                        invoke_override, ul_mode)) {
                     return true;
                 }
                 for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
@@ -24171,7 +24302,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     if (stmt_may_throw_impl(h->getHandlerBlock(), cfg_stmts, false, active, depth,
                                             default_depth, respect_catch_all, fwd_depth,
-                                            invoke_override)) {
+                                            invoke_override, ul_mode)) {
                         return true;
                     }
                 }
@@ -24195,7 +24326,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (is_potentially_throwing_typeid(te)) return true;
             if (const Expr* op = te->getExprOperand()) {
                 return stmt_may_throw_impl(op, cfg_stmts, false, active, depth, default_depth,
-                                           respect_catch_all, fwd_depth, invoke_override);
+                                           respect_catch_all, fwd_depth, invoke_override, ul_mode);
             }
             return false;
         } else if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
@@ -24219,14 +24350,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         } else if (const auto* call = dyn_cast<CallExpr>(s)) {
             bool consumed_override = false;
             if (call_expr_may_throw(call, active, depth, fwd_depth, invoke_override,
-                                    &consumed_override)) {
+                                    &consumed_override, ul_mode)) {
                 return true;
             }
             const InvokeTargetOverride* child_override =
                 consumed_override ? nullptr : invoke_override;
             for (const Stmt* ch : s->children()) {
                 if (ch && stmt_may_throw_impl(ch, cfg_stmts, false, active, depth, default_depth,
-                                              respect_catch_all, fwd_depth, child_override)) {
+                                              respect_catch_all, fwd_depth, child_override,
+                                              ul_mode)) {
                     return true;
                 }
             }
@@ -24235,7 +24367,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         for (const Stmt* ch : s->children()) {
             if (ch && stmt_may_throw_impl(ch, cfg_stmts, false, active, depth, default_depth,
-                                          respect_catch_all, fwd_depth, invoke_override)) {
+                                          respect_catch_all, fwd_depth, invoke_override, ul_mode)) {
                 return true;
             }
         }
@@ -24326,6 +24458,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
         if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
             if (is_std_lock_guard_record(md->getParent())) return;
+        } else if (fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                   (fn->getName() == "lock" || fn->getName() == "try_lock")) {
+            return;
         }
         if (!analyzed_cfg_fns.insert(fn).second) return;
         Stmt* body = fn->getBody();

@@ -931,9 +931,30 @@ void swap(unique_lock<Mutex>& a, unique_lock<Mutex>& b) noexcept {
     a.swap(b);
 }
 
+template <typename L1, typename L2, typename... Ln>
+void lock(L1& l1, L2& l2, Ln&... ln) {
+    l1.lock();
+    l2.lock();
+    (ln.lock(), ...);
+}
+
+template <typename L1, typename L2, typename... Ln>
+int try_lock(L1& l1, L2& l2, Ln&... ln) {
+    if (!l1.try_lock()) return 0;
+    if (!l2.try_lock()) return 1;
+    (void)(ln.try_lock() && ...);
+    return -1;
+}
+
 template <typename... Mutexes>
 struct scoped_lock {
-    explicit scoped_lock(Mutexes&...) {}
+    explicit scoped_lock(Mutexes&... ms) {
+        if constexpr (sizeof...(Mutexes) == 1) {
+            (ms.lock(), ...);
+        } else if constexpr (sizeof...(Mutexes) > 1) {
+            std::lock(ms...);
+        }
+    }
     explicit scoped_lock(adopt_lock_t, Mutexes&...) {}
     ~scoped_lock() {}
 };
@@ -1017,12 +1038,12 @@ void swap(shared_lock<Mutex>& a, shared_lock<Mutex>& b) noexcept {
     a.swap(b);
 }
 
-template <typename L1, typename L2, typename... Ln>
-void lock(L1&, L2&, Ln&...) {}
-
-template <typename L1, typename L2, typename... Ln>
-int try_lock(L1&, L2&, Ln&...) {
-    return -1;
+template <typename InputIt, typename OutputIt>
+OutputIt move(InputIt first, InputIt last, OutputIt d_first) {
+    for (; first != last; ++first, ++d_first) {
+        *d_first = std::move(*first);
+    }
+    return d_first;
 }
 
 class condition_variable {
@@ -23087,5 +23108,389 @@ void non_signal_handler_r61_ok() {
 }
 
 }  // namespace r61_signal_handler_ref_wrapper
+
+// ---------------------------------------------------------------------------
+// Round 62: restrict nonthrowing whitelist for lock guards (throwing custom mutexes)
+// ---------------------------------------------------------------------------
+namespace r62_lock_guard_throwing_mutex {
+
+struct CustomMutex {
+    void lock() { throw 42; }
+    bool try_lock() { throw 42; }
+    template <typename D>
+    bool try_lock_for(const D&) {
+        throw 42;
+    }
+    template <typename TP>
+    bool try_lock_until(const TP&) {
+        throw 42;
+    }
+    void unlock() noexcept {}
+};
+
+struct ThrowingTryLockOnlyMutex {
+    void lock() noexcept {}
+    bool try_lock() { throw 42; }
+    void unlock() noexcept {}
+};
+
+struct ThrowingUnlockMutex {
+    void lock() noexcept {}
+    bool try_lock() noexcept { return true; }
+    void unlock() { throw 42; }
+};
+
+struct DerivedThrowingMutex : std::mutex {
+    void lock() { throw 42; }
+};
+
+struct OpaqueCustomMutex {
+    void lock();
+    void unlock() noexcept;
+};
+
+struct CustomSharedMutex {
+    void lock() { throw 42; }
+    bool try_lock() { throw 42; }
+    void unlock() noexcept {}
+    void lock_shared() { throw 42; }
+    bool try_lock_shared() { throw 42; }
+    template <typename D>
+    bool try_lock_shared_for(const D&) {
+        throw 42;
+    }
+    template <typename TP>
+    bool try_lock_shared_until(const TP&) {
+        throw 42;
+    }
+    void unlock_shared() noexcept {}
+};
+
+struct NoThrowCustomMutex {
+    void lock() noexcept {}
+    bool try_lock() noexcept { return true; }
+    void unlock() noexcept {}
+};
+
+struct CleanCustomMutex {
+    bool locked = false;
+    void lock() { locked = true; }
+    bool try_lock() {
+        locked = true;
+        return true;
+    }
+    void unlock() { locked = false; }
+};
+
+struct NoThrowCustomSharedMutex {
+    void lock_shared() noexcept {}
+    bool try_lock_shared() noexcept { return true; }
+    void unlock_shared() noexcept {}
+};
+
+struct CleanCustomSharedMutex {
+    int readers = 0;
+    void lock_shared() { ++readers; }
+    bool try_lock_shared() {
+        ++readers;
+        return true;
+    }
+    void unlock_shared() { --readers; }
+};
+
+struct ThrowingMoveAssign {
+    int v = 0;
+    ThrowingMoveAssign& operator=(ThrowingMoveAssign&&) { throw 1; }
+};
+
+// --- Positive tests (0 FN) ---
+
+// Exact Codex reproducer: lock_guard<CustomMutex> ctor calls throwing CustomMutex::lock().
+void r62_codex_lock_guard_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::lock_guard<CustomMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_derived_mutex_lock_guard_bad(std::mutex& m, DerivedThrowingMutex& other) {
+    m.lock();
+    std::lock_guard<DerivedThrowingMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_opaque_custom_mutex_lock_guard_bad(std::mutex& m, OpaqueCustomMutex& other) {
+    m.lock();
+    std::lock_guard<OpaqueCustomMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_unique_lock_ctor_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::unique_lock<CustomMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_unique_lock_method_lock_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::unique_lock<CustomMutex> guard(other, std::defer_lock);
+    guard.lock(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_unique_lock_try_to_lock_ctor_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::unique_lock<CustomMutex> guard(other, std::try_to_lock); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_unique_lock_timed_ctor_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::unique_lock<CustomMutex> guard(other, 10); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_unique_lock_try_lock_methods_bad(std::mutex& m, CustomMutex& other) {
+    {
+        m.lock();
+        std::unique_lock<CustomMutex> guard(other, std::defer_lock);
+        (void)guard.try_lock(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<CustomMutex> guard(other, std::defer_lock);
+        (void)guard.try_lock_for(10); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<CustomMutex> guard(other, std::defer_lock);
+        (void)guard.try_lock_until(10); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void r62_unique_lock_unlock_throws_bad(std::mutex& m, ThrowingUnlockMutex& other) {
+    m.lock();
+    std::unique_lock<ThrowingUnlockMutex> guard(other, std::adopt_lock);
+    guard.unlock(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_scoped_lock_single_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::scoped_lock<CustomMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_scoped_lock_multi_bad(std::mutex& m, std::mutex& m2, CustomMutex& other) {
+    {
+        m.lock();
+        std::scoped_lock guard(m2, other); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock guard(other, m2); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void r62_std_lock_and_try_lock_custom_unique_lock_bad(
+    std::mutex& m, std::mutex& m2, CustomMutex& other, ThrowingTryLockOnlyMutex& tonly) {
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul1(m2, std::defer_lock);
+        std::unique_lock<CustomMutex> ul2(other, std::defer_lock);
+        std::lock(ul1, ul2); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul1(m2, std::defer_lock);
+        std::unique_lock<ThrowingTryLockOnlyMutex> ul2(tonly, std::defer_lock);
+        (void)std::try_lock(ul1, ul2); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void r62_shared_lock_bad(std::mutex& m, CustomSharedMutex& other) {
+    {
+        m.lock();
+        std::shared_lock<CustomSharedMutex> guard(other); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<CustomSharedMutex> guard(other, std::try_to_lock); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<CustomSharedMutex> guard(other, std::defer_lock);
+        guard.lock(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void r62_nested_unique_lock_custom_bad(std::mutex& m, CustomMutex& other) {
+    m.lock();
+    std::unique_lock<CustomMutex> inner(other, std::defer_lock);
+    std::unique_lock<std::unique_lock<CustomMutex>> outer(inner); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void r62_algo_std_move_3arg_bad(std::mutex& m, ThrowingMoveAssign* src, ThrowingMoveAssign* dst) {
+    m.lock();
+    std::move(src, src + 1, dst); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// --- Negative controls (0 FP) ---
+
+void r62_nonthrowing_guard_controls_ok(
+    std::mutex& m, std::mutex& m2, std::mutex& m3, std::shared_mutex& sm,
+    CustomMutex& other, CustomSharedMutex& sother,
+    NoThrowCustomMutex& nt, CleanCustomMutex& clean,
+    NoThrowCustomSharedMutex& snt, CleanCustomSharedMutex& sclean) {
+    // Non-locking ctors and non-locking observer/modifier methods on CustomMutex guards.
+    {
+        m.lock();
+        std::lock_guard<CustomMutex> guard(other, std::adopt_lock);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<CustomMutex> guard(other, std::defer_lock);
+        (void)guard.owns_lock();
+        (void)static_cast<bool>(guard);
+        (void)guard.mutex();
+        (void)guard.release();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<CustomMutex> g1;
+        std::unique_lock<CustomMutex> g2(other, std::defer_lock);
+        g1.swap(g2);
+        std::unique_lock<CustomMutex> g3(std::move(g1));
+        (void)g3.owns_lock();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<CustomSharedMutex> guard(sother, std::defer_lock);
+        (void)guard.owns_lock();
+        (void)static_cast<bool>(guard);
+        (void)guard.mutex();
+        (void)guard.release();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock<CustomMutex, std::mutex> guard(std::adopt_lock, other, m2);
+        std::scoped_lock<> empty_guard;
+        (void)empty_guard;
+        m.unlock();
+    }
+    // Nonthrowing and clean-body custom mutexes.
+    {
+        m.lock();
+        std::lock_guard<NoThrowCustomMutex> g1(nt);
+        std::lock_guard<CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<NoThrowCustomMutex> g1(nt);
+        std::unique_lock<CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<NoThrowCustomMutex> g1(nt, std::try_to_lock);
+        std::unique_lock<CleanCustomMutex> g2(clean, std::try_to_lock);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock<NoThrowCustomMutex> g1(nt);
+        std::scoped_lock<CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<NoThrowCustomSharedMutex> g1(snt);
+        std::shared_lock<CleanCustomSharedMutex> g2(sclean);
+        m.unlock();
+    }
+    // Standard mutex guards remain nonthrowing.
+    {
+        m.lock();
+        std::lock_guard<std::mutex> guard(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> guard(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> guard(m2, std::defer_lock);
+        guard.lock();
+        guard.unlock();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock guard(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock guard(m2, m3);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<std::shared_mutex> guard(sm);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> inner(m2, std::defer_lock);
+        std::unique_lock<std::unique_lock<std::mutex>> outer(inner);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul1(m2, std::defer_lock);
+        std::unique_lock<std::mutex> ul2(m3, std::defer_lock);
+        std::lock(ul1, ul2);
+        m.unlock();
+    }
+    // Catch-all properly unlocks manual mutex if throwing guard ctor throws.
+    {
+        m.lock();
+        try {
+            std::lock_guard<CustomMutex> guard(other);
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+        m.unlock();
+    }
+    // 1-arg std::move remains nonthrowing.
+    {
+        int x = 1;
+        m.lock();
+        int y = std::move(x);
+        (void)y;
+        m.unlock();
+    }
+}
+
+}  // namespace r62_lock_guard_throwing_mutex
 
 #pragma clang diagnostic pop

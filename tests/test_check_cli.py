@@ -4363,6 +4363,305 @@ void test_r55_real_explicit_throw_bad(std::mutex& m) {
                 '--', '-stdlib=libc++', '-DTEST_BAD_R55_EH_ALL')
             self.assertIn('concurrency=7', out_all_libcxx)
 
+    def test_concurrency_gate_r62_real_stl_lock_guard_throwing_mutex(self) -> None:
+        r62_src = self.root / 'r62_real_stl_lock_guard.cc'
+        r62_src.write_text('''
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <shared_mutex>
+#include <utility>
+
+struct R62ThrowingMutex {
+    void lock() { throw 42; }
+    bool try_lock() { throw 42; }
+    template <typename D>
+    bool try_lock_for(const D&) { throw 42; }
+    void unlock() noexcept {}
+};
+
+struct R62ThrowingUnlockMutex {
+    void lock() noexcept {}
+    bool try_lock() noexcept { return true; }
+    void unlock() { throw 42; }
+};
+
+struct R62ThrowingSharedMutex {
+    void lock_shared() { throw 42; }
+    bool try_lock_shared() { throw 42; }
+    void unlock_shared() noexcept {}
+};
+
+struct R62NoThrowCustomMutex {
+    void lock() noexcept {}
+    bool try_lock() noexcept { return true; }
+    void unlock() noexcept {}
+};
+
+struct R62CleanCustomMutex {
+    bool locked = false;
+    void lock() { locked = true; }
+    bool try_lock() {
+        locked = true;
+        return true;
+    }
+    void unlock() { locked = false; }
+};
+
+struct R62NoThrowCustomSharedMutex {
+    void lock_shared() noexcept {}
+    bool try_lock_shared() noexcept { return true; }
+    void unlock_shared() noexcept {}
+};
+
+struct R62CleanCustomSharedMutex {
+    int readers = 0;
+    void lock_shared() { ++readers; }
+    bool try_lock_shared() {
+        ++readers;
+        return true;
+    }
+    void unlock_shared() { --readers; }
+};
+
+struct R62ThrowingMoveAssign {
+    int v = 0;
+    R62ThrowingMoveAssign& operator=(R62ThrowingMoveAssign&&) { throw 1; }
+};
+
+void test_r62_real_clean_ok(
+    std::mutex& m, std::mutex& m2, std::mutex& m3, std::shared_mutex& sm,
+    R62ThrowingMutex& other, R62ThrowingSharedMutex& sother,
+    R62NoThrowCustomMutex& nt, R62CleanCustomMutex& clean,
+    R62NoThrowCustomSharedMutex& snt, R62CleanCustomSharedMutex& sclean) {
+    {
+        m.lock();
+        std::lock_guard<R62ThrowingMutex> g(other, std::adopt_lock);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> g(other, std::defer_lock);
+        (void)g.owns_lock();
+        (void)static_cast<bool>(g);
+        (void)g.mutex();
+        (void)g.release();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> g1;
+        std::unique_lock<R62ThrowingMutex> g2(other, std::defer_lock);
+        g1.swap(g2);
+        std::unique_lock<R62ThrowingMutex> g3(std::move(g1));
+        (void)g3.owns_lock();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<R62ThrowingSharedMutex> g(sother, std::defer_lock);
+        (void)g.owns_lock();
+        (void)g.mutex();
+        (void)g.release();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock<R62ThrowingMutex, std::mutex> g(std::adopt_lock, other, m2);
+        std::scoped_lock<> empty_g;
+        (void)empty_g;
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::lock_guard<R62NoThrowCustomMutex> g1(nt);
+        std::lock_guard<R62CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<R62NoThrowCustomMutex> g1(nt);
+        std::unique_lock<R62CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<R62NoThrowCustomMutex> g1(nt, std::try_to_lock);
+        std::unique_lock<R62CleanCustomMutex> g2(clean, std::try_to_lock);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock<R62NoThrowCustomMutex> g1(nt);
+        std::scoped_lock<R62CleanCustomMutex> g2(clean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<R62NoThrowCustomSharedMutex> g1(snt);
+        std::shared_lock<R62CleanCustomSharedMutex> g2(sclean);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::lock_guard<std::mutex> g(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> g(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> g(m2, std::defer_lock);
+        g.lock();
+        g.unlock();
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock g(m2);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::scoped_lock g(m2, m3);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::shared_lock<std::shared_mutex> g(sm);
+        m.unlock();
+    }
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul1(m2, std::defer_lock);
+        std::unique_lock<std::mutex> ul2(m3, std::defer_lock);
+        std::lock(ul1, ul2);
+        m.unlock();
+    }
+#if defined(__cpp_exceptions)
+    {
+        m.lock();
+        try {
+            std::lock_guard<R62ThrowingMutex> g(other);
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+        m.unlock();
+    }
+#endif
+}
+
+#ifdef TEST_BAD_R62_LOCK_GUARD_ALL
+void test_r62_real_bad_all(
+    std::mutex& m, std::mutex& m2, R62ThrowingMutex& other,
+    R62ThrowingUnlockMutex& uother, R62ThrowingSharedMutex& sother,
+    R62ThrowingMoveAssign* src, R62ThrowingMoveAssign* dst) {
+    // 1. Exact Codex reproducer: lock_guard<CustomMutex> ctor throws.
+    {
+        m.lock();
+        std::lock_guard<R62ThrowingMutex> guard(other);
+        m.unlock();
+    }
+    // 2. unique_lock<CustomMutex> ctor throws.
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> guard(other);
+        m.unlock();
+    }
+    // 3. unique_lock<CustomMutex>::lock() throws.
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> guard(other, std::defer_lock);
+        guard.lock();
+        m.unlock();
+    }
+    // 4. unique_lock<CustomMutex>(other, try_to_lock) throws.
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> guard(other, std::try_to_lock);
+        m.unlock();
+    }
+    // 5. unique_lock<CustomMutex>::try_lock_for() throws.
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingMutex> guard(other, std::defer_lock);
+        (void)guard.try_lock_for(std::chrono::milliseconds(1));
+        m.unlock();
+    }
+    // 6. unique_lock<ThrowingUnlockMutex>::unlock() throws.
+    {
+        m.lock();
+        std::unique_lock<R62ThrowingUnlockMutex> guard(uother, std::adopt_lock);
+        guard.unlock();
+        m.unlock();
+    }
+    // 7. scoped_lock<CustomMutex> single-mutex ctor throws.
+    {
+        m.lock();
+        std::scoped_lock<R62ThrowingMutex> guard(other);
+        m.unlock();
+    }
+    // 8. scoped_lock(m2, other) multi-mutex ctor throws via std::lock.
+    {
+        m.lock();
+        std::scoped_lock guard(m2, other);
+        m.unlock();
+    }
+    // 9. std::lock(ul_std, ul_custom) throws.
+    {
+        m.lock();
+        std::unique_lock<std::mutex> ul1(m2, std::defer_lock);
+        std::unique_lock<R62ThrowingMutex> ul2(other, std::defer_lock);
+        std::lock(ul1, ul2);
+        m.unlock();
+    }
+    // 10. shared_lock<CustomSharedMutex> ctor throws.
+    {
+        m.lock();
+        std::shared_lock<R62ThrowingSharedMutex> guard(sother);
+        m.unlock();
+    }
+    // 11. shared_lock<CustomSharedMutex>::lock() throws.
+    {
+        m.lock();
+        std::shared_lock<R62ThrowingSharedMutex> guard(sother, std::defer_lock);
+        guard.lock();
+        m.unlock();
+    }
+    // 12. 3-arg std::move algorithm with throwing move-assign.
+    {
+        m.lock();
+        std::move(src, src + 1, dst);
+        m.unlock();
+    }
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r62_src)
+        out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', r62_src,
+                               '--', '-DTEST_BAD_R62_LOCK_GUARD_ALL')
+        self.assertIn('concurrency=12', out_bad)
+        self.assertIn('mutex locked without matching unlock on exit path', out_bad)
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <mutex>\n#include <shared_mutex>\n#include <algorithm>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r62_src,
+                         '--', '-stdlib=libc++')
+            out_bad_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r62_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R62_LOCK_GUARD_ALL')
+            self.assertIn('concurrency=12', out_bad_libcxx)
+            self.assertIn('mutex locked without matching unlock on exit path', out_bad_libcxx)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

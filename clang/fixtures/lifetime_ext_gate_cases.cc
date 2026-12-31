@@ -2584,6 +2584,10 @@ template <typename InIt, typename Size, typename UnaryFunc>
 InIt for_each_n(InIt first, Size, UnaryFunc) {
     return first;
 }
+template <typename InIt, typename Pred>
+int count_if(InIt, InIt, Pred) {
+    return 0;
+}
 template <typename InIt1, typename InIt2, typename OutIt>
 OutIt set_union(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
     return d_first;
@@ -3219,6 +3223,14 @@ struct __for_each_n_fn {
     }
 };
 inline constexpr __for_each_n_fn for_each_n{};
+
+struct __count_if_fn {
+    template <typename R, typename Pred, typename Proj = __identity_fn>
+    int operator()(R&&, Pred, Proj = {}) const {
+        return 0;
+    }
+};
+inline constexpr __count_if_fn count_if{};
 
 struct __minmax_element_fn {
     template <typename R>
@@ -25689,6 +25701,490 @@ int bad_r57_for_each_smart_ptr_dangling() {
         auto it = p->begin();
         auto fn = [u = std::move(p)](int) {};
         (void)std::for_each(v.begin(), v.end(), std::move(fn));
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    return acc;
+}
+
+// --- Round 58: Invalidate pointees potentially destroyed by for_each / algorithm callbacks ---
+
+struct R58Resetter {
+    std::shared_ptr<std::vector<int>> q;
+    void operator()(int) { q.reset(); }
+};
+
+struct R58UniqueResetter {
+    std::unique_ptr<std::vector<int>> q;
+    void operator()(int) { q.reset(); }
+};
+
+struct R58ConstReader {
+    std::shared_ptr<std::vector<int>> q;
+    void operator()(int) const { (void)q->size(); }
+};
+
+int ok_r58_for_each_mutable_callback_safe() {
+    std::vector<int> input{1};
+    std::vector<int> empty;
+    std::vector<int> out(1);
+    int acc = 0;
+
+    // 1. Copied shared_ptr into mutable lambda: original p stays live -> 0 FP.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), [q = p](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(input, [q = p](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] =
+            std::ranges::for_each_n(input.begin(), 1, [q = p](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+
+    // 2. Moved shared_ptr/unique_ptr into NON-mutating lambda / const functor -> 0 FP.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep =
+            std::for_each(input.begin(), input.end(), [q = std::move(p)](int) { (void)q->size(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), R58ConstReader{std::move(p)});
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::function<void(int)> fn = [q = std::move(p)](int) { (void)q->size(); };
+        auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+        (void)keep;
+        acc += *it;
+    }
+
+    // 3. Provably empty ranges never invoke mutable callback -> keep still owns vector (0 FP).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.begin(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(), [q = p](int) mutable { q.reset(); });
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(),
+                                  [q = std::move(up)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] =
+            std::ranges::for_each(empty, [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep =
+            std::ranges::for_each(empty, [q = std::move(p)](int) mutable { q.reset(); }).fun;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(input.begin(), 0,
+                                                   [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(input.begin(), -1,
+                                                   [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+
+    // 4. Named mutable lambda passed by copy (lvalue): original fn still owns vector -> 0 FP.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::for_each(input.begin(), input.end(), fn);
+        (void)keep;
+        acc += *it;
+    }
+
+    // 5. std::ref(fn) on provably empty range or non-mutating const lambda -> 0 FP.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::for_each(empty.begin(), empty.end(), std::ref(fn));
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::ranges::for_each(empty, std::ref(fn));
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) { (void)q->size(); };
+        auto keep = std::ranges::for_each(input, std::ref(fn));
+        (void)keep;
+        acc += *it;
+    }
+
+    // 6. By-reference capture [&p] that only reads *p, or on empty range, or with another owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(input.begin(), input.end(), [&p](int) { (void)p->size(); });
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::for_each(input, [&p](int) { (void)p->size(); });
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(empty.begin(), empty.end(), [&p](int) { p.reset(); });
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::for_each(input.begin(), input.end(), [&p](int) { p.reset(); });
+        (void)p2;
+        acc += *it;
+    }
+
+    // 7. Other algorithms with copied shared_ptr while p stays alive -> 0 FP.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [q = p](int) mutable { q.reset(); return true; });
+        (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                           [q = p](int) mutable { q.reset(); return true; });
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [q = p](int x) mutable { q.reset(); return x; });
+        acc += *it;
+    }
+
+    return acc;
+}
+
+int bad_r58_for_each_mutable_callback_invalidation() {
+    std::vector<int> input{1};
+    std::vector<int> empty;
+    std::vector<int> out(1);
+    int acc = 0;
+
+    // 1. Exact Codex reproducer: std::for_each mutable lambda moving last shared_ptr owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 2. std::ranges::for_each result object, structured binding, .fun, iterator pair, for_each_n.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto r = std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); });
+        (void)r;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] =
+            std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep =
+            std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); }).fun;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::ranges::for_each(input.begin(), input.end(),
+                                          [q = std::move(p)](int) mutable { q.reset(); })
+                        .fun;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(input.begin(), 1,
+                                                   [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 3. Moved local named mutable lambda.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 4. Mutable functor struct (temporary and moved local) across for_each and ranges::for_each.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), R58Resetter{std::move(p)});
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(input, R58Resetter{std::move(p)});
+        (void)vit;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        R58Resetter r{std::move(p)};
+        auto keep = std::for_each(input.begin(), input.end(), std::move(r));
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 5. std::unique_ptr moved into mutable lambda / functor.
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        auto keep = std::for_each(input.begin(), input.end(),
+                                  [q = std::move(up)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        auto [vit, keep] =
+            std::ranges::for_each(input, [q = std::move(up)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        auto keep = std::for_each(input.begin(), input.end(), R58UniqueResetter{std::move(up)});
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 6. Copied shared_ptr survives for_each, then p.reset() invalidates because keep was downgraded.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), [q = p](int) mutable { q.reset(); });
+        acc += *it;
+        p.reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 7. Copied local mutable functor survives while fn is alive, then fn scope exit invalidates.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        R58Resetter keep{};
+        {
+            R58Resetter fn{std::move(p)};
+            keep = std::for_each(input.begin(), input.end(), fn);
+            acc += *it;
+        }
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 8. Empty range keeps ownership until keep(1) is explicitly called; discarded empty destroys.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        acc += *it;
+        keep(1);
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(empty.begin(), empty.end(),
+                            [q = std::move(p)](int) mutable { q.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 9. Execution-policy std::for_each and non-ranges std::for_each_n destroy moved owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::for_each(std::execution::seq, input.begin(), input.end(),
+                      [q = std::move(p)](int) mutable { q.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each_n(input.begin(), 1, [q = std::move(p)](int) mutable { q.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each_n(input.begin(), 0, [q = std::move(p)](int) {});
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 10. std::function wrapping mutable lambda moved into std::for_each.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::function<void(int)> fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 11. std::ref(fn) with mutable lambda in std::for_each and std::ranges::for_each.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::ranges::for_each(input, std::ref(fn));
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 12. By-reference capture [&p] resetting p inside for_each / ranges::for_each.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(input.begin(), input.end(), [&p](int) { p.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        (void)std::ranges::for_each(input, [&up](int) { up.reset(); });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto p2 = p;
+        auto it = p->begin();
+        (void)std::for_each(input.begin(), input.end(), [&p](int) { p.reset(); });
+        acc += *it;
+        p2.reset();
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 13. Other algorithms (count_if, copy_if, transform, ranges::count_if) destroying last owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [q = std::move(p)](int) mutable { q.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                           [q = std::move(p)](int) mutable { q.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [q = std::move(p)](int x) mutable { q.reset(); return x; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::count_if(input,
+                                    [q = std::move(p)](int) mutable { q.reset(); return true; });
         acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     }
 

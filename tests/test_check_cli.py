@@ -11130,6 +11130,502 @@ int bad_case() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_round58_for_each_mutable_callback_invalidation_real_stl(self):
+        # Round 58: invalidate pointees potentially destroyed by mutable callbacks invoked in
+        # `std::for_each`, `std::ranges::for_each`, `std::ranges::for_each_n`, `std::for_each_n`,
+        # execution-policy `std::for_each`, and non-retaining algorithms (`count_if`, `copy_if`,
+        # `transform`), while preserving 0 FP when another shared owner remains live, when the
+        # callable is non-mutating, or when the range is provably empty.
+        # Note: keep `_Bind_front::operator()` / `_Bind_back::operator()` non-instantiated under
+        # `-std=c++23` for Ubuntu GCC 14 libstdc++ `forward_like` Clang C++23 compatibility.
+        src = self.root / 'r58_for_each_mut_cb_invalidation.cc'
+        src.write_text('''
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+#ifdef TEST_R58_EXEC_POLICY_BAD
+#include <execution>
+#endif
+
+struct R58Resetter {
+    std::shared_ptr<std::vector<int>> q;
+    void operator()(int) { q.reset(); }
+};
+
+struct R58UniqueResetter {
+    std::unique_ptr<std::vector<int>> q;
+    void operator()(int) { q.reset(); }
+};
+
+struct R58ConstReader {
+    std::shared_ptr<std::vector<int>> q;
+    void operator()(int) const { (void)q->size(); }
+};
+
+// --- Negative (0-FP) cases ---
+int ok_r58_safe_cases() {
+    std::vector<int> input{1};
+    std::vector<int> empty;
+    std::vector<int> out(1);
+    int acc = 0;
+
+    // 1. Copied shared_ptr into mutable lambda while p stays alive.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), [q = p](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(input, [q = p](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+
+    // 2. Non-mutating lambda / const functor / non-mutating std::function moving last owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep =
+            std::for_each(input.begin(), input.end(), [q = std::move(p)](int) { (void)q->size(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.end(), R58ConstReader{std::move(p)});
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        std::function<void(int)> fn = [q = std::move(p)](int) { (void)q->size(); };
+        auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+        (void)keep;
+        acc += *it;
+    }
+
+    // 3. Provably empty ranges never invoke mutable callback.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(input.begin(), input.begin(),
+                                  [q = std::move(p)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(), [q = p](int) mutable { q.reset(); });
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto up = std::make_unique<std::vector<int>>(1, 42);
+        auto it = up->begin();
+        auto keep = std::for_each(empty.begin(), empty.end(),
+                                  [q = std::move(up)](int) mutable { q.reset(); });
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] =
+            std::ranges::for_each(empty, [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep =
+            std::ranges::for_each(empty, [q = std::move(p)](int) mutable { q.reset(); }).fun;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(input.begin(), 0,
+                                                   [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(input.begin(), -1,
+                                                   [q = std::move(p)](int) mutable { q.reset(); });
+        (void)vit;
+        (void)keep;
+        acc += *it;
+    }
+
+    // 4. Local named mutable lambda passed by lvalue copy (fn stays alive).
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        auto keep = std::for_each(input.begin(), input.end(), fn);
+        (void)keep;
+        acc += *it;
+    }
+
+    // 5. Non-mutating [&p] capture and empty-range [&p] reset.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(input.begin(), input.end(), [&p](int) { (void)p->size(); });
+        (void)std::ranges::for_each(input, [&p](int) { (void)p->size(); });
+        (void)std::for_each(empty.begin(), empty.end(), [&p](int) { p.reset(); });
+        acc += *it;
+    }
+
+    // 6. std::ref(fn) on provably empty range.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+        (void)std::for_each(empty.begin(), empty.end(), std::ref(fn));
+        (void)std::ranges::for_each(empty, std::ref(fn));
+        acc += *it;
+    }
+
+    // 7. Other algorithms with copied shared_ptr while p stays alive.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [q = p](int) mutable { q.reset(); return true; });
+        (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                           [q = p](int) mutable { q.reset(); return true; });
+        (void)std::transform(input.begin(), input.end(), out.begin(),
+                             [q = p](int x) mutable { q.reset(); return x; });
+        acc += *it;
+    }
+
+    return acc;
+}
+
+// --- Positive (0-FN) cases ---
+#ifdef TEST_R58_CODEX_REPRO_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(input.begin(), input.end(),
+                              [q = std::move(p)](int) mutable { q.reset(); });
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_RANGES_RESULT_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto r = std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); });
+    (void)r;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_RANGES_SB_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto [vit, keep] = std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); });
+    (void)vit;
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_RANGES_DOT_FUN_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto keep = std::ranges::for_each(input, [q = std::move(p)](int) mutable { q.reset(); }).fun;
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_RANGES_FOR_EACH_N_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto [vit, keep] = std::ranges::for_each_n(input.begin(), 1,
+                                               [q = std::move(p)](int) mutable { q.reset(); });
+    (void)vit;
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_NAMED_MOVED_LAMBDA_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+    auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_MUTABLE_FUNCTOR_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(input.begin(), input.end(), R58Resetter{std::move(p)});
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_RANGES_MUTABLE_FUNCTOR_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto [vit, keep] = std::ranges::for_each(input, R58Resetter{std::move(p)});
+    (void)vit;
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_UNIQUE_PTR_LAMBDA_BAD
+int bad_case() {
+    auto up = std::make_unique<std::vector<int>>(1, 42);
+    auto it = up->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(input.begin(), input.end(),
+                              [q = std::move(up)](int) mutable { q.reset(); });
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_UNIQUE_PTR_FUNCTOR_BAD
+int bad_case() {
+    auto up = std::make_unique<std::vector<int>>(1, 42);
+    auto it = up->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(input.begin(), input.end(), R58UniqueResetter{std::move(up)});
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_COPY_THEN_RESET_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(input.begin(), input.end(), [q = p](int) mutable { q.reset(); });
+    int ok = *it;
+    p.reset();
+    (void)keep;
+    return ok + *it;
+}
+#endif
+
+#ifdef TEST_R58_STD_FUNCTION_MUT_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    std::function<void(int)> fn = [q = std::move(p)](int) mutable { q.reset(); };
+    auto keep = std::for_each(input.begin(), input.end(), std::move(fn));
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_STD_REF_RANGES_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto fn = [q = std::move(p)](int) mutable { q.reset(); };
+    auto keep = std::ranges::for_each(input, std::ref(fn));
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_BY_REF_CAPTURE_RESET_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::for_each(input.begin(), input.end(), [&p](int) { p.reset(); });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_FOR_EACH_N_NON_RANGES_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::for_each_n(input.begin(), 1, [q = std::move(p)](int) mutable { q.reset(); });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_EXEC_POLICY_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    std::for_each(std::execution::seq, input.begin(), input.end(),
+                  [q = std::move(p)](int) mutable { q.reset(); });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_COUNT_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(),
+                        [q = std::move(p)](int) mutable { q.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_COPY_IF_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1}, out(1);
+    (void)std::copy_if(input.begin(), input.end(), out.begin(),
+                       [q = std::move(p)](int) mutable { q.reset(); return true; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_TRANSFORM_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1}, out(1);
+    (void)std::transform(input.begin(), input.end(), out.begin(),
+                         [q = std::move(p)](int x) mutable { q.reset(); return x; });
+    return *it;
+}
+#endif
+
+#ifdef TEST_R58_C20_BIND_FRONT_BAD
+int bad_case() {
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    std::vector<int> input{1};
+    auto keep = std::for_each(
+        input.begin(), input.end(),
+        std::bind_front([](std::shared_ptr<std::vector<int>>& q, int) { q.reset(); },
+                        std::move(p)));
+    (void)keep;
+    return *it;
+}
+#endif
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <functional>\n#include <memory>\n#include <utility>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        cases_c23 = [
+            '-DTEST_R58_CODEX_REPRO_BAD',
+            '-DTEST_R58_RANGES_RESULT_BAD',
+            '-DTEST_R58_RANGES_SB_BAD',
+            '-DTEST_R58_RANGES_DOT_FUN_BAD',
+            '-DTEST_R58_RANGES_FOR_EACH_N_BAD',
+            '-DTEST_R58_NAMED_MOVED_LAMBDA_BAD',
+            '-DTEST_R58_MUTABLE_FUNCTOR_BAD',
+            '-DTEST_R58_RANGES_MUTABLE_FUNCTOR_BAD',
+            '-DTEST_R58_UNIQUE_PTR_LAMBDA_BAD',
+            '-DTEST_R58_UNIQUE_PTR_FUNCTOR_BAD',
+            '-DTEST_R58_COPY_THEN_RESET_BAD',
+            '-DTEST_R58_STD_FUNCTION_MUT_BAD',
+            '-DTEST_R58_STD_REF_RANGES_BAD',
+            '-DTEST_R58_BY_REF_CAPTURE_RESET_BAD',
+            '-DTEST_R58_FOR_EACH_N_NON_RANGES_BAD',
+            '-DTEST_R58_COUNT_IF_BAD',
+            '-DTEST_R58_COPY_IF_BAD',
+            '-DTEST_R58_TRANSFORM_BAD',
+        ]
+        cases_c20 = [
+            '-DTEST_R58_C20_BIND_FRONT_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, std='c++23', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            with self.subTest(stdlib=label, std='c++20', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define in cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+            for define in cases_c20:
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+            if not stdlib_flags:
+                with self.subTest(stdlib=label, std='c++23', define='-DTEST_R58_EXEC_POLICY_BAD'):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23',
+                        '-DTEST_R58_EXEC_POLICY_BAD'
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

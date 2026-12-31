@@ -22100,9 +22100,28 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
-    static bool stmt_contains_goto(const Stmt* s) {
+    bool stmt_contains_goto(const Stmt* s) const {
         if (!s || isa<LambdaExpr>(s)) return false;
         if (isa<GotoStmt>(s) || isa<IndirectGotoStmt>(s)) return true;
+        if (const auto* is = dyn_cast<IfStmt>(s)) {
+            if (is->isConsteval()) {
+                const Stmt* active_branch =
+                    is->isNegatedConsteval() ? is->getThen() : is->getElse();
+                return active_branch != nullptr && stmt_contains_goto(active_branch);
+            }
+            if (is->isConstexpr()) {
+                if (std::optional<const Stmt*> active_branch = is->getNondiscardedCase(context)) {
+                    if (const Stmt* init = is->getInit(); init && stmt_contains_goto(init)) {
+                        return true;
+                    }
+                    if (const DeclStmt* cond_var = is->getConditionVariableDeclStmt();
+                        cond_var && stmt_contains_goto(cond_var)) {
+                        return true;
+                    }
+                    return *active_branch != nullptr && stmt_contains_goto(*active_branch);
+                }
+            }
+        }
         for (const Stmt* ch : s->children()) {
             if (ch && stmt_contains_goto(ch)) return true;
         }
@@ -22208,7 +22227,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
                             unsigned depth = 0) {
         if (!fn) return true;
-        if (fn_is_declared_nothrow(fn) || is_known_nonthrowing_std_fn(fn)) return false;
+        if (fn->isConsteval() || fn_is_declared_nothrow(fn) || is_known_nonthrowing_std_fn(fn)) {
+            return false;
+        }
         const FunctionDecl* canon = fn->getCanonicalDecl();
         if (auto it = fn_may_throw_cache.find(canon); it != fn_may_throw_cache.end()) {
             return it->second;
@@ -22460,8 +22481,85 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!s) return false;
         if (!is_top && cfg_stmts.count(s)) return false;
         if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
-            isa<RequiresExpr>(s)) {
+            isa<RequiresExpr>(s) || isa<ExpressionTraitExpr>(s) ||
+            isa<ArrayTypeTraitExpr>(s)) {
             return false;
+        }
+        if (const auto* ce = dyn_cast<ConstantExpr>(s)) {
+            if (ce->isImmediateInvocation() || ce->hasAPValueResult()) {
+                return false;
+            }
+        }
+        if (const auto* ce = dyn_cast<ChooseExpr>(s)) {
+            if (!ce->isConditionDependent()) {
+                return stmt_may_throw_impl(ce->getChosenSubExpr(), cfg_stmts, false, active, depth,
+                                           default_depth, respect_catch_all);
+            }
+        }
+        if (const auto* gse = dyn_cast<GenericSelectionExpr>(s)) {
+            if (!gse->isResultDependent()) {
+                return stmt_may_throw_impl(gse->getResultExpr(), cfg_stmts, false, active, depth,
+                                           default_depth, respect_catch_all);
+            }
+        }
+        if (const auto* is = dyn_cast<IfStmt>(s)) {
+            if (is->isConsteval()) {
+                const Stmt* active_branch =
+                    is->isNegatedConsteval() ? is->getThen() : is->getElse();
+                return active_branch != nullptr &&
+                       stmt_may_throw_impl(active_branch, cfg_stmts, false, active, depth,
+                                           default_depth, respect_catch_all);
+            }
+            if (is->isConstexpr()) {
+                if (std::optional<const Stmt*> active_branch = is->getNondiscardedCase(context)) {
+                    if (const Stmt* init = is->getInit();
+                        init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
+                                                    default_depth, respect_catch_all)) {
+                        return true;
+                    }
+                    if (const DeclStmt* cond_var = is->getConditionVariableDeclStmt();
+                        cond_var && stmt_may_throw_impl(cond_var, cfg_stmts, false, active, depth,
+                                                        default_depth, respect_catch_all)) {
+                        return true;
+                    }
+                    return *active_branch != nullptr &&
+                           stmt_may_throw_impl(*active_branch, cfg_stmts, false, active, depth,
+                                               default_depth, respect_catch_all);
+                }
+            }
+        }
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            bool all_handled = true;
+            for (const Decl* d : ds->decls()) {
+                if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                    if (respect_catch_all && vd->hasLocalStorage() &&
+                        !vd->getType()->isReferenceType() &&
+                        type_dtor_may_throw(vd->getType(), /*virtual_dispatch=*/false, active,
+                                            depth)) {
+                        return true;
+                    }
+                    if (vd->getType()->isVariablyModifiedType()) {
+                        all_handled = false;
+                        continue;
+                    }
+                    const bool const_init =
+                        vd->isConstexpr() ||
+                        (vd->hasGlobalStorage() && vd->hasConstantInitialization());
+                    if (!const_init) {
+                        if (const Expr* init = vd->getInit();
+                            init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
+                                                        default_depth, respect_catch_all)) {
+                            return true;
+                        }
+                    }
+                } else if (!isa<TypeDecl>(d) && !isa<StaticAssertDecl>(d) &&
+                           !isa<UsingDecl>(d) && !isa<UsingDirectiveDecl>(d) &&
+                           !isa<UsingShadowDecl>(d) && !isa<NamespaceAliasDecl>(d) &&
+                           !isa<FunctionDecl>(d)) {
+                    all_handled = false;
+                }
+            }
+            if (all_handled) return false;
         }
         if (const auto* le = dyn_cast<LambdaExpr>(s)) {
             for (const Expr* init : le->capture_inits()) {
@@ -22511,16 +22609,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return false;
             }
-            if (const auto* ds = dyn_cast<DeclStmt>(s)) {
-                for (const Decl* d : ds->decls()) {
-                    if (const auto* vd = dyn_cast<VarDecl>(d);
-                        vd && vd->hasLocalStorage() && !vd->getType()->isReferenceType() &&
-                        type_dtor_may_throw(vd->getType(), /*virtual_dispatch=*/false, active,
-                                            depth)) {
-                        return true;
-                    }
-                }
-            } else if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s)) {
+            if (const auto* bte = dyn_cast<CXXBindTemporaryExpr>(s)) {
                 const CXXDestructorDecl* dtor =
                     bte->getTemporary() ? bte->getTemporary()->getDestructor() : nullptr;
                 if (dtor ? dtor_may_throw(dtor, /*virtual_dispatch=*/false, active, depth)

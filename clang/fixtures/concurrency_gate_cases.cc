@@ -21612,4 +21612,313 @@ void ctor_ftb_raii_guard_ok(std::mutex& m) {
 
 }  // namespace r57_fn_try_block_implicit_rethrow
 
+// ============================================================================
+// Round 58: Exclude discarded branches & unevaluated operands from throwing
+// summaries (`if constexpr`, `if consteval`, `__builtin_choose_expr`,
+// `_Generic`, unevaluated `noexcept`/`sizeof`/`decltype`/`typeid`, and
+// `if constexpr` inside ctor/dtor function-try-block handlers).
+// ============================================================================
+namespace r58_discarded_branch_throwing_summary {
+
+int throwing_fn() { throw 1; }
+
+constexpr bool ce_pred(int x) {
+    if (x < 0) throw 1;
+    return x > 0;
+}
+
+constexpr int ce_val(int x) {
+    if (x < 0) throw 1;
+    return x;
+}
+
+struct BoolBox {
+    constexpr operator bool() const { return false; }
+};
+
+BoolBox make_throwing_box() { throw 1; }
+
+struct ThrowingDtor {
+    ~ThrowingDtor() noexcept(false) { throw 1; }
+};
+
+// --- Negative (0 FP) cases ---
+
+// Exact Codex reproducer
+void safe() {
+    if constexpr (false) {
+        throw 42;
+    }
+}
+
+void safe_else_discarded() {
+    if constexpr (true) {
+    } else {
+        throw 42;
+    }
+}
+
+template <bool B>
+void templated_helper() {
+    if constexpr (B) {
+        throw 42;
+    }
+}
+
+void safe_ce_cond_and_var() {
+    constexpr int v = ce_val(1);
+    (void)v;
+    if constexpr (ce_pred(0)) {
+        throw 42;
+    }
+}
+
+constexpr void safe_if_consteval() {
+    if consteval {
+        throw 42;
+    }
+}
+
+constexpr void safe_if_negated_consteval() {
+    if !consteval {
+    } else {
+        throw 42;
+    }
+}
+
+void safe_unevaluated_operands() {
+    bool b = noexcept(throwing_fn());
+    size_t sz = sizeof(throwing_fn());
+    decltype(throwing_fn()) d = 0;
+    const std::type_info& ti = typeid(throwing_fn());
+    int c = __builtin_choose_expr(1, 0, throwing_fn());
+    int g = _Generic(0, int: 0, double: throwing_fn());
+    (void)b;
+    (void)sz;
+    (void)d;
+    (void)ti;
+    (void)c;
+    (void)g;
+}
+
+struct DtorIfConstexprTrueReturn {
+    ~DtorIfConstexprTrueReturn() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (true) {
+            return;
+        } else {
+        }
+    }
+};
+
+struct DtorIfConstexprDiscardedThrow {
+    ~DtorIfConstexprDiscardedThrow() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (false) {
+            throw 99;
+        }
+        return;
+    }
+};
+
+struct DtorIfConstexprDiscardedGoto {
+    ~DtorIfConstexprDiscardedGoto() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (false) {
+            goto out;
+        }
+        return;
+    out:;
+    }
+};
+
+void discarded_branch_negative_controls_ok(std::mutex& m) {
+    m.lock();
+    safe();
+    safe_else_discarded();
+    templated_helper<false>();
+    safe_ce_cond_and_var();
+    safe_if_consteval();
+    safe_if_negated_consteval();
+    safe_unevaluated_operands();
+    (void)__builtin_choose_expr(1, 0, throwing_fn());
+    (void)_Generic(0, int: 0, double: throwing_fn());
+    { DtorIfConstexprTrueReturn x; (void)x; }
+    { DtorIfConstexprDiscardedThrow x; (void)x; }
+    { DtorIfConstexprDiscardedGoto x; (void)x; }
+    m.unlock();
+}
+
+// --- Positive (0 FN) cases ---
+
+void active_then_throws() {
+    if constexpr (true) {
+        throw 42;
+    } else {
+    }
+}
+
+void active_else_throws() {
+    if constexpr (false) {
+    } else {
+        throw 42;
+    }
+}
+
+void init_stmt_throws() {
+    if constexpr (int x = throwing_fn(); false) {
+        (void)x;
+    }
+}
+
+void init_stmt_dtor_throws() {
+    if constexpr (ThrowingDtor d; false) {
+        (void)d;
+    }
+}
+
+void cond_var_throws() {
+    if constexpr (BoolBox b = make_throwing_box()) {
+        (void)b;
+    }
+}
+
+constexpr void consteval_else_throws() {
+    if consteval {
+    } else {
+        throw 42;
+    }
+}
+
+constexpr void negated_consteval_then_throws() {
+    if !consteval {
+        throw 42;
+    }
+}
+
+void choose_expr_selected_throws() {
+    int c = __builtin_choose_expr(0, 0, throwing_fn());
+    (void)c;
+}
+
+void generic_selected_throws() {
+    int g = _Generic(0, int: throwing_fn(), double: 0);
+    (void)g;
+}
+
+struct DtorIfConstexprFalseReturn {
+    ~DtorIfConstexprFalseReturn() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (false) {
+            return;
+        } else {
+        }
+    }
+};
+
+struct DtorIfConstexprFalseReturnNoElse {
+    ~DtorIfConstexprFalseReturnNoElse() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (false) {
+            return;
+        }
+    }
+};
+
+struct DtorIfConstexprActiveThrow {
+    ~DtorIfConstexprActiveThrow() noexcept(false) try {
+        throw 1;
+    } catch (...) {
+        if constexpr (true) {
+            throw 99;
+        }
+        return;
+    }
+};
+
+void active_then_throws_leak(std::mutex& m) {
+    m.lock();
+    active_then_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void active_else_throws_leak(std::mutex& m) {
+    m.lock();
+    active_else_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void templated_true_throws_leak(std::mutex& m) {
+    m.lock();
+    templated_helper<true>(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void init_stmt_throws_leak(std::mutex& m) {
+    m.lock();
+    init_stmt_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void init_stmt_dtor_throws_leak(std::mutex& m) {
+    m.lock();
+    init_stmt_dtor_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void cond_var_throws_leak(std::mutex& m) {
+    m.lock();
+    cond_var_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void consteval_else_throws_leak(std::mutex& m) {
+    m.lock();
+    consteval_else_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void negated_consteval_then_throws_leak(std::mutex& m) {
+    m.lock();
+    negated_consteval_then_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void choose_expr_selected_throws_leak(std::mutex& m) {
+    m.lock();
+    choose_expr_selected_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void generic_selected_throws_leak(std::mutex& m) {
+    m.lock();
+    generic_selected_throws(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_if_constexpr_false_return_leak(std::mutex& m) {
+    m.lock();
+    { DtorIfConstexprFalseReturn x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_if_constexpr_false_return_no_else_leak(std::mutex& m) {
+    m.lock();
+    { DtorIfConstexprFalseReturnNoElse x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_if_constexpr_active_throw_leak(std::mutex& m) {
+    m.lock();
+    { DtorIfConstexprActiveThrow x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+}  // namespace r58_discarded_branch_throwing_summary
+
 #pragma clang diagnostic pop

@@ -23355,4 +23355,349 @@ std::function<int()> ok_r51_reverse_safe_callbacks() {
     return cbs[1];
 }
 
+// =========================================================================
+// Round-52 tests: descendant container_sizes invalidation and element
+// subobject_move_states propagation through permutations, swaps, and writes
+// =========================================================================
+
+// Finding 1: Exact Codex reproducer — reversing outer vector must clear
+// descendant `v[0]` size=0 so `std::fill(v[0].begin(), v[0].end(), ...)` is
+// NOT skipped by the provably-empty-range guard.
+int bad_r52_codex_reverse_descendant_size() {
+    std::vector<std::vector<std::vector<int>>> v(2);
+    v[0].clear();
+    v[1].push_back(std::vector<int>(1, 42));
+    std::reverse(v.begin(), v.end());
+    auto it = v[0][0].begin();
+    std::fill(v[0].begin(), v[0].end(), std::vector<int>{});
+    return *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+}
+
+int bad_r52_sort_swap_ranges_iter_swap_fill_descendant_sizes(int idx) {
+    int acc = 0;
+
+    // std::sort clears descendant size facts.
+    std::vector<std::vector<std::vector<int>>> vs(2);
+    vs[0].clear();
+    vs[1].push_back(std::vector<int>(1, 10));
+    std::sort(vs.begin(), vs.end());
+    auto it_s = vs[0][0].begin();
+    std::fill(vs[0].begin(), vs[0].end(), std::vector<int>{});
+    acc += *it_s; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::ranges::reverse clears descendant size facts.
+    std::vector<std::vector<std::vector<int>>> vr(2);
+    vr[0].clear();
+    vr[1].push_back(std::vector<int>(1, 20));
+    std::ranges::reverse(vr);
+    auto it_r = vr[0][0].begin();
+    std::fill(vr[0].begin(), vr[0].end(), std::vector<int>{});
+    acc += *it_r; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::swap_ranges clears descendant size facts on both containers.
+    std::vector<std::vector<std::vector<int>>> sa(1);
+    std::vector<std::vector<std::vector<int>>> sb(1);
+    sa[0].clear();
+    sb[0].push_back(std::vector<int>(1, 30));
+    (void)std::swap_ranges(sa.begin(), sa.end(), sb.begin());
+    auto it_sw = sa[0][0].begin();
+    std::fill(sa[0].begin(), sa[0].end(), std::vector<int>{});
+    acc += *it_sw; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::iter_swap (exact offset and runtime offset) updates/clears descendant sizes.
+    std::vector<std::vector<std::vector<int>>> vi(2);
+    vi[0].clear();
+    vi[1].push_back(std::vector<int>(1, 40));
+    std::iter_swap(vi.begin(), vi.begin() + 1);
+    auto it_i1 = vi[0][0].begin();
+    std::fill(vi[0].begin(), vi[0].end(), std::vector<int>{});
+    acc += *it_i1; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    std::vector<std::vector<std::vector<int>>> vi2(2);
+    vi2[0].clear();
+    vi2[1].push_back(std::vector<int>(1, 41));
+    std::iter_swap(vi2.begin(), vi2.begin() + idx);
+    auto it_i2 = vi2[0][0].begin();
+    std::fill(vi2[0].begin(), vi2[0].end(), std::vector<int>{});
+    acc += *it_i2; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::fill overwriting outer elements clears descendant size=0 facts.
+    std::vector<std::vector<std::vector<int>>> vf(1);
+    vf[0].clear();
+    std::vector<std::vector<int>> nonempty_mid(1, std::vector<int>(1, 50));
+    std::fill(vf.begin(), vf.end(), nonempty_mid);
+    auto it_f = vf[0][0].begin();
+    std::fill(vf[0].begin(), vf[0].end(), std::vector<int>{});
+    acc += *it_f; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    // std::array::fill clears descendant size=0 facts.
+    std::array<std::vector<std::vector<int>>, 1> af;
+    af[0].clear();
+    af.fill(nonempty_mid);
+    auto it_af = af[0][0].begin();
+    std::fill(af[0].begin(), af[0].end(), std::vector<int>{});
+    acc += *it_af; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+
+    return acc;
+}
+
+// Finding 1 negative control: outer container's own size is retained across
+// permutation/fill so `std::fill(owners.begin(), owners.end(), sp)` still
+// knows `owners` is provably non-empty and preserves `sp`'s shared ownership.
+int ok_r52_outer_container_size_retained_after_reverse() {
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+    std::reverse(owners.begin(), owners.end());
+    std::fill(owners.begin(), owners.end(), sp);
+    auto it = sp->begin();
+    sp.reset();
+    return *it;
+}
+
+// Finding 2: Exact Codex reproducer — moved element at a[0] moves to a[1]
+// after std::reverse(a.begin(), a.end()).
+int bad_r52_codex_reverse_moved_unique_ptr() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::reverse(a.begin(), a.end());
+    return *a[1]; // expected-warning {{use of object after std::move}}
+}
+
+// Finding 2 exact-remap negative control: a[0] now holds the valid element!
+int ok_r52_codex_reverse_valid_slot_clean() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::reverse(a.begin(), a.end());
+    return *a[0];
+}
+
+int bad_r52_exact_remaps_reverse_rotate_iter_swap_swap_ranges() {
+    int acc = 0;
+
+    // std::ranges::reverse on std::array.
+    std::array<std::unique_ptr<int>, 2> a1 = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t1 = std::move(a1[0]);
+    std::ranges::reverse(a1);
+    acc += *a1[0];
+    acc += *a1[1]; // expected-warning {{use of object after std::move}}
+
+    // Subrange std::reverse on [1, 3) of 4-element std::array: a[1] <-> a[2], a[0]/a[3] untouched.
+    std::array<std::unique_ptr<int>, 4> a2 = {std::make_unique<int>(1), std::make_unique<int>(2),
+                                              std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t2 = std::move(a2[1]);
+    std::reverse(a2.begin() + 1, a2.begin() + 3);
+    acc += *a2[0] + *a2[1] + *a2[3];
+    acc += *a2[2]; // expected-warning {{use of object after std::move}}
+
+    // C array std::reverse(arr, arr + 2).
+    std::unique_ptr<int> ca[2] = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t3 = std::move(ca[0]);
+    std::reverse(ca, ca + 2);
+    acc += *ca[0];
+    acc += *ca[1]; // expected-warning {{use of object after std::move}}
+
+    // Exact std::rotate([0, 3), mid=1): old index 0 -> new index 2.
+    std::array<std::unique_ptr<int>, 3> rot = {std::make_unique<int>(1), std::make_unique<int>(2),
+                                               std::make_unique<int>(3)};
+    auto t4 = std::move(rot[0]);
+    std::rotate(rot.begin(), rot.begin() + 1, rot.end());
+    acc += *rot[0] + *rot[1];
+    acc += *rot[2]; // expected-warning {{use of object after std::move}}
+
+    // Exact std::iter_swap(a.begin(), a.begin() + 1) and std::ranges::iter_swap.
+    std::array<std::unique_ptr<int>, 2> isw = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t5 = std::move(isw[0]);
+    std::iter_swap(isw.begin(), isw.begin() + 1);
+    acc += *isw[0];
+    acc += *isw[1]; // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> risw = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t6 = std::move(risw[0]);
+    std::ranges::iter_swap(risw.begin(), risw.begin() + 1);
+    acc += *risw[0];
+    acc += *risw[1]; // expected-warning {{use of object after std::move}}
+
+    // Exact std::swap_ranges across distinct arrays and non-overlapping same array.
+    std::array<std::unique_ptr<int>, 2> sw_a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> sw_b = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t7 = std::move(sw_a[0]);
+    (void)std::swap_ranges(sw_a.begin(), sw_a.end(), sw_b.begin());
+    acc += *sw_a[0] + *sw_a[1] + *sw_b[1];
+    acc += *sw_b[0]; // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> sw_same = {std::make_unique<int>(1),
+                                                   std::make_unique<int>(2)};
+    auto t8 = std::move(sw_same[0]);
+    (void)std::swap_ranges(sw_same.begin(), sw_same.begin() + 1, sw_same.begin() + 1);
+    acc += *sw_same[0];
+    acc += *sw_same[1]; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+struct R52PairHolder {
+    std::unique_ptr<int> p;
+    std::unique_ptr<int> q;
+};
+
+int bad_r52_conservative_widening_sort_partition_span_runtime_and_reinit(int n) {
+    int acc = 0;
+
+    // std::sort conservatively widens moved element state to all slots.
+    std::array<std::unique_ptr<int>, 2> as = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t1 = std::move(as[0]);
+    std::sort(as.begin(), as.end());
+    acc += *as[1]; // expected-warning {{use of object after std::move}}
+    // Re-initializing one slot overrides wildcard for that slot while leaving others MaybeMoved.
+    as[1] = std::make_unique<int>(99);
+    acc += *as[1];
+    acc += *as[0]; // expected-warning {{use of object after std::move}}
+
+    // std::partition conservatively widens moved element state.
+    std::array<std::unique_ptr<int>, 2> ap = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t2 = std::move(ap[0]);
+    (void)std::partition(ap.begin(), ap.end(), [](const std::unique_ptr<int>& p) { return !!p; });
+    acc += *ap[1]; // expected-warning {{use of object after std::move}}
+
+    // Runtime-length subrange std::reverse conservatively widens moved element state.
+    std::array<std::unique_ptr<int>, 3> ar = {std::make_unique<int>(1), std::make_unique<int>(2),
+                                              std::make_unique<int>(3)};
+    auto t3 = std::move(ar[0]);
+    std::reverse(ar.begin(), ar.begin() + n);
+    acc += *ar[1]; // expected-warning {{use of object after std::move}}
+
+    // Dynamic-extent std::span reverse conservatively widens underlying array's move state.
+    std::array<std::unique_ptr<int>, 2> asp = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t4 = std::move(asp[0]);
+    std::span<std::unique_ptr<int>> sp(asp);
+    std::reverse(sp.begin(), sp.end());
+    acc += *asp[1]; // expected-warning {{use of object after std::move}}
+
+    // Runtime-offset std::iter_swap conservatively widens moved element state.
+    std::array<std::unique_ptr<int>, 2> ais = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t5 = std::move(ais[0]);
+    std::iter_swap(ais.begin(), ais.begin() + n);
+    acc += *ais[1]; // expected-warning {{use of object after std::move}}
+
+    // Runtime-length std::swap_ranges conservatively widens both containers.
+    std::array<std::unique_ptr<int>, 2> rsw_a = {std::make_unique<int>(1),
+                                                 std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> rsw_b = {std::make_unique<int>(3),
+                                                 std::make_unique<int>(4)};
+    auto t6 = std::move(rsw_a[0]);
+    (void)std::swap_ranges(rsw_a.begin(), rsw_a.begin() + n, rsw_b.begin());
+    acc += *rsw_b[1]; // expected-warning {{use of object after std::move}}
+
+    // Nested field move widened on sort: sibling field `q` stays clean; re-assigning `h[1]`
+    // clears `h[1].p` while `h[0].p` remains MaybeMoved.
+    std::array<R52PairHolder, 2> hs = {
+        R52PairHolder{std::make_unique<int>(1), std::make_unique<int>(2)},
+        R52PairHolder{std::make_unique<int>(3), std::make_unique<int>(4)},
+    };
+    auto t7 = std::move(hs[0].p);
+    std::sort(hs.begin(), hs.end());
+    acc += *hs[1].q;
+    acc += *hs[1].p; // expected-warning {{use of object after std::move}}
+    hs[1] = R52PairHolder{std::make_unique<int>(5), std::make_unique<int>(6)};
+    acc += *hs[1].p;
+    acc += *hs[0].p; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+int bad_r52_assign_and_move_algorithms_subobject_move_states() {
+    int acc = 0;
+
+    // Partial std::fill leaves untouched moved-from element a[0] moved.
+    std::array<std::shared_ptr<int>, 2> pf = {std::make_shared<int>(1), std::make_shared<int>(2)};
+    auto t1 = std::move(pf[0]);
+    std::fill(pf.begin() + 1, pf.end(), std::make_shared<int>(3));
+    acc += *pf[1];
+    acc += *pf[0]; // expected-warning {{use of object after std::move}}
+
+    // std::move marks moved-from source elements as Moved and transfers Valid to dst.
+    std::array<std::unique_ptr<int>, 2> ms = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> md = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t2 = std::move(md[0]);
+    (void)std::move(ms.begin(), ms.end(), md.begin());
+    acc += *md[0] + *md[1];
+    acc += *ms[0]; // expected-warning {{use of object after std::move}}
+
+    // std::move_backward overlapping shift on same array: a[0] becomes Moved, a[1] becomes Valid.
+    std::array<std::unique_ptr<int>, 2> mb = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t3 = std::move(mb[1]);
+    (void)std::move_backward(mb.begin(), mb.begin() + 1, mb.end());
+    acc += *mb[1];
+    acc += *mb[0]; // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+// Runtime-sized source parameter may be empty: std::copy / std::move MUST NOT
+// clear moved-from destination elements without a proven lower bound on writes.
+int bad_r52_runtime_src_copy_and_move_moved_dst(const std::vector<std::string>& csrc,
+                                                std::vector<std::unique_ptr<int>>& msrc) {
+    int acc = 0;
+
+    std::array<std::string, 2> dst_s = {std::string("hello"), std::string("world")};
+    auto t1 = std::move(dst_s[0]);
+    (void)std::copy(csrc.begin(), csrc.end(), dst_s.begin());
+    acc += static_cast<int>(dst_s[0].size()); // expected-warning {{use of object after std::move}}
+
+    std::array<std::unique_ptr<int>, 2> dst_u = {std::make_unique<int>(1),
+                                                 std::make_unique<int>(2)};
+    auto t2 = std::move(dst_u[0]);
+    (void)std::move(msrc.begin(), msrc.end(), dst_u.begin());
+    acc += *dst_u[0]; // expected-warning {{use of object after std::move}}
+
+    // std::copy_n with constant count 1 proves dst[0] is written while dst[1] stays moved.
+    std::array<std::string, 2> dst_n = {std::string("a"), std::string("b")};
+    auto t3 = std::move(dst_n[0]);
+    auto t4 = std::move(dst_n[1]);
+    (void)std::copy_n(csrc.begin(), 1, dst_n.begin());
+    acc += static_cast<int>(dst_n[0].size());
+    acc += static_cast<int>(dst_n[1].size()); // expected-warning {{use of object after std::move}}
+
+    return acc;
+}
+
+int ok_r52_clean_permutations_and_reinit() {
+    int acc = 0;
+
+    // No element moved before permutations/swaps -> 0 warnings.
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> b = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    std::reverse(a.begin(), a.end());
+    std::sort(a.begin(), a.end());
+    std::iter_swap(a.begin(), a.begin() + 1);
+    (void)std::swap_ranges(a.begin(), a.end(), b.begin());
+    acc += *a[0] + *a[1] + *b[0] + *b[1];
+
+    // Moved element re-initialized by assignment / reset after reverse.
+    std::array<std::unique_ptr<int>, 2> r = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t1 = std::move(r[0]);
+    std::reverse(r.begin(), r.end());
+    r[1] = std::make_unique<int>(7);
+    acc += *r[0] + *r[1];
+
+    // Moved element re-initialized by full std::fill / std::generate / std::copy.
+    std::array<std::shared_ptr<int>, 2> f = {std::make_shared<int>(1), std::make_shared<int>(2)};
+    auto t2 = std::move(f[0]);
+    std::fill(f.begin(), f.end(), std::make_shared<int>(9));
+    acc += *f[0] + *f[1];
+
+    std::array<std::unique_ptr<int>, 2> g = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t3 = std::move(g[0]);
+    std::generate(g.begin(), g.end(), [] { return std::make_unique<int>(10); });
+    acc += *g[0] + *g[1];
+
+    std::array<std::shared_ptr<int>, 2> src = {std::make_shared<int>(1), std::make_shared<int>(2)};
+    std::array<std::shared_ptr<int>, 2> dst = {std::make_shared<int>(3), std::make_shared<int>(4)};
+    auto t4 = std::move(dst[0]);
+    (void)std::copy(src.begin(), src.end(), dst.begin());
+    acc += *dst[0] + *dst[1];
+
+    return acc;
+}
+
 }  // namespace lifetime_ext_tests

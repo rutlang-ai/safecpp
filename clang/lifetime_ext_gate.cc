@@ -2825,6 +2825,28 @@ struct CfgState {
             container_sizes.end());
     }
 
+    static bool is_strict_key_prefix_of(const ContainerKey& prefix, const ContainerKey& target) {
+        if (prefix.base != target.base) return false;
+        if (target.steps.size() <= prefix.steps.size()) return false;
+        for (size_t i = 0; i < prefix.steps.size(); ++i) {
+            if (!prefix.steps[i].may_match(target.steps[i])) return false;
+        }
+        return true;
+    }
+
+    void clear_descendant_container_sizes(const ContainerKeyList& cks) {
+        if (cks.empty() || container_sizes.empty()) return;
+        container_sizes.erase(
+            std::remove_if(container_sizes.begin(), container_sizes.end(),
+                           [&](const std::pair<ContainerKey, ContainerSizeInfo>& entry) {
+                               for (const ContainerKey& ck : cks) {
+                                   if (is_strict_key_prefix_of(ck, entry.first)) return true;
+                               }
+                               return false;
+                           }),
+            container_sizes.end());
+    }
+
     void clear_container_size(const ContainerKeyList& cks) {
         if (cks.empty() || container_sizes.empty()) return;
         container_sizes.erase(
@@ -2888,8 +2910,82 @@ struct CfgState {
     llvm::DenseMap<const ValueDecl*, MoveState> move_states;
     // Check (e): direct value subobject/element of a local movable variable/array/binding
     // (e.g. `pv.first`, `std::get<0>(pv)`, `s.p`, `arr[0]`, `auto& [p, tag] = pv;`) -> MoveState.
-    // Keyed by exact local-storage ContainerKey with non-empty `steps` (no WildcardElem).
+    // Keyed by local-storage ContainerKey with non-empty `steps` (exact steps, or WildcardElem
+    // created when permuted/swapped element move states are conservatively widened).
     std::vector<std::pair<ContainerKey, MoveState>> subobject_move_states;
+
+    static bool key_has_wildcard(const ContainerKey& ck) {
+        for (const ContainerStep& step : ck.steps) {
+            if (step.kind == ContainerStep::Kind::WildcardElem) return true;
+        }
+        return false;
+    }
+
+    static std::optional<size_t> first_wildcard_step_index(const ContainerKey& ck) {
+        for (size_t i = 0; i < ck.steps.size(); ++i) {
+            if (ck.steps[i].kind == ContainerStep::Kind::WildcardElem) return i;
+        }
+        return std::nullopt;
+    }
+
+    static bool step_subsumes(const ContainerStep& general, const ContainerStep& specific) {
+        if (general.kind == ContainerStep::Kind::WildcardElem) {
+            return (specific.kind == ContainerStep::Kind::WildcardElem ||
+                    specific.kind == ContainerStep::Kind::ConstIndex) &&
+                   general.is_indirect == specific.is_indirect;
+        }
+        return general == specific;
+    }
+
+    static bool key_subsumes_prefix(const ContainerKey& general, const ContainerKey& specific) {
+        if (general.base != specific.base) return false;
+        if (general.steps.size() > specific.steps.size()) return false;
+        for (size_t i = 0; i < general.steps.size(); ++i) {
+            if (!step_subsumes(general.steps[i], specific.steps[i])) return false;
+        }
+        for (size_t i = general.steps.size(); i < specific.steps.size(); ++i) {
+            if (specific.steps[i].kind == ContainerStep::Kind::Field) {
+                const QualType fty = specific.steps[i].field->getType();
+                if (fty->isPointerType() || fty->isReferenceType()) return false;
+            } else if (specific.steps[i].is_indirect) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool is_matching_move_prefix(const ContainerKey& pattern, const ContainerKey& target) {
+        if (pattern.base != target.base) return false;
+        if (pattern.steps.size() > target.steps.size()) return false;
+        for (size_t i = 0; i < pattern.steps.size(); ++i) {
+            if (!pattern.steps[i].may_match(target.steps[i])) return false;
+        }
+        return true;
+    }
+
+    bool has_moved_state_under(const ContainerKey& ck) const {
+        if (!ck.base) return false;
+        if (is_moved_state(lookup_move_key(ck))) return true;
+        for (const auto& entry : subobject_move_states) {
+            if (is_moved_state(entry.second) &&
+                (is_element_descendant_of(ck, entry.first) ||
+                 (entry.first.steps.size() > ck.steps.size() && ck.is_prefix_of(entry.first)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void join_exact_subobject_move_entry(const ContainerKey& ck, MoveState incoming) {
+        if (!ck.base || ck.is_plain_var()) return;
+        for (auto& entry : subobject_move_states) {
+            if (entry.first == ck) {
+                entry.second = join_move(entry.second, incoming);
+                return;
+            }
+        }
+        subobject_move_states.emplace_back(ck, incoming);
+    }
 
     MoveState lookup_move(const ValueDecl* vd) const {
         const auto it = move_states.find(vd);
@@ -2899,12 +2995,44 @@ struct CfgState {
 
     // Look up effective MoveState for a storage location `ck`:
     //   - Plain variable / owning binding (`ck.steps.empty()`): `move_states[ck.base]`.
-    //   - Subobject (`!ck.steps.empty()`): check exact entry in `subobject_move_states` first,
-    //     then progressively shorter enclosing prefixes up to `move_states[ck.base]`.
+    //   - Subobject (`!ck.steps.empty()`): check exact entry in `subobject_move_states` first.
+    //     For exact queries (no WildcardElem), find the longest exact prefix (length `exact_len`,
+    //     0 = root `move_states[ck.base]`). Any matching wildcard prefix whose first WildcardElem
+    //     is at index `w >= exact_len` is more specific (or newer) than `exact_len` and overrides
+    //     it; a newer exact write at length `exact_len > w` overrides older wildcards at `w`.
     MoveState lookup_move_key(const ContainerKey& ck) const {
         if (!ck.base) return MoveState::Unknown;
         if (!ck.steps.empty()) {
+            for (const auto& entry : subobject_move_states) {
+                if (entry.first == ck) return entry.second;
+            }
+            if (!key_has_wildcard(ck)) {
+                size_t exact_len = 0;
+                MoveState exact_state = lookup_move(ck.base);
+                for (const auto& entry : subobject_move_states) {
+                    if (entry.first.steps.size() >= ck.steps.size() ||
+                        key_has_wildcard(entry.first)) {
+                        continue;
+                    }
+                    if (is_matching_move_prefix(entry.first, ck) &&
+                        entry.first.steps.size() > exact_len) {
+                        exact_len = entry.first.steps.size();
+                        exact_state = entry.second;
+                    }
+                }
+                bool found_wild = false;
+                MoveState wild_state = MoveState::Unknown;
+                for (const auto& entry : subobject_move_states) {
+                    const std::optional<size_t> w = first_wildcard_step_index(entry.first);
+                    if (!w || *w < exact_len) continue;
+                    if (!is_matching_move_prefix(entry.first, ck)) continue;
+                    wild_state = found_wild ? join_move(wild_state, entry.second) : entry.second;
+                    found_wild = true;
+                }
+                return found_wild ? wild_state : exact_state;
+            }
             ContainerKey probe = ck;
+            probe.steps.pop_back();
             while (!probe.steps.empty()) {
                 for (const auto& entry : subobject_move_states) {
                     if (entry.first == probe) return entry.second;
@@ -2915,16 +3043,18 @@ struct CfgState {
         return lookup_move(ck.base);
     }
 
-    // Set MoveState for a storage location `ck` and clear any strict descendant subobject
+    // Set MoveState for a storage location `ck` and clear any subsumed descendant subobject
     // entries underneath `ck` (since moving or overwriting an enclosing object moves or
-    // resets all of its direct value subobjects).
+    // resets all of its direct value subobjects, while an exact element write does not erase
+    // sibling wildcard entries).
     void set_move_key(const ContainerKey& ck, MoveState next) {
         if (!ck.base) return;
         subobject_move_states.erase(
             std::remove_if(subobject_move_states.begin(), subobject_move_states.end(),
                            [&](const std::pair<ContainerKey, MoveState>& entry) {
-                               return entry.first.steps.size() > ck.steps.size() &&
-                                      ck.is_prefix_of(entry.first);
+                               return entry.first != ck &&
+                                      entry.first.steps.size() >= ck.steps.size() &&
+                                      key_subsumes_prefix(ck, entry.first);
                            }),
             subobject_move_states.end());
         if (ck.is_plain_var()) {
@@ -2940,11 +3070,12 @@ struct CfgState {
         subobject_move_states.emplace_back(ck, next);
     }
 
-    // Weakly join MoveState for `ck` and any strict descendant subobjects underneath `ck`.
+    // Weakly join MoveState for `ck` and any subsumed descendant subobjects underneath `ck`.
     void join_move_key(const ContainerKey& ck, MoveState incoming) {
         if (!ck.base) return;
         for (auto& entry : subobject_move_states) {
-            if (entry.first.steps.size() > ck.steps.size() && ck.is_prefix_of(entry.first)) {
+            if (entry.first != ck && entry.first.steps.size() >= ck.steps.size() &&
+                key_subsumes_prefix(ck, entry.first)) {
                 entry.second = join_move(entry.second, incoming);
             }
         }
@@ -7844,6 +7975,87 @@ private:
             downgrade_named_smart_ptr_owners(single, t.record, /*invalidate_old=*/true,
                                              t.only_mutable_callable, st);
         }
+    }
+
+    static void widen_permuted_ref_callable_targets(const ContainerKeyList& cks, CfgState& st) {
+        if (cks.empty() || st.ref_callable_targets.empty()) return;
+        llvm::SmallVector<std::pair<ContainerKey, RefCallableTargetList>, 4> collected;
+        st.ref_callable_targets.erase(
+            std::remove_if(st.ref_callable_targets.begin(), st.ref_callable_targets.end(),
+                           [&](const std::pair<ContainerKey, RefCallableTargetList>& entry) {
+                               for (const ContainerKey& ck : cks) {
+                                   if (CfgState::is_element_descendant_of(ck, entry.first)) {
+                                       collected.push_back(entry);
+                                       return true;
+                                   }
+                               }
+                               return false;
+                           }),
+            st.ref_callable_targets.end());
+        for (const auto& entry : collected) {
+            ContainerKey wild = entry.first;
+            for (const ContainerKey& ck : cks) {
+                if (!CfgState::is_element_descendant_of(ck, wild)) continue;
+                const size_t idx = ck.steps.size();
+                if (wild.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                    wild.steps[idx] = ContainerStep::make_wildcard(wild.steps[idx].is_indirect);
+                }
+            }
+            set_ref_callable_targets_for_keys(ContainerKeyList{wild}, /*dst_may_unknown=*/true,
+                                              entry.second, st);
+        }
+    }
+
+    static void widen_swapped_ref_callable_targets(const ContainerKeyList& cks0,
+                                                   const ContainerKeyList& cks1,
+                                                   CfgState& st) {
+        if ((cks0.empty() && cks1.empty()) || st.ref_callable_targets.empty()) return;
+        if (is_same_single_exact_container(cks0, cks1)) {
+            widen_permuted_ref_callable_targets(cks0, st);
+            return;
+        }
+        auto collect =
+            [&](const ContainerKeyList& roots,
+                llvm::SmallVectorImpl<std::pair<ContainerKey, RefCallableTargetList>>& out) {
+                for (const auto& entry : st.ref_callable_targets) {
+                    for (const ContainerKey& r : roots) {
+                        if (CfgState::is_element_descendant_of(r, entry.first)) {
+                            out.push_back(entry);
+                            break;
+                        }
+                    }
+                }
+            };
+        llvm::SmallVector<std::pair<ContainerKey, RefCallableTargetList>, 4> sub0;
+        llvm::SmallVector<std::pair<ContainerKey, RefCallableTargetList>, 4> sub1;
+        collect(cks0, sub0);
+        collect(cks1, sub1);
+        if (sub0.empty() && sub1.empty()) return;
+        auto install =
+            [&](const llvm::SmallVectorImpl<std::pair<ContainerKey, RefCallableTargetList>>& items,
+                const ContainerKeyList& from_roots, const ContainerKeyList& other_roots) {
+                for (const auto& entry : items) {
+                    for (const ContainerKey& fk : from_roots) {
+                        if (!CfgState::is_element_descendant_of(fk, entry.first)) continue;
+                        ContainerKey self_wild = entry.first;
+                        const size_t idx = fk.steps.size();
+                        if (self_wild.steps[idx].kind == ContainerStep::Kind::ConstIndex) {
+                            self_wild.steps[idx] =
+                                ContainerStep::make_wildcard(self_wild.steps[idx].is_indirect);
+                        }
+                        set_ref_callable_targets_for_keys(ContainerKeyList{self_wild}, true,
+                                                          entry.second, st);
+                        for (const ContainerKey& ok : other_roots) {
+                            const ContainerKey reloc =
+                                CfgState::relocate_container_key(entry.first, fk, ok, true);
+                            set_ref_callable_targets_for_keys(ContainerKeyList{reloc}, true,
+                                                              entry.second, st);
+                        }
+                    }
+                }
+            };
+        install(sub0, cks0, cks1);
+        install(sub1, cks1, cks0);
     }
 
     void downgrade_potentially_mutated_call_arg(const Expr* arg,
@@ -20525,9 +20737,10 @@ private:
                                     const Expr* p1,
                                     CfgState& st,
                                     bool emit_diags) {
-        const MovableTargets a0 = resolve_movable_ptr_targets(p0, st);
-        const MovableTargets a1 = resolve_movable_ptr_targets(p1, st);
-        transfer_swap_move_states(a0, a1, st);
+        const MovableTargets a0 = resolve_movable_iter_targets(p0, st);
+        const MovableTargets a1 = resolve_movable_iter_targets(p1, st);
+        const std::optional<ContainerKey> pre_ek0 = resolve_exact_iter_element_key(p0, st);
+        const std::optional<ContainerKey> pre_ek1 = resolve_exact_iter_element_key(p1, st);
 
         const SwapPtrSlot ptr_slot0 = resolve_swap_ptr_slot_from_ptr(p0, st);
         const SwapPtrSlot ptr_slot1 = resolve_swap_ptr_slot_from_ptr(p1, st);
@@ -20585,6 +20798,68 @@ private:
             !range_t0.container_cks.empty() && !range_t1.container_cks.empty() &&
             (!range_t0.exact_single_elem_step || !range_t1.exact_single_elem_step);
 
+        if (!same_iter_noop) {
+            if (!a0.keys.empty() && !a1.keys.empty()) {
+                transfer_swap_move_states(a0, a1, st);
+            } else if (!range_t0.container_cks.empty() && !range_t1.container_cks.empty()) {
+                widen_swapped_move_states(range_t0.container_cks, range_t1.container_cks, st);
+            } else if (!a0.keys.empty() || !a1.keys.empty()) {
+                transfer_swap_move_states(a0, a1, st);
+                if (a0.keys.empty() && !range_t0.container_cks.empty()) {
+                    widen_permuted_move_states(range_t0.container_cks, st);
+                }
+                if (a1.keys.empty() && !range_t1.container_cks.empty()) {
+                    widen_permuted_move_states(range_t1.container_cks, st);
+                }
+            } else {
+                if (!range_t0.container_cks.empty()) {
+                    widen_permuted_move_states(range_t0.container_cks, st);
+                }
+                if (!range_t1.container_cks.empty()) {
+                    widen_permuted_move_states(range_t1.container_cks, st);
+                }
+            }
+
+            const std::optional<ContainerKey> ek0 =
+                pre_ek0 ? pre_ek0
+                        : ((!range_t0.elem_may_be_unknown &&
+                            is_exact_single_container_key(range_t0.elem_cks))
+                               ? std::optional<ContainerKey>(range_t0.elem_cks[0])
+                               : std::nullopt);
+            const std::optional<ContainerKey> ek1 =
+                pre_ek1 ? pre_ek1
+                        : ((!range_t1.elem_may_be_unknown &&
+                            is_exact_single_container_key(range_t1.elem_cks))
+                               ? std::optional<ContainerKey>(range_t1.elem_cks[0])
+                               : std::nullopt);
+            if (ek0 && ek1) {
+                if (*ek0 != *ek1) {
+                    if (!ek0->is_prefix_of(*ek1) && !ek1->is_prefix_of(*ek0)) {
+                        const std::optional<ContainerSizeInfo> sz0 = st.lookup_container_size(*ek0);
+                        const std::optional<ContainerSizeInfo> sz1 = st.lookup_container_size(*ek1);
+                        st.clear_container_size(ContainerKeyList{*ek0});
+                        st.clear_container_size(ContainerKeyList{*ek1});
+                        if (sz1) st.set_container_size(*ek0, *sz1);
+                        if (sz0) st.set_container_size(*ek1, *sz0);
+                    } else {
+                        st.clear_container_size(ContainerKeyList{*ek0});
+                        st.clear_container_size(ContainerKeyList{*ek1});
+                    }
+                }
+            } else {
+                if (!range_t0.container_cks.empty()) {
+                    st.clear_descendant_container_sizes(range_t0.container_cks);
+                } else if (!range_t0.elem_cks.empty()) {
+                    st.clear_container_size(range_t0.elem_cks);
+                }
+                if (!range_t1.container_cks.empty()) {
+                    st.clear_descendant_container_sizes(range_t1.container_cks);
+                } else if (!range_t1.elem_cks.empty()) {
+                    st.clear_container_size(range_t1.elem_cks);
+                }
+            }
+        }
+
         if (!same_iter_noop && both_container_iters) {
             st.widen_swapped_range_element_origins(range_t0.container_cks, range_t1.container_cks);
             widen_swapped_smart_ptr_subtrees(range_t0.container_cks,
@@ -20595,6 +20870,7 @@ private:
                                             range_t0.container_may_be_unknown,
                                             range_t1.container_cks,
                                             range_t1.container_may_be_unknown, st);
+            widen_swapped_ref_callable_targets(range_t0.container_cks, range_t1.container_cks, st);
             if (pre_cb0.targets.empty() || pre_cb1.targets.empty()) {
                 widen_swapped_range_callbacks(
                     p0 ? p0->getExprLoc() : (p1 ? p1->getExprLoc() : SourceLocation{}),
@@ -21707,6 +21983,19 @@ private:
         }
         if (target.elem_cks.empty() && target.container_cks.empty()) return;
 
+        // Overwriting, moving from, compacting, or destroying elements invalidates size facts
+        // for any nested containers inside those elements while retaining the outer container's
+        // own size.
+        if (!target.container_cks.empty()) {
+            if (target.exact_single_elem_step && !target.elem_cks.empty()) {
+                st.clear_container_size(target.elem_cks);
+            } else {
+                st.clear_descendant_container_sizes(target.container_cks);
+            }
+        } else if (!target.elem_cks.empty()) {
+            st.clear_container_size(target.elem_cks);
+        }
+
         if (!target.elem_cks.empty()) {
             if (const std::optional<unsigned> inv_depth =
                     element_overwrite_invalidation_depth(target.elem_ty)) {
@@ -22670,6 +22959,7 @@ private:
 
         if (name == "clear") {
             if (exact_obj) {
+                st.clear_descendant_container_sizes(obj_cks);
                 st.set_container_size(obj_cks[0], ContainerSizeInfo::make_exact(0));
             } else {
                 st.clear_container_size(obj_cks);
@@ -22680,6 +22970,7 @@ private:
             if (exact_obj && mcall->getNumArgs() >= 1) {
                 if (const std::optional<unsigned> n =
                         extract_const_unsigned_index(mcall->getArg(0))) {
+                    st.clear_descendant_container_sizes(obj_cks);
                     st.set_container_size(obj_cks[0], ContainerSizeInfo::make_exact(*n));
                     return;
                 }
@@ -22735,6 +23026,9 @@ private:
             name == "emplace_front" || name == "push" || name == "emplace" ||
             name == "emplace_after" || name == "emplace_hint" || name == "try_emplace" ||
             name == "insert_or_assign") {
+            if (name == "push_front" || name == "emplace_front" || name == "insert_or_assign") {
+                st.clear_descendant_container_sizes(obj_cks);
+            }
             if (exact_obj) {
                 const std::optional<ContainerSizeInfo> cur = st.lookup_container_size(obj_cks[0]);
                 st.set_container_size(
@@ -22746,6 +23040,7 @@ private:
             return;
         }
         if (name == "insert" || name == "insert_after") {
+            st.clear_descendant_container_sizes(obj_cks);
             if (!exact_obj) {
                 st.widen_container_max_size(obj_cks);
                 return;
@@ -22799,6 +23094,9 @@ private:
         }
         if (name == "push_range" || name == "append_range" || name == "prepend_range" ||
             name == "insert_range" || name == "insert_range_after") {
+            if (name == "prepend_range" || name == "insert_range" || name == "insert_range_after") {
+                st.clear_descendant_container_sizes(obj_cks);
+            }
             if (!exact_obj) {
                 st.widen_container_max_size(obj_cks);
                 return;
@@ -23963,6 +24261,7 @@ private:
         bool is_syntactic_key = false;
         bool is_reversed = false;
         std::optional<unsigned> known_max_size;
+        std::optional<unsigned> known_exact_size;
 
         bool operator==(const PureIterPosition& o) const {
             return kind == o.kind && is_syntactic_key == o.is_syntactic_key &&
@@ -23979,10 +24278,13 @@ private:
         const QualType ty =
             is_arrow ? extract_deref_element_type(base->getType()) : base->getType();
         std::optional<unsigned> max_sz;
+        std::optional<unsigned> exact_sz;
         if (const std::optional<unsigned> fixed_sz = extract_fixed_array_size(ty)) {
             max_sz = *fixed_sz;
+            exact_sz = *fixed_sz;
         } else if (const std::optional<unsigned> span_sz = extract_std_span_static_extent(ty)) {
             max_sz = *span_sz;
+            exact_sz = *span_sz;
         }
 
         if (!is_non_owning_view_type(ty)) {
@@ -23991,9 +24293,13 @@ private:
             if (is_exact_single_container_key(cks) && !expr_container_may_be_unknown(base, st)) {
                 if (!max_sz && is_local_storage_container_key(cks[0])) {
                     if (const std::optional<ContainerSizeInfo> sz =
-                            st.lookup_container_size(cks[0]);
-                        sz && sz->max_size) {
-                        max_sz = *sz->max_size;
+                            st.lookup_container_size(cks[0])) {
+                        if (sz->max_size) {
+                            max_sz = *sz->max_size;
+                            if (*sz->max_size == sz->min_size) {
+                                exact_sz = *sz->max_size;
+                            }
+                        }
                     }
                 }
                 PureIterPosition pos;
@@ -24002,6 +24308,7 @@ private:
                 pos.offset = offset;
                 pos.is_syntactic_key = false;
                 pos.known_max_size = max_sz;
+                pos.known_exact_size = exact_sz;
                 return pos;
             }
         }
@@ -24013,6 +24320,7 @@ private:
             pos.offset = offset;
             pos.is_syntactic_key = true;
             pos.known_max_size = max_sz;
+            pos.known_exact_size = exact_sz;
             return pos;
         }
         return std::nullopt;
@@ -24634,6 +24942,833 @@ private:
         return false;
     }
 
+    struct ExactIndexRange {
+        ContainerKey container_ck;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        std::optional<unsigned> container_exact_size;
+        bool is_reverse_order = false;
+    };
+
+    static std::optional<int64_t> resolve_pure_iter_forward_index(const PureIterPosition& pos,
+                                                                  const ContainerKey& expected_ck) {
+        if (pos.is_syntactic_key || pos.is_reversed || pos.key != expected_ck) return std::nullopt;
+        if (pos.kind == PureIterPosition::Kind::ContainerBegin) {
+            if (pos.offset < 0) return std::nullopt;
+            if (pos.known_exact_size && pos.offset > static_cast<int64_t>(*pos.known_exact_size)) {
+                return std::nullopt;
+            }
+            return pos.offset;
+        }
+        if (pos.kind == PureIterPosition::Kind::ContainerEnd) {
+            if (!pos.known_exact_size) return std::nullopt;
+            int64_t idx = 0;
+            if (!add_checked_i64(static_cast<int64_t>(*pos.known_exact_size), pos.offset, idx)) {
+                return std::nullopt;
+            }
+            if (idx < 0 || idx > static_cast<int64_t>(*pos.known_exact_size)) return std::nullopt;
+            return idx;
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<int64_t> resolve_pure_iter_reverse_offset(
+        const PureIterPosition& pos,
+        const ContainerKey& expected_ck) {
+        if (pos.is_syntactic_key || pos.is_reversed || pos.key != expected_ck ||
+            !pos.known_exact_size) {
+            return std::nullopt;
+        }
+        if (pos.kind == PureIterPosition::Kind::ContainerRBegin) {
+            if (pos.offset < 0 || pos.offset > static_cast<int64_t>(*pos.known_exact_size)) {
+                return std::nullopt;
+            }
+            return pos.offset;
+        }
+        if (pos.kind == PureIterPosition::Kind::ContainerREnd) {
+            int64_t off = 0;
+            if (!add_checked_i64(static_cast<int64_t>(*pos.known_exact_size), pos.offset, off)) {
+                return std::nullopt;
+            }
+            if (off < 0 || off > static_cast<int64_t>(*pos.known_exact_size)) return std::nullopt;
+            return off;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ContainerKey> resolve_exact_iter_element_key(const Expr* iter_expr,
+                                                               const CfgState& st) const {
+        if (!iter_expr) return std::nullopt;
+        const std::optional<PureIterPosition> pos = extract_pure_iter_position(iter_expr, st);
+        if (!pos || pos->is_syntactic_key || pos->is_reversed ||
+            pos->key.steps.size() >= kMaxContainerPathDepth) {
+            return std::nullopt;
+        }
+        int64_t idx = -1;
+        if (pos->kind == PureIterPosition::Kind::ContainerBegin) {
+            idx = pos->offset;
+        } else if (pos->kind == PureIterPosition::Kind::ContainerEnd) {
+            if (!pos->known_exact_size) return std::nullopt;
+            if (!add_checked_i64(static_cast<int64_t>(*pos->known_exact_size), pos->offset, idx)) {
+                return std::nullopt;
+            }
+        } else if (pos->kind == PureIterPosition::Kind::ContainerRBegin) {
+            if (!pos->known_exact_size) return std::nullopt;
+            int64_t neg_off = 0;
+            if (pos->offset == std::numeric_limits<int64_t>::min()) return std::nullopt;
+            neg_off = -pos->offset;
+            if (!add_checked_i64(static_cast<int64_t>(*pos->known_exact_size) - 1, neg_off, idx)) {
+                return std::nullopt;
+            }
+        } else if (pos->kind == PureIterPosition::Kind::ContainerREnd) {
+            if (!pos->known_exact_size) return std::nullopt;
+            if (pos->offset == std::numeric_limits<int64_t>::min()) return std::nullopt;
+            if (!add_checked_i64(-1, -pos->offset, idx)) return std::nullopt;
+        } else {
+            return std::nullopt;
+        }
+        if (idx < 0) return std::nullopt;
+        if (pos->known_exact_size && idx >= static_cast<int64_t>(*pos->known_exact_size)) {
+            return std::nullopt;
+        }
+        ContainerKey ek = pos->key;
+        ek.steps.push_back(ContainerStep::make_index(idx, /*indirect=*/false));
+        return ek;
+    }
+
+    MovableTargets resolve_movable_iter_targets(const Expr* iter_expr, const CfgState& st) const {
+        MovableTargets res = resolve_movable_ptr_targets(iter_expr, st);
+        if (!res.keys.empty()) return res;
+        if (const std::optional<ContainerKey> ek = resolve_exact_iter_element_key(iter_expr, st)) {
+            if (is_trackable_movable_key(*ek)) {
+                res.keys.push_back(*ek);
+                res.is_must_alias = true;
+                res.may_be_unknown = false;
+            }
+        }
+        return res;
+    }
+
+    std::optional<unsigned> resolve_exact_whole_range_size(const Expr* range_expr,
+                                                           const ContainerKey& ck,
+                                                           const CfgState& st) const {
+        if (!range_expr) return std::nullopt;
+        if (const std::optional<unsigned> fixed_sz =
+                extract_fixed_array_size(range_expr->getType())) {
+            return fixed_sz;
+        }
+        if (is_local_storage_container_key(ck)) {
+            if (const std::optional<ContainerSizeInfo> sz = st.lookup_container_size(ck);
+                sz && sz->exact_size()) {
+                return sz->exact_size();
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ExactIndexRange> resolve_exact_algo_index_range(
+        const Expr* first_expr,
+        bool is_whole_range,
+        const Expr* last_expr,
+        const std::optional<unsigned>& const_count,
+        const ContainerKey& ck,
+        const CfgState& st) const {
+        if (!first_expr) return std::nullopt;
+        if (is_whole_range) {
+            if (const std::optional<unsigned> exact_sz =
+                    resolve_exact_whole_range_size(first_expr, ck, st)) {
+                return ExactIndexRange{ck, 0, static_cast<int64_t>(*exact_sz), exact_sz, false};
+            }
+            return std::nullopt;
+        }
+        const std::optional<PureIterPosition> p1 = extract_pure_iter_position(first_expr, st);
+        if (!p1) return std::nullopt;
+        if (last_expr) {
+            const std::optional<PureIterPosition> p2 = extract_pure_iter_position(last_expr, st);
+            if (!p2) return std::nullopt;
+            if (const std::optional<int64_t> lo = resolve_pure_iter_forward_index(*p1, ck)) {
+                if (const std::optional<int64_t> hi = resolve_pure_iter_forward_index(*p2, ck);
+                    hi && *lo <= *hi) {
+                    const std::optional<unsigned> esz =
+                        p1->known_exact_size ? p1->known_exact_size : p2->known_exact_size;
+                    return ExactIndexRange{ck, *lo, *hi, esz, false};
+                }
+            }
+            if (const std::optional<int64_t> r_lo = resolve_pure_iter_reverse_offset(*p1, ck)) {
+                if (const std::optional<int64_t> r_hi = resolve_pure_iter_reverse_offset(*p2, ck);
+                    r_hi && *r_lo <= *r_hi && p1->known_exact_size) {
+                    const int64_t n = static_cast<int64_t>(*p1->known_exact_size);
+                    return ExactIndexRange{ck, n - *r_hi, n - *r_lo, p1->known_exact_size, true};
+                }
+            }
+            return std::nullopt;
+        }
+        if (const_count) {
+            if (const std::optional<int64_t> lo = resolve_pure_iter_forward_index(*p1, ck)) {
+                int64_t hi = 0;
+                if (!add_checked_i64(*lo, static_cast<int64_t>(*const_count), hi)) {
+                    return std::nullopt;
+                }
+                if (p1->known_exact_size && hi > static_cast<int64_t>(*p1->known_exact_size)) {
+                    return std::nullopt;
+                }
+                return ExactIndexRange{ck, *lo, hi, p1->known_exact_size, false};
+            }
+            if (const std::optional<int64_t> r_lo = resolve_pure_iter_reverse_offset(*p1, ck);
+                r_lo && p1->known_exact_size) {
+                const int64_t n = static_cast<int64_t>(*p1->known_exact_size);
+                int64_t r_hi = 0;
+                if (!add_checked_i64(*r_lo, static_cast<int64_t>(*const_count), r_hi) || r_hi > n) {
+                    return std::nullopt;
+                }
+                return ExactIndexRange{ck, n - r_hi, n - *r_lo, p1->known_exact_size, true};
+            }
+        }
+        return std::nullopt;
+    }
+
+    static void widen_permuted_move_states(const ContainerKeyList& cks, CfgState& st) {
+        if (cks.empty() || st.subobject_move_states.empty()) return;
+        for (const ContainerKey& ck : cks) {
+            MoveState base_s = st.lookup_move_key(ck);
+            if (base_s == MoveState::Unknown) base_s = MoveState::Valid;
+
+            llvm::SmallVector<std::pair<ContainerKey, MoveState>, 4> collected;
+            st.subobject_move_states.erase(
+                std::remove_if(st.subobject_move_states.begin(), st.subobject_move_states.end(),
+                               [&](const std::pair<ContainerKey, MoveState>& entry) {
+                                   if (!CfgState::is_element_descendant_of(ck, entry.first)) {
+                                       return false;
+                                   }
+                                   collected.push_back(entry);
+                                   return CfgState::key_subsumes_prefix(ck, entry.first);
+                               }),
+                st.subobject_move_states.end());
+
+            for (const auto& entry : collected) {
+                const MoveState widened = join_move(entry.second, base_s);
+                if (widened == base_s) continue;
+                ContainerKey wild_ck = ck;
+                wild_ck.steps.push_back(ContainerStep::make_wildcard(
+                    entry.first.steps[ck.steps.size()].is_indirect));
+                for (size_t i = ck.steps.size() + 1; i < entry.first.steps.size(); ++i) {
+                    wild_ck.steps.push_back(entry.first.steps[i]);
+                }
+                st.join_exact_subobject_move_entry(wild_ck, widened);
+            }
+        }
+    }
+
+    static void widen_swapped_move_states(const ContainerKeyList& cks0,
+                                          const ContainerKeyList& cks1,
+                                          CfgState& st) {
+        if (cks0.empty() && cks1.empty()) return;
+        if (is_same_single_exact_container(cks0, cks1)) {
+            widen_permuted_move_states(cks0, st);
+            return;
+        }
+        struct SideMoveSnap {
+            MoveState enclosing = MoveState::Valid;
+            llvm::SmallVector<std::pair<ContainerKey, MoveState>, 4> entries;
+        };
+        auto collect_side = [&](const ContainerKeyList& roots, SideMoveSnap& snap) {
+            MoveState enc = MoveState::Unknown;
+            for (const ContainerKey& r : roots) {
+                MoveState s = st.lookup_move_key(r);
+                if (s == MoveState::Unknown) s = MoveState::Valid;
+                enc = join_move(enc, s);
+            }
+            snap.enclosing = (enc == MoveState::Unknown) ? MoveState::Valid : enc;
+            st.subobject_move_states.erase(
+                std::remove_if(st.subobject_move_states.begin(), st.subobject_move_states.end(),
+                               [&](const std::pair<ContainerKey, MoveState>& entry) {
+                                   bool matched = false;
+                                   bool subsumed = false;
+                                   for (const ContainerKey& r : roots) {
+                                       if (CfgState::is_element_descendant_of(r, entry.first)) {
+                                           matched = true;
+                                           if (CfgState::key_subsumes_prefix(r, entry.first)) {
+                                               subsumed = true;
+                                           }
+                                       }
+                                   }
+                                   if (matched) snap.entries.push_back(entry);
+                                   return subsumed;
+                               }),
+                st.subobject_move_states.end());
+        };
+        SideMoveSnap snap0;
+        SideMoveSnap snap1;
+        collect_side(cks0, snap0);
+        collect_side(cks1, snap1);
+
+        if (snap0.entries.empty() && snap1.entries.empty() &&
+            !is_moved_state(snap0.enclosing) && !is_moved_state(snap1.enclosing)) {
+            return;
+        }
+
+        auto install_into = [&](const ContainerKeyList& dst_roots,
+                                const ContainerKeyList& src_roots,
+                                const SideMoveSnap& src_snap,
+                                const SideMoveSnap& dst_snap) {
+            const MoveState combined_enc = join_move(src_snap.enclosing, dst_snap.enclosing);
+            for (const ContainerKey& dst_r : dst_roots) {
+                MoveState dst_base = st.lookup_move_key(dst_r);
+                if (dst_base == MoveState::Unknown) dst_base = MoveState::Valid;
+                if (combined_enc != dst_base && dst_r.steps.size() < kMaxContainerPathDepth) {
+                    ContainerKey wild = dst_r;
+                    wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                    st.join_exact_subobject_move_entry(wild, combined_enc);
+                }
+                for (const auto& entry : src_snap.entries) {
+                    for (const ContainerKey& src_r : src_roots) {
+                        if (!CfgState::is_element_descendant_of(src_r, entry.first)) continue;
+                        const MoveState widened = join_move(entry.second, dst_base);
+                        if (widened == dst_base) continue;
+                        const ContainerKey reloc = CfgState::relocate_container_key(
+                            entry.first, src_r, dst_r, /*erase_first_const_index=*/true);
+                        st.join_exact_subobject_move_entry(reloc, widened);
+                    }
+                }
+            }
+        };
+        install_into(cks0, cks0, snap0, snap1);
+        install_into(cks0, cks1, snap1, snap0);
+        install_into(cks1, cks1, snap1, snap0);
+        install_into(cks1, cks0, snap0, snap1);
+    }
+
+    void apply_permuted_move_states(const CallExpr* call,
+                                    const StdAlgorithmCall& alg,
+                                    const StdAlgoMutationTargets& targets,
+                                    const AlgoRangeTarget& t,
+                                    CfgState& st) const {
+        if (t.container_cks.empty() || st.subobject_move_states.empty()) return;
+
+        if (!t.container_may_be_unknown && is_exact_single_container_key(t.container_cks)) {
+            const ContainerKey& ck = t.container_cks[0];
+            const Expr* first_arg = call->getArg(targets.permute_args[0]);
+            const Expr* last_arg =
+                targets.dst_last_arg ? call->getArg(*targets.dst_last_arg) : nullptr;
+            if (alg.name == "reverse") {
+                if (const std::optional<ExactIndexRange> range = resolve_exact_algo_index_range(
+                        first_arg, targets.dst_is_whole_range, last_arg, std::nullopt, ck, st)) {
+                    if (range->hi - range->lo <= 1) return;
+                    llvm::SmallVector<std::pair<ContainerKey, MoveState>, 4> extra_entries;
+                    for (auto& entry : st.subobject_move_states) {
+                        if (!CfgState::is_element_descendant_of(ck, entry.first)) continue;
+                        const size_t idx = ck.steps.size();
+                        const ContainerStep& step = entry.first.steps[idx];
+                        if (step.kind != ContainerStep::Kind::ConstIndex || step.is_indirect ||
+                            step.index < range->lo || step.index >= range->hi) {
+                            continue;
+                        }
+                        const int64_t mapped = range->lo + range->hi - 1 - step.index;
+                        if (CfgState::key_subsumes_prefix(ck, entry.first)) {
+                            entry.first.steps[idx].index = mapped;
+                        } else {
+                            ContainerKey reloc = ck;
+                            reloc.steps.push_back(
+                                ContainerStep::make_index(mapped, /*indirect=*/false));
+                            for (size_t s = idx + 1; s < entry.first.steps.size(); ++s) {
+                                reloc.steps.push_back(entry.first.steps[s]);
+                            }
+                            extra_entries.emplace_back(std::move(reloc), entry.second);
+                        }
+                    }
+                    for (const auto& ex : extra_entries) {
+                        st.join_exact_subobject_move_entry(ex.first, ex.second);
+                    }
+                    return;
+                }
+            } else if (alg.name == "rotate" && targets.permute_mid_arg) {
+                if (const std::optional<ExactIndexRange> range = resolve_exact_algo_index_range(
+                        first_arg, targets.dst_is_whole_range, last_arg, std::nullopt, ck, st)) {
+                    if (range->hi - range->lo <= 1) return;
+                    const std::optional<PureIterPosition> p_mid =
+                        extract_pure_iter_position(call->getArg(*targets.permute_mid_arg), st);
+                    std::optional<int64_t> mid;
+                    if (p_mid) {
+                        if (!range->is_reverse_order) {
+                            mid = resolve_pure_iter_forward_index(*p_mid, ck);
+                        } else if (range->container_exact_size) {
+                            if (const std::optional<int64_t> r_mid =
+                                    resolve_pure_iter_reverse_offset(*p_mid, ck)) {
+                                mid = static_cast<int64_t>(*range->container_exact_size) - *r_mid;
+                            }
+                        }
+                    }
+                    if (mid && *mid >= range->lo && *mid <= range->hi) {
+                        if (*mid == range->lo || *mid == range->hi) return;
+                        llvm::SmallVector<std::pair<ContainerKey, MoveState>, 4> extra_entries;
+                        for (auto& entry : st.subobject_move_states) {
+                            if (!CfgState::is_element_descendant_of(ck, entry.first)) continue;
+                            const size_t idx = ck.steps.size();
+                            const ContainerStep& step = entry.first.steps[idx];
+                            if (step.kind != ContainerStep::Kind::ConstIndex || step.is_indirect ||
+                                step.index < range->lo || step.index >= range->hi) {
+                                continue;
+                            }
+                            const int64_t mapped =
+                                (step.index >= *mid) ? (range->lo + (step.index - *mid))
+                                                     : (range->hi - *mid + step.index);
+                            if (CfgState::key_subsumes_prefix(ck, entry.first)) {
+                                entry.first.steps[idx].index = mapped;
+                            } else {
+                                ContainerKey reloc = ck;
+                                reloc.steps.push_back(
+                                    ContainerStep::make_index(mapped, /*indirect=*/false));
+                                for (size_t s = idx + 1; s < entry.first.steps.size(); ++s) {
+                                    reloc.steps.push_back(entry.first.steps[s]);
+                                }
+                                extra_entries.emplace_back(std::move(reloc), entry.second);
+                            }
+                        }
+                        for (const auto& ex : extra_entries) {
+                            st.join_exact_subobject_move_entry(ex.first, ex.second);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        widen_permuted_move_states(t.container_cks, st);
+    }
+
+    void apply_swap_ranges_move_states(const CallExpr* call,
+                                       const StdAlgoMutationTargets& targets,
+                                       const AlgoRangeTarget& t1,
+                                       const AlgoRangeTarget& t2,
+                                       CfgState& st) const {
+        if (t1.container_cks.empty() && t2.container_cks.empty()) return;
+
+        if (!t1.container_may_be_unknown && is_exact_single_container_key(t1.container_cks) &&
+            !t2.container_may_be_unknown && is_exact_single_container_key(t2.container_cks)) {
+            const ContainerKey& ck1 = t1.container_cks[0];
+            const ContainerKey& ck2 = t2.container_cks[0];
+            const Expr* first1 = call->getArg(targets.permute_args[0]);
+            const Expr* last1 =
+                targets.dst_last_arg ? call->getArg(*targets.dst_last_arg) : nullptr;
+            const Expr* first2 = call->getArg(targets.permute_args[1]);
+            const Expr* last2 =
+                targets.permute2_last_arg ? call->getArg(*targets.permute2_last_arg) : nullptr;
+
+            if (const std::optional<ExactIndexRange> r1 = resolve_exact_algo_index_range(
+                    first1, targets.dst_is_whole_range, last1, std::nullopt, ck1, st);
+                r1 && !r1->is_reverse_order) {
+                std::optional<int64_t> lo2;
+                int64_t len = r1->hi - r1->lo;
+                std::optional<unsigned> exact_sz2;
+                if (targets.permute2_is_whole_range || last2) {
+                    if (const std::optional<ExactIndexRange> r2 = resolve_exact_algo_index_range(
+                            first2, targets.permute2_is_whole_range, last2, std::nullopt, ck2, st);
+                        r2 && !r2->is_reverse_order) {
+                        lo2 = r2->lo;
+                        len = std::min(len, r2->hi - r2->lo);
+                        exact_sz2 = r2->container_exact_size;
+                    }
+                } else if (const std::optional<PureIterPosition> p2 =
+                               extract_pure_iter_position(first2, st)) {
+                    lo2 = resolve_pure_iter_forward_index(*p2, ck2);
+                    exact_sz2 = p2->known_exact_size;
+                }
+                if (lo2 && len > 0 &&
+                    (!exact_sz2 || *lo2 + len <= static_cast<int64_t>(*exact_sz2))) {
+                    const bool disjoint =
+                        (ck1 == ck2)
+                            ? (r1->lo + len <= *lo2 || *lo2 + len <= r1->lo)
+                            : (!ck1.is_prefix_of(ck2) && !ck2.is_prefix_of(ck1));
+                    if (disjoint) {
+                        if (!st.has_moved_state_under(ck1) && !st.has_moved_state_under(ck2)) return;
+                        MoveState enc1 = st.lookup_move_key(ck1);
+                        if (enc1 == MoveState::Unknown) enc1 = MoveState::Valid;
+                        MoveState enc2 = st.lookup_move_key(ck2);
+                        if (enc2 == MoveState::Unknown) enc2 = MoveState::Valid;
+                        bool has_wild = false;
+                        for (const auto& entry : st.subobject_move_states) {
+                            if (CfgState::is_element_descendant_of(ck1, entry.first) ||
+                                CfgState::is_element_descendant_of(ck2, entry.first)) {
+                                if (CfgState::key_has_wildcard(entry.first)) {
+                                    has_wild = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (enc1 == enc2 && !has_wild) {
+                            for (auto& entry : st.subobject_move_states) {
+                                if (CfgState::key_subsumes_prefix(ck1, entry.first) &&
+                                    CfgState::is_element_descendant_of(ck1, entry.first)) {
+                                    const size_t idx = ck1.steps.size();
+                                    const ContainerStep& step = entry.first.steps[idx];
+                                    if (step.kind == ContainerStep::Kind::ConstIndex &&
+                                        !step.is_indirect && step.index >= r1->lo &&
+                                        step.index < r1->lo + len) {
+                                        const int64_t new_i = *lo2 + (step.index - r1->lo);
+                                        ContainerKey reloc = ck2;
+                                        reloc.steps.push_back(ContainerStep::make_index(
+                                            new_i, /*indirect=*/false));
+                                        for (size_t s = idx + 1; s < entry.first.steps.size();
+                                             ++s) {
+                                            reloc.steps.push_back(entry.first.steps[s]);
+                                        }
+                                        if (reloc.steps.size() <= kMaxContainerPathDepth) {
+                                            entry.first = std::move(reloc);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if (CfgState::key_subsumes_prefix(ck2, entry.first) &&
+                                    CfgState::is_element_descendant_of(ck2, entry.first)) {
+                                    const size_t idx = ck2.steps.size();
+                                    const ContainerStep& step = entry.first.steps[idx];
+                                    if (step.kind == ContainerStep::Kind::ConstIndex &&
+                                        !step.is_indirect && step.index >= *lo2 &&
+                                        step.index < *lo2 + len) {
+                                        const int64_t new_i = r1->lo + (step.index - *lo2);
+                                        ContainerKey reloc = ck1;
+                                        reloc.steps.push_back(ContainerStep::make_index(
+                                            new_i, /*indirect=*/false));
+                                        for (size_t s = idx + 1; s < entry.first.steps.size();
+                                             ++s) {
+                                            reloc.steps.push_back(entry.first.steps[s]);
+                                        }
+                                        if (reloc.steps.size() <= kMaxContainerPathDepth) {
+                                            entry.first = std::move(reloc);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if (len <= static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize)) {
+                            for (int64_t k = 0; k < len; ++k) {
+                                ContainerKey ek1 = ck1;
+                                ek1.steps.push_back(
+                                    ContainerStep::make_index(r1->lo + k, /*indirect=*/false));
+                                ContainerKey ek2 = ck2;
+                                ek2.steps.push_back(
+                                    ContainerStep::make_index(*lo2 + k, /*indirect=*/false));
+                                MovableTargets mt1;
+                                mt1.keys.push_back(ek1);
+                                mt1.is_must_alias = true;
+                                MovableTargets mt2;
+                                mt2.keys.push_back(ek2);
+                                mt2.is_must_alias = true;
+                                transfer_swap_move_states(mt1, mt2, st);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        widen_swapped_move_states(t1.container_cks, t2.container_cks, st);
+    }
+
+    void propagate_std_algorithm_move_states(const CallExpr* call,
+                                             const StdAlgorithmCall& alg,
+                                             const StdAlgoMutationTargets& targets,
+                                             llvm::ArrayRef<AlgoRangeTarget> dst_targets,
+                                             const std::optional<unsigned>& dst_const_count,
+                                             const std::optional<unsigned>& src_const_count,
+                                             CfgState& st) const {
+        if (!call) return;
+
+        // 1. In-place compacting / shifting algorithms move elements across indices.
+        if (alg.name == "remove" || alg.name == "remove_if" || alg.name == "unique" ||
+            alg.name == "shift_left" || alg.name == "shift_right") {
+            if (dst_targets.size() == 1 && !dst_targets[0].is_insert_iterator &&
+                !dst_targets[0].container_cks.empty()) {
+                widen_permuted_move_states(dst_targets[0].container_cks, st);
+            }
+            return;
+        }
+
+        // 2. Unconditional value/generator overwrites (`fill`, `fill_n`, `generate`, `generate_n`,
+        //    `uninitialized_fill`, `uninitialized_fill_n`) re-initialize overwritten slots.
+        if (targets.is_unconditional_overwrite && dst_targets.size() == 1 &&
+            !dst_targets[0].is_insert_iterator && !dst_targets[0].container_may_be_unknown &&
+            is_exact_single_container_key(dst_targets[0].container_cks)) {
+            const MoveState val_state =
+                targets.value_arg
+                    ? compute_incoming_move_state(
+                          resolve_movable_targets(call->getArg(*targets.value_arg), st), st)
+                    : MoveState::Valid;
+            const ContainerKey& ck = dst_targets[0].container_cks[0];
+            const Expr* dst_first = call->getArg(targets.overwrite_args[0]);
+            const Expr* dst_last =
+                targets.dst_last_arg ? call->getArg(*targets.dst_last_arg) : nullptr;
+            if (const std::optional<ExactIndexRange> range = resolve_exact_algo_index_range(
+                    dst_first, targets.dst_is_whole_range, dst_last, dst_const_count, ck, st)) {
+                const bool covers_full =
+                    targets.dst_is_whole_range ||
+                    (range->lo == 0 && range->container_exact_size &&
+                     range->hi >= static_cast<int64_t>(*range->container_exact_size));
+                if (covers_full) {
+                    if (val_state == MoveState::Valid) {
+                        if (st.has_moved_state_under(ck)) {
+                            st.set_move_key(ck, MoveState::Valid);
+                        }
+                    } else if (is_moved_state(val_state) &&
+                               (is_trackable_movable_key(ck) || st.has_moved_state_under(ck))) {
+                        st.set_move_key(ck, val_state);
+                    }
+                } else if (range->hi > range->lo &&
+                           range->hi - range->lo <=
+                               static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize) &&
+                           ck.steps.size() < kMaxContainerPathDepth) {
+                    for (int64_t k = range->lo; k < range->hi; ++k) {
+                        ContainerKey ek = ck;
+                        ek.steps.push_back(ContainerStep::make_index(k, /*indirect=*/false));
+                        if (val_state == MoveState::Valid) {
+                            if (is_moved_state(st.lookup_move_key(ek)) ||
+                                st.has_moved_state_under(ek)) {
+                                st.set_move_key(ek, MoveState::Valid);
+                            }
+                        } else if (is_moved_state(val_state) && is_trackable_movable_key(ek)) {
+                            st.set_move_key(ek, val_state);
+                        }
+                    }
+                }
+            } else if (targets.dst_is_whole_range && val_state == MoveState::Valid &&
+                       st.has_moved_state_under(ck)) {
+                st.set_move_key(ck, MoveState::Valid);
+            }
+            return;
+        }
+
+        // 3. Move & unconditional copy algorithms (`move`, `move_backward`, `uninitialized_move*`,
+        //    `copy`, `copy_n`, `copy_backward`, `reverse_copy`, `rotate_copy`,
+        //    `uninitialized_copy*`).
+        if (!targets.moved_src_arg &&
+            !(targets.is_unconditional_copy && targets.src_range_args.size() == 1)) {
+            return;
+        }
+        const unsigned src_arg_idx =
+            targets.moved_src_arg ? *targets.moved_src_arg : targets.src_range_args[0];
+        const AlgoRangeTarget src = resolve_algo_range_target(
+            call->getArg(src_arg_idx), alg.is_ranges, /*is_single_element_ptr=*/false, st);
+        if (src.is_insert_iterator) return;
+
+        const bool is_move = targets.moved_src_arg.has_value();
+        const bool is_backward = (alg.name == "move_backward" || alg.name == "copy_backward");
+        const bool is_one_to_one_order =
+            is_move || alg.name == "copy" || alg.name == "copy_n" || alg.name == "copy_backward" ||
+            alg.name == "uninitialized_copy" || alg.name == "uninitialized_copy_n";
+
+        const bool exact_src =
+            !src.container_may_be_unknown && is_exact_single_container_key(src.container_cks);
+        const bool has_dst = dst_targets.size() == 1 && !dst_targets[0].is_insert_iterator;
+        const bool exact_dst = has_dst && !dst_targets[0].container_may_be_unknown &&
+                               is_exact_single_container_key(dst_targets[0].container_cks);
+
+        std::optional<ExactIndexRange> src_range;
+        if (exact_src) {
+            const Expr* src_last =
+                targets.src_last_arg ? call->getArg(*targets.src_last_arg) : nullptr;
+            src_range = resolve_exact_algo_index_range(call->getArg(src_arg_idx),
+                                                       targets.src_is_whole_range, src_last,
+                                                       src_const_count, src.container_cks[0], st);
+        }
+
+        std::optional<int64_t> dst_lo;
+        std::optional<int64_t> dst_len;
+        if (exact_dst) {
+            const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
+            const Expr* dst_arg = call->getArg(targets.overwrite_args[0]);
+            const Expr* dst_last =
+                targets.dst_last_arg ? call->getArg(*targets.dst_last_arg) : nullptr;
+            if (targets.dst_is_whole_range || dst_last || dst_const_count) {
+                if (const std::optional<ExactIndexRange> dr = resolve_exact_algo_index_range(
+                        dst_arg, targets.dst_is_whole_range, dst_last, dst_const_count, dst_ck, st);
+                    dr && !dr->is_reverse_order) {
+                    dst_lo = dr->lo;
+                    dst_len = dr->hi - dr->lo;
+                }
+            } else if (const std::optional<PureIterPosition> dp =
+                           extract_pure_iter_position(dst_arg, st)) {
+                if (const std::optional<int64_t> idx =
+                        resolve_pure_iter_forward_index(*dp, dst_ck)) {
+                    if (is_backward) {
+                        if (src_range && !src_range->is_reverse_order) {
+                            const int64_t slen = src_range->hi - src_range->lo;
+                            if (*idx >= slen) {
+                                dst_lo = *idx - slen;
+                                dst_len = slen;
+                            }
+                        }
+                    } else {
+                        dst_lo = *idx;
+                        if (dp->known_exact_size) {
+                            dst_len = static_cast<int64_t>(*dp->known_exact_size) - *idx;
+                        }
+                    }
+                }
+            }
+        }
+
+        struct SlotMoveSnap {
+            MoveState state = MoveState::Valid;
+            llvm::SmallVector<std::pair<llvm::SmallVector<ContainerStep, 4>, MoveState>, 2> desc;
+        };
+
+        auto snapshot_slot = [&](const ContainerKey& slot_ck) {
+            SlotMoveSnap snap;
+            MoveState s = st.lookup_move_key(slot_ck);
+            snap.state = (s == MoveState::Unknown) ? MoveState::Valid : s;
+            for (const auto& entry : st.subobject_move_states) {
+                if (entry.first.steps.size() > slot_ck.steps.size() &&
+                    CfgState::key_subsumes_prefix(slot_ck, entry.first)) {
+                    llvm::SmallVector<ContainerStep, 4> suffix(
+                        entry.first.steps.begin() + slot_ck.steps.size(), entry.first.steps.end());
+                    snap.desc.emplace_back(std::move(suffix), entry.second);
+                }
+            }
+            return snap;
+        };
+
+        auto write_slot_snap = [&](const ContainerKey& slot_ck, const SlotMoveSnap& snap) {
+            const bool need_write = is_moved_state(snap.state) || !snap.desc.empty() ||
+                                    is_moved_state(st.lookup_move_key(slot_ck)) ||
+                                    st.has_moved_state_under(slot_ck);
+            if (!need_write) return;
+            st.set_move_key(slot_ck, snap.state);
+            for (const auto& d : snap.desc) {
+                if (slot_ck.steps.size() + d.first.size() <= kMaxContainerPathDepth) {
+                    ContainerKey sub = slot_ck;
+                    sub.steps.append(d.first.begin(), d.first.end());
+                    st.set_move_key(sub, d.second);
+                }
+            }
+        };
+
+        bool src_has_moved = false;
+        for (const ContainerKey& sck : src.container_cks) {
+            if (st.has_moved_state_under(sck)) {
+                src_has_moved = true;
+                break;
+            }
+        }
+
+        if (src_range && !src_range->is_reverse_order) {
+            const ContainerKey& src_ck = src.container_cks[0];
+            int64_t len = src_range->hi - src_range->lo;
+            if (dst_len) len = std::min(len, *dst_len);
+            if (len > 0 && len <= static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize) &&
+                src_ck.steps.size() < kMaxContainerPathDepth) {
+                llvm::SmallVector<SlotMoveSnap, 8> snaps;
+                snaps.reserve(static_cast<size_t>(len));
+                for (int64_t k = 0; k < len; ++k) {
+                    ContainerKey sek = src_ck;
+                    sek.steps.push_back(
+                        ContainerStep::make_index(src_range->lo + k, /*indirect=*/false));
+                    snaps.push_back(snapshot_slot(sek));
+                }
+
+                // Mark exact moved-from source elements as Moved before writing dst
+                // (handles overlapping same-container shifts cleanly).
+                if (is_move) {
+                    for (int64_t k = 0; k < len; ++k) {
+                        ContainerKey sek = src_ck;
+                        sek.steps.push_back(
+                            ContainerStep::make_index(src_range->lo + k, /*indirect=*/false));
+                        if (is_trackable_movable_key(sek)) {
+                            st.set_move_key(sek, MoveState::Moved);
+                        }
+                    }
+                }
+
+                if (exact_dst && dst_lo && is_one_to_one_order &&
+                    dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
+                    const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
+                    for (int64_t k = 0; k < len; ++k) {
+                        ContainerKey dek = dst_ck;
+                        dek.steps.push_back(
+                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
+                        write_slot_snap(dek, snaps[static_cast<size_t>(k)]);
+                    }
+                    return;
+                }
+                if (exact_dst && dst_lo && !src_has_moved &&
+                    dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
+                    const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
+                    for (int64_t k = 0; k < len; ++k) {
+                        ContainerKey dek = dst_ck;
+                        dek.steps.push_back(
+                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
+                        if (is_moved_state(st.lookup_move_key(dek)) ||
+                            st.has_moved_state_under(dek)) {
+                            st.set_move_key(dek, MoveState::Valid);
+                        }
+                    }
+                    return;
+                }
+                if (has_dst && !dst_targets[0].container_cks.empty() && src_has_moved) {
+                    for (const ContainerKey& dck : dst_targets[0].container_cks) {
+                        if (dck.steps.size() < kMaxContainerPathDepth) {
+                            ContainerKey wild = dck;
+                            wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                            st.join_exact_subobject_move_entry(wild, MoveState::MaybeMoved);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        // Fallback when source range is non-exact (e.g. runtime-sized source):
+        if (has_dst && !dst_targets[0].container_cks.empty()) {
+            if (src_has_moved) {
+                for (const ContainerKey& dck : dst_targets[0].container_cks) {
+                    if (dck.steps.size() < kMaxContainerPathDepth) {
+                        ContainerKey wild = dck;
+                        wild.steps.push_back(ContainerStep::make_wildcard(/*indirect=*/false));
+                        st.join_exact_subobject_move_entry(wild, MoveState::MaybeMoved);
+                    }
+                }
+            } else if (!is_backward && exact_dst && dst_lo &&
+                       dst_targets[0].container_cks[0].steps.size() < kMaxContainerPathDepth) {
+                // Only re-initialize destination slots up to a proven lower bound on the number
+                // of elements written from `src` (never using `dst`'s own length alone, since a
+                // runtime-sized `src` may be empty or shorter than `dst`).
+                int64_t guaranteed_written = 0;
+                if (src_const_count) {
+                    guaranteed_written = static_cast<int64_t>(*src_const_count);
+                } else if (targets.src_is_whole_range) {
+                    if (const std::optional<ContainerSizeInfo> sz =
+                            extract_whole_range_size_info(call->getArg(src_arg_idx), st)) {
+                        guaranteed_written = static_cast<int64_t>(sz->min_size);
+                    }
+                } else if (targets.src_last_arg) {
+                    if (const std::optional<ResolvedIterRange> rr = resolve_exact_iter_range(
+                            call->getArg(src_arg_idx), call->getArg(*targets.src_last_arg), st);
+                        rr && rr->is_full_container && rr->size_info) {
+                        guaranteed_written = static_cast<int64_t>(rr->size_info->min_size);
+                    }
+                }
+                if (dst_len) {
+                    guaranteed_written = std::min(guaranteed_written, *dst_len);
+                }
+                if (guaranteed_written > 0 &&
+                    guaranteed_written <=
+                        static_cast<int64_t>(ContainerSizeInfo::kMaxTrackedSize)) {
+                    const ContainerKey& dst_ck = dst_targets[0].container_cks[0];
+                    for (int64_t k = 0; k < guaranteed_written; ++k) {
+                        ContainerKey dek = dst_ck;
+                        dek.steps.push_back(
+                            ContainerStep::make_index(*dst_lo + k, /*indirect=*/false));
+                        if (is_moved_state(st.lookup_move_key(dek)) ||
+                            st.has_moved_state_under(dek)) {
+                            st.set_move_key(dek, MoveState::Valid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void apply_std_algorithm_mutation_effects(const CallExpr* call,
                                               const StdAlgorithmCall& alg,
                                               CfgState& st,
@@ -24651,11 +25786,15 @@ private:
                     /*is_single_element_ptr=*/false, st);
                 invalidate_sso_swap_subobjects(t1.container_cks, t1.elem_ty, st);
                 invalidate_sso_swap_subobjects(t2.container_cks, t2.elem_ty, st);
+                apply_swap_ranges_move_states(call, targets, t1, t2, st);
+                st.clear_descendant_container_sizes(t1.container_cks);
+                st.clear_descendant_container_sizes(t2.container_cks);
                 st.widen_swapped_range_element_origins(t1.container_cks, t2.container_cks);
                 widen_swapped_smart_ptr_subtrees(t1.container_cks, t1.container_may_be_unknown,
                                                  t2.container_cks, t2.container_may_be_unknown, st);
                 widen_swapped_weak_ptr_subtrees(t1.container_cks, t1.container_may_be_unknown,
                                                 t2.container_cks, t2.container_may_be_unknown, st);
+                widen_swapped_ref_callable_targets(t1.container_cks, t2.container_cks, st);
                 widen_swapped_range_callbacks(call->getExprLoc(), call->getSourceRange(), t1, t2,
                                               st, emit_diags);
             } else {
@@ -24663,9 +25802,12 @@ private:
                     call->getArg(targets.permute_args[0]), alg.is_ranges,
                     /*is_single_element_ptr=*/false, st);
                 invalidate_sso_swap_subobjects(t.container_cks, t.elem_ty, st);
+                apply_permuted_move_states(call, alg, targets, t, st);
+                st.clear_descendant_container_sizes(t.container_cks);
                 st.widen_permuted_element_origins(t.container_cks, /*widen_slot_refs=*/false);
                 widen_permuted_smart_ptr_subtrees(t.container_cks, st);
                 widen_permuted_weak_ptr_subtrees(t.container_cks, st);
+                widen_permuted_ref_callable_targets(t.container_cks, st);
                 widen_permuted_callbacks(t, st);
             }
             return;
@@ -24777,6 +25919,9 @@ private:
         }
         const ContainerKeyList* preserved_ptr =
             preserved_shared_pointees.empty() ? nullptr : &preserved_shared_pointees;
+
+        propagate_std_algorithm_move_states(call, alg, targets, dst_targets, dst_const_count,
+                                            src_const_count, st);
 
         for (const AlgoRangeTarget& dst : dst_targets) {
             invalidate_algo_range_target_elements(
@@ -27426,6 +28571,9 @@ private:
                 if (inv_kind != InvalidationKind::None) {
                     extract_container_keys(obj, st, obj_cks);
                     st.invalidate_containers(obj_cks, inv_kind, min_descendant_depth);
+                    if (is_array_fill && !is_zero_size_array_fill && !obj_cks.empty()) {
+                        st.clear_descendant_container_sizes(obj_cks);
+                    }
                     if (is_std_owning_smart_ptr_record(recv_rd) && md->getIdentifier() &&
                         md->getName() == "reset") {
                         handled_temp_smart_ptr_reset = true;
@@ -27832,6 +28980,7 @@ private:
                             }
                             if (is_std_resizable_container_record(recv_rd)) {
                                 st.clear_container_size(arg_cks);
+                                st.clear_descendant_container_sizes(obj_cks);
                                 st.widen_container_max_size(obj_cks);
                             }
                         }
@@ -27848,9 +28997,12 @@ private:
                             st.lookup_container_size(obj_cks[0])->max_size &&
                             *st.lookup_container_size(obj_cks[0])->max_size <= 1;
                         if (!noop_list && !obj_cks.empty()) {
+                            st.clear_descendant_container_sizes(obj_cks);
+                            widen_permuted_move_states(obj_cks, st);
                             st.widen_permuted_element_origins(obj_cks, /*widen_slot_refs=*/true);
                             widen_permuted_smart_ptr_subtrees(obj_cks, st);
                             widen_permuted_weak_ptr_subtrees(obj_cks, st);
+                            widen_permuted_ref_callable_targets(obj_cks, st);
                             AlgoRangeTarget list_target;
                             list_target.container_cks = obj_cks;
                             list_target.container_may_be_unknown = !exact_list;

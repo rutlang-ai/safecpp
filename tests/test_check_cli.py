@@ -9048,6 +9048,308 @@ int ok_permutations_all() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(expected_msg, out)
 
+    def test_lifetime_ext_real_stl_permutation_sizes_and_move_states(self):
+        src = self.root / 'perm_sizes_and_moves_stl.cc'
+        src.write_text('''#include <algorithm>
+#include <array>
+#include <memory>
+#include <ranges>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef TEST_CODEX_FINDING1_REVERSE_SIZE_BAD
+int bad_codex_f1() {
+    std::vector<std::vector<std::vector<int>>> v(2);
+    v[0].clear();
+    v[1].push_back(std::vector<int>(1, 42));
+    std::reverse(v.begin(), v.end());
+    auto it = v[0][0].begin();
+    std::fill(v[0].begin(), v[0].end(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_FINDING1_SORT_SIZE_BAD
+int bad_f1_sort() {
+    std::vector<std::vector<std::vector<int>>> v(2);
+    v[0].clear();
+    v[1].push_back(std::vector<int>(1, 42));
+    std::sort(v.begin(), v.end());
+    auto it = v[0][0].begin();
+    std::fill(v[0].begin(), v[0].end(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_FINDING1_SWAP_RANGES_SIZE_BAD
+int bad_f1_swap_ranges() {
+    std::vector<std::vector<std::vector<int>>> a(1);
+    std::vector<std::vector<std::vector<int>>> b(1);
+    a[0].clear();
+    b[0].push_back(std::vector<int>(1, 42));
+    std::swap_ranges(a.begin(), a.end(), b.begin());
+    auto it = a[0][0].begin();
+    std::fill(a[0].begin(), a[0].end(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_FINDING1_ITER_SWAP_SIZE_BAD
+int bad_f1_iter_swap() {
+    std::vector<std::vector<std::vector<int>>> v(2);
+    v[0].clear();
+    v[1].push_back(std::vector<int>(1, 42));
+    std::iter_swap(v.begin(), v.begin() + 1);
+    auto it = v[0][0].begin();
+    std::fill(v[0].begin(), v[0].end(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_FINDING1_FILL_SIZE_BAD
+int bad_f1_fill() {
+    std::vector<std::vector<std::vector<int>>> v(1);
+    v[0].clear();
+    std::vector<std::vector<int>> nonempty(1, std::vector<int>(1, 42));
+    std::fill(v.begin(), v.end(), nonempty);
+    auto it = v[0][0].begin();
+    std::fill(v[0].begin(), v[0].end(), std::vector<int>{});
+    return *it;
+}
+#endif
+
+#ifdef TEST_CODEX_FINDING2_REVERSE_MOVE_BAD
+int bad_codex_f2() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::reverse(a.begin(), a.end());
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_RANGES_REVERSE_MOVE_BAD
+int bad_f2_ranges_reverse() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::ranges::reverse(a);
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_ITER_SWAP_MOVE_BAD
+int bad_f2_iter_swap() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::iter_swap(a.begin(), a.begin() + 1);
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_SORT_MOVE_BAD
+int bad_f2_sort() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::sort(a.begin(), a.end());
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_PARTITION_MOVE_BAD
+int bad_f2_partition() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    (void)std::partition(a.begin(), a.end(), [](const std::unique_ptr<int>& p) { return !!p; });
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_SWAP_RANGES_MOVE_BAD
+int bad_f2_swap_ranges() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> b = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto taken = std::move(a[0]);
+    std::swap_ranges(a.begin(), a.end(), b.begin());
+    return *b[0];
+}
+#endif
+
+#ifdef TEST_FINDING2_RUNTIME_SUBRANGE_REVERSE_MOVE_BAD
+int bad_f2_runtime_subrange(int n) {
+    std::array<std::unique_ptr<int>, 3> a = {std::make_unique<int>(1), std::make_unique<int>(2),
+                                             std::make_unique<int>(3)};
+    auto taken = std::move(a[0]);
+    std::reverse(a.begin(), a.begin() + n);
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_SPAN_REVERSE_MOVE_BAD
+int bad_f2_span_reverse() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(a[0]);
+    std::span<std::unique_ptr<int>> sp(a);
+    std::reverse(sp.begin(), sp.end());
+    return *a[1];
+}
+#endif
+
+#ifdef TEST_FINDING2_MOVE_ALGO_SRC_BAD
+int bad_f2_move_algo() {
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> b = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    std::move(a.begin(), a.end(), b.begin());
+    return *a[0];
+}
+#endif
+
+#ifdef TEST_FINDING2_RUNTIME_SRC_COPY_BAD
+std::size_t bad_f2_runtime_src_copy(const std::vector<std::string>& src) {
+    std::array<std::string, 2> dst = {"hello", "world"};
+    auto taken = std::move(dst[0]);
+    std::copy(src.begin(), src.end(), dst.begin());
+    return dst[0].size();
+}
+#endif
+
+#ifdef TEST_FINDING2_RUNTIME_SRC_MOVE_BAD
+int bad_f2_runtime_src_move(std::vector<std::unique_ptr<int>>& src) {
+    std::array<std::unique_ptr<int>, 2> dst = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto taken = std::move(dst[0]);
+    std::move(src.begin(), src.end(), dst.begin());
+    return *dst[0];
+}
+#endif
+
+#ifdef TEST_FINDING2_COPY_N_PARTIAL_BAD
+std::size_t bad_f2_copy_n_partial(const std::vector<std::string>& src) {
+    std::array<std::string, 2> dst = {"a", "b"};
+    auto t0 = std::move(dst[0]);
+    auto t1 = std::move(dst[1]);
+    std::copy_n(src.begin(), 1, dst.begin());
+    return dst[0].size() + dst[1].size();
+}
+#endif
+
+int ok_r52_controls() {
+    int acc = 0;
+
+    // Outer container size retained after reverse (shared_ptr fill still sees nonempty vector).
+    auto sp = std::make_shared<std::vector<int>>(1, 42);
+    std::vector<std::shared_ptr<std::vector<int>>> owners(2);
+    std::reverse(owners.begin(), owners.end());
+    std::fill(owners.begin(), owners.end(), sp);
+    auto it = sp->begin();
+    sp.reset();
+    acc += *it;
+
+    // Exact Codex Finding 2 clean control: a[0] is valid after reversing a[0] (moved) & a[1] (valid).
+    std::array<std::unique_ptr<int>, 2> a = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t1 = std::move(a[0]);
+    std::reverse(a.begin(), a.end());
+    acc += *a[0];
+
+    // Exact iter_swap clean control: a[0] is valid after iter_swap(begin, begin+1).
+    std::array<std::unique_ptr<int>, 2> b = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t2 = std::move(b[0]);
+    std::iter_swap(b.begin(), b.begin() + 1);
+    acc += *b[0];
+
+    // Exact swap_ranges clean controls: a[0], a[1], b[1] are valid.
+    std::array<std::unique_ptr<int>, 2> sw1 = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    std::array<std::unique_ptr<int>, 2> sw2 = {std::make_unique<int>(3), std::make_unique<int>(4)};
+    auto t3 = std::move(sw1[0]);
+    std::swap_ranges(sw1.begin(), sw1.end(), sw2.begin());
+    acc += *sw1[0] + *sw1[1] + *sw2[1];
+
+    // Clean container with no moved elements across reverse/sort/iter_swap/swap_ranges.
+    std::array<std::unique_ptr<int>, 2> c1 = {std::make_unique<int>(5), std::make_unique<int>(6)};
+    std::array<std::unique_ptr<int>, 2> c2 = {std::make_unique<int>(7), std::make_unique<int>(8)};
+    std::reverse(c1.begin(), c1.end());
+    std::sort(c1.begin(), c1.end());
+    std::iter_swap(c1.begin(), c1.begin() + 1);
+    std::swap_ranges(c1.begin(), c1.end(), c2.begin());
+    acc += *c1[0] + *c1[1] + *c2[0] + *c2[1];
+
+    // Re-initialization after sort and via std::fill / std::generate / std::copy.
+    std::array<std::unique_ptr<int>, 2> rs = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t4 = std::move(rs[0]);
+    std::sort(rs.begin(), rs.end());
+    rs[1] = std::make_unique<int>(11);
+    acc += *rs[1];
+
+    std::array<std::shared_ptr<int>, 2> f = {std::make_shared<int>(1), std::make_shared<int>(2)};
+    auto t5 = std::move(f[0]);
+    std::fill(f.begin(), f.end(), std::make_shared<int>(12));
+    acc += *f[0] + *f[1];
+
+    std::array<std::unique_ptr<int>, 2> g = {std::make_unique<int>(1), std::make_unique<int>(2)};
+    auto t6 = std::move(g[0]);
+    std::generate(g.begin(), g.end(), [] { return std::make_unique<int>(13); });
+    acc += *g[0] + *g[1];
+
+    std::array<std::shared_ptr<int>, 2> csrc = {std::make_shared<int>(1), std::make_shared<int>(2)};
+    std::array<std::shared_ptr<int>, 2> cdst = {std::make_shared<int>(3), std::make_shared<int>(4)};
+    auto t7 = std::move(cdst[0]);
+    std::copy(csrc.begin(), csrc.end(), cdst.begin());
+    acc += *cdst[0] + *cdst[1];
+
+    // copy_n with constant count 1 proves dst[0] is re-initialized even for unknown-size vector.
+    std::vector<std::string> runtime_src;
+    runtime_src.push_back("ok");
+    std::array<std::string, 2> dst_cn = {"x", "y"};
+    auto t8 = std::move(dst_cn[0]);
+    std::copy_n(runtime_src.begin(), 1, dst_cn.begin());
+    acc += static_cast<int>(dst_cn[0].size());
+
+    return acc;
+}
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <array>\n#include <memory>\n#include <ranges>\n#include <span>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        uam_msg = 'use of object after std::move'
+        cases = [
+            ('-DTEST_CODEX_FINDING1_REVERSE_SIZE_BAD', inv_msg),
+            ('-DTEST_FINDING1_SORT_SIZE_BAD', inv_msg),
+            ('-DTEST_FINDING1_SWAP_RANGES_SIZE_BAD', inv_msg),
+            ('-DTEST_FINDING1_ITER_SWAP_SIZE_BAD', inv_msg),
+            ('-DTEST_FINDING1_FILL_SIZE_BAD', inv_msg),
+            ('-DTEST_CODEX_FINDING2_REVERSE_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_RANGES_REVERSE_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_ITER_SWAP_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_SORT_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_PARTITION_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_SWAP_RANGES_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_RUNTIME_SUBRANGE_REVERSE_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_SPAN_REVERSE_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_MOVE_ALGO_SRC_BAD', uam_msg),
+            ('-DTEST_FINDING2_RUNTIME_SRC_COPY_BAD', uam_msg),
+            ('-DTEST_FINDING2_RUNTIME_SRC_MOVE_BAD', uam_msg),
+            ('-DTEST_FINDING2_COPY_N_PARTIAL_BAD', uam_msg),
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            for define, expected_msg in cases:
+                with self.subTest(stdlib=label, define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(expected_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

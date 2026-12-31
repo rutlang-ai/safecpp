@@ -22566,4 +22566,526 @@ void eh_r60_upcast_dyncast_and_arr_typeid_ok(std::mutex& m, Derived& d) {
 
 }  // namespace r60_signal_handler_rtti_throws
 
+// ===========================================================================
+// Round 61: Resolve std::reference_wrapper and std:: forwarding callable
+//           wrappers in the signal-handler scanner
+// ===========================================================================
+namespace std {
+
+using ::puts;
+
+template <typename F, typename... Bound>
+struct __r61_binder {
+    F fn;
+    template <typename... Args>
+    void operator()(Args&&...) const {}
+};
+
+template <typename F, typename... Bound>
+__r61_binder<F, Bound...> bind(F&& f, Bound&&...) {
+    return {static_cast<F&&>(f)};
+}
+
+template <typename F, typename... Bound>
+__r61_binder<F, Bound...> bind_front(F&& f, Bound&&...) {
+    return {static_cast<F&&>(f)};
+}
+
+template <typename F, typename... Bound>
+__r61_binder<F, Bound...> bind_back(F&& f, Bound&&...) {
+    return {static_cast<F&&>(f)};
+}
+
+template <typename PM>
+struct __r61_mem_fn {
+    PM pm;
+    template <typename Obj, typename... Args>
+    decltype(auto) operator()(Obj&& obj, Args&&... args) const {
+        return invoke(pm, static_cast<Obj&&>(obj), static_cast<Args&&>(args)...);
+    }
+};
+
+template <typename PM>
+__r61_mem_fn<PM> mem_fn(PM pm) noexcept {
+    return {pm};
+}
+
+template <typename F>
+struct __r61_not_fn {
+    F fn;
+    template <typename... Args>
+    bool operator()(Args&&... args) const {
+        return !invoke(fn, static_cast<Args&&>(args)...);
+    }
+};
+
+template <typename F>
+__r61_not_fn<F> not_fn(F&& f) {
+    return {static_cast<F&&>(f)};
+}
+
+template <typename F, typename Tuple>
+void apply(F&&, Tuple&&) {}
+
+}  // namespace std
+
+namespace r61_signal_handler_ref_wrapper {
+
+volatile int g_flag = 0;
+volatile bool g_cond = false;
+std::mutex g_mtx;
+
+struct Big {
+    long long a, b, c, d;
+};
+std::atomic<Big> g_big_atomic;
+std::atomic<int> g_small_atomic;
+
+int safe_puts(const char*) {
+    g_flag = 1;
+    return 0;
+}
+
+int safe_puts2(const char*) {
+    g_flag = 2;
+    return 0;
+}
+
+void safe_helper() {
+    g_flag = 3;
+}
+
+void unsafe_helper() {
+    std::puts("helper");
+}
+
+struct TargetObj {
+    void unsafe_method() { std::puts("method"); }
+    void safe_method() { g_flag = 4; }
+};
+
+struct UnsafeFunctor {
+    void operator()() const { std::puts("functor"); }
+};
+
+struct SafeFunctor {
+    void operator()() const { g_flag = 5; }
+};
+
+struct OverloadedFunctor {
+    void operator()(int) const { g_flag = 6; }
+    void operator()(const char* s) const { std::puts(s); }
+};
+
+void reset_cb(std::reference_wrapper<int(const char*)>&);
+void inspect_cb_const(const std::reference_wrapper<int(const char*)>&);
+
+const auto kConstPrint = std::ref(std::puts);
+const auto kConstSafe = std::ref(safe_puts);
+extern std::reference_wrapper<void()> g_ext_cb;
+std::reference_wrapper<int(const char*)> g_mut_cb = std::ref(std::puts);
+
+void deep_helper_2() {
+    auto lam = []() { std::puts("deep"); };
+    auto rlam = std::ref(lam);
+    rlam();
+}
+
+void deep_helper_1() {
+    auto r = std::ref(deep_helper_2);
+    r();
+}
+
+struct DefaultInitBad {
+    int v = std::ref(std::puts)("default_init");
+};
+
+void default_arg_bad(int = std::ref(std::puts)("default_arg")) {}
+
+// Exact Codex reproducer.
+SAFECPP_SIGNAL_HANDLER void sig_r61_codex_repro_bad(int) {
+    auto print = std::ref(std::puts);
+    print("unsafe"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+// Registered via std::signal().
+void sig_r61_registered_handler_bad(int) {
+    auto print = std::ref(std::puts);
+    print("registered"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+void register_r61_handler() {
+    (void)signal(2, sig_r61_registered_handler_bad);
+}
+
+// Template signal handlers: dependent uninstantiated (no crash) + instantiated (caught).
+template <typename F>
+SAFECPP_SIGNAL_HANDLER void sig_r61_dependent_uninstantiated_ok(int) {
+    auto r = std::ref(F{});
+    r();
+}
+
+template <auto& Fn>
+void r61_template_nttp_invoke_helper() {
+    auto r = std::ref(Fn);
+    r("tpl");
+}
+
+template <typename Fn>
+void r61_template_param_invoke_helper(Fn& fn) {
+    auto r = std::ref(fn);
+    r("tpl");
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r61_template_instantiated_bad(int) {
+    r61_template_nttp_invoke_helper<std::puts>(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r61_template_instantiated_ok(int) {
+    r61_template_nttp_invoke_helper<safe_puts>();
+    r61_template_param_invoke_helper(safe_puts);
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r61_ref_wrapper_bad(
+    int,
+    std::reference_wrapper<UnsafeFunctor> param_uf) {
+    // Direct invocation, explicit operator(), arrow operator(), temporary wrappers,
+    // cref, explicit ctor, CTAD, nested ref/cref, .get(), and operator T&().
+    auto print = std::ref(std::puts);
+    print("a"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    print.operator()("b"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (&print)->operator()("c"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ref(std::puts)("d"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cref(std::puts)("e"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::reference_wrapper<int(const char*)> rprint(std::puts);
+    rprint("f"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::reference_wrapper rprint2(std::puts);
+    rprint2("g"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::reference_wrapper<int(const char*)>{std::puts}("h"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::ref(std::ref(std::puts))("i"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cref(std::ref(std::puts))("j"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    print.get()("k"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    static_cast<int (&)(const char*)>(print)("l"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    int (&fn_ref)(const char*) = print;
+    fn_ref("m"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // std::invoke / std::invoke_r / std::apply
+    std::invoke(print, "n"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(std::ref(std::puts), "o"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke_r<int>(print, "p"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)std::invoke_r<int>(std::ref(std::puts), "q"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(&decltype(print)::operator()<const char (&)[2]>, print, "r"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::apply(print, std::tuple<const char*>{"s"}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::apply(std::ref(std::puts), std::tuple<const char*>{"t"}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::apply(std::puts, std::tuple<const char*>{"u"}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Copy, move, re-wrap, and reference alias
+    auto p_copy = print;
+    p_copy("v"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto p_move = std::move(p_copy);
+    p_move("w"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto p_rewrap = std::ref(print);
+    p_rewrap("x"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto p_crew = std::cref(print);
+    p_crew("y"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto& p_alias = print;
+    p_alias("z"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    const auto& p_calias = print;
+    p_calias("aa"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Reassignment to unsafe: direct, explicit op=, arrow op=, alias, conditional,
+    // loop back-edge, swap, copy independence, inline assign, const-ref pass.
+    auto p1 = std::ref(safe_puts);
+    p1 = std::ref(std::puts);
+    p1("r1"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p2 = std::ref(safe_puts);
+    p2.operator=(std::ref(std::puts));
+    p2("r2"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p2b = std::ref(safe_puts);
+    (&p2b)->operator=(std::ref(std::puts));
+    p2b("r2b"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p3 = std::ref(safe_puts);
+    auto& r3 = p3;
+    r3 = std::ref(std::puts);
+    p3("r3"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p4 = std::ref(safe_puts);
+    if (g_cond) {
+        p4 = std::ref(std::puts);
+    }
+    p4("r4"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p5 = std::ref(std::puts);
+    if (g_cond) {
+        p5 = std::ref(safe_puts);
+    }
+    p5("r5"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p6 = std::ref(safe_puts);
+    for (int i = 0; i < 2; ++i) {
+        p6("r6"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+        p6 = std::ref(std::puts);
+    }
+
+    auto p7a = std::ref(safe_puts);
+    auto p7b = std::ref(std::puts);
+    std::swap(p7a, p7b);
+    p7a("r7a"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    p7b("r7b_ok");
+
+    auto p8 = std::ref(std::puts);
+    auto p8_copy = p8;
+    p8 = std::ref(safe_puts);
+    p8("r8_ok");
+    p8_copy("r8_bad"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p9 = std::ref(safe_puts);
+    (p9 = std::ref(std::puts))("r9"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto p10 = std::ref(std::puts);
+    inspect_cb_const(p10);
+    p10("r10"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Transitive user helpers, lambdas, generic lambdas, functors, overloaded functors,
+    // and reference_wrapper<UnsafeFunctor> parameter.
+    auto rh = std::ref(unsafe_helper);
+    rh(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    deep_helper_1(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto lam = []() { std::puts("lam"); };
+    auto rlam = std::ref(lam);
+    rlam(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cref(lam)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(rlam); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto glam = [](auto x) {
+        if constexpr (sizeof(x) > 1) {
+            std::puts("big");
+        }
+    };
+    auto rglam = std::ref(glam);
+    rglam(char{'a'});
+    rglam(int{1}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    UnsafeFunctor uf;
+    auto ruf = std::ref(uf);
+    ruf(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::cref(uf)(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    OverloadedFunctor of;
+    auto rof = std::ref(of);
+    rof(1);
+    rof("bad"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    param_uf(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(param_uf); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Pointer-to-member-function and function pointer wrapped in std::ref.
+    TargetObj obj;
+    auto pmf = &TargetObj::unsafe_method;
+    auto rpmf = std::ref(pmf);
+    rpmf(obj); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    rpmf(&obj); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    rpmf(std::ref(obj)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(rpmf, obj); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto pmf2 = &TargetObj::safe_method;
+    auto rpmf2 = std::ref(pmf2);
+    pmf2 = &TargetObj::unsafe_method;
+    rpmf2(obj); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto fp = &safe_puts;
+    auto rfp = std::ref(fp);
+    rfp.get() = &std::puts;
+    rfp("fp"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto aload = &std::atomic<Big>::load;
+    auto raload = std::ref(aload);
+    (void)raload(g_big_atomic, std::memory_order_relaxed); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Const global reference_wrapper
+    kConstPrint("gc"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Standard forwarding wrappers: bind, bind_front, bind_back, mem_fn, not_fn
+    auto b1 = std::bind(std::puts, "b1");
+    b1(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto rb1 = std::ref(b1);
+    rb1(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::invoke(b1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto fp_snap = &std::puts;
+    auto b_snap = std::bind(fp_snap, "snap");
+    fp_snap = &safe_puts;
+    b_snap(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto bf = std::bind_front(print, "bf");
+    bf(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    std::apply(bf, std::tuple<>{}); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto bb = std::bind_back(std::puts);
+    bb("bb"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto mf = std::mem_fn(&TargetObj::unsafe_method);
+    mf(obj); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    auto nf = std::not_fn(std::puts);
+    (void)nf("nf"); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Default member initializer and default argument using std::ref(std::puts)
+    DefaultInitBad dib{}; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dib;
+    default_arg_bad(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r61_ref_wrapper_mutex_pmf_bad(int) {
+    auto mlock = &std::mutex::lock;
+    auto rml = std::ref(mlock);
+    rml(g_mtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_r61_ref_wrapper_ok(
+    int,
+    std::reference_wrapper<void()> param_cb) {
+    // Safe function, helper, lambda, functor targets
+    auto safe = std::ref(safe_helper);
+    safe();
+    safe.operator()();
+    (&safe)->operator()();
+    std::invoke(safe);
+    std::apply(safe, std::tuple<>{});
+    std::ref(safe_helper)();
+    std::cref(safe_puts)("ok");
+    kConstSafe("ok");
+
+    auto slam = []() { g_flag = 10; };
+    auto rslam = std::ref(slam);
+    rslam();
+    std::cref(slam)();
+    std::invoke(rslam);
+
+    SafeFunctor sf;
+    auto rsf = std::ref(sf);
+    rsf();
+
+    // Non-invoking reference_wrapper operations and uninvoked wrappers
+    int x = 0;
+    auto rx = std::ref(x);
+    (void)rx.get();
+    auto unused_print = std::ref(std::puts);
+    (void)unused_print.get();
+    auto unused_bind = std::bind(std::puts, "never");
+    (void)unused_bind;
+    auto unused_mf = std::mem_fn(&TargetObj::unsafe_method);
+    (void)unused_mf;
+    auto unused_nf = std::not_fn(std::puts);
+    (void)unused_nf;
+
+    // Reassigned from unsafe to safe before invoking
+    auto p1 = std::ref(std::puts);
+    p1 = std::ref(safe_puts);
+    p1("ok");
+
+    auto p2 = std::ref(std::puts);
+    p2.operator=(std::ref(safe_puts));
+    p2("ok");
+
+    auto p2b = std::ref(std::puts);
+    (&p2b)->operator=(std::ref(safe_puts));
+    p2b("ok");
+
+    auto p3 = std::ref(std::puts);
+    if (g_cond) {
+        p3 = std::ref(safe_puts);
+    } else {
+        p3 = std::ref(safe_puts2);
+    }
+    p3("ok");
+
+    auto p4 = std::ref(std::puts);
+    auto& r4 = p4;
+    r4 = std::ref(safe_puts);
+    p4("ok");
+    r4("ok");
+
+    auto p5 = std::ref(std::puts);
+    (p5 = std::ref(safe_puts))("ok");
+
+    auto p6 = std::ref(std::puts);
+    reset_cb(p6);
+    p6("ok");
+
+    auto p7 = std::ref(std::puts);
+    auto* ptr7 = &p7;
+    *ptr7 = std::ref(safe_puts);
+    p7("ok");
+
+    // std::ref(fp_var) / std::ref(pmf_var) tracks underlying variable reassignment to safe
+    auto fp = &std::puts;
+    auto rfp = std::ref(fp);
+    fp = &safe_puts;
+    rfp("ok");
+
+    auto fp2 = &std::puts;
+    auto b_ref = std::bind(std::ref(fp2), "ok");
+    fp2 = &safe_puts;
+    b_ref();
+
+    auto fp3 = &std::puts;
+    auto rfp3 = std::ref(fp3);
+    rfp3.get() = &safe_puts;
+    rfp3("ok");
+
+    TargetObj obj;
+    auto pmf = &TargetObj::unsafe_method;
+    auto rpmf = std::ref(pmf);
+    pmf = &TargetObj::safe_method;
+    rpmf(obj);
+
+    // Lock-free atomic PMF via std::ref and std::bind
+    auto small_load = &std::atomic<int>::load;
+    auto rsmall = std::ref(small_load);
+    (void)rsmall(g_small_atomic, std::memory_order_relaxed);
+    auto bsmall = std::bind(&std::atomic<int>::load, &g_small_atomic, std::memory_order_relaxed);
+    bsmall();
+
+    // Safe bind / bind_front / bind_back / mem_fn / not_fn
+    auto sb = std::bind(safe_puts, "ok");
+    sb();
+    auto sbf = std::bind_front(safe_puts, "ok");
+    sbf();
+    auto sbb = std::bind_back(safe_puts);
+    sbb("ok");
+    auto smf = std::mem_fn(&TargetObj::safe_method);
+    smf(obj);
+    auto snf = std::not_fn(safe_puts);
+    (void)snf("ok");
+
+    // Unknown external, mutable global, and parameter reference_wrappers
+    g_ext_cb();
+    g_mut_cb("ok");
+    param_cb();
+
+    // Unevaluated and discarded constexpr branches
+    (void)sizeof(unused_print("uneval"));
+    using Ret = decltype(unused_print("uneval"));
+    (void)sizeof(Ret);
+    if constexpr (false) {
+        unused_print("discarded");
+    }
+    constexpr bool kUseSafe = true;
+    (kUseSafe ? std::ref(safe_puts) : std::ref(std::puts))("ok");
+}
+
+// Non-signal handlers are unaffected.
+void non_signal_handler_r61_ok() {
+    auto print = std::ref(std::puts);
+    print("ok outside signal handler");
+    std::bind(std::puts, "ok")();
+}
+
+}  // namespace r61_signal_handler_ref_wrapper
+
 #pragma clang diagnostic pop

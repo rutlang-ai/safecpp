@@ -14362,6 +14362,1134 @@ RValueParamEffect analyze_rvalue_param_effect(
 }
 
 // ---------------------------------------------------------------------------
+// Signal-handler callable-wrapper resolution & flow-sensitive local tracker
+// ---------------------------------------------------------------------------
+
+struct SignalCallableValue {
+    static constexpr unsigned kMaxEntries = 16;
+    llvm::SmallVector<const FunctionDecl*, 2> fns;
+    llvm::SmallVector<const CXXRecordDecl*, 2> records;
+    llvm::SmallVector<const VarDecl*, 2> var_refs;
+
+    bool empty() const { return fns.empty() && records.empty() && var_refs.empty(); }
+
+    void add_fn(const FunctionDecl* fn) {
+        if (!fn || fns.size() >= kMaxEntries) return;
+        if (const auto* md = dyn_cast<CXXMethodDecl>(fn)) {
+            if (const CXXRecordDecl* rd = md->getParent(); rd && rd->isLambda()) {
+                if (const CXXMethodDecl* call_op = rd->getLambdaCallOperator()) {
+                    fn = call_op;
+                }
+            }
+        }
+        const FunctionDecl* target =
+            fn->getDefinition() ? fn->getDefinition() : fn->getCanonicalDecl();
+        if (std::find(fns.begin(), fns.end(), target) == fns.end()) {
+            fns.push_back(target);
+        }
+    }
+
+    void add_record(const CXXRecordDecl* rd) {
+        if (!rd || records.size() >= kMaxEntries) return;
+        if (is_within_std_namespace(rd->getDeclContext())) return;
+        const CXXRecordDecl* canon = rd->getCanonicalDecl();
+        if (std::find(records.begin(), records.end(), canon) == records.end()) {
+            records.push_back(canon);
+        }
+    }
+
+    void add_var_ref(const VarDecl* vd) {
+        if (!vd || var_refs.size() >= kMaxEntries) return;
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (std::find(var_refs.begin(), var_refs.end(), canon) == var_refs.end()) {
+            var_refs.push_back(canon);
+        }
+    }
+
+    bool merge_from(const SignalCallableValue& other) {
+        const size_t old_sz = fns.size() + records.size() + var_refs.size();
+        for (const FunctionDecl* fn : other.fns) add_fn(fn);
+        for (const CXXRecordDecl* rd : other.records) add_record(rd);
+        for (const VarDecl* vd : other.var_refs) add_var_ref(vd);
+        return (fns.size() + records.size() + var_refs.size()) != old_sz;
+    }
+};
+
+struct SignalResolvedTargets {
+    llvm::SmallVector<const FunctionDecl*, 2> fns;
+    llvm::SmallVector<const CXXRecordDecl*, 2> records;
+
+    bool empty() const { return fns.empty() && records.empty(); }
+
+    void add_fn(const FunctionDecl* fn) {
+        if (!fn || fns.size() >= SignalCallableValue::kMaxEntries) return;
+        const FunctionDecl* target =
+            fn->getDefinition() ? fn->getDefinition() : fn->getCanonicalDecl();
+        if (std::find(fns.begin(), fns.end(), target) == fns.end()) {
+            fns.push_back(target);
+        }
+    }
+
+    void add_record(const CXXRecordDecl* rd) {
+        if (!rd || records.size() >= SignalCallableValue::kMaxEntries) return;
+        if (is_within_std_namespace(rd->getDeclContext())) return;
+        const CXXRecordDecl* canon = rd->getCanonicalDecl();
+        if (std::find(records.begin(), records.end(), canon) == records.end()) {
+            records.push_back(canon);
+        }
+    }
+
+    void merge_from(const SignalResolvedTargets& other) {
+        for (const FunctionDecl* fn : other.fns) add_fn(fn);
+        for (const CXXRecordDecl* rd : other.records) add_record(rd);
+    }
+};
+
+struct SignalCallableState {
+    llvm::DenseMap<const VarDecl*, SignalCallableValue> vars;
+    llvm::DenseMap<const VarDecl*, const VarDecl*> ref_aliases;
+    llvm::DenseSet<const VarDecl*> escaped;
+
+    bool join_from(const SignalCallableState& other) {
+        bool changed = false;
+        for (const auto& kv : other.vars) {
+            if (kv.second.empty()) continue;
+            auto it = vars.find(kv.first);
+            if (it == vars.end()) {
+                vars.try_emplace(kv.first, kv.second);
+                changed = true;
+            } else {
+                changed |= it->second.merge_from(kv.second);
+            }
+        }
+        for (const auto& kv : other.ref_aliases) {
+            if (ref_aliases.try_emplace(kv.first, kv.second).second) {
+                changed = true;
+            }
+        }
+        for (const VarDecl* vd : other.escaped) {
+            if (escaped.insert(vd).second) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+};
+
+bool is_std_forwarding_cast_call(const Expr* e, const Expr*& inner_arg) {
+    const auto* call = dyn_cast_or_null<CallExpr>(strip_wrappers(e));
+    if (!call || call->getNumArgs() != 1) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier() || !is_in_std_namespace(fn->getDeclContext())) {
+        return false;
+    }
+    const llvm::StringRef name = fn->getName();
+    if (name == "move" || name == "forward" || name == "as_const") {
+        inner_arg = call->getArg(0);
+        return true;
+    }
+    return false;
+}
+
+bool is_std_reference_wrapper_unwrap_call(const Expr* e, const Expr*& recv) {
+    const auto* mce = dyn_cast_or_null<CXXMemberCallExpr>(strip_wrappers(e));
+    if (!mce) return false;
+    const CXXMethodDecl* md = mce->getMethodDecl();
+    if (!md || !is_std_record_named(md->getParent(), "reference_wrapper")) {
+        return false;
+    }
+    if ((md->getIdentifier() && md->getName() == "get" && mce->getNumArgs() == 0) ||
+        isa<CXXConversionDecl>(md)) {
+        recv = mce->getImplicitObjectArgument();
+        return recv != nullptr;
+    }
+    return false;
+}
+
+bool is_std_callable_wrapper_factory_call(const Expr* e,
+                                          const Expr*& target_arg,
+                                          const FunctionDecl*& nttp_target,
+                                          bool& is_ref_wrapper) {
+    target_arg = nullptr;
+    nttp_target = nullptr;
+    is_ref_wrapper = false;
+    const auto* call = dyn_cast_or_null<CallExpr>(strip_wrappers(e));
+    if (!call) return false;
+    const FunctionDecl* fn = call->getDirectCallee();
+    if (!fn || !fn->getIdentifier() || !is_in_std_namespace(fn->getDeclContext())) {
+        return false;
+    }
+    const llvm::StringRef name = fn->getName();
+    if (name == "ref" || name == "cref") {
+        if (call->getNumArgs() == 1) {
+            target_arg = call->getArg(0);
+            is_ref_wrapper = true;
+            return true;
+        }
+        return false;
+    }
+    if (name == "bind" || name == "bind_front" || name == "bind_back" || name == "mem_fn" ||
+        name == "not_fn") {
+        if (name != "bind" && name != "mem_fn") {
+            if (const TemplateArgumentList* tal = fn->getTemplateSpecializationArgs();
+                tal && tal->size() >= 1 &&
+                tal->get(0).getKind() == TemplateArgument::Declaration) {
+                if (const auto* f = dyn_cast_or_null<FunctionDecl>(tal->get(0).getAsDecl())) {
+                    nttp_target = f;
+                    return true;
+                }
+            }
+        }
+        if (call->getNumArgs() >= 1) {
+            target_arg = call->getArg(0);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_trackable_signal_callable_var(const VarDecl* vd) {
+    if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd) || vd->isStaticLocal() ||
+        vd->isInvalidDecl()) {
+        return false;
+    }
+    const QualType ty = vd->getType();
+    if (ty.isNull() || ty->isDependentType() || ty.isVolatileQualified()) return false;
+    const QualType non_ref = ty.getNonReferenceType();
+    if (non_ref.isNull() || non_ref->isDependentType() || non_ref.isVolatileQualified()) {
+        return false;
+    }
+    if (non_ref->isFunctionPointerType() || non_ref->isMemberFunctionPointerType()) {
+        return true;
+    }
+    if (ty->isReferenceType() && non_ref->isFunctionType()) {
+        return true;
+    }
+    if (get_std_template_first_type_arg(non_ref, "reference_wrapper").has_value()) {
+        return true;
+    }
+    if (const CXXRecordDecl* rd = non_ref->getAsCXXRecordDecl()) {
+        if (is_within_std_namespace(rd->getDeclContext())) {
+            return true;
+        }
+        if (ty->isReferenceType()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_static_callable_record_from_type(QualType ty, SignalCallableValue& out) {
+    if (ty.isNull() || ty->isDependentType()) return;
+    ty = ty.getNonReferenceType();
+    if (auto wrapped = get_std_template_first_type_arg(ty, "reference_wrapper")) {
+        ty = wrapped->getNonReferenceType();
+    }
+    if (ty.isNull() || ty->isDependentType()) return;
+    if (const CXXRecordDecl* rd = ty->getAsCXXRecordDecl()) {
+        out.add_record(rd);
+    }
+}
+
+void add_static_callable_record_from_type(QualType ty, SignalResolvedTargets& out) {
+    if (ty.isNull() || ty->isDependentType()) return;
+    ty = ty.getNonReferenceType();
+    if (auto wrapped = get_std_template_first_type_arg(ty, "reference_wrapper")) {
+        ty = wrapped->getNonReferenceType();
+    }
+    if (ty.isNull() || ty->isDependentType()) return;
+    if (const CXXRecordDecl* rd = ty->getAsCXXRecordDecl()) {
+        out.add_record(rd);
+    }
+}
+
+const VarDecl* resolve_signal_local_lvalue(
+    const Expr* e,
+    const SignalCallableState* state,
+    const llvm::DenseSet<const VarDecl*>* tracked_locals,
+    unsigned depth = 0) {
+    if (!e || depth > 16) return nullptr;
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e) return nullptr;
+        const Expr* fwd_arg = nullptr;
+        if (is_std_forwarding_cast_call(e, fwd_arg) && fwd_arg) {
+            e = fwd_arg;
+            continue;
+        }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(e);
+            ece && (ece->getCastKind() == CK_NoOp || ece->getCastKind() == CK_LValueBitCast)) {
+            e = ece->getSubExpr();
+            continue;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+            e = bo->getRHS();
+            continue;
+        }
+        break;
+    }
+    if (!e) return nullptr;
+
+    const Expr* rw_recv = nullptr;
+    if (state && is_std_reference_wrapper_unwrap_call(e, rw_recv) && rw_recv) {
+        const VarDecl* rw_vd =
+            resolve_signal_local_lvalue(rw_recv, state, tracked_locals, depth + 1);
+        if (rw_vd) {
+            auto it = state->vars.find(rw_vd);
+            if (it != state->vars.end() && it->second.fns.empty() && it->second.records.empty() &&
+                it->second.var_refs.size() == 1) {
+                return it->second.var_refs[0];
+            }
+        }
+        return nullptr;
+    }
+
+    const auto* dre = dyn_cast<DeclRefExpr>(e);
+    if (!dre) return nullptr;
+    const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+    if (!vd) return nullptr;
+    const VarDecl* canon = vd->getCanonicalDecl();
+    if (state) {
+        if (auto it = state->ref_aliases.find(canon); it != state->ref_aliases.end()) {
+            return it->second;
+        }
+    }
+    if (tracked_locals && tracked_locals->count(canon)) {
+        return canon;
+    }
+    return nullptr;
+}
+
+void eval_signal_callable_expr(const ASTContext& ctx,
+                               const Expr* e,
+                               const SignalCallableState* state,
+                               const llvm::DenseSet<const VarDecl*>* tracked_locals,
+                               SignalCallableValue& out,
+                               llvm::SmallPtrSetImpl<const VarDecl*>& visited_vars,
+                               unsigned depth,
+                               bool as_ref_target) {
+    if (!e || depth > 16 || e->isTypeDependent() || e->isValueDependent() || e->containsErrors()) {
+        return;
+    }
+
+    while (e) {
+        e = strip_wrappers(e);
+        if (!e || e->isTypeDependent() || e->isValueDependent() || e->containsErrors()) return;
+        if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+            continue;
+        }
+        if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = snttp->getReplacement();
+            continue;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(e)) {
+            e = dae->getExpr();
+            continue;
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(e)) {
+            e = die->getExpr();
+            continue;
+        }
+        if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+            if (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref ||
+                uo->getOpcode() == UO_Plus) {
+                e = uo->getSubExpr();
+                continue;
+            }
+        }
+        if (const auto* ece = dyn_cast<ExplicitCastExpr>(e)) {
+            e = ece->getSubExpr();
+            continue;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+            if (bo->getOpcode() == BO_Comma || bo->getOpcode() == BO_PtrMemD ||
+                bo->getOpcode() == BO_PtrMemI || bo->getOpcode() == BO_Assign) {
+                e = bo->getRHS();
+                continue;
+            }
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(e); ile && ile->getNumInits() == 1) {
+            e = ile->getInit(0);
+            continue;
+        }
+        const Expr* fwd_arg = nullptr;
+        if (is_std_forwarding_cast_call(e, fwd_arg) && fwd_arg) {
+            e = fwd_arg;
+            continue;
+        }
+        const Expr* rw_recv = nullptr;
+        if (is_std_reference_wrapper_unwrap_call(e, rw_recv) && rw_recv) {
+            e = rw_recv;
+            as_ref_target = false;
+            continue;
+        }
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+            assign.call && assign.rhs && assign.lhs_record &&
+            is_within_std_namespace(assign.lhs_record->getDeclContext())) {
+            e = assign.rhs;
+            continue;
+        }
+        break;
+    }
+    if (!e || e->isTypeDependent() || e->isValueDependent() || e->containsErrors()) return;
+
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        const Expr* cond = co->getCond();
+        bool cond_val = false;
+        if (cond && !cond->isTypeDependent() && !cond->isValueDependent() &&
+            !cond->HasSideEffects(ctx) && cond->EvaluateAsBooleanCondition(cond_val, ctx)) {
+            eval_signal_callable_expr(ctx, cond_val ? co->getTrueExpr() : co->getFalseExpr(), state,
+                                      tracked_locals, out, visited_vars, depth + 1, as_ref_target);
+            return;
+        }
+        eval_signal_callable_expr(ctx, co->getTrueExpr(), state, tracked_locals, out, visited_vars,
+                                  depth + 1, as_ref_target);
+        eval_signal_callable_expr(ctx, co->getFalseExpr(), state, tracked_locals, out, visited_vars,
+                                  depth + 1, as_ref_target);
+        return;
+    }
+    if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
+        eval_signal_callable_expr(ctx, bco->getCommon(), state, tracked_locals, out, visited_vars,
+                                  depth + 1, as_ref_target);
+        eval_signal_callable_expr(ctx, bco->getFalseExpr(), state, tracked_locals, out,
+                                  visited_vars, depth + 1, as_ref_target);
+        return;
+    }
+
+    const Expr* factory_arg = nullptr;
+    const FunctionDecl* nttp_target = nullptr;
+    bool is_ref_factory = false;
+    if (is_std_callable_wrapper_factory_call(e, factory_arg, nttp_target, is_ref_factory)) {
+        if (nttp_target) {
+            out.add_fn(nttp_target);
+            return;
+        }
+        if (factory_arg) {
+            const bool arg_is_rw =
+                !factory_arg->isTypeDependent() &&
+                get_std_template_first_type_arg(factory_arg->getType().getNonReferenceType(),
+                                                "reference_wrapper")
+                    .has_value();
+            const bool next_as_ref = is_ref_factory && !arg_is_rw;
+            eval_signal_callable_expr(ctx, factory_arg, state, tracked_locals, out, visited_vars,
+                                      depth + 1, next_as_ref);
+        }
+        return;
+    }
+
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && ctor->getNumArgs() >= 1) {
+            if (is_std_record_named(cd->getParent(), "reference_wrapper")) {
+                const Expr* arg0 = ctor->getArg(0);
+                if (arg0 && !arg0->isTypeDependent()) {
+                    const bool arg_is_rw =
+                        get_std_template_first_type_arg(arg0->getType().getNonReferenceType(),
+                                                        "reference_wrapper")
+                            .has_value();
+                    eval_signal_callable_expr(ctx, arg0, state, tracked_locals, out, visited_vars,
+                                              depth + 1, /*as_ref_target=*/!arg_is_rw);
+                }
+                return;
+            }
+            if (cd->isCopyOrMoveConstructor() &&
+                is_within_std_namespace(cd->getParent()->getDeclContext())) {
+                eval_signal_callable_expr(ctx, ctor->getArg(0), state, tracked_locals, out,
+                                          visited_vars, depth + 1, /*as_ref_target=*/false);
+                return;
+            }
+        }
+    }
+
+    auto follow_const_var = [&](const VarDecl* vd) -> bool {
+        if (!vd || isa<ParmVarDecl>(vd)) return false;
+        const QualType vty = vd->getType();
+        if (vty.isNull() || vty->isDependentType() || vty.isVolatileQualified()) return false;
+        const QualType non_ref = vty.getNonReferenceType();
+        if (non_ref.isNull() || non_ref->isDependentType() || non_ref.isVolatileQualified()) {
+            return false;
+        }
+        const bool is_const_var = vd->isConstexpr() || vty.isConstQualified();
+        const bool is_const_or_fn_ref =
+            vty->isReferenceType() && (non_ref.isConstQualified() || non_ref->isFunctionType());
+        if (!is_const_var && !is_const_or_fn_ref) return false;
+        const Expr* init = vd->getAnyInitializer();
+        if (!init) return false;
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (!visited_vars.insert(canon).second) return true;
+        eval_signal_callable_expr(ctx, init, state, tracked_locals, out, visited_vars, depth + 1,
+                                  /*as_ref_target=*/false);
+        visited_vars.erase(canon);
+        return true;
+    };
+
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                eval_signal_callable_expr(ctx, binding, state, tracked_locals, out, visited_vars,
+                                          depth + 1, as_ref_target);
+            }
+            return;
+        }
+        if (const auto* fn = dyn_cast<FunctionDecl>(dre->getDecl())) {
+            out.add_fn(fn);
+            return;
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (state && tracked_locals && tracked_locals->count(canon)) {
+                if (vd->getType()->isReferenceType()) {
+                    if (auto it = state->ref_aliases.find(canon); it != state->ref_aliases.end()) {
+                        const VarDecl* aliased = it->second;
+                        if (as_ref_target) {
+                            out.add_var_ref(aliased);
+                            return;
+                        }
+                        if (auto vit = state->vars.find(aliased); vit != state->vars.end()) {
+                            out.merge_from(vit->second);
+                        }
+                        add_static_callable_record_from_type(aliased->getType(), out);
+                        return;
+                    }
+                    if (auto vit = state->vars.find(canon); vit != state->vars.end()) {
+                        out.merge_from(vit->second);
+                    }
+                    add_static_callable_record_from_type(vd->getType(), out);
+                    return;
+                }
+                if (as_ref_target) {
+                    out.add_var_ref(canon);
+                    return;
+                }
+                if (auto vit = state->vars.find(canon); vit != state->vars.end()) {
+                    out.merge_from(vit->second);
+                }
+                add_static_callable_record_from_type(vd->getType(), out);
+                return;
+            }
+            if (follow_const_var(vd)) {
+                if (out.empty()) {
+                    add_static_callable_record_from_type(e->getType(), out);
+                }
+                return;
+            }
+            add_static_callable_record_from_type(e->getType(), out);
+            return;
+        }
+    } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
+            if (follow_const_var(vd)) {
+                if (out.empty()) {
+                    add_static_callable_record_from_type(e->getType(), out);
+                }
+                return;
+            }
+        }
+    } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        if (const auto* conv = dyn_cast_or_null<CXXConversionDecl>(mce->getMethodDecl())) {
+            if (const CXXRecordDecl* rd = conv->getParent(); rd && rd->isLambda()) {
+                out.add_fn(rd->getLambdaCallOperator());
+                return;
+            }
+        }
+    } else if (const auto* le = dyn_cast<LambdaExpr>(e)) {
+        out.add_record(le->getLambdaClass());
+        return;
+    }
+
+    // Fallback: evaluate constant expressions (e.g. constexpr helpers or tables)
+    // that resolve to a function pointer or member function pointer.
+    Expr::EvalResult eval;
+    if (e->EvaluateAsRValue(eval, ctx) && !eval.HasSideEffects) {
+        if (eval.Val.isLValue() && eval.Val.getLValueOffset().isZero()) {
+            if (const auto* base = eval.Val.getLValueBase().dyn_cast<const ValueDecl*>()) {
+                if (const auto* fn = dyn_cast<FunctionDecl>(base)) {
+                    out.add_fn(fn);
+                }
+            }
+        } else if (eval.Val.isMemberPointer()) {
+            if (const auto* fn =
+                    dyn_cast_or_null<FunctionDecl>(eval.Val.getMemberPointerDecl())) {
+                out.add_fn(fn);
+            }
+        }
+    }
+    if (out.empty()) {
+        add_static_callable_record_from_type(e->getType(), out);
+    }
+}
+
+void materialize_signal_callable_targets_impl(
+    const SignalCallableValue& val,
+    const SignalCallableState* state,
+    SignalResolvedTargets& out,
+    llvm::SmallPtrSetImpl<const VarDecl*>& visited_vars) {
+    for (const FunctionDecl* fn : val.fns) out.add_fn(fn);
+    for (const CXXRecordDecl* rd : val.records) out.add_record(rd);
+    for (const VarDecl* vd : val.var_refs) {
+        if (!vd || !visited_vars.insert(vd).second) continue;
+        if (state) {
+            if (auto it = state->vars.find(vd); it != state->vars.end()) {
+                materialize_signal_callable_targets_impl(it->second, state, out, visited_vars);
+            }
+        }
+        add_static_callable_record_from_type(vd->getType(), out);
+    }
+}
+
+void materialize_signal_callable_targets(const SignalCallableValue& val,
+                                         const SignalCallableState* state,
+                                         SignalResolvedTargets& out) {
+    llvm::SmallPtrSet<const VarDecl*, 8> visited_vars;
+    materialize_signal_callable_targets_impl(val, state, out, visited_vars);
+}
+
+using SignalCallableCallMap = llvm::DenseMap<const CallExpr*, SignalResolvedTargets>;
+
+bool is_std_wrapper_call_op(const FunctionDecl* fn) {
+    const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
+    return md && md->getOverloadedOperator() == OO_Call && md->getParent() &&
+           is_within_std_namespace(md->getParent()->getDeclContext());
+}
+
+const Expr* get_std_wrapper_call_receiver(const CallExpr* call) {
+    if (!call) return nullptr;
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+        return mce->getImplicitObjectArgument();
+    }
+    if (isa<CXXOperatorCallExpr>(call) && call->getNumArgs() >= 1) {
+        return call->getArg(0);
+    }
+    return nullptr;
+}
+
+void record_signal_call_targets(const ASTContext& ctx,
+                                const CallExpr* call,
+                                const SignalCallableState* state,
+                                const llvm::DenseSet<const VarDecl*>* tracked_locals,
+                                SignalCallableCallMap& out_map) {
+    if (!call) return;
+    const FunctionDecl* callee = call->getDirectCallee();
+    const Expr* target_expr = nullptr;
+    bool is_std_invoke_like = false;
+    if (!callee) {
+        target_expr = call->getCallee();
+    } else if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext()) &&
+               ((callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                call->getNumArgs() >= 1)) {
+        target_expr = call->getArg(0);
+        is_std_invoke_like = true;
+    } else if (callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext()) &&
+               callee->getName() == "apply" && call->getNumArgs() >= 2) {
+        target_expr = call->getArg(0);
+    } else if (is_std_wrapper_call_op(callee)) {
+        target_expr = get_std_wrapper_call_receiver(call);
+    }
+    if (!target_expr) return;
+
+    SignalCallableValue val;
+    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+    eval_signal_callable_expr(ctx, target_expr, state, tracked_locals, val, visited, /*depth=*/0,
+                              /*as_ref_target=*/false);
+    SignalResolvedTargets resolved;
+    materialize_signal_callable_targets(val, state, resolved);
+
+    // Handle `std::invoke(&wrapper::operator(), wrapper_obj, args...)`.
+    if (is_std_invoke_like && call->getNumArgs() >= 2) {
+        bool invokes_wrapper_op = false;
+        for (const FunctionDecl* fn : resolved.fns) {
+            if (is_std_wrapper_call_op(fn)) {
+                invokes_wrapper_op = true;
+                break;
+            }
+        }
+        if (invokes_wrapper_op) {
+            SignalCallableValue recv_val;
+            visited.clear();
+            eval_signal_callable_expr(ctx, call->getArg(1), state, tracked_locals, recv_val,
+                                      visited, /*depth=*/0, /*as_ref_target=*/false);
+            materialize_signal_callable_targets(recv_val, state, resolved);
+        }
+    }
+
+    auto [it, inserted] = out_map.try_emplace(call, std::move(resolved));
+    if (!inserted) {
+        it->second.merge_from(resolved);
+    }
+}
+
+void invalidate_signal_escaped_vars(SignalCallableState& state) {
+    for (const VarDecl* vd : state.escaped) {
+        state.vars.erase(vd);
+    }
+}
+
+void invalidate_signal_arg_if_mutable_ref(
+    const Expr* arg,
+    SignalCallableState& state,
+    const llvm::DenseSet<const VarDecl*>& tracked_locals) {
+    if (!arg) return;
+    const Expr* ref_inner = nullptr;
+    if (is_std_ref_or_cref_call(arg, ref_inner) && ref_inner) {
+        // Check if `std::ref(vd)` (non-const); `std::cref` cannot mutate.
+        if (const auto* call = dyn_cast_or_null<CallExpr>(strip_wrappers(arg));
+            call && call->getDirectCallee() && call->getDirectCallee()->getIdentifier() &&
+            call->getDirectCallee()->getName() == "ref") {
+            arg = ref_inner;
+        } else {
+            return;
+        }
+    }
+    if (const VarDecl* vd = resolve_signal_local_lvalue(arg, &state, &tracked_locals)) {
+        state.vars.erase(vd);
+    }
+}
+
+void eval_signal_cfg_stmt(const ASTContext& ctx,
+                          const Stmt* s,
+                          SignalCallableState& state,
+                          const llvm::DenseSet<const VarDecl*>& tracked_locals,
+                          SignalCallableCallMap* collect_calls,
+                          const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                          const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                          bool is_top_level) {
+    if (!s || unevaluated_stmts.count(s)) return;
+    if (!is_top_level && cfg_stmts.count(s)) return;
+
+    if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+        for (const Expr* init : le->capture_inits()) {
+            eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        }
+        return;
+    }
+
+    if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+        for (const Decl* d : ds->decls()) {
+            const auto* vd = dyn_cast_or_null<VarDecl>(d);
+            if (!vd) continue;
+            const Expr* init = vd->getInit();
+            if (init) {
+                eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, cfg_stmts,
+                                     unevaluated_stmts, false);
+            }
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (!tracked_locals.count(canon)) continue;
+            if (vd->getType()->isReferenceType()) {
+                if (init) {
+                    const VarDecl* aliased =
+                        resolve_signal_local_lvalue(init, &state, &tracked_locals);
+                    if (aliased && aliased != canon) {
+                        state.ref_aliases[canon] = aliased;
+                        state.vars.erase(canon);
+                    } else {
+                        SignalCallableValue val;
+                        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                        eval_signal_callable_expr(ctx, init, &state, &tracked_locals, val, visited,
+                                                  /*depth=*/0, /*as_ref_target=*/true);
+                        if (!val.empty()) {
+                            state.vars[canon] = std::move(val);
+                        } else {
+                            state.vars.erase(canon);
+                        }
+                    }
+                }
+            } else {
+                SignalCallableValue val;
+                if (init) {
+                    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                    eval_signal_callable_expr(ctx, init, &state, &tracked_locals, val, visited,
+                                              /*depth=*/0, /*as_ref_target=*/false);
+                }
+                if (!val.empty()) {
+                    state.vars[canon] = std::move(val);
+                } else {
+                    state.vars.erase(canon);
+                }
+            }
+        }
+        return;
+    }
+
+    if (const auto* me = dyn_cast<MemberExpr>(s); me && me->isArrow()) {
+        if (const auto* uo = dyn_cast_or_null<UnaryOperator>(strip_wrappers(me->getBase()));
+            uo && uo->getOpcode() == UO_AddrOf) {
+            eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls,
+                                 cfg_stmts, unevaluated_stmts, false);
+            return;
+        }
+    }
+
+    if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+        eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls, cfg_stmts,
+                             unevaluated_stmts, false);
+        if (uo->getOpcode() == UO_AddrOf) {
+            if (const VarDecl* target_vd =
+                    resolve_signal_local_lvalue(uo->getSubExpr(), &state, &tracked_locals)) {
+                state.escaped.insert(target_vd);
+            }
+        }
+        return;
+    }
+
+    auto apply_assignment = [&](const Expr* lhs, const Expr* rhs) {
+        if (lhs && !lhs->isTypeDependent() && lhs->getType()->isPointerType()) {
+            if (const auto* uo = dyn_cast_or_null<UnaryOperator>(strip_wrappers(lhs));
+                uo && uo->getOpcode() == UO_AddrOf) {
+                lhs = uo->getSubExpr();
+            }
+        }
+        SignalCallableValue rhs_val;
+        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+        eval_signal_callable_expr(ctx, rhs, &state, &tracked_locals, rhs_val, visited, /*depth=*/0,
+                                  /*as_ref_target=*/false);
+        if (const VarDecl* lhs_vd = resolve_signal_local_lvalue(lhs, &state, &tracked_locals)) {
+            if (!rhs_val.empty()) {
+                state.vars[lhs_vd] = std::move(rhs_val);
+            } else {
+                state.vars.erase(lhs_vd);
+            }
+            return;
+        }
+        // Indirect or multi-target write: invalidate escaped vars, conditional
+        // lvalue branches, and multi-target `rw.get() = rhs`.
+        invalidate_signal_escaped_vars(state);
+        const Expr* rw_recv = nullptr;
+        if (is_std_reference_wrapper_unwrap_call(lhs, rw_recv) && rw_recv) {
+            if (const VarDecl* rw_vd =
+                    resolve_signal_local_lvalue(rw_recv, &state, &tracked_locals)) {
+                if (auto it = state.vars.find(rw_vd); it != state.vars.end()) {
+                    llvm::SmallVector<const VarDecl*, 4> targets(it->second.var_refs.begin(),
+                                                                 it->second.var_refs.end());
+                    for (const VarDecl* tv : targets) {
+                        state.vars.erase(tv);
+                    }
+                }
+            }
+        } else if (const auto* co =
+                       dyn_cast_or_null<ConditionalOperator>(strip_wrappers(lhs))) {
+            for (const Expr* br : {co->getTrueExpr(), co->getFalseExpr()}) {
+                if (const VarDecl* bvd = resolve_signal_local_lvalue(br, &state, &tracked_locals)) {
+                    if (!rhs_val.empty()) {
+                        state.vars[bvd].merge_from(rhs_val);
+                    } else {
+                        state.vars.erase(bvd);
+                    }
+                }
+            }
+        }
+    };
+
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, s);
+        assign.call && assign.lhs && assign.rhs && assign.lhs_record &&
+        is_within_std_namespace(assign.lhs_record->getDeclContext())) {
+        if (assign.is_invoke) {
+            eval_signal_cfg_stmt(ctx, assign.call->getCallee(), state, tracked_locals,
+                                 collect_calls, cfg_stmts, unevaluated_stmts, false);
+            for (const Expr* a : assign.call->arguments()) {
+                eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+                                     unevaluated_stmts, false);
+            }
+        } else if (isa<CXXMemberCallExpr>(assign.call)) {
+            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        } else {
+            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        }
+        apply_assignment(assign.lhs, assign.rhs);
+        return;
+    }
+
+    if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->getOpcode() == BO_Assign) {
+        eval_signal_cfg_stmt(ctx, bo->getRHS(), state, tracked_locals, collect_calls, cfg_stmts,
+                             unevaluated_stmts, false);
+        eval_signal_cfg_stmt(ctx, bo->getLHS(), state, tracked_locals, collect_calls, cfg_stmts,
+                             unevaluated_stmts, false);
+        apply_assignment(bo->getLHS(), bo->getRHS());
+        return;
+    }
+
+    if (const auto* call = dyn_cast<CallExpr>(s)) {
+        eval_signal_cfg_stmt(ctx, call->getCallee(), state, tracked_locals, collect_calls,
+                             cfg_stmts, unevaluated_stmts, false);
+        for (const Expr* a : call->arguments()) {
+            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        }
+
+        if (collect_calls) {
+            record_signal_call_targets(ctx, call, &state, &tracked_locals, *collect_calls);
+        }
+
+        const FunctionDecl* callee = call->getDirectCallee();
+        if (callee && callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext())) {
+            const llvm::StringRef name = callee->getName();
+            if (name == "swap" && call->getNumArgs() == 2) {
+                const VarDecl* va =
+                    resolve_signal_local_lvalue(call->getArg(0), &state, &tracked_locals);
+                const VarDecl* vb =
+                    resolve_signal_local_lvalue(call->getArg(1), &state, &tracked_locals);
+                if (va && vb && va != vb) {
+                    const auto ita = state.vars.find(va);
+                    const auto itb = state.vars.find(vb);
+                    const bool has_a = ita != state.vars.end();
+                    const bool has_b = itb != state.vars.end();
+                    SignalCallableValue val_a = has_a ? ita->second : SignalCallableValue{};
+                    SignalCallableValue val_b = has_b ? itb->second : SignalCallableValue{};
+                    if (has_b) {
+                        state.vars[va] = std::move(val_b);
+                    } else {
+                        state.vars.erase(va);
+                    }
+                    if (has_a) {
+                        state.vars[vb] = std::move(val_a);
+                    } else {
+                        state.vars.erase(vb);
+                    }
+                    return;
+                }
+            }
+            if (name == "ref" || name == "cref" || name == "move" || name == "forward" ||
+                name == "as_const" || name == "bind" || name == "bind_front" ||
+                name == "bind_back" || name == "mem_fn" || name == "not_fn") {
+                return;
+            }
+            if ((name == "invoke" || name == "invoke_r" || name == "apply") &&
+                call->getNumArgs() >= 1) {
+                invalidate_signal_escaped_vars(state);
+                unsigned start_arg = 1;
+                if ((name == "invoke" || name == "invoke_r") && call->getNumArgs() >= 2) {
+                    SignalCallableValue fn_val;
+                    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                    eval_signal_callable_expr(ctx, call->getArg(0), &state, &tracked_locals,
+                                              fn_val, visited, /*depth=*/0,
+                                              /*as_ref_target=*/false);
+                    SignalResolvedTargets fn_res;
+                    materialize_signal_callable_targets(fn_val, &state, fn_res);
+                    if (!fn_res.fns.empty() && fn_res.records.empty()) {
+                        bool all_wrapper_ops = true;
+                        for (const FunctionDecl* f : fn_res.fns) {
+                            if (!is_std_wrapper_call_op(f)) {
+                                all_wrapper_ops = false;
+                                break;
+                            }
+                        }
+                        if (all_wrapper_ops) {
+                            start_arg = 2;
+                        }
+                    }
+                }
+                for (unsigned i = start_arg; i < call->getNumArgs(); ++i) {
+                    invalidate_signal_arg_if_mutable_ref(call->getArg(i), state, tracked_locals);
+                }
+                return;
+            }
+        }
+
+        const Expr* unused_recv = nullptr;
+        if (is_std_reference_wrapper_unwrap_call(call, unused_recv)) {
+            return;
+        }
+        if (is_std_wrapper_call_op(callee)) {
+            invalidate_signal_escaped_vars(state);
+            const unsigned start_arg = isa<CXXMemberCallExpr>(call) ? 0u : 1u;
+            for (unsigned i = start_arg; i < call->getNumArgs(); ++i) {
+                invalidate_signal_arg_if_mutable_ref(call->getArg(i), state, tracked_locals);
+            }
+            return;
+        }
+
+        invalidate_signal_escaped_vars(state);
+        const unsigned param_offset =
+            (isa<CXXOperatorCallExpr>(call) && isa_and_nonnull<CXXMethodDecl>(callee)) ? 1u : 0u;
+        for (unsigned i = param_offset; i < call->getNumArgs(); ++i) {
+            const unsigned pidx = i - param_offset;
+            bool may_mutate = true;
+            if (callee && pidx < callee->getNumParams()) {
+                const QualType pty = callee->getParamDecl(pidx)->getType();
+                may_mutate = pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified();
+            }
+            if (may_mutate) {
+                invalidate_signal_arg_if_mutable_ref(call->getArg(i), state, tracked_locals);
+            }
+        }
+        return;
+    }
+
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+        for (const Expr* a : ctor->arguments()) {
+            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        }
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && !is_within_std_namespace(cd->getParent()->getDeclContext())) {
+            invalidate_signal_escaped_vars(state);
+            for (unsigned i = 0; i < ctor->getNumArgs() && i < cd->getNumParams(); ++i) {
+                const QualType pty = cd->getParamDecl(i)->getType();
+                if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
+                    invalidate_signal_arg_if_mutable_ref(ctor->getArg(i), state, tracked_locals);
+                }
+            }
+        }
+        return;
+    }
+
+    for (const Stmt* child : s->children()) {
+        if (child) {
+            eval_signal_cfg_stmt(ctx, child, state, tracked_locals, collect_calls, cfg_stmts,
+                                 unevaluated_stmts, false);
+        }
+    }
+}
+
+void analyze_signal_callable_bindings(ASTContext& ctx,
+                                      const FunctionDecl* def,
+                                      SignalCallableCallMap& out_call_targets) {
+    if (!def || !def->hasBody() || def->isDependentContext()) return;
+    Stmt* body = def->getBody();
+
+    struct LocalVarCollector : public RecursiveASTVisitor<LocalVarCollector> {
+        llvm::DenseSet<const VarDecl*>& tracked;
+        explicit LocalVarCollector(llvm::DenseSet<const VarDecl*>& tracked) : tracked(tracked) {}
+        bool TraverseLambdaExpr(LambdaExpr*) { return true; }
+        bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+        bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+        bool VisitVarDecl(const VarDecl* vd) {
+            if (is_trackable_signal_callable_var(vd)) {
+                tracked.insert(vd->getCanonicalDecl());
+            }
+            return true;
+        }
+    };
+
+    llvm::DenseSet<const VarDecl*> tracked_locals;
+    LocalVarCollector collector(tracked_locals);
+    collector.TraverseStmt(body);
+    if (tracked_locals.empty()) return;
+
+    CFG::BuildOptions opts;
+    opts.AddImplicitDtors = false;
+    opts.AddTemporaryDtors = false;
+    opts.AddLifetime = false;
+    opts.AddInitializers = false;
+    const std::unique_ptr<CFG> cfg = CFG::buildCFG(def, body, &ctx, opts);
+    if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) return;
+
+    const unsigned num_blocks = cfg->getNumBlockIDs();
+    llvm::BitVector reachable(num_blocks, false);
+    llvm::SmallVector<const CFGBlock*, 64> rstack;
+    rstack.push_back(&cfg->getEntry());
+    reachable.set(cfg->getEntry().getBlockID());
+    while (!rstack.empty()) {
+        const CFGBlock* b = rstack.pop_back_val();
+        const auto* if_term = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+        const bool skip_consteval = if_term && if_term->isConsteval();
+        const unsigned active_idx =
+            (skip_consteval && if_term->isNegatedConsteval()) ? 0u : 1u;
+        unsigned succ_idx = 0;
+        for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+            if (skip_consteval && succ_idx != active_idx) {
+                ++succ_idx;
+                continue;
+            }
+            const CFGBlock* sb = succ.getReachableBlock();
+            if (sb && !reachable.test(sb->getBlockID())) {
+                reachable.set(sb->getBlockID());
+                rstack.push_back(sb);
+            }
+            ++succ_idx;
+        }
+    }
+
+    llvm::DenseSet<const Stmt*> cfg_stmts;
+    for (const CFGBlock* b : *cfg) {
+        if (!b || !reachable.test(b->getBlockID())) continue;
+        for (const CFGElement& elem : *b) {
+            if (const auto cs = elem.getAs<CFGStmt>()) {
+                cfg_stmts.insert(cs->getStmt());
+            }
+        }
+    }
+    llvm::DenseSet<const Stmt*> unevaluated_stmts;
+    collect_unevaluated_stmts(body, unevaluated_stmts);
+
+    std::vector<SignalCallableState> in_states(num_blocks);
+    llvm::BitVector visited_block(num_blocks, false);
+    llvm::BitVector in_worklist(num_blocks, false);
+    std::deque<const CFGBlock*> worklist;
+
+    const CFGBlock* entry = &cfg->getEntry();
+    visited_block.set(entry->getBlockID());
+    in_worklist.set(entry->getBlockID());
+    worklist.push_back(entry);
+
+    while (!worklist.empty()) {
+        const CFGBlock* b = worklist.front();
+        worklist.pop_front();
+        const unsigned bid = b->getBlockID();
+        in_worklist.reset(bid);
+
+        SignalCallableState cur = in_states[bid];
+        for (const CFGElement& elem : *b) {
+            if (const auto cs = elem.getAs<CFGStmt>()) {
+                eval_signal_cfg_stmt(ctx, cs->getStmt(), cur, tracked_locals,
+                                     /*collect_calls=*/nullptr, cfg_stmts, unevaluated_stmts,
+                                     /*is_top_level=*/true);
+            }
+        }
+
+        const auto* if_term = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+        const bool skip_consteval = if_term && if_term->isConsteval();
+        const unsigned active_idx =
+            (skip_consteval && if_term->isNegatedConsteval()) ? 0u : 1u;
+        unsigned succ_idx = 0;
+        for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+            if (skip_consteval && succ_idx != active_idx) {
+                ++succ_idx;
+                continue;
+            }
+            const CFGBlock* sb = succ.getReachableBlock();
+            if (sb && reachable.test(sb->getBlockID())) {
+                const unsigned sbid = sb->getBlockID();
+                bool changed = false;
+                if (!visited_block.test(sbid)) {
+                    visited_block.set(sbid);
+                    in_states[sbid] = cur;
+                    changed = true;
+                } else {
+                    changed = in_states[sbid].join_from(cur);
+                }
+                if (changed && !in_worklist.test(sbid)) {
+                    in_worklist.set(sbid);
+                    worklist.push_back(sb);
+                }
+            }
+            ++succ_idx;
+        }
+    }
+
+    // Final pass over converged states to record flow-sensitive call targets.
+    for (const CFGBlock* b : *cfg) {
+        if (!b || !visited_block.test(b->getBlockID())) continue;
+        SignalCallableState cur = in_states[b->getBlockID()];
+        for (const CFGElement& elem : *b) {
+            if (const auto cs = elem.getAs<CFGStmt>()) {
+                eval_signal_cfg_stmt(ctx, cs->getStmt(), cur, tracked_locals, &out_call_targets,
+                                     cfg_stmts, unevaluated_stmts, /*is_top_level=*/true);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Main visitor
 // ---------------------------------------------------------------------------
 
@@ -15681,6 +16809,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!def->hasBody() && !has_ctor_inits) return false;
         if (!active.insert(def).second) return false;
 
+        SignalCallableCallMap call_targets;
+        if (def->hasBody() && !def->isDependentContext()) {
+            analyze_signal_callable_bindings(context, def, call_targets);
+        }
+
         struct BodyScanner : public RecursiveASTVisitor<BodyScanner> {
             ConcurrencyGateVisitor& owner;
             unsigned depth;
@@ -15688,6 +16821,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             SourceLocation root_loc;
             SourceRange root_range;
             llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
+            const SignalCallableCallMap& call_targets;
             llvm::SmallPtrSet<const Expr*, 8> handled_temps;
             llvm::SmallPtrSet<const CXXConstructExpr*, 8> handled_ctors;
             llvm::SmallPtrSet<const CallExpr*, 8> chained_stream_ops;
@@ -15699,13 +16833,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         unsigned depth,
                         SourceLocation root_loc,
                         SourceRange root_range,
-                        llvm::SmallPtrSetImpl<const FunctionDecl*>& active)
+                        llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                        const SignalCallableCallMap& call_targets)
                 : owner(owner),
                   depth(depth),
                   use_root_loc(depth > 0),
                   root_loc(root_loc),
                   root_range(root_range),
-                  active(active) {}
+                  active(active),
+                  call_targets(call_targets) {}
 
             // Scan lambda capture initializers (which execute immediately when the
             // closure is constructed), while skipping the uninvoked lambda body and
@@ -16404,64 +17540,169 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const SourceLocation call_loc = call->getExprLoc();
                 const SourceRange call_range = call->getSourceRange();
                 const FunctionDecl* callee = call->getDirectCallee();
-                if (!callee) {
-                    const CXXRecordDecl* pmf_recv_rd = nullptr;
-                    if (const auto* bo = dyn_cast_or_null<BinaryOperator>(
-                            strip_wrappers(call->getCallee()));
-                        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
-                        pmf_recv_rd = get_receiver_record(bo->getLHS());
+
+                auto resolve_for_call = [&](const Expr* target_expr,
+                                            bool check_invoke_wrapper_op =
+                                                false) -> SignalResolvedTargets {
+                    if (auto it = call_targets.find(call); it != call_targets.end()) {
+                        return it->second;
                     }
-                    for (const FunctionDecl* target :
-                         extract_handler_functions(owner.context, call->getCallee())) {
+                    SignalCallableValue val;
+                    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                    eval_signal_callable_expr(owner.context, target_expr, /*state=*/nullptr,
+                                              /*tracked_locals=*/nullptr, val, visited, /*depth=*/0,
+                                              /*as_ref_target=*/false);
+                    SignalResolvedTargets out;
+                    materialize_signal_callable_targets(val, /*state=*/nullptr, out);
+                    if (check_invoke_wrapper_op && call->getNumArgs() >= 2) {
+                        bool invokes_wrapper_op = false;
+                        for (const FunctionDecl* fn : out.fns) {
+                            if (is_std_wrapper_call_op(fn)) {
+                                invokes_wrapper_op = true;
+                                break;
+                            }
+                        }
+                        if (invokes_wrapper_op) {
+                            SignalCallableValue recv_val;
+                            visited.clear();
+                            eval_signal_callable_expr(owner.context, call->getArg(1),
+                                                      /*state=*/nullptr, /*tracked_locals=*/nullptr,
+                                                      recv_val, visited, /*depth=*/0,
+                                                      /*as_ref_target=*/false);
+                            materialize_signal_callable_targets(recv_val, /*state=*/nullptr, out);
+                        }
+                    }
+                    return out;
+                };
+
+                auto check_resolved_targets = [&](const SignalResolvedTargets& resolved,
+                                                  const CallExpr* fwd_call,
+                                                  unsigned fwd_arg_offset,
+                                                  unsigned pmf_arg_offset,
+                                                  const Expr* functor_recv_expr,
+                                                  const Expr* pmf_recv_expr,
+                                                  bool& any_flagged) -> bool {
+                    for (const FunctionDecl* target : resolved.fns) {
+                        if (!target) continue;
+                        const auto* md = dyn_cast<CXXMethodDecl>(target);
+                        const bool is_pmf = md && !md->isStatic() &&
+                                            !(md->getParent() && md->getParent()->isLambda());
+                        const CXXRecordDecl* target_recv_rd = nullptr;
+                        unsigned eff_arg_offset = fwd_arg_offset;
+                        if (is_pmf) {
+                            target_recv_rd = pmf_recv_expr ? get_receiver_record(pmf_recv_expr)
+                                                           : md->getParent();
+                            eff_arg_offset = pmf_arg_offset;
+                        } else if (md && !md->isStatic()) {
+                            target_recv_rd = functor_recv_expr
+                                                 ? get_receiver_record(functor_recv_expr)
+                                                 : md->getParent();
+                        }
                         bool flagged = false;
-                        if (!check_callee(target, call_loc, call_range, flagged, call,
-                                          /*arg_offset=*/0, pmf_recv_rd)) {
+                        if (!check_callee(target, call_loc, call_range, flagged, fwd_call,
+                                          eff_arg_offset, target_recv_rd)) {
                             return false;
                         }
-                        if (flagged) break;
+                        if (flagged) {
+                            any_flagged = true;
+                            return true;
+                        }
                     }
-                    return true;
-                }
-
-                // Unwrap std::invoke / std::invoke_r so constant function-pointer,
-                // member-function-pointer, and lambda callees are checked directly
-                // rather than being hidden behind template parameters.
-                if (callee->getIdentifier() &&
-                    (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
-                    is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 1) {
-                    const Expr* fn_arg = call->getArg(0);
-                    const Expr* ref_inner = nullptr;
-                    if (is_std_ref_or_cref_call(fn_arg, ref_inner) && ref_inner) {
-                        fn_arg = ref_inner;
-                    }
-                    llvm::SmallVector<const FunctionDecl*, 2> targets =
-                        extract_handler_functions(owner.context, fn_arg);
-                    if (targets.empty()) {
-                        if (const Expr* stripped = strip_wrappers(fn_arg)) {
-                            const QualType arg_ty = stripped->getType().getNonReferenceType();
-                            if (const CXXRecordDecl* rd = arg_ty->getAsCXXRecordDecl();
-                                rd && rd->isLambda()) {
-                                if (const CXXMethodDecl* call_op =
-                                        resolve_invoked_record_call_op(owner.context, call, rd);
-                                    call_op && !call_op->isDependentContext()) {
-                                    targets.push_back(call_op->getDefinition()
-                                                          ? call_op->getDefinition()
-                                                          : call_op->getCanonicalDecl());
-                                }
+                    for (const CXXRecordDecl* rd : resolved.records) {
+                        if (!rd) continue;
+                        if (const CXXMethodDecl* call_op =
+                                resolve_invoked_record_call_op(owner.context, call, rd);
+                            call_op && !call_op->isDependentContext()) {
+                            const FunctionDecl* target = call_op->getDefinition()
+                                                             ? call_op->getDefinition()
+                                                             : call_op->getCanonicalDecl();
+                            const CXXRecordDecl* target_recv_rd =
+                                functor_recv_expr ? get_receiver_record(functor_recv_expr) : rd;
+                            bool flagged = false;
+                            if (!check_callee(target, call_loc, call_range, flagged, fwd_call,
+                                              fwd_arg_offset, target_recv_rd)) {
+                                return false;
+                            }
+                            if (flagged) {
+                                any_flagged = true;
+                                return true;
                             }
                         }
                     }
-                    for (const FunctionDecl* target : targets) {
-                        const CXXRecordDecl* inv_recv_rd =
-                            (isa<CXXMethodDecl>(target) && call->getNumArgs() >= 2)
-                                ? get_receiver_record(call->getArg(1))
-                                : nullptr;
-                        bool flagged = false;
-                        if (!check_callee(target, call_loc, call_range, flagged, call,
-                                          /*arg_offset=*/1, inv_recv_rd)) {
+                    return true;
+                };
+
+                if (!callee) {
+                    const Expr* pmf_recv_expr = nullptr;
+                    if (const auto* bo = dyn_cast_or_null<BinaryOperator>(
+                            strip_wrappers(call->getCallee()));
+                        bo && (bo->getOpcode() == BO_PtrMemD || bo->getOpcode() == BO_PtrMemI)) {
+                        pmf_recv_expr = bo->getLHS();
+                    }
+                    const SignalResolvedTargets resolved = resolve_for_call(call->getCallee());
+                    bool any_flagged = false;
+                    return check_resolved_targets(resolved, call, /*fwd_arg_offset=*/0,
+                                                  /*pmf_arg_offset=*/0,
+                                                  /*functor_recv_expr=*/nullptr, pmf_recv_expr,
+                                                  any_flagged);
+                }
+
+                // Unwrap std::invoke / std::invoke_r so function-pointer,
+                // member-function-pointer, std::reference_wrapper, forwarding-wrapper,
+                // and lambda/functor callees are checked directly rather than being
+                // hidden behind template parameters.
+                if (callee->getIdentifier() &&
+                    (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                    is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 1) {
+                    const SignalResolvedTargets resolved =
+                        resolve_for_call(call->getArg(0), /*check_invoke_wrapper_op=*/true);
+                    const Expr* pmf_recv_expr =
+                        (call->getNumArgs() >= 2) ? call->getArg(1) : nullptr;
+                    bool any_flagged = false;
+                    if (!check_resolved_targets(resolved, call, /*fwd_arg_offset=*/1,
+                                                /*pmf_arg_offset=*/2, call->getArg(0),
+                                                pmf_recv_expr, any_flagged)) {
+                        return false;
+                    }
+                    if (any_flagged) return true;
+                }
+
+                // Unwrap std::apply(f, tuple) so wrapped callables are checked directly.
+                if (callee->getIdentifier() && callee->getName() == "apply" &&
+                    is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 2) {
+                    const SignalResolvedTargets resolved = resolve_for_call(call->getArg(0));
+                    bool any_flagged = false;
+                    if (!check_resolved_targets(resolved, /*fwd_call=*/nullptr,
+                                                /*fwd_arg_offset=*/0, /*pmf_arg_offset=*/0,
+                                                call->getArg(0), /*pmf_recv_expr=*/nullptr,
+                                                any_flagged)) {
+                        return false;
+                    }
+                    if (any_flagged) return true;
+                }
+
+                // Resolve std::reference_wrapper::operator() and standard callable
+                // forwarding wrappers (std::bind, std::bind_front, std::bind_back,
+                // std::mem_fn, std::not_fn) directly at the invocation site.
+                if (is_std_wrapper_call_op(callee)) {
+                    if (const Expr* wrapper_recv = get_std_wrapper_call_receiver(call)) {
+                        const SignalResolvedTargets resolved = resolve_for_call(wrapper_recv);
+                        const bool is_ref_wrapper_op = is_std_record_named(
+                            cast<CXXMethodDecl>(callee)->getParent(), "reference_wrapper");
+                        const unsigned fwd_arg_offset = isa<CXXMemberCallExpr>(call) ? 0u : 1u;
+                        const Expr* pmf_recv_expr =
+                            (fwd_arg_offset < call->getNumArgs()) ? call->getArg(fwd_arg_offset)
+                                                                  : nullptr;
+                        bool any_flagged = false;
+                        if (!check_resolved_targets(resolved,
+                                                    is_ref_wrapper_op ? call : nullptr,
+                                                    fwd_arg_offset, fwd_arg_offset + 1,
+                                                    wrapper_recv,
+                                                    is_ref_wrapper_op ? pmf_recv_expr : nullptr,
+                                                    any_flagged)) {
                             return false;
                         }
-                        if (flagged) return true;
+                        if (any_flagged) return true;
                     }
                 }
 
@@ -16483,7 +17724,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         };
 
-        BodyScanner scanner(*this, depth, root_loc, root_range, active);
+        BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets);
         if (ctor_def) {
             for (const CXXCtorInitializer* init : ctor_def->inits()) {
                 if (!init) continue;

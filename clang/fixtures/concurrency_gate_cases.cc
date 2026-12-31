@@ -23493,4 +23493,250 @@ void r62_nonthrowing_guard_controls_ok(
 
 }  // namespace r62_lock_guard_throwing_mutex
 
+namespace r63_inherited_ctor_throws {
+
+struct Base {
+    Base(int) { throw 42; }
+};
+struct Derived : Base {
+    using Base::Base;
+};
+struct GrandDerived : Derived {
+    using Derived::Derived;
+};
+
+struct VThrowBase {
+    VThrowBase(int) { throw 42; }
+};
+struct VThrowMid : virtual VThrowBase {
+    using VThrowBase::VThrowBase;
+};
+struct VThrowDerived : VThrowMid {
+    using VThrowMid::VThrowMid;
+};
+
+int throwing_init_helper() { throw 7; }
+
+struct NoThrowBase {
+    NoThrowBase(int) noexcept {}
+};
+struct NoThrowDerived : NoThrowBase {
+    using NoThrowBase::NoThrowBase;
+};
+
+struct ThrowNsdmiDerived : NoThrowBase {
+    using NoThrowBase::NoThrowBase;
+    int x = throwing_init_helper();
+};
+
+struct ThrowMember {
+    ThrowMember() { throw 8; }
+};
+struct ThrowFieldDerived : NoThrowBase {
+    using NoThrowBase::NoThrowBase;
+    ThrowMember member;
+};
+
+struct ExtBase {
+    ExtBase(int);
+};
+struct ExtDerived : ExtBase {
+    using ExtBase::ExtBase;
+};
+
+struct ExtNoThrowBase {
+    ExtNoThrowBase(int) noexcept;
+};
+struct ExtNoThrowDerived : ExtNoThrowBase {
+    using ExtNoThrowBase::ExtNoThrowBase;
+};
+
+int throwing_default_arg() { throw 9; }
+
+struct DefArgBase {
+    DefArgBase(int, int = throwing_default_arg()) noexcept {}
+};
+struct DefArgDerived : DefArgBase {
+    using DefArgBase::DefArgBase;
+};
+
+struct DefArg1Base {
+    DefArg1Base(int = throwing_default_arg()) {}
+};
+struct DefArg1Derived : DefArg1Base {
+    using DefArg1Base::DefArg1Base;
+};
+
+struct CleanBase {
+    int v;
+    CleanBase(int x) : v(x) {}
+};
+struct CleanDerived : CleanBase {
+    using CleanBase::CleanBase;
+};
+struct CleanGrandDerived : CleanDerived {
+    using CleanDerived::CleanDerived;
+};
+
+struct VCleanBase {
+    int v;
+    VCleanBase(int x) : v(x) {}
+};
+struct VCleanMid : virtual VCleanBase {
+    using VCleanBase::VCleanBase;
+};
+struct VCleanDerived : VCleanMid {
+    using VCleanMid::VCleanMid;
+};
+
+// --- Positive (0 FN) cases ---
+
+void bad_codex_repro(std::mutex& m) {
+    m.lock();
+    Derived d(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_temp_object_inherited_ctor(std::mutex& m) {
+    m.lock();
+    (void)Derived(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_multilevel_inherited_ctor(std::mutex& m) {
+    m.lock();
+    GrandDerived gd(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_virtual_base_inherited_ctor(std::mutex& m) {
+    m.lock();
+    VThrowDerived vd(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_nothrow_base_throwing_nsdmi(std::mutex& m) {
+    m.lock();
+    ThrowNsdmiDerived d(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_nothrow_base_throwing_field_ctor(std::mutex& m) {
+    m.lock();
+    ThrowFieldDerived d(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_external_non_noexcept_base(std::mutex& m) {
+    m.lock();
+    ExtDerived ed(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_throwing_default_arg_inherited_ctor(std::mutex& m) {
+    m.lock();
+    DefArgDerived d(1); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_throwing_default_arg_single_param(std::mutex& m) {
+    m.lock();
+    DefArg1Derived d; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// Signal-handler checks for inherited constructors.
+struct SigPutsBase {
+    SigPutsBase(int) { puts("bad"); }
+};
+struct SigPutsDerived : SigPutsBase {
+    using SigPutsBase::SigPutsBase;
+};
+struct SigPutsGrandDerived : SigPutsDerived {
+    using SigPutsDerived::SigPutsDerived;
+};
+struct SigLockGuardDerived : std::lock_guard<std::mutex> {
+    using std::lock_guard<std::mutex>::lock_guard;
+};
+std::mutex g_sig_mtx;
+
+SAFECPP_SIGNAL_HANDLER void sig_bad_inherited_ctor(int) {
+    SigPutsDerived d1(1); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    SigPutsGrandDerived d2(2); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    Derived d3(3); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    SigLockGuardDerived g(g_sig_mtx); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+// --- Negative (0 FP) controls ---
+
+void ok_controls(std::mutex& m) {
+    {
+        m.lock();
+        NoThrowDerived d(1);
+        m.unlock();
+    }
+    {
+        m.lock();
+        CleanDerived d(1);
+        (void)d.v;
+        m.unlock();
+    }
+    {
+        m.lock();
+        CleanGrandDerived gd(1);
+        (void)gd.v;
+        m.unlock();
+    }
+    {
+        m.lock();
+        VCleanDerived vd(1);
+        (void)vd.v;
+        m.unlock();
+    }
+    {
+        m.lock();
+        ExtNoThrowDerived ed(1);
+        m.unlock();
+    }
+    {
+        m.lock();
+        DefArgDerived d(1, 2);
+        m.unlock();
+    }
+    {
+        std::lock_guard<std::mutex> guard(m);
+        Derived d(1);
+    }
+    {
+        m.lock();
+        try {
+            Derived d(1);
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+        m.unlock();
+    }
+}
+
+struct SigSafeBase {
+    int v;
+    SigSafeBase(int x) noexcept : v(x) {}
+};
+struct SigSafeDerived : SigSafeBase {
+    using SigSafeBase::SigSafeBase;
+};
+struct SigSafeGrandDerived : SigSafeDerived {
+    using SigSafeDerived::SigSafeDerived;
+};
+
+SAFECPP_SIGNAL_HANDLER void sig_ok_inherited_ctor(int x) {
+    SigSafeDerived d1(x);
+    SigSafeGrandDerived d2(x);
+    (void)d1.v;
+    (void)d2.v;
+}
+
+}  // namespace r63_inherited_ctor_throws
+
 #pragma clang diagnostic pop

@@ -8019,25 +8019,26 @@ bool is_signal_unsafe_std_dtor_record(const CXXRecordDecl* rd) {
 }
 
 bool is_signal_unsafe_std_ctor(const CXXConstructorDecl* cd, const CXXConstructExpr* ctor) {
-    if (!cd || !ctor) return false;
+    if (!cd) return false;
     const CXXRecordDecl* parent = cd->getParent();
     if (!parent) return false;
+    const unsigned num_args = ctor ? ctor->getNumArgs() : cd->getNumParams();
     if (is_std_condvar_record(parent) || is_std_stream_record(parent) ||
         is_std_stream_aux_record(parent) || is_std_record_named(parent, "stop_callback")) {
         return true;
     }
-    if (is_std_thread_record(parent) && !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
+    if (is_std_thread_record(parent) && !cd->isCopyOrMoveConstructor() && num_args > 0) {
         return true;
     }
     if (is_std_record_named(parent, "promise") && !cd->isMoveConstructor()) {
         return true;
     }
     if (is_std_record_named(parent, "packaged_task") && !cd->isCopyOrMoveConstructor() &&
-        ctor->getNumArgs() > 0) {
+        num_args > 0) {
         return true;
     }
     if (is_std_record_named(parent, "stop_source") && !cd->isCopyOrMoveConstructor() &&
-        ctor->getNumArgs() == 0) {
+        num_args == 0) {
         return true;
     }
     return false;
@@ -17355,7 +17356,26 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool VisitCXXInheritedCtorInitExpr(const CXXInheritedCtorInitExpr* icie) {
                 if (!icie) return true;
                 const CXXConstructorDecl* cd = icie->getConstructor();
-                if (!cd) return true;
+                if (!cd || cd->isConsteval()) return true;
+                if (is_signal_unsafe_std_ctor(cd, /*ctor=*/nullptr)) {
+                    return report_unsafe(icie->getLocation(), icie->getSourceRange());
+                }
+                if (is_std_lock_guard_record(cd->getParent())) {
+                    bool is_defer = false;
+                    for (const ParmVarDecl* p : cd->parameters()) {
+                        bool a_adopt = false;
+                        bool a_defer = false;
+                        if (p && is_adopt_or_defer_lock_tag(p->getType(), a_adopt, a_defer)) {
+                            if (a_defer) {
+                                is_defer = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!is_defer && cd->getNumParams() > 0) {
+                        return report_unsafe(icie->getLocation(), icie->getSourceRange());
+                    }
+                }
                 if (depth < 4) {
                     const SourceLocation rloc = use_root_loc ? root_loc : icie->getLocation();
                     const SourceRange rrange = use_root_loc ? root_range : icie->getSourceRange();
@@ -23766,6 +23786,88 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return may_throw;
             }
+            if (const auto* ctor_decl = dyn_cast<CXXConstructorDecl>(fn);
+                ctor_decl && ctor_decl->isInheritingConstructor() &&
+                !ctor_decl->hasAttr<WeakAttr>()) {
+                if (depth >= 6) return true;
+                if (!active.insert(canon).second) return false;
+                bool may_throw = false;
+                const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+                if (ctor_decl->getNumCtorInitializers() > 0) {
+                    for (const CXXCtorInitializer* ci : ctor_decl->inits()) {
+                        if (ci && ci->getInit() &&
+                            stmt_may_throw_impl(ci->getInit(), empty_cfg_stmts, /*is_top=*/true,
+                                                active, depth + 1, /*default_depth=*/0,
+                                                /*respect_catch_all=*/true)) {
+                            may_throw = true;
+                            break;
+                        }
+                    }
+                } else {
+                    const CXXConstructorDecl* inherited =
+                        ctor_decl->getInheritedConstructor().getConstructor();
+                    may_throw = !inherited || function_may_throw(inherited, active, depth + 1);
+                    if (!may_throw) {
+                        const CXXRecordDecl* parent = ctor_decl->getParent();
+                        const CXXRecordDecl* inh_parent =
+                            inherited->getParent() ? inherited->getParent()->getCanonicalDecl()
+                                                   : nullptr;
+                        if (!parent || !parent->hasDefinition()) {
+                            may_throw = true;
+                        } else {
+                            for (const CXXBaseSpecifier& base : parent->bases()) {
+                                const CXXRecordDecl* brd = base.getType()->getAsCXXRecordDecl();
+                                if (brd && brd->getCanonicalDecl() == inh_parent) continue;
+                                if (!brd || !brd->hasDefinition() ||
+                                    !brd->hasTrivialDefaultConstructor()) {
+                                    may_throw = true;
+                                    break;
+                                }
+                            }
+                            if (!may_throw) {
+                                for (const CXXBaseSpecifier& vbase : parent->vbases()) {
+                                    const CXXRecordDecl* brd =
+                                        vbase.getType()->getAsCXXRecordDecl();
+                                    if (brd && brd->getCanonicalDecl() == inh_parent) continue;
+                                    if (!brd || !brd->hasDefinition() ||
+                                        !brd->hasTrivialDefaultConstructor()) {
+                                        may_throw = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!may_throw) {
+                                for (const FieldDecl* fd : parent->fields()) {
+                                    if (!fd || fd->isUnnamedBitField()) continue;
+                                    if (const Expr* init = fd->getInClassInitializer()) {
+                                        if (stmt_may_throw_impl(init, empty_cfg_stmts,
+                                                                /*is_top=*/true, active, depth + 1,
+                                                                /*default_depth=*/0,
+                                                                /*respect_catch_all=*/true)) {
+                                            may_throw = true;
+                                            break;
+                                        }
+                                    } else if (const Type* base_ty =
+                                                   fd->getType()->getBaseElementTypeUnsafe()) {
+                                        if (const CXXRecordDecl* frd =
+                                                base_ty->getAsCXXRecordDecl();
+                                            frd && (!frd->hasDefinition() ||
+                                                    !frd->hasTrivialDefaultConstructor())) {
+                                            may_throw = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                active.erase(canon);
+                if (active.empty()) {
+                    fn_may_throw_cache[canon] = may_throw;
+                }
+                return may_throw;
+            }
             fn_may_throw_cache[canon] = true;
             return true;
         }
@@ -24344,6 +24446,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         } else if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
             if (const CXXConstructorDecl* cd = ctor->getConstructor();
+                cd && function_may_throw(cd, active, depth)) {
+                return true;
+            }
+        } else if (const auto* icie = dyn_cast<CXXInheritedCtorInitExpr>(s)) {
+            if (const CXXConstructorDecl* cd = icie->getConstructor();
                 cd && function_may_throw(cd, active, depth)) {
                 return true;
             }

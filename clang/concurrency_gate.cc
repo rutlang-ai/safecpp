@@ -265,6 +265,155 @@ const Expr* strip_wrappers(const Expr* e) {
     return e;
 }
 
+bool is_potentially_throwing_dynamic_cast(const CXXDynamicCastExpr* dce) {
+    if (!dce || dce->isTypeDependent() || dce->isValueDependent()) return false;
+    const QualType written_ty = dce->getTypeAsWritten();
+    if (written_ty.isNull() || !written_ty->isReferenceType()) return false;
+    // Reference `dynamic_cast` only emits `__cxa_bad_cast` when a runtime dynamic
+    // check (or always-failing cast) is needed (`CK_Dynamic`). Static same-type
+    // (`CK_NoOp`) and unambiguous upcasts (`CK_DerivedToBase`, including virtual
+    // bases) succeed statically without invoking the exception runtime.
+    return dce->getCastKind() == CK_Dynamic;
+}
+
+bool is_potentially_null_deref_glvalue(const Expr* e, unsigned depth = 0);
+bool is_known_non_null_pointer_expr(const Expr* ptr, unsigned depth = 0);
+
+bool is_known_non_null_lvalue(const Expr* e, unsigned depth = 0) {
+    if (!e || depth > 16) return false;
+    while (e) {
+        if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+            e = ewc->getSubExpr();
+        } else if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = snttp->getReplacement();
+        } else if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+        } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(e)) {
+            e = ove->getSourceExpr();
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                   bo && bo->getOpcode() == BO_Comma) {
+            e = bo->getRHS();
+        } else {
+            break;
+        }
+    }
+    if (!e) return false;
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        if (me->isArrow()) {
+            return is_known_non_null_pointer_expr(me->getBase(), depth + 1);
+        }
+        return is_known_non_null_lvalue(me->getBase(), depth + 1);
+    }
+    return !is_potentially_null_deref_glvalue(e, depth + 1);
+}
+
+bool is_known_non_null_pointer_expr(const Expr* ptr, unsigned depth) {
+    if (!ptr || depth > 16) return false;
+    while (ptr) {
+        if (const auto* p = dyn_cast<ParenExpr>(ptr)) {
+            ptr = p->getSubExpr();
+        } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(ptr)) {
+            ptr = ewc->getSubExpr();
+        } else if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(ptr)) {
+            ptr = snttp->getReplacement();
+        } else if (const auto* ce = dyn_cast<ConstantExpr>(ptr)) {
+            ptr = ce->getSubExpr();
+        } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(ptr)) {
+            ptr = ove->getSourceExpr();
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(ptr);
+                   bo && bo->getOpcode() == BO_Comma) {
+            ptr = bo->getRHS();
+        } else if (const auto* cast = dyn_cast<CastExpr>(ptr)) {
+            const CastKind ck = cast->getCastKind();
+            if (ck == CK_ArrayToPointerDecay) {
+                return is_known_non_null_lvalue(cast->getSubExpr(), depth + 1);
+            }
+            if (ck == CK_NoOp || ck == CK_BitCast || ck == CK_DerivedToBase ||
+                ck == CK_UncheckedDerivedToBase || ck == CK_BaseToDerived) {
+                ptr = cast->getSubExpr();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if (!ptr) return false;
+    if (isa<CXXThisExpr>(ptr)) return true;
+    if (const auto* uo = dyn_cast<UnaryOperator>(ptr); uo && uo->getOpcode() == UO_AddrOf) {
+        return is_known_non_null_lvalue(uo->getSubExpr(), depth + 1);
+    }
+    if (const auto* aco = dyn_cast<AbstractConditionalOperator>(ptr)) {
+        return is_known_non_null_pointer_expr(aco->getTrueExpr(), depth + 1) &&
+               is_known_non_null_pointer_expr(aco->getFalseExpr(), depth + 1);
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(ptr);
+        bo && (bo->getOpcode() == BO_Add || bo->getOpcode() == BO_Sub)) {
+        if (bo->getLHS()->getType()->isPointerType()) {
+            return is_known_non_null_pointer_expr(bo->getLHS(), depth + 1);
+        }
+        if (bo->getOpcode() == BO_Add && bo->getRHS()->getType()->isPointerType()) {
+            return is_known_non_null_pointer_expr(bo->getRHS(), depth + 1);
+        }
+    }
+    return false;
+}
+
+bool is_potentially_null_deref_glvalue(const Expr* e, unsigned depth) {
+    if (!e || depth > 16) return false;
+    while (e) {
+        if (const auto* p = dyn_cast<ParenExpr>(e)) {
+            e = p->getSubExpr();
+        } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+            e = ewc->getSubExpr();
+        } else if (const auto* snttp = dyn_cast<SubstNonTypeTemplateParmExpr>(e)) {
+            e = snttp->getReplacement();
+        } else if (const auto* ce = dyn_cast<ConstantExpr>(e)) {
+            e = ce->getSubExpr();
+        } else if (const auto* ove = dyn_cast<OpaqueValueExpr>(e)) {
+            e = ove->getSourceExpr();
+        } else if (const auto* bo = dyn_cast<BinaryOperator>(e);
+                   bo && bo->getOpcode() == BO_Comma) {
+            e = bo->getRHS();
+        } else if (const auto* cast = dyn_cast<CastExpr>(e)) {
+            const CastKind ck = cast->getCastKind();
+            if (ck == CK_NoOp || ck == CK_DerivedToBase || ck == CK_UncheckedDerivedToBase ||
+                ck == CK_BaseToDerived || ck == CK_LValueBitCast || ck == CK_BitCast) {
+                e = cast->getSubExpr();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if (!e) return false;
+    if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_Deref) {
+        return !is_known_non_null_pointer_expr(uo->getSubExpr(), depth + 1);
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        return !is_known_non_null_pointer_expr(ase->getBase(), depth + 1);
+    }
+    if (const auto* aco = dyn_cast<AbstractConditionalOperator>(e)) {
+        return is_potentially_null_deref_glvalue(aco->getTrueExpr(), depth + 1) ||
+               is_potentially_null_deref_glvalue(aco->getFalseExpr(), depth + 1);
+    }
+    return false;
+}
+
+bool is_potentially_throwing_typeid(const CXXTypeidExpr* te) {
+    if (!te || te->isTypeOperand() || !te->isPotentiallyEvaluated()) return false;
+    const Expr* op = te->getExprOperand();
+    if (!op || op->isTypeDependent() || op->isValueDependent() || !op->isGLValue()) {
+        return false;
+    }
+    const CXXRecordDecl* rd = op->getType()->getAsCXXRecordDecl();
+    if (!rd || !rd->isPolymorphic()) return false;
+    return is_potentially_null_deref_glvalue(op);
+}
+
 bool extract_std_get_index(const CallExpr* call, int64_t& out_idx) {
     if (!call || call->getNumArgs() != 1) return false;
     const FunctionDecl* fn = call->getDirectCallee();
@@ -15596,7 +15745,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
             bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
                 if (!te || !te->isPotentiallyEvaluated()) return true;
+                if (is_potentially_throwing_typeid(te)) {
+                    return report_unsafe(te->getBeginLoc(), te->getSourceRange());
+                }
                 return TraverseStmt(te->getExprOperand());
+            }
+            bool TraverseCXXDynamicCastExpr(CXXDynamicCastExpr* dce) {
+                if (!dce) return true;
+                if (is_potentially_throwing_dynamic_cast(dce)) {
+                    return report_unsafe(dce->getBeginLoc(), dce->getSourceRange());
+                }
+                return RecursiveASTVisitor<BodyScanner>::TraverseCXXDynamicCastExpr(dce);
             }
             bool TraverseRequiresExpr(RequiresExpr*) { return true; }
             bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
@@ -22789,31 +22948,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
         if (isa<CXXThrowExpr>(s)) return true;
         if (const auto* dce = dyn_cast<CXXDynamicCastExpr>(s)) {
-            if (dce->getTypeAsWritten()->isReferenceType()) return true;
+            if (is_potentially_throwing_dynamic_cast(dce)) return true;
         } else if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
             if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return false;
+            if (is_potentially_throwing_typeid(te)) return true;
             if (const Expr* op = te->getExprOperand()) {
-                if (op->isGLValue()) {
-                    if (const CXXRecordDecl* rd = op->getType()->getAsCXXRecordDecl();
-                        rd && rd->isPolymorphic()) {
-                        const Expr* stripped_op = strip_wrappers(op);
-                        if (const auto* deref = dyn_cast_or_null<UnaryOperator>(stripped_op);
-                            deref && deref->getOpcode() == UO_Deref) {
-                            const Expr* ptr = deref->getSubExpr();
-                            while (const auto* bo =
-                                       dyn_cast_or_null<BinaryOperator>(strip_wrappers(ptr))) {
-                                if (bo->getOpcode() != BO_Comma) break;
-                                ptr = bo->getRHS();
-                            }
-                            ptr = strip_wrappers(ptr);
-                            const bool known_non_null =
-                                isa_and_nonnull<CXXThisExpr>(ptr) ||
-                                (isa_and_nonnull<UnaryOperator>(ptr) &&
-                                 cast<UnaryOperator>(ptr)->getOpcode() == UO_AddrOf);
-                            if (!known_non_null) return true;
-                        }
-                    }
-                }
                 return stmt_may_throw_impl(op, cfg_stmts, false, active, depth, default_depth,
                                            respect_catch_all, fwd_depth, invoke_override);
             }

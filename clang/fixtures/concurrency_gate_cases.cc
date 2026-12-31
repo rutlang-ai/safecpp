@@ -19820,8 +19820,9 @@ thread_local R52NonTrivialDtor r53_ntd_arr[2]{1, 2};
 thread_local R53PartialDefaultInit r53_pdi;
 thread_local R52TrivialPOD r53_pod;
 thread_local R52TrivialPOD r53_pod_arr[4];
+static R53PolyBase g_r53_poly;
 thread_local R53PolyBase* r53_poly_dyn = r53_get_poly();
-thread_local R53PolyBase* r53_poly_const = nullptr;
+thread_local R53PolyBase& r53_poly_const = g_r53_poly;
 
 extern thread_local int r53_ext_tl;
 extern thread_local int r53_ext_arr[];
@@ -20094,7 +20095,7 @@ SAFECPP_SIGNAL_HANDLER void test_r53_signal_const_non_local_tls_clean(int) {
     (void)noexcept(r53_value);
     (void)requires { r53_value; };
     (void)typeid(r53_value);
-    (void)typeid(*r53_poly_const);
+    (void)typeid(r53_poly_const);
     if constexpr (false) {
         (void)r53_value;
         (void)h.s_dyn;
@@ -22203,5 +22204,366 @@ void invoke_and_ref_wrapper_negative_controls_ok(std::mutex& m, S& s, FinalDeriv
 }
 
 }  // namespace r59_invoke_conversions_and_ref_wrapper_call
+
+// ===========================================================================
+// Round 60: Implicit RTTI throws (reference dynamic_cast & polymorphic typeid)
+//           in signal handlers (and EH stmt_may_throw consistency)
+// ===========================================================================
+namespace r60_signal_handler_rtti_throws {
+
+struct Base {
+    virtual ~Base() = default;
+    const std::type_info& self_typeid() const noexcept { return typeid(*this); }
+};
+
+struct OtherBase {
+    virtual ~OtherBase() = default;
+};
+
+struct Derived : Base {
+    int payload = 0;
+};
+
+struct FinalDerived final : Base {
+    int payload = 1;
+};
+
+struct VBase {
+    virtual ~VBase() = default;
+};
+
+struct VDerived : virtual VBase {
+    int payload = 2;
+};
+
+struct NonPoly {
+    int value = 0;
+};
+
+struct RefHolder {
+    Base& r;
+};
+
+struct BaseHolder {
+    Base b;
+};
+
+struct ArrHolder {
+    Base arr[4];
+};
+
+struct SafeSmartPtr {
+    Base* p;
+    Base& operator*() const noexcept { return *p; }
+};
+
+static Base g_base;
+static Derived g_derived;
+static FinalDerived g_final_derived;
+static VDerived g_vderived;
+static NonPoly g_non_poly;
+static Base g_base_arr[4];
+static Base& g_base_ref = g_base;
+static Base* g_base_ptr = &g_base;
+static const Base* g_const_base_ptr = &g_base;
+static Derived* g_derived_ptr = &g_derived;
+static NonPoly* g_non_poly_ptr = &g_non_poly;
+static RefHolder g_ref_holder{g_base};
+static BaseHolder g_base_holder;
+static BaseHolder* g_base_holder_ptr = &g_base_holder;
+static ArrHolder g_arr_holder;
+static ArrHolder* g_arr_holder_ptr = &g_arr_holder;
+static SafeSmartPtr g_smart_ptr{&g_base};
+static volatile bool g_flag = false;
+
+static Base& get_base_ref_safe() noexcept { return g_base; }
+
+static Derived& get_derived_unsafe() {
+    puts("unsafe");
+    return g_derived;
+}
+
+static Base* get_base_ptr_unsafe() {
+    puts("unsafe");
+    return &g_base;
+}
+
+static void helper_dynamic_cast_try() {
+    try {
+        (void)dynamic_cast<Derived&>(g_base);
+    } catch (...) {
+    }
+}
+
+static void helper_dynamic_cast_direct() {
+    (void)dynamic_cast<Derived&>(g_base);
+}
+
+static void helper_typeid_deref_try() {
+    try {
+        (void)typeid(*g_base_ptr);
+    } catch (...) {
+    }
+}
+
+static void helper_typeid_deref_direct() {
+    (void)typeid(*g_base_ptr);
+}
+
+static void helper_safe_rtti() {
+    (void)dynamic_cast<Base&>(g_derived);
+    (void)dynamic_cast<Derived&>(g_derived);
+    (void)dynamic_cast<Derived*>(&g_base);
+    (void)typeid(g_base);
+    (void)typeid(g_base_ref);
+    (void)typeid(*&g_base);
+    (void)typeid(g_base_arr[0]);
+    (void)g_base.self_typeid();
+}
+
+struct WithDefInitDynCastBad {
+    int x = ((void)dynamic_cast<Derived&>(g_base), 0);
+};
+
+struct WithDefInitTypeidBad {
+    const std::type_info* ti = &typeid(*g_base_ptr);
+};
+
+static void take_def_arg_dyncast_bad(int x = ((void)dynamic_cast<Derived&>(g_base), 0)) {
+    (void)x;
+}
+
+static void take_def_arg_typeid_bad(const std::type_info* ti = &typeid(*g_base_ptr)) {
+    (void)ti;
+}
+
+struct WithCtorInitDynCastBad {
+    Derived& ref;
+    WithCtorInitDynCastBad() : ref(dynamic_cast<Derived&>(g_base)) {}
+};
+
+struct WithDtorTypeidBad {
+    ~WithDtorTypeidBad() { (void)typeid(*g_base_ptr); }
+};
+
+using DerivedRef = Derived&;
+
+// --- Positive (0 FN) signal-handler RTTI throw cases ---
+
+// Exact Codex reproducer: failing reference dynamic_cast caught locally in signal handler.
+SAFECPP_SIGNAL_HANDLER void sig_r60_codex_repro_bad(int) {
+    try {
+        (void)dynamic_cast<Derived&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+}
+
+// Function-try-block signal handler performing failing reference dynamic_cast.
+SAFECPP_SIGNAL_HANDLER void sig_r60_func_try_dyncast_bad(int) try {
+    (void)dynamic_cast<Derived&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+} catch (...) {
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpotentially-evaluated-expression"
+#pragma clang diagnostic ignored "-Wunused-value"
+
+SAFECPP_SIGNAL_HANDLER void sig_r60_rtti_throws_bad(int) {
+    // Reference dynamic_cast variants (downcast, typedef alias, cross-cast,
+    // always-failing cast on final class, rvalue reference downcast).
+    (void)dynamic_cast<Derived&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dynamic_cast<DerivedRef>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dynamic_cast<OtherBase&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dynamic_cast<OtherBase&>(g_final_derived); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dynamic_cast<Derived&&>(static_cast<Base&&>(g_base)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Potentially-throwing typeid variants (direct, inside try/catch, pointer
+    // subscript, comma/conditional/cast/address-of-deref wrappers, member array
+    // through pointer, deref of pointer dynamic_cast, upcast/downcast of deref).
+    (void)typeid(*g_base_ptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    try {
+        (void)typeid(*g_base_ptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+    (void)typeid(g_base_ptr[0]); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(0[g_base_ptr]); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid((0, *g_base_ptr)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(g_flag ? *g_base_ptr : g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(static_cast<const Base&>(*g_base_ptr)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(const_cast<Base&>(*g_const_base_ptr)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(*&*g_base_ptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(g_arr_holder_ptr->arr[0]); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(*dynamic_cast<Derived*>(&g_base)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(dynamic_cast<Base&>(*g_derived_ptr)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)typeid(dynamic_cast<Derived&>(*g_base_ptr)); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+
+    // Transitive helpers, lambdas, default init/arg, ctor init, dtor.
+    helper_dynamic_cast_try(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_dynamic_cast_direct(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_typeid_deref_try(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    helper_typeid_deref_direct(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    []() { (void)dynamic_cast<Derived&>(g_base); }(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    []() { (void)typeid(*g_base_ptr); }(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    auto cap_bad = [&r = dynamic_cast<Derived&>(g_base)]() { (void)r; }; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)cap_bad;
+    WithDefInitDynCastBad wdi_dc; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wdi_dc;
+    WithDefInitTypeidBad wdi_ti; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wdi_ti;
+    take_def_arg_dyncast_bad(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    take_def_arg_typeid_bad(); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    WithCtorInitDynCastBad wci; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wci;
+    WithDtorTypeidBad wdt; // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)wdt;
+
+    // Non-throwing casts must STILL scan their sub-expressions for unsafe ops.
+    (void)dynamic_cast<Base&>(get_derived_unsafe()); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)dynamic_cast<Derived*>(get_base_ptr_unsafe()); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void reg_signal_rtti_bad(int) {
+    try {
+        (void)dynamic_cast<Derived&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    } catch (...) {
+    }
+}
+
+static void reg_sigaction_rtti_bad(int) {
+    (void)typeid(*g_base_ptr); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+static void register_r60_handlers() {
+    (void)signal(2, reg_signal_rtti_bad);
+    struct sigaction sa{};
+    sa.sa_handler = reg_sigaction_rtti_bad;
+    (void)sigaction(2, &sa, nullptr);
+}
+
+template <typename Target>
+SAFECPP_SIGNAL_HANDLER void sig_r60_template_dyncast_bad(int) {
+    (void)dynamic_cast<Target&>(g_base); // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+}
+
+template <typename Target>
+SAFECPP_SIGNAL_HANDLER void sig_r60_template_dyncast_ok(int) {
+    (void)dynamic_cast<Target&>(g_derived);
+}
+
+template <typename Target>
+SAFECPP_SIGNAL_HANDLER void sig_r60_dependent_uninstantiated_ok(int) {
+    (void)dynamic_cast<Target&>(g_base);
+}
+
+static void force_r60_instantiations() {
+    sig_r60_template_dyncast_bad<Derived>(0);
+    sig_r60_template_dyncast_ok<Base>(0);
+    sig_r60_template_dyncast_ok<Derived>(0);
+}
+
+// --- Negative (0 FP) signal-handler RTTI controls ---
+
+SAFECPP_SIGNAL_HANDLER void sig_r60_rtti_safe_ok(int) {
+    // Static upcasts and same-type reference dynamic_cast (zero runtime call).
+    (void)dynamic_cast<Base&>(g_derived);
+    (void)dynamic_cast<const Base&>(g_derived);
+    (void)dynamic_cast<VBase&>(g_vderived);
+    (void)dynamic_cast<Base&&>(static_cast<Derived&&>(g_derived));
+    (void)dynamic_cast<Derived&>(g_derived);
+    (void)dynamic_cast<const Base&>(g_base);
+
+    // Pointer dynamic_cast does not throw std::bad_cast.
+    (void)dynamic_cast<Derived*>(&g_base);
+    (void)dynamic_cast<OtherBase*>(&g_base);
+    (void)dynamic_cast<void*>(&g_base);
+
+    // Non-throwing typeid forms (type operand, non-polymorphic, prvalue, direct
+    // polymorphic object/reference, non-null address/this/array/member, smart ptr).
+    (void)typeid(Derived);
+    (void)typeid(int);
+    (void)typeid(g_non_poly);
+    (void)typeid(*g_non_poly_ptr);
+    (void)typeid(Derived{});
+    (void)typeid(g_base);
+    (void)typeid(g_base_ref);
+    (void)typeid(get_base_ref_safe());
+    (void)typeid(*&g_base);
+    (void)typeid(g_base_arr[0]);
+    (void)typeid(*g_base_arr);
+    (void)typeid(*(g_base_arr + 1));
+    (void)typeid(g_arr_holder.arr[0]);
+    (void)typeid(*(g_flag ? &g_base : &g_derived));
+    (void)typeid(g_ref_holder.r);
+    (void)typeid(g_base_holder_ptr->b);
+    (void)typeid(*g_smart_ptr);
+    (void)g_base.self_typeid();
+    helper_safe_rtti();
+
+    // Unevaluated operands must remain clean.
+    (void)sizeof(dynamic_cast<Derived&>(g_base));
+    (void)alignof(decltype(dynamic_cast<Derived&>(g_base)));
+    (void)noexcept(dynamic_cast<Derived&>(g_base));
+    using DcType = decltype(dynamic_cast<Derived&>(g_base));
+    static_assert(sizeof(DcType) > 0);
+    (void)requires { dynamic_cast<Derived&>(g_base); };
+    static_assert(!noexcept(dynamic_cast<Derived&>(g_base)));
+    (void)typeid((dynamic_cast<Derived&>(g_base), 0));
+    (void)sizeof(typeid(*g_base_ptr));
+    (void)noexcept(typeid(*g_base_ptr));
+    using TiType = decltype(typeid(*g_base_ptr));
+    static_assert(sizeof(TiType) > 0);
+    (void)requires { typeid(*g_base_ptr); };
+
+    // Discarded / compile-time branches and uninvoked lambdas must remain clean.
+    if constexpr (false) {
+        (void)dynamic_cast<Derived&>(g_base);
+        (void)typeid(*g_base_ptr);
+    }
+    if consteval {
+        (void)dynamic_cast<Derived&>(g_base);
+        (void)typeid(*g_base_ptr);
+    }
+    auto uninvoked = []() {
+        (void)dynamic_cast<Derived&>(g_base);
+        (void)typeid(*g_base_ptr);
+    };
+    (void)uninvoked;
+}
+
+// Non-signal-handler functions are unaffected.
+void non_signal_handler_rtti_ok() {
+    try {
+        (void)dynamic_cast<Derived&>(g_base);
+        (void)typeid(*g_base_ptr);
+    } catch (...) {
+    }
+}
+
+// EH stmt_may_throw consistency: pointer subscript / conditional typeid throw,
+// while static upcast reference dynamic_cast and non-null array typeid do not.
+void eh_r60_typeid_subscript_leak_bad(std::mutex& m, Base* p) {
+    m.lock();
+    (void)typeid(p[0]); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_r60_typeid_cond_leak_bad(std::mutex& m, bool c, Base* p) {
+    m.lock();
+    (void)typeid(c ? *p : g_base); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void eh_r60_upcast_dyncast_and_arr_typeid_ok(std::mutex& m, Derived& d) {
+    m.lock();
+    (void)dynamic_cast<Base&>(d);
+    (void)dynamic_cast<Derived&>(d);
+    (void)typeid(g_base_arr[0]);
+    (void)typeid(*&d);
+    m.unlock();
+}
+
+#pragma clang diagnostic pop
+
+}  // namespace r60_signal_handler_rtti_throws
 
 #pragma clang diagnostic pop

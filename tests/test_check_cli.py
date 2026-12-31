@@ -4662,6 +4662,116 @@ void test_r62_real_bad_all(
             self.assertIn('concurrency=12', out_bad_libcxx)
             self.assertIn('mutex locked without matching unlock on exit path', out_bad_libcxx)
 
+    def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
+        r64_src = self.root / 'r64_dynamic_tls_init.cc'
+        r64_src.write_text('''
+#include <mutex>
+
+int r64_initialize() {
+#if defined(__cpp_exceptions)
+    throw 1;
+#else
+    return 1;
+#endif
+}
+
+int r64_clean_fn() { return 7; }
+
+struct R64ThrowingObj {
+    int v = 0;
+    R64ThrowingObj() {
+#if defined(__cpp_exceptions)
+        throw 1;
+#endif
+    }
+};
+
+struct R64NoThrowObj {
+    int v = 0;
+    R64NoThrowObj() noexcept {}
+};
+
+thread_local int r64_value = r64_initialize();
+thread_local R64ThrowingObj r64_obj;
+extern thread_local int r64_ext_tl;
+
+thread_local int r64_const = 42;
+thread_local int r64_zero;
+constinit thread_local int r64_ci = 7;
+extern constinit thread_local int r64_ext_ci;
+thread_local int r64_clean = r64_clean_fn();
+thread_local R64NoThrowObj r64_nt;
+
+int r64_read_value() { return r64_value; }
+
+void test_r64_ok(std::mutex& m) {
+    {
+        m.lock();
+        int x = r64_const + r64_zero + r64_ci + r64_ext_ci + r64_clean + r64_nt.v;
+        (void)x;
+        m.unlock();
+    }
+    {
+        std::lock_guard<std::mutex> guard(m);
+        (void)r64_read_value();
+        int x = r64_value;
+        (void)x;
+    }
+}
+
+#ifdef TEST_BAD_R64_TLS_ALL
+void test_r64_bad(std::mutex& m) {
+    {
+        m.lock();
+        (void)r64_read_value();
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = r64_value;
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = r64_obj.v;
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = r64_ext_tl;
+        (void)x;
+        m.unlock();
+    }
+}
+#endif
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r64_src)
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r64_src,
+                     '--', '-fno-exceptions', '-DTEST_BAD_R64_TLS_ALL')
+        out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', r64_src,
+                               '--', '-DTEST_BAD_R64_TLS_ALL')
+        self.assertIn('concurrency=4', out_bad)
+        self.assertIn('mutex locked without matching unlock on exit path', out_bad)
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <mutex>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r64_src,
+                         '--', '-stdlib=libc++')
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', r64_src,
+                         '--', '-stdlib=libc++', '-fno-exceptions', '-DTEST_BAD_R64_TLS_ALL')
+            out_bad_libcxx = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', r64_src,
+                '--', '-stdlib=libc++', '-DTEST_BAD_R64_TLS_ALL')
+            self.assertIn('concurrency=4', out_bad_libcxx)
+            self.assertIn('mutex locked without matching unlock on exit path', out_bad_libcxx)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

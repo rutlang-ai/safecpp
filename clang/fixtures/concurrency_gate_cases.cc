@@ -23739,4 +23739,312 @@ SAFECPP_SIGNAL_HANDLER void sig_ok_inherited_ctor(int x) {
 
 }  // namespace r63_inherited_ctor_throws
 
+namespace r64_dynamic_tls_init_throws {
+
+int initialize() {
+    throw 1;
+}
+
+int clean_fn() {
+    return 7;
+}
+
+struct ThrowingObj {
+    int v = 0;
+    ThrowingObj() { throw 1; }
+    void ping() noexcept {}
+};
+
+struct NoThrowObj {
+    int v = 0;
+    NoThrowObj() noexcept {}
+    ~NoThrowObj();
+};
+
+struct CleanCtorObj {
+    int v = 0;
+    CleanCtorObj() : v(3) {}
+};
+
+struct TrivialConst {
+    int a;
+    int b;
+};
+
+struct ConstexprBranch {
+    int v;
+    constexpr ConstexprBranch(int x) : v(x) {
+        if (x < 0) throw 1;
+    }
+};
+
+struct ConstInitDtor {
+    constexpr ConstInitDtor() noexcept = default;
+    ~ConstInitDtor();
+};
+
+struct ArrElem {
+    int x = initialize();
+};
+
+struct Pair {
+    int a;
+    int b;
+};
+
+Pair make_pair_throwing() {
+    throw 1;
+}
+
+thread_local int value = initialize();
+thread_local ThrowingObj tl_obj;
+thread_local ArrElem tl_arr[2] = {};
+thread_local auto [sb_a, sb_b] = make_pair_throwing();
+extern thread_local int ext_tl;
+
+struct Holder {
+    static thread_local int tl_mem;
+    static thread_local int tl_ext_mem;
+    static constinit thread_local int tl_ext_ci_mem;
+};
+thread_local int Holder::tl_mem = initialize();
+
+// Constant-initialized and non-throwing TLS controls.
+thread_local int tl_const = 42;
+thread_local int tl_zero;
+constinit thread_local int tl_ci = 7;
+extern constinit thread_local int ext_ci;
+thread_local TrivialConst tl_tc{1, 2};
+thread_local ConstexprBranch tl_cb_const(1);
+constinit thread_local ConstInitDtor tl_cid;
+thread_local int tl_clean = clean_fn();
+thread_local NoThrowObj tl_nt;
+thread_local CleanCtorObj tl_clean_obj;
+
+// Cyclic TLS initializer guards.
+int cycle_throw_helper();
+thread_local int cyc_throw = (cycle_throw_helper(), initialize());
+int cycle_throw_helper() { return cyc_throw; }
+
+int cycle_clean_helper();
+thread_local int cyc_clean = cycle_clean_helper();
+int cycle_clean_helper() { return cyc_clean; }
+
+// Helpers summarizing TLS accesses.
+int read_value() { return value; }
+int read_obj() { return tl_obj.v; }
+int read_static_mem_qual() { return Holder::tl_mem; }
+int read_static_mem_obj(Holder& h) { return h.tl_mem; }
+int read_ext() { return ext_tl; }
+int read_sb() { return sb_a; }
+int read_arr() { return tl_arr[0].x; }
+
+int read_const() { return tl_const; }
+int read_zero() { return tl_zero; }
+int read_ci() { return tl_ci; }
+int read_ext_ci() { return ext_ci; }
+int read_clean() { return tl_clean; }
+int read_nt() { return tl_nt.v; }
+int read_clean_obj() { return tl_clean_obj.v; }
+
+// --- Positive (0 FN) cases ---
+
+void bad_codex_repro_helper(std::mutex& m) {
+    m.lock();
+    (void)read_value(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_direct_read(std::mutex& m) {
+    m.lock();
+    int x = value; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void bad_direct_write(std::mutex& m) {
+    m.lock();
+    value = 1; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_direct_addr(std::mutex& m) {
+    m.lock();
+    int* p = &value; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)p;
+    m.unlock();
+}
+
+void bad_direct_discard(std::mutex& m) {
+    m.lock();
+    (void)value; // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void bad_throwing_obj_direct_and_helper(std::mutex& m) {
+    {
+        m.lock();
+        tl_obj.ping(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_obj(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_arr(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_sb(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void bad_static_member_tls(std::mutex& m, Holder& h) {
+    {
+        m.lock();
+        int x = Holder::tl_mem; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = h.tl_mem; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_static_mem_qual(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_static_mem_obj(h); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = Holder::tl_ext_mem; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = h.tl_ext_mem; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+}
+
+void bad_extern_tls(std::mutex& m) {
+    {
+        m.lock();
+        int x = ext_tl; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_ext(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        extern thread_local int blk_ext_tl;
+        m.lock();
+        int x = blk_ext_tl; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+}
+
+void bad_cyclic_throwing_tls(std::mutex& m) {
+    m.lock();
+    (void)cycle_throw_helper(); // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// --- Negative (0 FP) controls ---
+
+void ok_controls(std::mutex& m, Holder& h) {
+    {
+        m.lock();
+        int a = tl_const;
+        int b = tl_zero;
+        int c = tl_ci;
+        int d = ext_ci;
+        int e = Holder::tl_ext_ci_mem;
+        int f = h.tl_ext_ci_mem;
+        int g = tl_tc.a + tl_cb_const.v;
+        ConstInitDtor* p = &tl_cid;
+        (void)(a + b + c + d + e + f + g);
+        (void)p;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int a = tl_clean;
+        int b = tl_nt.v;
+        int c = tl_clean_obj.v;
+        int d = cyc_clean;
+        (void)(a + b + c + d);
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_const();
+        (void)read_zero();
+        (void)read_ci();
+        (void)read_ext_ci();
+        (void)read_clean();
+        (void)read_nt();
+        (void)read_clean_obj();
+        (void)cycle_clean_helper();
+        m.unlock();
+    }
+    {
+        // Unevaluated contexts and discarded constexpr branch must not warn.
+        m.lock();
+        constexpr unsigned long sz = sizeof(value);
+        constexpr bool ne = noexcept(value);
+        using T = decltype(value);
+        constexpr unsigned long al = alignof(T);
+        if constexpr (false) {
+            (void)value;
+        }
+        auto uncalled = []() { return value; };
+        (void)sz;
+        (void)ne;
+        (void)al;
+        (void)uncalled;
+        m.unlock();
+    }
+    {
+        // RAII lock_guard unwinds on TLS init throw.
+        std::lock_guard<std::mutex> guard(m);
+        (void)read_value();
+        int x = value;
+        (void)x;
+    }
+    {
+        // Explicit catch-all unlocks before propagating.
+        m.lock();
+        try {
+            (void)read_value();
+            int x = value;
+            (void)x;
+        } catch (...) {
+            m.unlock();
+            throw;
+        }
+        m.unlock();
+    }
+}
+
+}  // namespace r64_dynamic_tls_init_throws
+
 #pragma clang diagnostic pop

@@ -15517,6 +15517,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseMap<const CXXMethodDecl*, LambdaCallOpSummary> lambda_call_op_summaries;
     llvm::DenseMap<std::pair<const FunctionDecl*, unsigned>, RValueParamEffect> rvalue_param_cache;
     llvm::DenseMap<const FunctionDecl*, bool> fn_may_throw_cache;
+    llvm::DenseMap<const VarDecl*, bool> tls_init_may_throw_cache;
+    llvm::SmallPtrSet<const VarDecl*, 8> active_tls_vars;
+
+    static bool has_constinit_attr_in_redecls(const VarDecl* vd) {
+        if (!vd) return false;
+        for (const VarDecl* redecl : vd->redecls()) {
+            if (redecl && (redecl->hasAttr<ConstInitAttr>() || redecl->isConstexpr())) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     RValueParamEffect get_rvalue_param_effect(const FunctionDecl* callee, unsigned param_idx) {
         return analyze_rvalue_param_effect(context, callee, param_idx, &rvalue_param_cache);
@@ -16934,16 +16946,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return StaticLocalInitKind::GuardedRuntime;
                 }
                 return StaticLocalInitKind::ConstantSafe;
-            }
-
-            static bool has_constinit_attr_in_redecls(const VarDecl* vd) {
-                if (!vd) return false;
-                for (const VarDecl* redecl : vd->redecls()) {
-                    if (redecl && (redecl->hasAttr<ConstInitAttr>() || redecl->isConstexpr())) {
-                        return true;
-                    }
-                }
-                return false;
             }
 
             // Non-local C++ `thread_local` variables (namespace-scope, class static
@@ -23781,7 +23783,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const bool may_throw =
                     record_subobject_dtors_may_throw(dtor_decl->getParent(), active, depth + 1);
                 active.erase(canon);
-                if (active.empty()) {
+                if (active.empty() && active_tls_vars.empty()) {
                     fn_may_throw_cache[canon] = may_throw;
                 }
                 return may_throw;
@@ -23863,7 +23865,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 active.erase(canon);
-                if (active.empty()) {
+                if (active.empty() && active_tls_vars.empty()) {
                     fn_may_throw_cache[canon] = may_throw;
                 }
                 return may_throw;
@@ -23977,7 +23979,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         }
         active.erase(canon);
-        if (active.empty()) {
+        if (active.empty() && active_tls_vars.empty()) {
             fn_may_throw_cache[canon] = may_throw;
         }
         return may_throw;
@@ -24257,6 +24259,83 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return true;
     }
 
+    // An evaluated reference to a non-local C++ `thread_local` variable
+    // (namespace-scope, class static data member, inline/template variable, or
+    // block-scope `extern` declaration) triggers dynamic TLS initialization on
+    // first access in a thread unless the variable is constant-initialized.
+    // Constant-initialized TLS (including `constinit`/`constexpr` and GNU
+    // `__thread` / `TLS_Static`) and non-throwing initializers cannot throw on
+    // access (registering a non-trivial destructor via `__cxa_thread_atexit` is
+    // `nounwind`).
+    bool non_local_tls_var_init_may_throw(const VarDecl* vd,
+                                          llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                                          unsigned depth) {
+        if (!vd || vd->isStaticLocal()) {
+            return false;
+        }
+        const VarDecl* def = vd->getDefinition();
+        const VarDecl* target = def ? def : vd->getMostRecentDecl();
+        if (!target) target = vd;
+        if (target->getTLSKind() != VarDecl::TLS_Dynamic) {
+            return false;
+        }
+        if (target->isInvalidDecl() || target->getType().isNull() ||
+            target->getType()->isDependentType() ||
+            (target->getDeclContext() && target->getDeclContext()->isDependentContext())) {
+            return false;
+        }
+        if (const Expr* init = target->getInit();
+            init && (init->isTypeDependent() || init->isValueDependent() ||
+                     init->containsErrors())) {
+            return false;
+        }
+        if (has_constinit_attr_in_redecls(target)) {
+            return false;
+        }
+        if (!def) {
+            return true;
+        }
+        if (def->hasAttr<WeakAttr>()) {
+            return true;
+        }
+        const Expr* init = def->getInit();
+        if (!init || def->hasConstantInitialization()) {
+            return false;
+        }
+        const VarDecl* canon = def->getCanonicalDecl();
+        if (auto it = tls_init_may_throw_cache.find(canon);
+            it != tls_init_may_throw_cache.end()) {
+            return it->second;
+        }
+        if (depth >= 6) return true;
+        if (!active_tls_vars.insert(canon).second) return false;
+        const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+        const bool may_throw = stmt_may_throw_impl(
+            init, empty_cfg_stmts, /*is_top=*/true, active, depth + 1,
+            /*default_depth=*/0, /*respect_catch_all=*/true);
+        active_tls_vars.erase(canon);
+        if (active.empty() && active_tls_vars.empty()) {
+            tls_init_may_throw_cache[canon] = may_throw;
+        }
+        return may_throw;
+    }
+
+    bool non_local_tls_decl_init_may_throw(const ValueDecl* d,
+                                           llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                                           unsigned depth) {
+        if (!d) return false;
+        if (const auto* bd = dyn_cast<BindingDecl>(d)) {
+            const VarDecl* hv = bd->getHoldingVar();
+            const auto* decomp = dyn_cast_or_null<VarDecl>(bd->getDecomposedDecl());
+            return non_local_tls_var_init_may_throw(hv, active, depth) ||
+                   non_local_tls_var_init_may_throw(decomp, active, depth);
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(d)) {
+            return non_local_tls_var_init_may_throw(vd, active, depth);
+        }
+        return false;
+    }
+
     bool stmt_may_throw_impl(const Stmt* s,
                              const llvm::DenseSet<const Stmt*>& cfg_stmts,
                              bool is_top,
@@ -24339,7 +24418,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     const bool const_init =
                         vd->isConstexpr() ||
-                        (vd->hasGlobalStorage() && vd->hasConstantInitialization());
+                        ((vd->hasGlobalStorage() || vd->getTLSKind() != VarDecl::TLS_None) &&
+                         vd->hasConstantInitialization());
                     if (!const_init) {
                         if (const Expr* init = vd->getInit();
                             init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
@@ -24356,6 +24436,40 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             if (all_handled) return false;
+        }
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (!sem) sem = ile;
+            for (const Expr* init : sem->inits()) {
+                if (init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
+                                                default_depth, respect_catch_all, fwd_depth,
+                                                invoke_override, ul_mode)) {
+                    return true;
+                }
+            }
+            if (const Expr* filler = sem->getArrayFiller();
+                filler && stmt_may_throw_impl(filler, cfg_stmts, false, active, depth,
+                                              default_depth, respect_catch_all, fwd_depth,
+                                              invoke_override, ul_mode)) {
+                return true;
+            }
+            return false;
+        }
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            for (const Expr* init : plie->getInitExprs()) {
+                if (init && stmt_may_throw_impl(init, cfg_stmts, false, active, depth,
+                                                default_depth, respect_catch_all, fwd_depth,
+                                                invoke_override, ul_mode)) {
+                    return true;
+                }
+            }
+            if (const Expr* filler = plie->getArrayFiller();
+                filler && stmt_may_throw_impl(filler, cfg_stmts, false, active, depth,
+                                              default_depth, respect_catch_all, fwd_depth,
+                                              invoke_override, ul_mode)) {
+                return true;
+            }
+            return false;
         }
         if (const auto* le = dyn_cast<LambdaExpr>(s)) {
             for (const Expr* init : le->capture_inits()) {
@@ -24452,6 +24566,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         } else if (const auto* icie = dyn_cast<CXXInheritedCtorInitExpr>(s)) {
             if (const CXXConstructorDecl* cd = icie->getConstructor();
                 cd && function_may_throw(cd, active, depth)) {
+                return true;
+            }
+        } else if (const auto* dre = dyn_cast<DeclRefExpr>(s)) {
+            if (dre->isNonOdrUse() != NOUR_Unevaluated &&
+                non_local_tls_decl_init_may_throw(dre->getDecl(), active, depth)) {
+                return true;
+            }
+        } else if (const auto* me = dyn_cast<MemberExpr>(s)) {
+            if (me->isNonOdrUse() != NOUR_Unevaluated &&
+                non_local_tls_decl_init_may_throw(me->getMemberDecl(), active, depth)) {
                 return true;
             }
         } else if (const auto* call = dyn_cast<CallExpr>(s)) {

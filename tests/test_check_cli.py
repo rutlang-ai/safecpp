@@ -5038,6 +5038,206 @@ void test_unreferenced_bad(std::mutex& m) {
         if probe.returncode == 0:
             run_suite(['-stdlib=libc++'])
 
+    def test_concurrency_r66_async_future_escape_stack_borrow(self) -> None:
+        src = self.root / 'r66_async_future_escape.cc'
+        src.write_text('''
+#include <chrono>
+#include <functional>
+#include <future>
+#include <thread>
+#include <utility>
+#include <vector>
+
+static int g_val = 0;
+static std::future<void> g_fut;
+static std::shared_future<void> g_sfut;
+
+void take_val(int) {}
+void take_ptr(int*) {}
+void take_ref(int&) {}
+void observe_const_fut(const std::future<void>&);
+void sink_fut_ref(std::future<void>&);
+void may_throw();
+
+struct AsyncHost {
+    std::future<void> pending;
+    void ok_wait() {
+        int local = 0;
+        pending = std::async(std::launch::async, [&local] { ++local; });
+        pending.wait();
+    }
+#ifdef TEST_BAD_R66
+    void bad_escape() {
+        int local = 0;
+        pending = std::async(std::launch::async, [&local] { ++local; });
+    }
+#endif
+};
+
+void test_r66_ok(int param) {
+    int local = 0;
+    int* p_local = &local;
+
+    (void)std::async(std::launch::async, [&local] { ++local; });
+    std::async(std::launch::async, [&local] { ++local; }).get();
+    std::async(std::launch::async, [&local] { ++local; }).wait();
+    (void)std::async(std::launch::async, [&local] { ++local; })
+        .wait_for(std::chrono::milliseconds(0));
+
+    auto f1 = std::async(std::launch::async, [&local, &param] { local += param; });
+    int after = 1;
+    (void)after;
+    observe_const_fut(f1);
+
+    auto f2 = std::async(std::launch::async, [p_local] { *p_local = 1; });
+    f2.get();
+
+    std::future<void> outer;
+    {
+        int inner = 0;
+        outer = std::async(std::launch::async, [&inner] { ++inner; });
+        outer.wait();
+    }
+
+    int data[4]{};
+    std::vector<std::future<void>> futs;
+    for (int i = 0; i < 4; ++i) {
+        futs.push_back(std::async(std::launch::async, [&data, i] { data[i] = i; }));
+    }
+    for (auto& f : futs) {
+        f.get();
+    }
+
+    std::jthread jt_ok([&local] { ++local; });
+}
+
+std::future<void> test_r66_ok_escaping_non_borrow(bool cond) {
+    int local = 0;
+    if (cond) {
+        return std::async(std::launch::async, [local] { (void)local; });
+    }
+    if (!cond) {
+        return std::async(std::launch::async, [] { ++g_val; });
+    }
+    int* p = &local;
+    p = &g_val;
+    return std::async(std::launch::async, [p] { *p = 1; });
+}
+
+std::future<void> test_r66_ok_waited_return() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; });
+    f.wait();
+    return f;
+}
+
+std::jthread test_r66_ok_jthread_return() {
+    int local = 0;
+    return std::jthread([local] { (void)local; });
+}
+
+#ifdef TEST_BAD_R66
+std::future<void> launch_codex_repro() {
+    int local = 0;
+    return std::async(std::launch::async, [&local] { ++local; });
+}
+
+std::future<void> launch_default_policy() {
+    int local = 0;
+    return std::async([&local] { ++local; });
+}
+
+std::future<void> launch_deferred_policy() {
+    int local = 0;
+    return std::async(std::launch::deferred, [&local] { ++local; });
+}
+
+std::future<void> launch_local_return() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; });
+    return f;
+}
+
+std::shared_future<void> launch_shared_return() {
+    int local = 0;
+    return std::async(std::launch::async, [&local] { ++local; }).share();
+}
+
+std::future<void> launch_ptr_and_ref(bool cond) {
+    int local = 0;
+    if (cond) {
+        return std::async(std::launch::async, take_ptr, &local);
+    }
+    if (!cond) {
+        return std::async(std::launch::async, take_ref, std::ref(local));
+    }
+    int* p = &g_val;
+    p = &local;
+    return std::async(std::launch::async, [p] { *p = 1; });
+}
+
+void bad_escapes_and_order(std::future<void>& out_fut,
+                           std::vector<std::future<void>>& out_vec) {
+    int local = 0;
+    g_fut = std::async(std::launch::async, [&local] { ++local; });
+    out_fut = std::async(std::launch::async, [&local] { ++local; });
+    out_vec.push_back(std::async(std::launch::async, [&local] { ++local; }));
+    auto f_sink = std::async(std::launch::async, [&local] { ++local; });
+    sink_fut_ref(f_sink);
+    auto sf = std::async(std::launch::async, [&local] { ++local; }).share();
+    g_sfut = sf;
+    {
+        std::future<void> f;
+        int inner = 0;
+        f = std::async(std::launch::async, [&inner] { ++inner; });
+    }
+    {
+        std::future<void> outer;
+        {
+            int inner = 0;
+            outer = std::async(std::launch::async, [&inner] { ++inner; });
+        }
+    }
+    {
+        std::future<void> f;
+        int inner = 0;
+        f = std::async(std::launch::async, [&inner] { ++inner; });
+        may_throw();
+        f.wait();
+    }
+}
+
+std::jthread bad_jthread_escape() {
+    int local = 0;
+    return std::jthread([&local] { ++local; });
+}
+
+void bad_jthread_order() {
+    std::jthread jt;
+    int local = 0;
+    jt = std::jthread([&local] { ++local; });
+}
+#endif
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src, '--', *extra_flags)
+            out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                                   '--', *extra_flags, '-DTEST_BAD_R66')
+            self.assertIn('concurrency=19', out_bad)
+            self.assertIn('stack address or local reference passed across thread boundary', out_bad)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <future>\n#include <thread>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

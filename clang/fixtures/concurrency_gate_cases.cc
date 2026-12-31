@@ -163,10 +163,14 @@ template <typename T, typename Alloc = allocator<T>>
 struct vector : _Vector_impl_data<T> {
     Alloc alloc{};
     void push_back(const T&);
+    void push_back(T&&);
+    void clear() noexcept;
     void reserve(size_t);
     size_t size() const noexcept { return 0; }
     bool empty() const noexcept { return true; }
     T& operator[](size_t i) noexcept { return this->_M_start[i]; }
+    T* begin() noexcept { return this->_M_start; }
+    T* end() noexcept { return this->_M_finish; }
 };
 
 template <typename T, typename Alloc = allocator<T>>
@@ -569,9 +573,30 @@ constexpr launch operator|(launch a, launch b) noexcept {
 template <typename T>
 struct shared_future {
     shared_future() noexcept = default;
+    shared_future(const shared_future&) = default;
+    shared_future(shared_future&&) noexcept = default;
+    shared_future& operator=(const shared_future&) = default;
+    shared_future& operator=(shared_future&&) noexcept = default;
     ~shared_future();
     const T& get() const;
     void wait() const;
+    bool valid() const noexcept { return true; }
+    template <typename D>
+    int wait_for(const D&) const;
+    template <typename TP>
+    int wait_until(const TP&) const;
+};
+template <>
+struct shared_future<void> {
+    shared_future() noexcept = default;
+    shared_future(const shared_future&) = default;
+    shared_future(shared_future&&) noexcept = default;
+    shared_future& operator=(const shared_future&) = default;
+    shared_future& operator=(shared_future&&) noexcept = default;
+    ~shared_future();
+    void get() const {}
+    void wait() const;
+    bool valid() const noexcept { return true; }
     template <typename D>
     int wait_for(const D&) const;
     template <typename TP>
@@ -581,9 +606,14 @@ struct shared_future {
 template <typename T>
 struct future {
     future() noexcept = default;
+    future(const future&) = delete;
+    future(future&&) noexcept = default;
+    future& operator=(const future&) = delete;
+    future& operator=(future&&) noexcept = default;
     ~future();
     T get() { return T{}; }
     void wait() const;
+    bool valid() const noexcept { return true; }
     template <typename D>
     int wait_for(const D&) const;
     template <typename TP>
@@ -593,13 +623,19 @@ struct future {
 template <>
 struct future<void> {
     future() noexcept = default;
+    future(const future&) = delete;
+    future(future&&) noexcept = default;
+    future& operator=(const future&) = delete;
+    future& operator=(future&&) noexcept = default;
     ~future();
     void get() {}
     void wait() const;
+    bool valid() const noexcept { return true; }
     template <typename D>
     int wait_for(const D&) const;
     template <typename TP>
     int wait_until(const TP&) const;
+    shared_future<void> share() noexcept;
 };
 
 template <typename T>
@@ -24179,5 +24215,367 @@ void ok_no_wrapper_and_independent_zth(std::mutex& m) {
 }
 
 }  // namespace r65_coinitialized_tls_throws
+
+// =========================================================================
+// Round 66 regressions: Check stack borrows when an async future (or
+// std::jthread / std::thread) escapes its scope or outlives borrowed locals.
+// =========================================================================
+namespace r66_async_future_escape_stack_borrow {
+
+static int g_val = 0;
+static std::future<void> g_future;
+static std::shared_future<void> g_shared_future;
+
+void take_val(int) {}
+void take_ptr(int*) {}
+void take_ref(int&) {}
+void sink_future_val(std::future<void>);
+void sink_future_ref(std::future<void>&);
+void sink_future_ptr(std::future<void>*);
+void observe_const_future(const std::future<void>&);
+void observe_const_shared_future(const std::shared_future<void>&);
+void may_throw();
+
+// --- Positive tests (0 FN): escaping std::async futures ---
+
+std::future<void> bad_codex_repro_direct_return() {
+    int local = 0;
+    return std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+std::future<void> bad_default_policy_return() {
+    int local = 0;
+    return std::async([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+std::future<void> bad_deferred_policy_return() {
+    int local = 0;
+    return std::async(std::launch::deferred, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+std::future<void> bad_local_future_returned() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    return f;
+}
+
+std::future<void> bad_local_future_move_returned() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    return std::move(f);
+}
+
+void bad_stored_in_global_and_out_param(std::future<void>& out_future) {
+    int local = 0;
+    g_future = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    out_future = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+void bad_pushed_into_out_vector(std::vector<std::future<void>>& out_vec) {
+    int local = 0;
+    out_vec.push_back(std::async(std::launch::async, [&local] { ++local; })); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    out_vec.push_back(std::move(f));
+    {
+        std::vector<std::future<void>> local_vec;
+        local_vec.push_back(std::async(std::launch::async, [&local] { ++local; })); // expected-warning {{stack address or local reference passed across thread boundary}}
+        for (auto& elem : local_vec) {
+            out_vec.push_back(std::move(elem));
+        }
+    }
+}
+
+struct AsyncMemberHost {
+    std::future<void> member_f;
+
+    void bad_member_escape() {
+        int local = 0;
+        member_f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+
+    void bad_member_inner_scope_wait_outside() {
+        {
+            int inner = 0;
+            member_f = std::async(std::launch::async, [&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        member_f.wait();
+    }
+
+    void bad_member_throw_before_wait() {
+        int local = 0;
+        member_f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        may_throw();
+        member_f.wait();
+    }
+
+    void ok_member_waited_before_exit() {
+        int local = 0;
+        member_f = std::async(std::launch::async, [&local] { ++local; });
+        member_f.wait();
+    }
+};
+
+std::shared_future<void> bad_shared_future_return_direct() {
+    int local = 0;
+    return std::async(std::launch::async, [&local] { ++local; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+std::shared_future<void> bad_shared_future_return_local() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    auto sf = f.share();
+    return sf;
+}
+
+void bad_shared_future_copy_and_const_ref_escape() {
+    int local = 0;
+    auto sf1 = std::async(std::launch::async, [&local] { ++local; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    g_shared_future = sf1;
+
+    auto sf2 = std::async(std::launch::async, [&local] { ++local; }).share(); // expected-warning {{stack address or local reference passed across thread boundary}}
+    observe_const_shared_future(sf2);
+}
+
+void bad_sink_swap_cond_and_ref_escapes(bool cond, std::future<void>& out_future) {
+    int local = 0;
+    {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        sink_future_val(std::move(f));
+    }
+    {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        sink_future_ref(f);
+    }
+    {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        sink_future_ptr(&f);
+    }
+    {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::swap(f, out_future);
+    }
+    {
+        auto&& rf = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        out_future = std::move(rf);
+    }
+    {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        if (cond) {
+            out_future = std::move(f);
+        }
+    }
+}
+
+std::future<void> bad_cond_wait_or_wait_for_then_return(bool cond) {
+    int local = 0;
+    if (cond) {
+        auto f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        if (cond) {
+            f.wait();
+        }
+        return f;
+    }
+    auto f2 = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    (void)f2.wait_for(0);
+    return f2;
+}
+
+// --- Positive tests (0 FN): indirect borrows via stack-provenance pre-pass ---
+
+std::future<void> bad_ptr_ref_and_cfg_prov_escapes(bool cond) {
+    int local = 0;
+    if (cond) {
+        return std::async(std::launch::async, take_ptr, &local); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    if (!cond) {
+        return std::async(std::launch::async, take_ref, std::ref(local)); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    int* p = &g_val;
+    p = &local;
+    return std::async(std::launch::async, [p] { *p = 1; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// --- Positive tests (0 FN): non-escaping local futures outliving borrowed locals ---
+
+void bad_decl_order_and_inner_scope_futures() {
+    {
+        std::future<void> f;
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::future<void> outer;
+        {
+            int inner = 0;
+            outer = std::async(std::launch::async, [&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+    {
+        std::future<void> outer;
+        {
+            int inner = 0;
+            outer = std::async(std::launch::async, [&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+        outer.wait();
+    }
+    {
+        std::future<void> older;
+        int local = 0;
+        auto newer = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        older = std::move(newer);
+    }
+    {
+        std::future<void> older;
+        int local = 0;
+        auto newer = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        std::swap(older, newer);
+    }
+    {
+        std::future<void> f;
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        may_throw();
+        f.wait();
+    }
+    {
+        std::vector<std::future<void>> futs;
+        int local = 0;
+        futs.push_back(std::async(std::launch::async, [&local] { ++local; })); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        int data[4]{};
+        std::vector<std::future<void>> futs;
+        for (int i = 0; i < 4; ++i) {
+            futs.push_back(std::async(std::launch::async, [&data, &i] { data[i] = 1; })); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+}
+
+// --- Positive tests (0 FN): escaping / outliving std::jthread and std::thread ---
+
+std::jthread bad_jthread_direct_return() {
+    int local = 0;
+    return std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+std::jthread bad_jthread_local_return() {
+    int local = 0;
+    std::jthread jt([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    return jt;
+}
+
+void bad_jthread_out_and_order(std::jthread& out_jt, std::thread& out_t) {
+    int local = 0;
+    out_jt = std::jthread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    out_t = std::thread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    {
+        std::jthread jt;
+        int inner = 0;
+        jt = std::jthread([&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+    }
+    {
+        std::jthread outer;
+        {
+            int inner = 0;
+            outer = std::jthread([&inner] { ++inner; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+        }
+    }
+}
+
+std::thread bad_thread_direct_return() {
+    int local = 0;
+    return std::thread([&local] { ++local; }); // expected-warning {{stack address or local reference passed across thread boundary}}
+}
+
+// --- Negative tests (0 FP): provably safe async futures and threads ---
+
+void ok_temp_and_scoped_async(int param) {
+    int local = 0;
+    int* p_local = &local;
+
+    // 1. Discarded / immediately-waited temporaries.
+    (void)std::async(std::launch::async, [&local] { ++local; });
+    std::async(std::launch::async, [&local] { ++local; }).get();
+    std::async(std::launch::async, [&local] { ++local; }).wait();
+    (void)std::async(std::launch::async, [&local] { ++local; }).wait_for(0);
+
+    // 2. Local future declared AFTER borrowed locals (never escapes).
+    auto f1 = std::async(std::launch::async, [&local, &param] { local += param; });
+    int unrelated_after = 42;
+    (void)unrelated_after;
+    observe_const_future(f1);
+    (void)f1.valid();
+
+    auto f2 = std::async(std::launch::async, [p_local] { *p_local = 1; });
+    f2.get();
+
+    // 3. Moved to younger local future (still destroyed before local).
+    auto f3 = std::async(std::launch::async, [&local] { ++local; });
+    auto f4 = std::move(f3);
+    (void)f4;
+
+    // 4. Outer future explicitly waited before inner local dies (no throw in between).
+    std::future<void> outer_f;
+    {
+        int inner = 0;
+        outer_f = std::async(std::launch::async, [&inner] { ++inner; });
+        outer_f.wait();
+    }
+
+    // 5. Outer future borrowing only outer local and parameter (which outlive outer_f).
+    int outer_val = 0;
+    std::future<void> outer_f2;
+    {
+        int inner = 0;
+        outer_f2 = std::async(std::launch::async, [&outer_val, &param] { outer_val += param; });
+        (void)inner;
+    }
+
+    // 6. Local vector of futures declared after data, capturing loop index by value.
+    int data[4]{};
+    std::vector<std::future<void>> futs;
+    for (int i = 0; i < 4; ++i) {
+        futs.push_back(std::async(std::launch::async, [&data, i] { data[i] = i; }));
+    }
+    for (auto& f : futs) {
+        f.get();
+    }
+}
+
+std::future<void> ok_waited_then_returned() {
+    int local = 0;
+    auto f = std::async(std::launch::async, [&local] { ++local; });
+    f.wait();
+    return f;
+}
+
+std::future<void> ok_non_borrowing_escaping_async(bool cond) {
+    int local = 0;
+    static int static_val = 0;
+    ThreadLocalHandle handle{};
+    if (cond) {
+        return std::async(std::launch::async, [local] { (void)local; });
+    }
+    if (!cond) {
+        return std::async(std::launch::async, [&r = g_val, &sr = static_val] { r += sr; });
+    }
+    if (g_val == 1) {
+        return std::async(std::launch::async, take_val, local);
+    }
+    if (g_val == 2) {
+        int* p = &local;
+        p = &g_val;
+        return std::async(std::launch::async, [p] { *p = 1; });
+    }
+    return std::async(std::launch::deferred, [handle] { (void)handle; });
+}
+
+std::jthread ok_jthread_by_value_return() {
+    int local = 0;
+    std::jthread scoped_ok([&local] { ++local; });
+    return std::jthread([local] { (void)local; });
+}
+
+}  // namespace r66_async_future_escape_stack_borrow
 
 #pragma clang diagnostic pop

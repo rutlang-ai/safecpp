@@ -3886,11 +3886,375 @@ bool is_std_thread_record(const CXXRecordDecl* rd) {
     return is_std_record_named(rd, "thread") || is_std_record_named(rd, "jthread");
 }
 
+bool is_std_jthread_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "jthread");
+}
+
 bool is_std_thread_type(QualType ty) {
     if (ty.isNull()) return false;
     const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
     return is_std_thread_record(rd);
 }
+
+bool is_std_future_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "future") || is_std_record_named(rd, "shared_future") ||
+           is_std_record_named(rd, "__basic_future");
+}
+
+bool is_std_unique_future_type(QualType ty) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_std_record_named(rd, "future");
+}
+
+bool is_std_shared_future_type(QualType ty) {
+    if (ty.isNull()) return false;
+    const CXXRecordDecl* rd = ty.getNonReferenceType()->getAsCXXRecordDecl();
+    return is_std_record_named(rd, "shared_future");
+}
+
+bool is_std_future_type(QualType ty) {
+    return is_std_unique_future_type(ty) || is_std_shared_future_type(ty);
+}
+
+bool is_std_value_wrapper_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "pair") || is_std_record_named(rd, "tuple") ||
+           is_std_record_named(rd, "optional") || is_std_record_named(rd, "variant") ||
+           is_std_record_named(rd, "array");
+}
+
+bool is_std_container_record(const CXXRecordDecl* rd) {
+    return is_std_record_named(rd, "vector") || is_std_record_named(rd, "deque") ||
+           is_std_record_named(rd, "list") || is_std_record_named(rd, "forward_list") ||
+           is_std_record_named(rd, "queue") || is_std_record_named(rd, "stack") ||
+           is_std_record_named(rd, "array");
+}
+
+// Lexical scope and declaration-order map for a FunctionDecl, used to prove
+// whether a borrowed local variable strictly outlives a local RAII handle
+// (std::future, std::shared_future, std::jthread) in C++ reverse-destruction order.
+struct LocalLifetimeMap {
+    struct ScopeInfo {
+        int parent = -1;
+    };
+    struct VarInfo {
+        int scope_id = -1;
+        unsigned decl_order = 0;
+        bool is_param = false;
+    };
+    struct StmtPos {
+        int scope_id = -1;
+        unsigned order = 0;
+    };
+
+    const FunctionDecl* fn = nullptr;
+    llvm::SmallVector<ScopeInfo, 16> scopes;
+    llvm::DenseMap<const VarDecl*, VarInfo> vars;
+    llvm::DenseMap<const Stmt*, StmtPos> stmt_positions;
+    unsigned next_order = 0;
+
+    bool is_ancestor_or_same(int anc, int desc) const {
+        for (int cur = desc; cur >= 0 && cur < static_cast<int>(scopes.size());
+             cur = scopes[cur].parent) {
+            if (cur == anc) return true;
+        }
+        return false;
+    }
+
+    // Returns true iff `borrowed` is guaranteed by C++ destruction order to
+    // outlive `owner` (where `owner` is a non-parameter local variable of `fn`).
+    bool strictly_outlives(const VarDecl* borrowed, const VarDecl* owner) const {
+        if (!borrowed || !owner) return false;
+        borrowed = borrowed->getCanonicalDecl();
+        owner = owner->getCanonicalDecl();
+        if (borrowed == owner) return false;
+        auto o_it = vars.find(owner);
+        if (o_it == vars.end() || o_it->second.is_param) return false;
+        auto b_it = vars.find(borrowed);
+        if (b_it == vars.end()) {
+            // If `borrowed` is a local from an enclosing function (e.g., fn is a
+            // lambda), a non-escaping local `owner` of `fn` is destroyed before
+            // `fn` returns, so `borrowed` outlives `owner`. If `borrowed` belongs
+            // to `fn` itself and wasn't mapped, stay conservative.
+            const DeclContext* b_dc = borrowed->getDeclContext();
+            if (fn && (b_dc == fn || b_dc == fn->getCanonicalDecl())) {
+                return false;
+            }
+            return true;
+        }
+        if (b_it->second.is_param) return true;
+        return is_ancestor_or_same(b_it->second.scope_id, o_it->second.scope_id) &&
+               b_it->second.decl_order < o_it->second.decl_order;
+    }
+
+    bool stmt_references_any_var(const Stmt* s,
+                                 const llvm::SmallPtrSetImpl<const VarDecl*>& targets) const {
+        if (!s || targets.empty()) return false;
+        class RefFinder : public RecursiveASTVisitor<RefFinder> {
+            const llvm::SmallPtrSetImpl<const VarDecl*>& targets;
+            bool found = false;
+
+        public:
+            explicit RefFinder(const llvm::SmallPtrSetImpl<const VarDecl*>& targets)
+                : targets(targets) {}
+            bool VisitDeclRefExpr(const DeclRefExpr* dre) {
+                if (const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl())) {
+                    if (targets.count(vd->getCanonicalDecl())) {
+                        found = true;
+                        return false;
+                    }
+                }
+                return true;
+            }
+            bool VisitLambdaExpr(const LambdaExpr* le) {
+                if (!le) return true;
+                for (const LambdaCapture& cap : le->captures()) {
+                    if (!cap.capturesVariable()) continue;
+                    if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                        if (targets.count(vd->getCanonicalDecl())) {
+                            found = true;
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            bool has_ref() const { return found; }
+        };
+        RefFinder finder(targets);
+        finder.TraverseStmt(const_cast<Stmt*>(s));
+        return finder.has_ref();
+    }
+
+    // Fast path: returns true iff EVERY local variable in scope at `spawn_stmt`
+    // (except any owner itself when not referenced by `spawn_stmt`) strictly
+    // outlives EVERY `owner` in `owners`.
+    bool all_in_scope_locals_outlive_owners(
+        const Stmt* spawn_stmt,
+        const llvm::SmallPtrSetImpl<const VarDecl*>& owners) const {
+        if (!spawn_stmt || owners.empty()) return false;
+        auto pos_it = stmt_positions.find(spawn_stmt);
+        if (pos_it == stmt_positions.end()) return false;
+        const int s_scope = pos_it->second.scope_id;
+        const unsigned s_order = pos_it->second.order;
+
+        for (const VarDecl* owner : owners) {
+            auto o_it = vars.find(owner ? owner->getCanonicalDecl() : nullptr);
+            if (o_it == vars.end() || o_it->second.is_param) return false;
+        }
+        if (stmt_references_any_var(spawn_stmt, owners)) return false;
+
+        for (const auto& [vd, vinfo] : vars) {
+            if (vinfo.is_param) continue;
+            if (!vd->hasLocalStorage()) continue;
+            if (owners.count(vd)) continue;
+            if (is_ancestor_or_same(vinfo.scope_id, s_scope) && vinfo.decl_order < s_order) {
+                for (const VarDecl* owner : owners) {
+                    if (!strictly_outlives(vd, owner)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+class LocalLifetimeMapBuilder : public RecursiveASTVisitor<LocalLifetimeMapBuilder> {
+    LocalLifetimeMap& map;
+    int cur_scope = 0;
+
+    int push_scope() {
+        const int id = static_cast<int>(map.scopes.size());
+        map.scopes.push_back({cur_scope});
+        const int prev = cur_scope;
+        cur_scope = id;
+        return prev;
+    }
+
+    void record_var(const VarDecl* vd, bool is_param) {
+        if (!vd) return;
+        const VarDecl* canon = vd->getCanonicalDecl();
+        if (map.vars.count(canon)) return;
+        map.vars[canon] = {cur_scope, ++map.next_order, is_param};
+    }
+
+public:
+    explicit LocalLifetimeMapBuilder(LocalLifetimeMap& map) : map(map) {}
+
+    void build(const FunctionDecl* fn) {
+        map.fn = fn;
+        map.scopes.clear();
+        map.vars.clear();
+        map.stmt_positions.clear();
+        map.next_order = 0;
+        map.scopes.push_back({-1});  // scope 0: parameters
+        cur_scope = 0;
+        if (!fn) return;
+        for (const ParmVarDecl* param : fn->parameters()) {
+            record_var(param, /*is_param=*/true);
+        }
+        if (const auto* ctor = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor->inits()) {
+                if (ci && ci->getInit()) {
+                    TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                }
+            }
+        }
+        if (Stmt* body = fn->getBody()) {
+            TraverseStmt(body);
+        }
+    }
+
+    bool TraverseLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        return true;
+    }
+    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+
+    bool TraverseCompoundStmt(CompoundStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseCompoundStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        if (Stmt* init = s->getInit()) {
+            if (!TraverseStmt(init)) {
+                cur_scope = prev;
+                return false;
+            }
+        }
+        if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+            if (!TraverseStmt(cond_var)) {
+                cur_scope = prev;
+                return false;
+            }
+        }
+        if (Expr* cond = s->getCond()) {
+            if (!TraverseStmt(cond)) {
+                cur_scope = prev;
+                return false;
+            }
+        }
+        if (Stmt* then_s = s->getThen()) {
+            const int prev_branch = push_scope();
+            const bool ok = TraverseStmt(then_s);
+            cur_scope = prev_branch;
+            if (!ok) {
+                cur_scope = prev;
+                return false;
+            }
+        }
+        if (Stmt* else_s = s->getElse()) {
+            const int prev_branch = push_scope();
+            const bool ok = TraverseStmt(else_s);
+            cur_scope = prev_branch;
+            if (!ok) {
+                cur_scope = prev;
+                return false;
+            }
+        }
+        cur_scope = prev;
+        return true;
+    }
+
+    bool TraverseSwitchStmt(SwitchStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseSwitchStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseWhileStmt(WhileStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseWhileStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseDoStmt(DoStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseDoStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseForStmt(ForStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseForStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseCXXForRangeStmt(CXXForRangeStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseCXXForRangeStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseCXXCatchStmt(CXXCatchStmt* s) {
+        if (!s) return true;
+        const int prev = push_scope();
+        const bool r = RecursiveASTVisitor<LocalLifetimeMapBuilder>::TraverseCXXCatchStmt(s);
+        cur_scope = prev;
+        return r;
+    }
+
+    bool TraverseDeclStmt(DeclStmt* ds) {
+        if (!ds) return true;
+        for (Decl* d : ds->decls()) {
+            if (auto* vd = dyn_cast<VarDecl>(d)) {
+                if (Expr* init = vd->getInit()) {
+                    if (!TraverseStmt(init)) return false;
+                }
+                record_var(vd, /*is_param=*/false);
+            } else if (!TraverseDecl(d)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool VisitVarDecl(const VarDecl* vd) {
+        if (vd && !isa<ParmVarDecl>(vd)) {
+            record_var(vd, /*is_param=*/false);
+        }
+        return true;
+    }
+
+    bool VisitCallExpr(const CallExpr* call) {
+        if (call) {
+            map.stmt_positions[call] = {cur_scope, ++map.next_order};
+        }
+        return true;
+    }
+
+    bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+        if (ctor) {
+            map.stmt_positions[ctor] = {cur_scope, ++map.next_order};
+        }
+        return true;
+    }
+};
+
+struct AsyncEscapeInfo {
+    bool escapes_fn = false;
+    llvm::SmallPtrSet<const VarDecl*, 4> live_owners;
+};
 
 struct ResolvedThreadMemberCall {
     const CXXMethodDecl* method = nullptr;
@@ -3987,6 +4351,17 @@ public:
         return true;
     }
 
+    bool VisitCXXConstructExpr(const CXXConstructExpr* ctor) {
+        if (!ctor) return true;
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0 &&
+            is_std_thread_record(cd->getParent())) {
+            found = true;
+            return false;
+        }
+        return true;
+    }
+
     bool has_thread_detach() const { return found; }
 };
 
@@ -4005,12 +4380,110 @@ struct ResolvedCallTarget {
 llvm::SmallVector<ResolvedCallTarget, 2> resolve_call_targets(const ASTContext& ctx,
                                                               const CallExpr* call);
 
+bool is_std_async_call(const ASTContext& ctx, const CallExpr* call) {
+    if (!call) return false;
+    for (const ResolvedCallTarget& target : resolve_call_targets(ctx, call)) {
+        const FunctionDecl* fn = target.callee;
+        if (fn && fn->getIdentifier() && fn->getName() == "async" &&
+            is_in_std_namespace(fn->getDeclContext())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fast pre-check to skip async-future CFG construction when a function never
+// calls std::async.
+class AsyncCallDetector : public RecursiveASTVisitor<AsyncCallDetector> {
+    const ASTContext& ctx;
+    bool found = false;
+    llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
+    llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
+
+public:
+    explicit AsyncCallDetector(const ASTContext& ctx) : ctx(ctx) {}
+
+    bool TraverseLambdaExpr(LambdaExpr* le) {
+        if (!le) return true;
+        for (Expr* init : le->capture_inits()) {
+            if (init && !TraverseStmt(init)) return false;
+        }
+        return true;
+    }
+    bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+    bool TraverseCXXDefaultInitExpr(CXXDefaultInitExpr* die) {
+        if (!die || !die->getExpr()) return true;
+        const FieldDecl* fd = die->getField();
+        if (fd && !active_default_inits.insert(fd->getCanonicalDecl()).second) return true;
+        const bool cont = TraverseStmt(const_cast<Expr*>(die->getExpr()));
+        if (fd) active_default_inits.erase(fd->getCanonicalDecl());
+        return cont;
+    }
+    bool TraverseCXXDefaultArgExpr(CXXDefaultArgExpr* dae) {
+        if (!dae || !dae->getExpr()) return true;
+        const ParmVarDecl* param = dae->getParam();
+        if (param && !active_default_args.insert(param->getCanonicalDecl()).second) return true;
+        const bool cont = TraverseStmt(const_cast<Expr*>(dae->getExpr()));
+        if (param) active_default_args.erase(param->getCanonicalDecl());
+        return cont;
+    }
+
+    bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr*) { return true; }
+    bool TraverseCXXNoexceptExpr(CXXNoexceptExpr*) { return true; }
+    bool TraverseCXXTypeidExpr(CXXTypeidExpr* te) {
+        if (!te || !te->isPotentiallyEvaluated() || te->isTypeOperand()) return true;
+        return TraverseStmt(te->getExprOperand());
+    }
+    bool TraverseRequiresExpr(RequiresExpr*) { return true; }
+    bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) { return true; }
+    bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) { return true; }
+    bool TraverseDecltypeType(DecltypeType*, bool = true) { return true; }
+    bool TraverseTypeOfExprType(TypeOfExprType*, bool = true) { return true; }
+    bool TraverseStaticAssertDecl(StaticAssertDecl*) { return true; }
+
+    bool TraverseIfStmt(IfStmt* s) {
+        if (!s) return true;
+        if (s->isConsteval()) {
+            Stmt* active_branch = s->isNegatedConsteval() ? s->getThen() : s->getElse();
+            return active_branch ? TraverseStmt(active_branch) : true;
+        }
+        if (s->isConstexpr()) {
+            if (std::optional<Stmt*> non_discarded = s->getNondiscardedCase(ctx)) {
+                if (Stmt* init = s->getInit()) {
+                    if (!TraverseStmt(init)) return false;
+                }
+                if (DeclStmt* cond_var = s->getConditionVariableDeclStmt()) {
+                    if (!TraverseStmt(cond_var)) return false;
+                }
+                if (*non_discarded) {
+                    if (!TraverseStmt(*non_discarded)) return false;
+                }
+                return true;
+            }
+        }
+        return RecursiveASTVisitor<AsyncCallDetector>::TraverseIfStmt(s);
+    }
+
+    bool VisitCallExpr(const CallExpr* call) {
+        if (is_std_async_call(ctx, call)) {
+            found = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool has_async_call() const { return found; }
+};
+
 // Fast pre-check to skip stack-provenance CFG construction when a function has
 // no stack-checked thread spawn boundary (SAFECPP_SPAWN_THREAD, pthread_create,
-// or a detached std::thread / std::jthread constructor).
+// detached/escaping std::thread / std::jthread constructor, or escaping/outliving
+// std::async call).
 class StackEscapeBoundaryDetector : public RecursiveASTVisitor<StackEscapeBoundaryDetector> {
     const ASTContext& ctx;
     const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors;
+    const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& stack_checked_jthread_ctors;
+    const llvm::SmallPtrSetImpl<const CallExpr*>& stack_checked_async_calls;
     bool found = false;
     llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
     llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
@@ -4018,8 +4491,13 @@ class StackEscapeBoundaryDetector : public RecursiveASTVisitor<StackEscapeBounda
 public:
     StackEscapeBoundaryDetector(
         const ASTContext& ctx,
-        const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors)
-        : ctx(ctx), detached_ctors(detached_ctors) {}
+        const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& detached_ctors,
+        const llvm::SmallPtrSetImpl<const CXXConstructExpr*>& stack_checked_jthread_ctors,
+        const llvm::SmallPtrSetImpl<const CallExpr*>& stack_checked_async_calls)
+        : ctx(ctx),
+          detached_ctors(detached_ctors),
+          stack_checked_jthread_ctors(stack_checked_jthread_ctors),
+          stack_checked_async_calls(stack_checked_async_calls) {}
 
     bool TraverseLambdaExpr(LambdaExpr* le) {
         if (!le) return true;
@@ -4087,7 +4565,8 @@ public:
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (!cd || cd->isCopyOrMoveConstructor() || ctor->getNumArgs() == 0) return true;
         if (has_any_annotation(cd, kAnnSpawnThread) ||
-            (is_std_thread_record(cd->getParent()) && detached_ctors.count(ctor))) {
+            (is_std_thread_record(cd->getParent()) &&
+             (detached_ctors.count(ctor) || stack_checked_jthread_ctors.count(ctor)))) {
             found = true;
             return false;
         }
@@ -4096,6 +4575,10 @@ public:
 
     bool VisitCallExpr(const CallExpr* call) {
         if (!call) return true;
+        if (stack_checked_async_calls.count(call)) {
+            found = true;
+            return false;
+        }
         for (const ResolvedCallTarget& target : resolve_call_targets(ctx, call)) {
             const FunctionDecl* fn = target.callee;
             if (!fn) continue;
@@ -10559,7 +11042,7 @@ bool extract_try_lock_guard(
 struct ThreadCfgState {
     bool initialized = false;
     std::map<ThreadSlotKey, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> var_ctors;
-    std::map<const CallExpr*, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> expr_ctors;
+    std::map<const Expr*, llvm::SmallPtrSet<const CXXConstructExpr*, 4>> expr_ctors;
     std::map<const VarDecl*, std::set<ThreadSlotKey>> rw_aliases;
     llvm::SmallPtrSet<const VarDecl*, 8> escaped_rws;
     llvm::SmallPtrSet<const VarDecl*, 8> unknown_rws;
@@ -10892,16 +11375,40 @@ void extract_thread_rhs(const ASTContext& ctx,
     }
     if (const auto* ile = dyn_cast<InitListExpr>(e)) {
         const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
-        if (sem && is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
-            extract_thread_rhs(ctx, sem->getInit(0), state, out, is_conditional, depth + 1);
+        if (sem) {
+            if (is_tracked_rw_type(sem->getType()) && sem->getNumInits() == 1) {
+                extract_thread_rhs(ctx, sem->getInit(0), state, out, is_conditional, depth + 1);
+            } else {
+                for (const Expr* elem : sem->inits()) {
+                    extract_thread_rhs(ctx, elem, state, out, /*is_conditional=*/true, depth + 1);
+                }
+            }
+        }
+        return;
+    }
+    if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+        for (const Expr* elem : plie->getInitExprs()) {
+            extract_thread_rhs(ctx, elem, state, out, /*is_conditional=*/true, depth + 1);
         }
         return;
     }
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        if (auto it = state.expr_ctors.find(ctor); it != state.expr_ctors.end()) {
+            for (const CXXConstructExpr* c : it->second) {
+                out.ctors.insert(c);
+            }
+            return;
+        }
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (!cd) return;
         if (is_std_record_named(cd->getParent(), "reference_wrapper") && ctor->getNumArgs() >= 1) {
             extract_thread_rhs(ctx, ctor->getArg(0), state, out, is_conditional, depth + 1);
+            return;
+        }
+        if (is_std_value_wrapper_record(cd->getParent())) {
+            for (const Expr* arg : ctor->arguments()) {
+                extract_thread_rhs(ctx, arg, state, out, /*is_conditional=*/true, depth + 1);
+            }
             return;
         }
         if (!is_std_thread_record(cd->getParent())) return;
@@ -11098,6 +11605,404 @@ ThreadSlotKey extract_thread_lhs_key(
         }
     }
     return extract_thread_key(ctx, orig_e, rw_aliases, unknown_rws);
+}
+
+// ---------------------------------------------------------------------------
+// Check (a): CFG escape & lifetime helpers for std::async futures
+// ---------------------------------------------------------------------------
+
+struct FutureSlotKey {
+    const VarDecl* base_var = nullptr;
+    bool base_this = false;
+    const FieldDecl* this_field = nullptr;
+
+    static FutureSlotKey make_local(const VarDecl* vd) {
+        FutureSlotKey k;
+        k.base_var = vd ? vd->getCanonicalDecl() : nullptr;
+        return k;
+    }
+
+    static FutureSlotKey make_this_field(const FieldDecl* fd) {
+        FutureSlotKey k;
+        k.base_this = true;
+        k.this_field = fd ? fd->getCanonicalDecl() : nullptr;
+        return k;
+    }
+
+    bool is_valid() const { return base_var != nullptr || (base_this && this_field != nullptr); }
+
+    bool is_unique_future_slot() const {
+        if (base_var) return is_std_unique_future_type(base_var->getType());
+        if (base_this && this_field) return is_std_unique_future_type(this_field->getType());
+        return false;
+    }
+
+    bool is_shared_future_slot() const {
+        if (base_var) return is_std_shared_future_type(base_var->getType());
+        if (base_this && this_field) return is_std_shared_future_type(this_field->getType());
+        return false;
+    }
+
+    bool operator<(const FutureSlotKey& o) const {
+        if (base_var != o.base_var) return base_var < o.base_var;
+        if (base_this != o.base_this) return base_this < o.base_this;
+        return this_field < o.this_field;
+    }
+
+    bool operator==(const FutureSlotKey& o) const {
+        return base_var == o.base_var && base_this == o.base_this && this_field == o.this_field;
+    }
+};
+
+struct ResolvedFutureSlot {
+    FutureSlotKey key;
+    bool is_subobject = false;  // true for struct field, array elem, container elem
+
+    bool is_valid() const { return key.is_valid(); }
+    bool is_exact_unique_future() const {
+        return is_valid() && !is_subobject && key.is_unique_future_slot();
+    }
+    bool is_exact_shared_future() const {
+        return is_valid() && !is_subobject && key.is_shared_future_slot();
+    }
+};
+
+struct AsyncCfgState {
+    bool initialized = false;
+    std::map<FutureSlotKey, llvm::SmallPtrSet<const CallExpr*, 4>> slot_tasks;
+    std::map<const Expr*, llvm::SmallPtrSet<const CallExpr*, 4>> expr_tasks;
+    std::map<const Expr*, ResolvedFutureSlot> expr_aliases;
+    std::map<const VarDecl*, ResolvedFutureSlot> ref_aliases;
+    llvm::SmallPtrSet<const VarDecl*, 8> escaped_vars;
+
+    bool join_from(const AsyncCfgState& other) {
+        if (!other.initialized) return false;
+        if (!initialized) {
+            *this = other;
+            return true;
+        }
+        bool changed = false;
+        for (const auto& [k, tasks] : other.slot_tasks) {
+            if (tasks.empty()) continue;
+            auto& dst = slot_tasks[k];
+            for (const CallExpr* c : tasks) {
+                if (dst.insert(c).second) changed = true;
+            }
+        }
+        for (const auto& [e, tasks] : other.expr_tasks) {
+            if (tasks.empty()) continue;
+            auto& dst = expr_tasks[e];
+            for (const CallExpr* c : tasks) {
+                if (dst.insert(c).second) changed = true;
+            }
+        }
+        for (const auto& [e, alias] : other.expr_aliases) {
+            if (!alias.is_valid()) continue;
+            auto [it, inserted] = expr_aliases.try_emplace(e, alias);
+            if (inserted) {
+                changed = true;
+            } else if (!(it->second.key == alias.key) ||
+                       it->second.is_subobject != alias.is_subobject) {
+                // Conflicting aliases across branches: fall back to no single alias.
+                if (it->second.is_valid()) {
+                    it->second = {};
+                    changed = true;
+                }
+            }
+        }
+        for (const auto& [vd, alias] : other.ref_aliases) {
+            if (!alias.is_valid()) continue;
+            auto [it, inserted] = ref_aliases.try_emplace(vd, alias);
+            if (inserted) {
+                changed = true;
+            } else if (!(it->second.key == alias.key) ||
+                       it->second.is_subobject != alias.is_subobject) {
+                if (it->second.is_valid()) {
+                    it->second = {};
+                    changed = true;
+                }
+            }
+        }
+        for (const VarDecl* vd : other.escaped_vars) {
+            if (escaped_vars.insert(vd).second) changed = true;
+        }
+        return changed;
+    }
+};
+
+struct AsyncRhsInfo {
+    llvm::SmallPtrSet<const CallExpr*, 4> tasks;
+    llvm::SmallVector<FutureSlotKey, 2> definite_unique_moved_keys;
+};
+
+bool is_lifetime_extending_temp_init(const VarDecl* vd, const Expr* init, unsigned depth = 0) {
+    if (!vd || !init || depth > 8) return false;
+    if (const auto* ewc = dyn_cast<ExprWithCleanups>(init)) {
+        return is_lifetime_extending_temp_init(vd, ewc->getSubExpr(), depth + 1);
+    }
+    if (const auto* mte = dyn_cast<MaterializeTemporaryExpr>(init)) {
+        const ValueDecl* ext = mte->getExtendingDecl();
+        return ext && ext->getCanonicalDecl() == vd->getCanonicalDecl();
+    }
+    if (const auto* ice = dyn_cast<ImplicitCastExpr>(init)) {
+        return is_lifetime_extending_temp_init(vd, ice->getSubExpr(), depth + 1);
+    }
+    if (const auto* pe = dyn_cast<ParenExpr>(init)) {
+        return is_lifetime_extending_temp_init(vd, pe->getSubExpr(), depth + 1);
+    }
+    return false;
+}
+
+ResolvedFutureSlot resolve_async_slot(const ASTContext& ctx,
+                                      const Expr* e,
+                                      const AsyncCfgState& state,
+                                      unsigned depth = 0) {
+    if (!e || depth > 16) return {};
+    e = strip_wrappers(e);
+    if (!e) return {};
+
+    if (auto it = state.expr_aliases.find(e); it != state.expr_aliases.end()) {
+        return it->second;
+    }
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        return resolve_async_slot(ctx, fce->getSubExpr(), state, depth + 1);
+    }
+    if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&ctx, e);
+        assign.call && assign.lhs) {
+        return resolve_async_slot(ctx, assign.lhs, state, depth + 1);
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e)) {
+        if (bo->getOpcode() == BO_Comma) {
+            return resolve_async_slot(ctx, bo->getRHS(), state, depth + 1);
+        }
+        if (bo->getOpcode() == BO_Assign) {
+            return resolve_async_slot(ctx, bo->getLHS(), state, depth + 1);
+        }
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if ((name == "move" || name == "forward") && call->getNumArgs() == 1) {
+                return resolve_async_slot(ctx, call->getArg(0), state, depth + 1);
+            }
+            if (name == "get" && call->getNumArgs() == 1) {
+                ResolvedFutureSlot base = resolve_async_slot(ctx, call->getArg(0), state, depth + 1);
+                if (base.is_valid()) base.is_subobject = true;
+                return base;
+            }
+        }
+    }
+    if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
+        const CXXMethodDecl* md = resolve_definite_member_call_method(ctx, mce);
+        if (md) {
+            const CXXRecordDecl* parent = md->getParent();
+            if (is_std_record_named(parent, "reference_wrapper") && mce->getNumArgs() == 0 &&
+                ((md->getIdentifier() && md->getName() == "get") || isa<CXXConversionDecl>(md))) {
+                return resolve_async_slot(ctx, get_member_call_receiver(mce), state, depth + 1);
+            }
+            if (md->getIdentifier()) {
+                const llvm::StringRef mname = md->getName();
+                if ((is_std_container_record(parent) || is_std_record_named(parent, "optional")) &&
+                    (mname == "at" || mname == "front" || mname == "back" || mname == "value" ||
+                     mname == "begin" || mname == "end" || mname == "cbegin" || mname == "cend")) {
+                    ResolvedFutureSlot base =
+                        resolve_async_slot(ctx, get_member_call_receiver(mce), state, depth + 1);
+                    if (base.is_valid()) base.is_subobject = true;
+                    return base;
+                }
+            }
+            if (md->getOverloadedOperator() == OO_Subscript ||
+                md->getOverloadedOperator() == OO_Star ||
+                md->getOverloadedOperator() == OO_Arrow) {
+                ResolvedFutureSlot base =
+                    resolve_async_slot(ctx, get_member_call_receiver(mce), state, depth + 1);
+                if (base.is_valid()) base.is_subobject = true;
+                return base;
+            }
+        }
+    }
+    if (const auto* op = dyn_cast<CXXOperatorCallExpr>(e)) {
+        if ((op->getOperator() == OO_Subscript || op->getOperator() == OO_Star ||
+             op->getOperator() == OO_Arrow) &&
+            op->getNumArgs() >= 1) {
+            ResolvedFutureSlot base = resolve_async_slot(ctx, op->getArg(0), state, depth + 1);
+            if (base.is_valid()) base.is_subobject = true;
+            return base;
+        }
+    }
+    if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+        ResolvedFutureSlot base = resolve_async_slot(ctx, ase->getBase(), state, depth + 1);
+        if (base.is_valid()) base.is_subobject = true;
+        return base;
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e)) {
+        if (uo->getOpcode() == UO_Deref) {
+            ResolvedFutureSlot base = resolve_async_slot(ctx, uo->getSubExpr(), state, depth + 1);
+            if (base.is_valid()) base.is_subobject = true;
+            return base;
+        }
+    }
+    if (const auto* me = dyn_cast<MemberExpr>(e)) {
+        const Expr* base_e = strip_wrappers(me->getBase());
+        if (isa_and_nonnull<CXXThisExpr>(base_e)) {
+            if (const auto* fd = dyn_cast<FieldDecl>(me->getMemberDecl());
+                fd && !fd->getType()->isReferenceType()) {
+                return {FutureSlotKey::make_this_field(fd), /*is_subobject=*/false};
+            }
+            return {};
+        }
+        ResolvedFutureSlot base = resolve_async_slot(ctx, me->getBase(), state, depth + 1);
+        if (base.is_valid()) {
+            base.is_subobject = true;
+            return base;
+        }
+        return {};
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
+            if (const Expr* binding = bd->getBinding()) {
+                ResolvedFutureSlot base = resolve_async_slot(ctx, binding, state, depth + 1);
+                if (base.is_valid()) base.is_subobject = true;
+                return base;
+            }
+            return {};
+        }
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            const VarDecl* canon = vd->getCanonicalDecl();
+            if (auto it = state.ref_aliases.find(canon); it != state.ref_aliases.end()) {
+                return it->second;
+            }
+            if (isa<ParmVarDecl>(vd) || !vd->hasLocalStorage()) {
+                return {};
+            }
+            if (vd->getType()->isReferenceType()) {
+                // Lifetime-extended temporary reference owns its own slot if tracked.
+                if (vd->hasInit() && is_lifetime_extending_temp_init(vd, vd->getInit())) {
+                    return {FutureSlotKey::make_local(canon), /*is_subobject=*/false};
+                }
+                if (vd->hasInit()) {
+                    return resolve_async_slot(ctx, vd->getInit(), state, depth + 1);
+                }
+                return {};
+            }
+            return {FutureSlotKey::make_local(canon), /*is_subobject=*/false};
+        }
+    }
+    return {};
+}
+
+void extract_async_rhs(const ASTContext& ctx,
+                       const Expr* e,
+                       const AsyncCfgState& state,
+                       AsyncRhsInfo& out,
+                       bool is_conditional = false,
+                       unsigned depth = 0) {
+    if (!e || depth > 16) return;
+    const Expr* orig_e = e;
+    e = strip_wrappers(e);
+    if (!e) return;
+
+    if (auto it = state.expr_tasks.find(orig_e); it != state.expr_tasks.end()) {
+        for (const CallExpr* c : it->second) out.tasks.insert(c);
+        return;
+    }
+    if (e != orig_e) {
+        if (auto it = state.expr_tasks.find(e); it != state.expr_tasks.end()) {
+            for (const CallExpr* c : it->second) out.tasks.insert(c);
+            return;
+        }
+    }
+    if (const auto* fce = dyn_cast<CXXFunctionalCastExpr>(e)) {
+        extract_async_rhs(ctx, fce->getSubExpr(), state, out, is_conditional, depth + 1);
+        return;
+    }
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        extract_async_rhs(ctx, co->getTrueExpr(), state, out, /*is_conditional=*/true, depth + 1);
+        extract_async_rhs(ctx, co->getFalseExpr(), state, out, /*is_conditional=*/true, depth + 1);
+        return;
+    }
+    if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+        extract_async_rhs(ctx, bo->getRHS(), state, out, is_conditional, depth + 1);
+        return;
+    }
+    if (const auto* ile = dyn_cast<InitListExpr>(e)) {
+        const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+        if (sem) {
+            for (const Expr* elem : sem->inits()) {
+                extract_async_rhs(ctx, elem, state, out, is_conditional, depth + 1);
+            }
+        }
+        return;
+    }
+    if (const auto* plie = dyn_cast<CXXParenListInitExpr>(e)) {
+        for (const Expr* elem : plie->getInitExprs()) {
+            extract_async_rhs(ctx, elem, state, out, is_conditional, depth + 1);
+        }
+        return;
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        const CXXConstructorDecl* cd = ctor->getConstructor();
+        if (cd && (is_std_future_record(cd->getParent()) ||
+                   is_std_value_wrapper_record(cd->getParent()) ||
+                   is_std_record_named(cd->getParent(), "reference_wrapper"))) {
+            for (const Expr* arg : ctor->arguments()) {
+                extract_async_rhs(ctx, arg, state, out, is_conditional, depth + 1);
+            }
+        }
+        return;
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        if (is_std_async_call(ctx, call)) {
+            out.tasks.insert(call);
+            return;
+        }
+        if (const FunctionDecl* fn = call->getDirectCallee();
+            fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext())) {
+            const llvm::StringRef name = fn->getName();
+            if ((name == "move" || name == "forward" || name == "get") &&
+                call->getNumArgs() == 1) {
+                extract_async_rhs(ctx, call->getArg(0), state, out, is_conditional, depth + 1);
+                return;
+            }
+            if (name == "make_pair" || name == "make_tuple" || name == "make_optional") {
+                for (const Expr* arg : call->arguments()) {
+                    extract_async_rhs(ctx, arg, state, out, is_conditional, depth + 1);
+                }
+                return;
+            }
+        }
+    }
+    if (const auto* uo = dyn_cast<UnaryOperator>(e);
+        uo && (uo->getOpcode() == UO_AddrOf || uo->getOpcode() == UO_Deref)) {
+        extract_async_rhs(ctx, uo->getSubExpr(), state, out, /*is_conditional=*/true, depth + 1);
+        return;
+    }
+    ResolvedFutureSlot slot = resolve_async_slot(ctx, orig_e, state);
+    if (slot.is_valid()) {
+        if (auto it = state.slot_tasks.find(slot.key); it != state.slot_tasks.end()) {
+            for (const CallExpr* c : it->second) out.tasks.insert(c);
+        }
+        if (!is_conditional && slot.is_exact_unique_future()) {
+            out.definite_unique_moved_keys.push_back(slot.key);
+        }
+    }
+}
+
+bool param_is_const_unique_future_lval_ref(const FunctionDecl* callee, unsigned param_idx) {
+    if (!callee || param_idx >= callee->getNumParams()) return false;
+    const QualType pty = callee->getParamDecl(param_idx)->getType();
+    if (!pty->isLValueReferenceType()) return false;
+    const QualType inner = pty.getNonReferenceType();
+    return inner.isConstQualified() && is_std_unique_future_type(inner);
+}
+
+bool param_is_const_std_thread_lval_ref(const FunctionDecl* callee, unsigned param_idx) {
+    if (!callee || param_idx >= callee->getNumParams()) return false;
+    const QualType pty = callee->getParamDecl(param_idx)->getType();
+    if (!pty->isLValueReferenceType()) return false;
+    const QualType inner = pty.getNonReferenceType();
+    return inner.isConstQualified() && is_std_thread_type(inner);
 }
 
 void collect_sub_stmts(const Stmt* s, llvm::DenseSet<const Stmt*>& out) {
@@ -15502,12 +16407,101 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         bool agg_local = false;
     };
 
+    struct ActiveOwnerFilter {
+        const LocalLifetimeMap* lifetime_map = nullptr;
+        const llvm::SmallPtrSetImpl<const VarDecl*>* live_owners = nullptr;
+
+        bool active() const {
+            return lifetime_map != nullptr && live_owners != nullptr && !live_owners->empty();
+        }
+
+        bool var_outlives_all_owners(const ValueDecl* vd) const {
+            if (!active() || !vd) return false;
+            if (const auto* bd = dyn_cast<BindingDecl>(vd)) {
+                return bd->getBinding() ? expr_lval_outlives_all_owners(bd->getBinding()) : false;
+            }
+            const auto* var = dyn_cast<VarDecl>(vd);
+            if (!var || var->getType()->isReferenceType()) return false;
+            for (const VarDecl* owner : *live_owners) {
+                if (!lifetime_map->strictly_outlives(var, owner)) return false;
+            }
+            return true;
+        }
+
+        bool expr_lval_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+            if (!active() || !e || depth > 8) return false;
+            e = strip_wrappers(e);
+            if (!e) return false;
+            if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                return var_outlives_all_owners(dre->getDecl());
+            }
+            if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                if (me->isArrow()) return false;
+                return expr_lval_outlives_all_owners(me->getBase(), depth + 1);
+            }
+            if (const auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
+                const Expr* base = strip_wrappers(ase->getBase());
+                if (base && base->getType()->isArrayType()) {
+                    return expr_lval_outlives_all_owners(base, depth + 1);
+                }
+                return false;
+            }
+            return false;
+        }
+
+        bool expr_ptr_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+            if (!active() || !e || depth > 8) return false;
+            e = strip_void_ptr_casts(e);
+            if (!e) return false;
+            if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_AddrOf) {
+                return expr_lval_outlives_all_owners(uo->getSubExpr(), depth + 1);
+            }
+            if (const auto* call = dyn_cast<CallExpr>(e)) {
+                if (const FunctionDecl* fn = call->getDirectCallee();
+                    fn && fn->getIdentifier() && fn->getName() == "addressof" &&
+                    is_in_std_namespace(fn->getDeclContext()) && call->getNumArgs() == 1) {
+                    return expr_lval_outlives_all_owners(call->getArg(0), depth + 1);
+                }
+            }
+            if (e->getType()->isArrayType()) {
+                return expr_lval_outlives_all_owners(e, depth + 1);
+            }
+            return false;
+        }
+
+        bool expr_rw_outlives_all_owners(const Expr* e, unsigned depth = 0) const {
+            if (!active() || !e || depth > 8) return false;
+            const Expr* ref_inner = nullptr;
+            if (is_std_ref_or_cref_call(e, ref_inner) && ref_inner) {
+                return expr_lval_outlives_all_owners(ref_inner, depth + 1);
+            }
+            e = strip_wrappers(e);
+            if (!e) return false;
+            if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+                const CXXConstructorDecl* cd = ctor->getConstructor();
+                if (cd && is_std_record_named(cd->getParent(), "reference_wrapper") &&
+                    ctor->getNumArgs() >= 1) {
+                    return expr_lval_outlives_all_owners(ctor->getArg(0), depth + 1);
+                }
+            }
+            return false;
+        }
+    };
+
     ASTContext& context;
     std::string checkout;
     llvm::DenseSet<std::pair<unsigned, unsigned>> reported;
     llvm::SmallPtrSet<const CXXConstructExpr*, 16> detached_thread_ctors;
+    llvm::DenseMap<const CXXConstructExpr*, llvm::SmallPtrSet<const VarDecl*, 4>>
+        jthread_live_owners;
+    llvm::SmallPtrSet<const CXXConstructExpr*, 16> stack_checked_jthread_ctors;
+    llvm::DenseMap<const CallExpr*, AsyncEscapeInfo> async_escape_info;
+    llvm::SmallPtrSet<const CallExpr*, 16> stack_checked_async_calls;
+    llvm::DenseMap<const FunctionDecl*, LocalLifetimeMap> fn_lifetime_maps;
+    llvm::DenseMap<const Stmt*, const FunctionDecl*> spawn_enclosing_fn;
     llvm::SmallPtrSet<const FunctionDecl*, 32> signal_handlers;
     llvm::DenseSet<const FunctionDecl*> analyzed_thread_cfg_fns;
+    llvm::DenseSet<const FunctionDecl*> analyzed_async_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> analyzed_stack_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> analyzed_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> visited_lambda_specs;
@@ -15522,6 +16516,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseSet<const VarDecl*> tu_tls_init_seen_vars;
     std::optional<bool> tu_tls_init_may_throw_cache;
     bool computing_tu_tls_init_may_throw = false;
+    bool suppress_send_sync_diag = false;
+    const ActiveOwnerFilter* active_owner_filter = nullptr;
+
+    const LocalLifetimeMap& get_or_build_lifetime_map(const FunctionDecl* fn) {
+        auto [it, inserted] = fn_lifetime_maps.try_emplace(fn);
+        if (inserted) {
+            LocalLifetimeMapBuilder builder(it->second);
+            builder.build(fn);
+        }
+        return it->second;
+    }
 
     static bool has_constinit_attr_in_redecls(const VarDecl* vd) {
         if (!vd) return false;
@@ -15548,6 +16553,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     }
 
     void report(SourceLocation loc, SourceRange range, DiagKind kind, llvm::StringRef message) {
+        if (suppress_send_sync_diag &&
+            (kind == DiagKind::NotSend || kind == DiagKind::NotSync)) {
+            return;
+        }
         if (loc.isInvalid()) return;
         const auto& sm = context.getSourceManager();
         const SourceLocation exp_loc = sm.getExpansionLoc(loc);
@@ -15665,15 +16674,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     if (check_stack) {
-                        if (has_cfg_caps) {
-                            if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                        const auto* init_var = dyn_cast<VarDecl>(vd);
+                        const bool exempt =
+                            active_owner_filter && init_var && init_var->isInitCapture() &&
+                            active_owner_filter->expr_ptr_outlives_all_owners(init_var->getInit());
+                        if (!exempt) {
+                            if (has_cfg_caps) {
+                                if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                                }
+                            } else if (init_var && !isa<ParmVarDecl>(init_var) &&
+                                       (init_var->isInitCapture() || init_var->hasLocalStorage()) &&
+                                       expr_points_to_local_stack(init_var->getInit(), context)) {
                                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                             }
-                        } else if (const auto* var = dyn_cast<VarDecl>(vd);
-                                   var && !isa<ParmVarDecl>(var) &&
-                                   (var->isInitCapture() || var->hasLocalStorage()) &&
-                                   expr_points_to_local_stack(var->getInit(), context)) {
-                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
                     }
                 } else if (auto inner = get_std_template_first_type_arg(vty, "reference_wrapper")) {
@@ -15681,15 +16695,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         report(loc, range, DiagKind::NotSync, kDiagNotSync);
                     }
                     if (check_stack) {
-                        if (has_cfg_caps) {
-                            if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                        const auto* init_var = dyn_cast<VarDecl>(vd);
+                        const bool exempt =
+                            active_owner_filter && init_var && init_var->isInitCapture() &&
+                            active_owner_filter->expr_rw_outlives_all_owners(init_var->getInit());
+                        if (!exempt) {
+                            if (has_cfg_caps) {
+                                if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                                    report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                                }
+                            } else if (init_var && !isa<ParmVarDecl>(init_var) &&
+                                       (init_var->isInitCapture() || init_var->hasLocalStorage()) &&
+                                       expr_ref_wrapper_targets_local_stack(init_var->getInit(),
+                                                                            context)) {
                                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                             }
-                        } else if (const auto* var = dyn_cast<VarDecl>(vd);
-                                   var && !isa<ParmVarDecl>(var) &&
-                                   (var->isInitCapture() || var->hasLocalStorage()) &&
-                                   expr_ref_wrapper_targets_local_stack(var->getInit(), context)) {
-                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
                     }
                 } else if (auto inner = get_std_template_first_type_arg(vty, "shared_ptr")) {
@@ -15727,22 +16747,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
                 if (check_stack) {
-                    if (has_cfg_caps) {
-                        if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                    const bool exempt =
+                        active_owner_filter &&
+                        (active_owner_filter->var_outlives_all_owners(vd) ||
+                         (isa<VarDecl>(vd) && cast<VarDecl>(vd)->isInitCapture() &&
+                          active_owner_filter->expr_lval_outlives_all_owners(
+                              cast<VarDecl>(vd)->getInit())));
+                    if (!exempt) {
+                        if (has_cfg_caps) {
+                            if (lambda_cap_escapes_stack.count({canon, cur_cap_idx})) {
+                                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                            }
+                        } else if (is_local_stack_var(vd)) {
+                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                        } else if (const auto* bd = dyn_cast<BindingDecl>(vd);
+                                   bd && bd->getBinding() &&
+                                   expr_is_local_stack_lvalue(bd->getBinding(), context)) {
+                            report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+                        } else if (const auto* var = dyn_cast<VarDecl>(vd);
+                                   var && !isa<ParmVarDecl>(var) &&
+                                   (var->isInitCapture() || var->hasLocalStorage()) &&
+                                   var->getType()->isReferenceType() &&
+                                   expr_is_local_stack_lvalue(var->getInit(), context)) {
                             report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                         }
-                    } else if (is_local_stack_var(vd)) {
-                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
-                    } else if (const auto* bd = dyn_cast<BindingDecl>(vd);
-                               bd && bd->getBinding() &&
-                               expr_is_local_stack_lvalue(bd->getBinding(), context)) {
-                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
-                    } else if (const auto* var = dyn_cast<VarDecl>(vd);
-                               var && !isa<ParmVarDecl>(var) &&
-                               (var->isInitCapture() || var->hasLocalStorage()) &&
-                               var->getType()->isReferenceType() &&
-                               expr_is_local_stack_lvalue(var->getInit(), context)) {
-                        report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
                     }
                 }
             } else if (kind == LCK_This) {
@@ -15864,6 +16892,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (check_stack &&
+                !(active_owner_filter && active_owner_filter->expr_lval_outlives_all_owners(arg)) &&
                 (has_cfg_prov ? (cfg_it->second.lval_local || cfg_it->second.agg_local)
                               : (expr_is_local_stack_lvalue(arg, context) ||
                                  expr_agg_carries_local_stack(stripped, context)))) {
@@ -15883,6 +16912,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     report(loc, range, DiagKind::NotSync, kDiagNotSync);
                 }
                 if (check_stack &&
+                    !(active_owner_filter &&
+                      active_owner_filter->expr_lval_outlives_all_owners(ref_inner)) &&
                     (has_cfg_prov ? cfg_it->second.rw_local
                                   : expr_ref_wrapper_targets_local_stack(arg, context))) {
                     report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -15904,6 +16935,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
             if (check_stack &&
+                !(active_owner_filter &&
+                  active_owner_filter->expr_rw_outlives_all_owners(stripped)) &&
                 (has_cfg_prov ? cfg_it->second.rw_local
                               : expr_ref_wrapper_targets_local_stack(stripped, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -15937,6 +16970,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 report(loc, range, DiagKind::NotSend, kDiagNotSend);
             }
             if (check_stack &&
+                !(active_owner_filter && active_owner_filter->expr_ptr_outlives_all_owners(arg)) &&
                 (has_cfg_prov ? cfg_it->second.ptr_local
                               : expr_points_to_local_stack(arg, context))) {
                 report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
@@ -25928,7 +26962,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     for (const ThreadSlotKey& moved : rhs.definite_keys) {
                         state.var_ctors.erase(moved);
                     }
-                    if (!rhs.ctors.empty()) {
+                    if (!vd->hasLocalStorage()) {
+                        if (collect) {
+                            for (const CXXConstructExpr* c : rhs.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
+                        }
+                    } else if (!rhs.ctors.empty()) {
                         state.var_ctors[key] = std::move(rhs.ctors);
                     } else {
                         state.var_ctors.erase(key);
@@ -25949,12 +26989,95 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             for (const ThreadSlotKey& moved : rhs.definite_keys) {
                                 state.var_ctors.erase(moved);
                             }
-                            if (!rhs.ctors.empty()) {
+                            if (!vd->hasLocalStorage()) {
+                                if (collect) {
+                                    for (const CXXConstructExpr* c : rhs.ctors) {
+                                        detached_thread_ctors.insert(c);
+                                    }
+                                }
+                            } else if (!rhs.ctors.empty()) {
                                 state.var_ctors[fkey] = std::move(rhs.ctors);
                             } else {
                                 state.var_ctors.erase(fkey);
                             }
                         });
+                }
+            }
+            return;
+        }
+
+        if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
+            if (const Expr* rv = ret->getRetValue()) {
+                eval_thread_stmt(rv, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
+                if (collect) {
+                    ThreadRhsInfo rhs;
+                    extract_thread_rhs(context, rv, state, rhs);
+                    for (const CXXConstructExpr* c : rhs.ctors) {
+                        detached_thread_ctors.insert(c);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* cret = dyn_cast<CoreturnStmt>(s)) {
+            if (const Expr* rv = cret->getOperand()) {
+                eval_thread_stmt(rv, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
+                if (collect) {
+                    ThreadRhsInfo rhs;
+                    extract_thread_rhs(context, rv, state, rhs);
+                    for (const CXXConstructExpr* c : rhs.ctors) {
+                        detached_thread_ctors.insert(c);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* cy = dyn_cast<CoyieldExpr>(s)) {
+            if (const Expr* rv = cy->getOperand()) {
+                eval_thread_stmt(rv, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
+                if (collect) {
+                    ThreadRhsInfo rhs;
+                    extract_thread_rhs(context, rv, state, rhs);
+                    for (const CXXConstructExpr* c : rhs.ctors) {
+                        detached_thread_ctors.insert(c);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
+            for (const Stmt* child : ne->children()) {
+                if (child) {
+                    eval_thread_stmt(child, state, handled_ctors, collect, cfg_stmts,
+                                     unevaluated_stmts, false);
+                }
+            }
+            if (collect && ne->getInitializer()) {
+                ThreadRhsInfo rhs;
+                extract_thread_rhs(context, ne->getInitializer(), state, rhs);
+                for (const CXXConstructExpr* c : rhs.ctors) {
+                    detached_thread_ctors.insert(c);
+                }
+            }
+            return;
+        }
+
+        if (const auto* te = dyn_cast<CXXThrowExpr>(s)) {
+            if (const Expr* sub = te->getSubExpr()) {
+                eval_thread_stmt(sub, state, handled_ctors, collect, cfg_stmts, unevaluated_stmts,
+                                 false);
+                if (collect) {
+                    ThreadRhsInfo rhs;
+                    extract_thread_rhs(context, sub, state, rhs);
+                    for (const CXXConstructExpr* c : rhs.ctors) {
+                        detached_thread_ctors.insert(c);
+                    }
                 }
             }
             return;
@@ -26068,6 +27191,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         dst.insert(c);
                     }
                 }
+            } else if (collect && !rhs.ctors.empty()) {
+                for (const CXXConstructExpr* c : rhs.ctors) {
+                    detached_thread_ctors.insert(c);
+                }
             }
             return;
         }
@@ -26088,6 +27215,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             escape_and_invalidate_thread_rw(rw_vd, state);
                         }
                     }
+                    if (!is_std_value_wrapper_record(cd->getParent()) &&
+                        !param_is_const_std_thread_lval_ref(cd, i)) {
+                        ThreadRhsInfo arg_rhs;
+                        extract_thread_rhs(context, ctor->getArg(i), state, arg_rhs);
+                        if (collect && !arg_rhs.ctors.empty()) {
+                            for (const CXXConstructExpr* c : arg_rhs.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
+                        }
+                    }
                 }
             }
             if (handled_ctors.count(ctor)) return;
@@ -26097,6 +27234,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 extract_thread_rhs(context, ctor->getArg(0), state, rhs);
                 for (const ThreadSlotKey& moved : rhs.definite_keys) {
                     state.var_ctors.erase(moved);
+                }
+                if (!rhs.ctors.empty()) {
+                    state.expr_ctors[ctor] = std::move(rhs.ctors);
+                } else {
+                    state.expr_ctors.erase(ctor);
                 }
             }
             return;
@@ -26148,6 +27290,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         context, resolved.receiver, 0, &state.rw_aliases, &state.unknown_rws);
                     ThreadSlotKey k2 = extract_thread_lhs_key(
                         context, resolved.swap_arg, 0, &state.rw_aliases, &state.unknown_rws);
+                    if (collect && (!k1.is_valid() || !k2.is_valid())) {
+                        ThreadRhsInfo r1;
+                        ThreadRhsInfo r2;
+                        extract_thread_rhs(context, resolved.receiver, state, r1);
+                        extract_thread_rhs(context, resolved.swap_arg, state, r2);
+                        for (const CXXConstructExpr* c : r1.ctors) {
+                            detached_thread_ctors.insert(c);
+                        }
+                        for (const CXXConstructExpr* c : r2.ctors) {
+                            detached_thread_ctors.insert(c);
+                        }
+                    }
                     swap_thread_keys(state, k1, k2);
                 }
                 return;
@@ -26160,6 +27314,64 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                      isa<CXXConversionDecl>(md))) {
                     return;
                 }
+                if (md && md->getIdentifier() && is_std_container_record(md->getParent())) {
+                    const llvm::StringRef mname = md->getName();
+                    if (mname == "push_back" || mname == "emplace_back" || mname == "push" ||
+                        mname == "insert" || mname == "emplace") {
+                        const Expr* recv = strip_wrappers(get_member_call_receiver(mce));
+                        const VarDecl* local_vec = nullptr;
+                        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(recv)) {
+                            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                                vd && vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
+                                !vd->getType()->isReferenceType()) {
+                                local_vec = vd->getCanonicalDecl();
+                            }
+                        }
+                        for (const Expr* a : mce->arguments()) {
+                            ThreadRhsInfo rhs;
+                            extract_thread_rhs(context, a, state, rhs);
+                            for (const ThreadSlotKey& moved : rhs.definite_keys) {
+                                state.var_ctors.erase(moved);
+                            }
+                            if (local_vec) {
+                                if (!rhs.ctors.empty()) {
+                                    ThreadSlotKey vkey;
+                                    vkey.base_var = local_vec;
+                                    vkey.path.push_back(ThreadSlotKey::PathStep::make_wildcard());
+                                    vkey.has_wildcard = true;
+                                    auto& dst = state.var_ctors[vkey];
+                                    for (const CXXConstructExpr* c : rhs.ctors) {
+                                        dst.insert(c);
+                                    }
+                                }
+                            } else if (collect) {
+                                for (const CXXConstructExpr* c : rhs.ctors) {
+                                    detached_thread_ctors.insert(c);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if (mname == "clear") {
+                        const Expr* recv = strip_wrappers(get_member_call_receiver(mce));
+                        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(recv)) {
+                            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                                vd && vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
+                                !vd->getType()->isReferenceType()) {
+                                const VarDecl* canon = vd->getCanonicalDecl();
+                                for (auto it = state.var_ctors.begin();
+                                     it != state.var_ctors.end();) {
+                                    if (it->first.base_var == canon) {
+                                        it = state.var_ctors.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
             }
             const FunctionDecl* callee = call->getDirectCallee();
             if (callee && callee->getIdentifier() &&
@@ -26168,6 +27380,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if ((fname == "ref" || fname == "cref" || fname == "move" || fname == "forward") &&
                     call->getNumArgs() == 1) {
                     return;
+                }
+                if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 2) {
+                    if (const auto* mpt =
+                            call->getArg(0)->getType().getNonReferenceType()->getAs<MemberPointerType>();
+                        mpt && mpt->isMemberFunctionPointer()) {
+                        if (const CXXRecordDecl* cls = mpt->getMostRecentCXXRecordDecl();
+                            is_std_thread_record(cls)) {
+                            return;
+                        }
+                    }
                 }
                 if (fname == "addressof" && call->getNumArgs() == 1) {
                     if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(0))) {
@@ -26242,6 +27464,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             context, call->getArg(0), 0, &state.rw_aliases, &state.unknown_rws);
                         ThreadSlotKey k2 = extract_thread_lhs_key(
                             context, call->getArg(1), 0, &state.rw_aliases, &state.unknown_rws);
+                        if (collect && (!k1.is_valid() || !k2.is_valid())) {
+                            ThreadRhsInfo r1;
+                            ThreadRhsInfo r2;
+                            extract_thread_rhs(context, call->getArg(0), state, r1);
+                            extract_thread_rhs(context, call->getArg(1), state, r2);
+                            for (const CXXConstructExpr* c : r1.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
+                            for (const CXXConstructExpr* c : r2.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
+                        }
                         swap_thread_keys(state, k1, k2);
                         return;
                     }
@@ -26271,6 +27505,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                     dst.insert(c);
                                 }
                             }
+                        } else if (collect && !new_info.ctors.empty()) {
+                            for (const CXXConstructExpr* c : new_info.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
                         }
                         if (!old_info.ctors.empty()) {
                             state.expr_ctors[call] = std::move(old_info.ctors);
@@ -26282,7 +27520,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
             // Any other call may mutate escaped reference_wrappers or any
-            // reference_wrapper passed by non-const reference.
+            // reference_wrapper passed by non-const reference, or escape a
+            // std::thread / std::jthread argument passed to an unknown callee.
             invalidate_escaped_thread_rws(state);
             if (callee) {
                 const unsigned arg_offset = call_expr_param_arg_offset(call, callee);
@@ -26293,6 +27532,15 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (pty->isReferenceType() && !pty.getNonReferenceType().isConstQualified()) {
                         if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(i))) {
                             escape_and_invalidate_thread_rw(rw_vd, state);
+                        }
+                    }
+                    if (!param_is_const_std_thread_lval_ref(callee, pidx)) {
+                        ThreadRhsInfo arg_rhs;
+                        extract_thread_rhs(context, call->getArg(i), state, arg_rhs);
+                        if (collect && !arg_rhs.ctors.empty()) {
+                            for (const CXXConstructExpr* c : arg_rhs.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
                         }
                     }
                 }
@@ -26309,6 +27557,20 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                          !fpt->getParamType(i).getNonReferenceType().isConstQualified())) {
                         if (const VarDecl* rw_vd = resolve_local_thread_rw_var(call->getArg(i))) {
                             escape_and_invalidate_thread_rw(rw_vd, state);
+                        }
+                    }
+                    const bool is_const_thread_ref =
+                        fpt && i < fpt->getNumParams() &&
+                        fpt->getParamType(i)->isLValueReferenceType() &&
+                        fpt->getParamType(i).getNonReferenceType().isConstQualified() &&
+                        is_std_thread_type(fpt->getParamType(i));
+                    if (!is_const_thread_ref) {
+                        ThreadRhsInfo arg_rhs;
+                        extract_thread_rhs(context, call->getArg(i), state, arg_rhs);
+                        if (collect && !arg_rhs.ctors.empty()) {
+                            for (const CXXConstructExpr* c : arg_rhs.ctors) {
+                                detached_thread_ctors.insert(c);
+                            }
                         }
                     }
                 }
@@ -26384,6 +27646,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
+    bool is_direct_thread_join_stmt(const Stmt* s) const {
+        if (!s) return false;
+        const Expr* e = dyn_cast<Expr>(s);
+        if (!e) return false;
+        e = strip_wrappers(e);
+        if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+            const ResolvedThreadMemberCall resolved = resolve_std_thread_member_call(context, call);
+            return resolved.method && resolved.method->getName() == "join";
+        }
+        return false;
+    }
+
+    void record_thread_live_at_point(const ThreadCfgState& cur,
+                                     const VarDecl* dying_var,
+                                     bool is_exit_or_throw) {
+        for (const auto& [k, ctors] : cur.var_ctors) {
+            if (ctors.empty()) continue;
+            const bool is_non_local_slot =
+                k.base_this ||
+                (k.base_var && (isa<ParmVarDecl>(k.base_var) || !k.base_var->hasLocalStorage() ||
+                                k.base_var->getType()->isReferenceType()));
+            if (is_non_local_slot) {
+                for (const CXXConstructExpr* c : ctors) {
+                    detached_thread_ctors.insert(c);
+                }
+            } else if (k.base_var) {
+                if (is_exit_or_throw || !dying_var || k.base_var != dying_var) {
+                    for (const CXXConstructExpr* c : ctors) {
+                        const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                        if (cd && is_std_jthread_record(cd->getParent())) {
+                            jthread_live_owners[c].insert(k.base_var);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void eval_thread_cfg_elem(const CFGElement& elem,
                               ThreadCfgState& cur,
                               const llvm::DenseSet<const CXXConstructExpr*>& handled_ctors,
@@ -26391,8 +27691,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                               const llvm::DenseSet<const Stmt*>& cfg_stmts,
                               const llvm::DenseSet<const Stmt*>& unevaluated_stmts) {
         if (const auto cs = elem.getAs<CFGStmt>()) {
-            eval_thread_stmt(cs->getStmt(), cur, handled_ctors, collect, cfg_stmts,
-                             unevaluated_stmts, true);
+            const Stmt* st = cs->getStmt();
+            if (collect && context.getLangOpts().CXXExceptions && st &&
+                !unevaluated_stmts.count(st) && !is_direct_thread_join_stmt(st) &&
+                !cur.var_ctors.empty() && stmt_may_throw(st, cfg_stmts)) {
+                record_thread_live_at_point(cur, /*dying_var=*/nullptr, /*is_exit_or_throw=*/true);
+            }
+            eval_thread_stmt(st, cur, handled_ctors, collect, cfg_stmts, unevaluated_stmts, true);
         } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
             if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
                 if (const Expr* init_expr = ci->getInit()) {
@@ -26444,6 +27749,45 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
             if (const VarDecl* vd = dtor->getVarDecl()) {
                 const VarDecl* canon = vd->getCanonicalDecl();
+                if (collect) {
+                    for (const auto& [k, ctors] : cur.var_ctors) {
+                        if (k.base_var == canon) {
+                            for (const CXXConstructExpr* c : ctors) {
+                                const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                                if (cd && is_std_jthread_record(cd->getParent())) {
+                                    jthread_live_owners[c].insert(canon);
+                                }
+                            }
+                        }
+                    }
+                }
+                cur.rw_aliases.erase(canon);
+                cur.escaped_rws.erase(canon);
+                cur.unknown_rws.erase(canon);
+                for (auto it = cur.var_ctors.begin(); it != cur.var_ctors.end();) {
+                    if (it->first.base_var == canon) {
+                        it = cur.var_ctors.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        } else if (const auto life = elem.getAs<CFGLifetimeEnds>()) {
+            if (const VarDecl* vd = life->getVarDecl()) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                if (collect && !cur.var_ctors.empty()) {
+                    record_thread_live_at_point(cur, canon, /*is_exit_or_throw=*/false);
+                    for (const auto& [k, ctors] : cur.var_ctors) {
+                        if (k.base_var == canon) {
+                            for (const CXXConstructExpr* c : ctors) {
+                                const CXXConstructorDecl* cd = c ? c->getConstructor() : nullptr;
+                                if (cd && is_std_jthread_record(cd->getParent())) {
+                                    jthread_live_owners[c].insert(canon);
+                                }
+                            }
+                        }
+                    }
+                }
                 cur.rw_aliases.erase(canon);
                 cur.escaped_rws.erase(canon);
                 cur.unknown_rws.erase(canon);
@@ -26479,7 +27823,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         CFG::BuildOptions opts;
         opts.AddImplicitDtors = true;
         opts.AddTemporaryDtors = false;
-        opts.AddLifetime = false;
+        opts.AddLifetime = true;
         opts.AddInitializers = isa<CXXConstructorDecl>(fn);
 
         const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
@@ -26664,6 +28008,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
 
         // Collection pass over converged states.
+        const CFGBlock* exit_block = &cfg->getExit();
         for (const CFGBlock* b : *cfg) {
             if (!b || !reachable.test(b->getBlockID())) continue;
             if (!in_states[b->getBlockID()].initialized) continue;
@@ -26677,6 +28022,1183 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (!cfg_stmts.count(tc)) {
                     eval_thread_stmt(tc, cur, handled_ctors, /*collect=*/true, cfg_stmts,
                                      unevaluated_stmts, true);
+                }
+            }
+            if (!b->hasNoReturnElement() && !cur.var_ctors.empty()) {
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    if (succ.getReachableBlock() == exit_block) {
+                        record_thread_live_at_point(cur, /*dying_var=*/nullptr,
+                                                    /*is_exit_or_throw=*/true);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Determine which non-escaping std::jthread constructors may outlive an
+        // in-scope local variable and therefore require stack-borrow checking.
+        llvm::SmallVector<const CXXConstructExpr*, 4> fn_jthreads;
+        for (const auto& [ctor, owners] : jthread_live_owners) {
+            if (detached_thread_ctors.count(ctor) || owners.empty()) continue;
+            if (spawn_enclosing_fn.count(ctor)) continue;
+            fn_jthreads.push_back(ctor);
+        }
+        if (!fn_jthreads.empty()) {
+            const LocalLifetimeMap& lmap = get_or_build_lifetime_map(fn);
+            for (const CXXConstructExpr* ctor : fn_jthreads) {
+                if (!lmap.stmt_positions.count(ctor)) continue;
+                spawn_enclosing_fn[ctor] = fn;
+                const auto& owners = jthread_live_owners[ctor];
+                if (!lmap.all_in_scope_locals_outlive_owners(ctor, owners)) {
+                    stack_checked_jthread_ctors.insert(ctor);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Check (a.2b) implementation: CFG escape & lifetime analysis for std::async
+    // -----------------------------------------------------------------------
+
+    bool is_direct_future_wait_or_get_stmt(const Stmt* s) const {
+        if (!s) return false;
+        const Expr* e = dyn_cast<Expr>(s);
+        if (!e) return false;
+        e = strip_wrappers(e);
+        if (const auto* mce = dyn_cast_or_null<CXXMemberCallExpr>(e)) {
+            const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
+            if (md && md->getIdentifier() && is_std_future_record(md->getParent())) {
+                const llvm::StringRef name = md->getName();
+                return name == "get" || name == "wait";
+            }
+        }
+        if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+            if (const FunctionDecl* callee = call->getDirectCallee();
+                callee && callee->getIdentifier() &&
+                (callee->getName() == "invoke" || callee->getName() == "invoke_r") &&
+                is_in_std_namespace(callee->getDeclContext())) {
+                const auto targets = resolve_call_targets(context, call);
+                if (!targets.empty()) {
+                    for (const ResolvedCallTarget& t : targets) {
+                        const auto* md = dyn_cast_or_null<CXXMethodDecl>(t.callee);
+                        if (!md || !md->getIdentifier() || !is_std_future_record(md->getParent())) {
+                            return false;
+                        }
+                        const llvm::StringRef mname = md->getName();
+                        if (mname != "get" && mname != "wait") return false;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void mark_async_tasks_escaped(const llvm::SmallPtrSetImpl<const CallExpr*>& tasks,
+                                  bool collect) {
+        if (!collect) return;
+        for (const CallExpr* c : tasks) {
+            async_escape_info[c].escapes_fn = true;
+        }
+    }
+
+    void mark_async_slot_escaped(const FutureSlotKey& key, AsyncCfgState& state, bool collect) {
+        if (!key.is_valid()) return;
+        if (key.base_var) {
+            state.escaped_vars.insert(key.base_var);
+        }
+        if (auto it = state.slot_tasks.find(key); it != state.slot_tasks.end()) {
+            mark_async_tasks_escaped(it->second, collect);
+        }
+    }
+
+    void record_async_live_at_point(const AsyncCfgState& cur,
+                                    const VarDecl* dying_var,
+                                    bool is_exit_or_throw) {
+        for (const auto& [k, tasks] : cur.slot_tasks) {
+            if (tasks.empty()) continue;
+            if (k.base_this) {
+                for (const CallExpr* c : tasks) {
+                    async_escape_info[c].escapes_fn = true;
+                }
+            } else if (k.base_var) {
+                if (is_exit_or_throw || !dying_var || k.base_var != dying_var) {
+                    for (const CallExpr* c : tasks) {
+                        async_escape_info[c].live_owners.insert(k.base_var);
+                    }
+                }
+            }
+        }
+    }
+
+    void eval_async_stmt(const Stmt* s,
+                         AsyncCfgState& state,
+                         bool collect,
+                         const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                         const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                         bool is_top,
+                         llvm::SmallPtrSetImpl<const CallExpr*>& seen_async_calls,
+                         unsigned default_depth = 0) {
+        if (!s) return;
+        if (unevaluated_stmts.count(s)) return;
+        if (!is_top && cfg_stmts.count(s)) return;
+        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) || isa<RequiresExpr>(s)) {
+            return;
+        }
+        if (const auto* die = dyn_cast<CXXDefaultInitExpr>(s)) {
+            if (default_depth <= 8) {
+                if (const Expr* sub = die->getExpr()) {
+                    eval_async_stmt(sub, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* dae = dyn_cast<CXXDefaultArgExpr>(s)) {
+            if (default_depth <= 8) {
+                if (const Expr* sub = dae->getExpr()) {
+                    eval_async_stmt(sub, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth + 1);
+                }
+            }
+            return;
+        }
+        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return;
+            eval_async_stmt(te->getExprOperand(), state, collect, cfg_stmts, unevaluated_stmts,
+                            false, seen_async_calls, default_depth);
+            return;
+        }
+
+        if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : le->capture_inits()) {
+                if (init) {
+                    eval_async_stmt(init, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                    AsyncRhsInfo rhs;
+                    extract_async_rhs(context, init, state, rhs);
+                    for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                        state.slot_tasks.erase(moved);
+                    }
+                    mark_async_tasks_escaped(rhs.tasks, collect);
+                }
+            }
+            for (const LambdaCapture& cap : le->captures()) {
+                if (!cap.capturesVariable()) continue;
+                if (const auto* vd = dyn_cast_or_null<VarDecl>(cap.getCapturedVar())) {
+                    const VarDecl* canon = vd->getCanonicalDecl();
+                    const FutureSlotKey lk = FutureSlotKey::make_local(canon);
+                    if (cap.getCaptureKind() == LCK_ByRef) {
+                        if (auto rit = state.ref_aliases.find(canon);
+                            rit != state.ref_aliases.end() && rit->second.is_valid()) {
+                            mark_async_slot_escaped(rit->second.key, state, collect);
+                        } else if (state.slot_tasks.count(lk)) {
+                            mark_async_slot_escaped(lk, state, collect);
+                        }
+                    } else if (cap.getCaptureKind() == LCK_ByCopy) {
+                        if (auto sit = state.slot_tasks.find(lk); sit != state.slot_tasks.end()) {
+                            mark_async_tasks_escaped(sit->second, collect);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                const auto* vd = dyn_cast<VarDecl>(d);
+                if (!vd) continue;
+                const Expr* init = vd->getInit();
+                if (init) {
+                    eval_async_stmt(init, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                }
+                const VarDecl* canon = vd->getCanonicalDecl();
+                if (vd->getType()->isReferenceType()) {
+                    if (!init) continue;
+                    if (vd->hasLocalStorage() && !isa<ParmVarDecl>(vd) &&
+                        is_lifetime_extending_temp_init(vd, init)) {
+                        AsyncRhsInfo rhs;
+                        extract_async_rhs(context, init, state, rhs);
+                        for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                            state.slot_tasks.erase(moved);
+                        }
+                        const FutureSlotKey key = FutureSlotKey::make_local(canon);
+                        if (!rhs.tasks.empty()) {
+                            state.slot_tasks[key] = std::move(rhs.tasks);
+                        } else {
+                            state.slot_tasks.erase(key);
+                        }
+                    } else {
+                        ResolvedFutureSlot alias = resolve_async_slot(context, init, state);
+                        if (alias.is_valid()) {
+                            state.ref_aliases[canon] = alias;
+                        } else {
+                            state.ref_aliases.erase(canon);
+                        }
+                    }
+                    continue;
+                }
+                if (!init) {
+                    if (vd->hasLocalStorage() && !isa<ParmVarDecl>(vd)) {
+                        state.slot_tasks.erase(FutureSlotKey::make_local(canon));
+                    }
+                    continue;
+                }
+                const Expr* stripped_init = strip_wrappers(init);
+                if (stripped_init) {
+                    if (auto ait = state.expr_aliases.find(stripped_init);
+                        ait != state.expr_aliases.end() && ait->second.is_valid() &&
+                        ait->second.is_subobject) {
+                        const QualType vty = vd->getType().getNonReferenceType();
+                        const bool is_iter_or_ptr =
+                            vty->isPointerType() ||
+                            (vty->getAsCXXRecordDecl() &&
+                             vty->getAsCXXRecordDecl()->getIdentifier() &&
+                             vty->getAsCXXRecordDecl()->getName().contains_insensitive("iter"));
+                        if (is_iter_or_ptr) {
+                            state.ref_aliases[canon] = ait->second;
+                            continue;
+                        }
+                    }
+                }
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, init, state, rhs);
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                if (!vd->hasLocalStorage() || isa<ParmVarDecl>(vd)) {
+                    mark_async_tasks_escaped(rhs.tasks, collect);
+                } else {
+                    const FutureSlotKey key = FutureSlotKey::make_local(canon);
+                    if (!rhs.tasks.empty()) {
+                        if (state.escaped_vars.count(canon)) {
+                            mark_async_tasks_escaped(rhs.tasks, collect);
+                        }
+                        state.slot_tasks[key] = std::move(rhs.tasks);
+                    } else {
+                        state.slot_tasks.erase(key);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ret = dyn_cast<ReturnStmt>(s)) {
+            if (const Expr* rv = ret->getRetValue()) {
+                eval_async_stmt(rv, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, rv, state, rhs);
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* cret = dyn_cast<CoreturnStmt>(s)) {
+            if (const Expr* rv = cret->getOperand()) {
+                eval_async_stmt(rv, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, rv, state, rhs);
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* cy = dyn_cast<CoyieldExpr>(s)) {
+            if (const Expr* rv = cy->getOperand()) {
+                eval_async_stmt(rv, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, rv, state, rhs);
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* ne = dyn_cast<CXXNewExpr>(s)) {
+            for (const Stmt* child : ne->children()) {
+                if (child) {
+                    eval_async_stmt(child, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                }
+            }
+            if (const Expr* init = ne->getInitializer()) {
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, init, state, rhs);
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* te = dyn_cast<CXXThrowExpr>(s)) {
+            if (const Expr* sub = te->getSubExpr()) {
+                eval_async_stmt(sub, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, sub, state, rhs);
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
+            eval_async_stmt(uo->getSubExpr(), state, collect, cfg_stmts, unevaluated_stmts, false,
+                            seen_async_calls, default_depth);
+            if (uo->getOpcode() == UO_AddrOf) {
+                ResolvedFutureSlot slot = resolve_async_slot(context, uo->getSubExpr(), state);
+                if (slot.is_valid()) {
+                    mark_async_slot_escaped(slot.key, state, collect);
+                }
+            }
+            return;
+        }
+
+        if (const ResolvedAssignCall assign = resolve_overloaded_assign_call(&context, s);
+            assign.call && assign.lhs && assign.rhs) {
+            if (assign.is_invoke) {
+                eval_async_stmt(assign.call->getCallee(), state, collect, cfg_stmts,
+                                unevaluated_stmts, false, seen_async_calls, default_depth);
+                for (const Expr* a : assign.call->arguments()) {
+                    eval_async_stmt(a, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                }
+            } else {
+                eval_async_stmt(assign.rhs, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+                eval_async_stmt(assign.lhs, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+            }
+            ResolvedFutureSlot lhs = resolve_async_slot(context, assign.lhs, state);
+            AsyncRhsInfo rhs;
+            extract_async_rhs(context, assign.rhs, state, rhs);
+            for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                state.slot_tasks.erase(moved);
+            }
+            if (lhs.is_valid()) {
+                if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
+                    mark_async_tasks_escaped(rhs.tasks, collect);
+                }
+                if (lhs.is_exact_unique_future() || lhs.is_exact_shared_future()) {
+                    if (!rhs.tasks.empty()) {
+                        state.slot_tasks[lhs.key] = std::move(rhs.tasks);
+                    } else {
+                        state.slot_tasks.erase(lhs.key);
+                    }
+                } else if (!rhs.tasks.empty()) {
+                    auto& dst = state.slot_tasks[lhs.key];
+                    for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                }
+            } else {
+                mark_async_tasks_escaped(rhs.tasks, collect);
+            }
+            return;
+        }
+
+        if (const auto* bo = dyn_cast<BinaryOperator>(s)) {
+            eval_async_stmt(bo->getLHS(), state, collect, cfg_stmts, unevaluated_stmts, false,
+                            seen_async_calls, default_depth);
+            eval_async_stmt(bo->getRHS(), state, collect, cfg_stmts, unevaluated_stmts, false,
+                            seen_async_calls, default_depth);
+            if (bo->getOpcode() == BO_Assign) {
+                ResolvedFutureSlot lhs = resolve_async_slot(context, bo->getLHS(), state);
+                AsyncRhsInfo rhs;
+                extract_async_rhs(context, bo->getRHS(), state, rhs);
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                if (lhs.is_valid()) {
+                    if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
+                        mark_async_tasks_escaped(rhs.tasks, collect);
+                    }
+                    if (!rhs.tasks.empty()) {
+                        auto& dst = state.slot_tasks[lhs.key];
+                        for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                    }
+                } else {
+                    mark_async_tasks_escaped(rhs.tasks, collect);
+                }
+            }
+            return;
+        }
+
+        if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
+            for (const Expr* a : ctor->arguments()) {
+                eval_async_stmt(a, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+            }
+            const CXXConstructorDecl* cd = ctor->getConstructor();
+            if (!cd) return;
+            const CXXRecordDecl* parent = cd->getParent();
+            if (is_std_future_record(parent) || is_std_value_wrapper_record(parent)) {
+                AsyncRhsInfo rhs;
+                for (const Expr* a : ctor->arguments()) {
+                    extract_async_rhs(context, a, state, rhs);
+                }
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                if (!rhs.tasks.empty()) {
+                    state.expr_tasks[ctor] = std::move(rhs.tasks);
+                } else {
+                    state.expr_tasks.erase(ctor);
+                }
+            } else {
+                // User-defined or unknown constructor: treat future arguments as escaping
+                // unless passed by `const std::future<T>&`.
+                for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+                    if (param_is_const_unique_future_lval_ref(cd, i)) continue;
+                    AsyncRhsInfo rhs;
+                    extract_async_rhs(context, ctor->getArg(i), state, rhs);
+                    for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                        state.slot_tasks.erase(moved);
+                    }
+                    mark_async_tasks_escaped(rhs.tasks, collect);
+                    if (i < cd->getNumParams()) {
+                        const QualType pty = cd->getParamDecl(i)->getType();
+                        if ((pty->isReferenceType() &&
+                             !pty.getNonReferenceType().isConstQualified()) ||
+                            pty->isPointerType()) {
+                            ResolvedFutureSlot slot =
+                                resolve_async_slot(context, ctor->getArg(i), state);
+                            if (slot.is_valid()) {
+                                mark_async_slot_escaped(slot.key, state, collect);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if (const auto* ile = dyn_cast<InitListExpr>(s)) {
+            const InitListExpr* sem = ile->isSemanticForm() ? ile : ile->getSemanticForm();
+            if (sem) {
+                AsyncRhsInfo rhs;
+                for (const Expr* elem : sem->inits()) {
+                    if (elem) {
+                        eval_async_stmt(elem, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                        seen_async_calls, default_depth);
+                        extract_async_rhs(context, elem, state, rhs);
+                    }
+                }
+                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                if (!rhs.tasks.empty()) {
+                    state.expr_tasks[ile] = rhs.tasks;
+                    state.expr_tasks[sem] = std::move(rhs.tasks);
+                } else {
+                    state.expr_tasks.erase(ile);
+                    state.expr_tasks.erase(sem);
+                }
+            }
+            return;
+        }
+
+        if (const auto* plie = dyn_cast<CXXParenListInitExpr>(s)) {
+            AsyncRhsInfo rhs;
+            for (const Expr* elem : plie->getInitExprs()) {
+                if (elem) {
+                    eval_async_stmt(elem, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                    extract_async_rhs(context, elem, state, rhs);
+                }
+            }
+            for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                state.slot_tasks.erase(moved);
+            }
+            if (!rhs.tasks.empty()) {
+                state.expr_tasks[plie] = std::move(rhs.tasks);
+            } else {
+                state.expr_tasks.erase(plie);
+            }
+            return;
+        }
+
+        if (const auto* call = dyn_cast<CallExpr>(s)) {
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const Expr* obj = get_member_call_receiver(mce)) {
+                    eval_async_stmt(obj, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls, default_depth);
+                }
+            } else {
+                eval_async_stmt(call->getCallee(), state, collect, cfg_stmts, unevaluated_stmts,
+                                false, seen_async_calls, default_depth);
+            }
+            for (const Expr* a : call->arguments()) {
+                eval_async_stmt(a, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+            }
+
+            if (is_std_async_call(context, call)) {
+                seen_async_calls.insert(call);
+                state.expr_tasks[call].insert(call);
+                return;
+            }
+
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
+                const Expr* recv = get_member_call_receiver(mce);
+                if (md) {
+                    const CXXRecordDecl* parent = md->getParent();
+                    if (is_std_future_record(parent) && md->getIdentifier()) {
+                        const llvm::StringRef mname = md->getName();
+                        if (mname == "get" || mname == "wait") {
+                            ResolvedFutureSlot slot = resolve_async_slot(context, recv, state);
+                            if (slot.is_exact_unique_future() || slot.is_exact_shared_future()) {
+                                state.slot_tasks.erase(slot.key);
+                            }
+                            return;
+                        }
+                        if (mname == "valid" || mname == "wait_for" || mname == "wait_until") {
+                            return;
+                        }
+                        if (mname == "share") {
+                            AsyncRhsInfo rhs;
+                            extract_async_rhs(context, recv, state, rhs);
+                            for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                                state.slot_tasks.erase(moved);
+                            }
+                            if (!rhs.tasks.empty()) {
+                                state.expr_tasks[call] = std::move(rhs.tasks);
+                            } else {
+                                state.expr_tasks.erase(call);
+                            }
+                            return;
+                        }
+                    }
+                    if (is_std_container_record(parent) && md->getIdentifier()) {
+                        const llvm::StringRef mname = md->getName();
+                        if (mname == "push_back" || mname == "emplace_back" || mname == "push" ||
+                            mname == "insert" || mname == "emplace") {
+                            ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
+                            for (const Expr* a : mce->arguments()) {
+                                AsyncRhsInfo rhs;
+                                extract_async_rhs(context, a, state, rhs);
+                                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                                    state.slot_tasks.erase(moved);
+                                }
+                                if (recv_slot.is_valid() && recv_slot.key.base_var &&
+                                    !state.escaped_vars.count(recv_slot.key.base_var)) {
+                                    auto& dst = state.slot_tasks[recv_slot.key];
+                                    for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                                } else {
+                                    mark_async_tasks_escaped(rhs.tasks, collect);
+                                }
+                            }
+                            return;
+                        }
+                        if (mname == "clear") {
+                            ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
+                            if (recv_slot.is_valid() && !recv_slot.is_subobject &&
+                                recv_slot.key.base_var &&
+                                !state.escaped_vars.count(recv_slot.key.base_var)) {
+                                state.slot_tasks.erase(recv_slot.key);
+                            }
+                            return;
+                        }
+                        if (mname == "size" || mname == "empty" || mname == "capacity" ||
+                            mname == "reserve" || mname == "shrink_to_fit" || mname == "max_size" ||
+                            mname == "pop_back") {
+                            return;
+                        }
+                        if (mname == "at" || mname == "front" || mname == "back" ||
+                            mname == "begin" || mname == "end" || mname == "cbegin" ||
+                            mname == "cend") {
+                            ResolvedFutureSlot base = resolve_async_slot(context, recv, state);
+                            if (base.is_valid()) {
+                                base.is_subobject = true;
+                                state.expr_aliases[call] = base;
+                            }
+                            return;
+                        }
+                    }
+                    if (is_std_record_named(parent, "optional") && md->getIdentifier()) {
+                        const llvm::StringRef mname = md->getName();
+                        if (mname == "reset") {
+                            ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
+                            if (recv_slot.is_valid() && !recv_slot.is_subobject &&
+                                recv_slot.key.base_var &&
+                                !state.escaped_vars.count(recv_slot.key.base_var)) {
+                                state.slot_tasks.erase(recv_slot.key);
+                            }
+                            return;
+                        }
+                        if (mname == "emplace") {
+                            ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
+                            AsyncRhsInfo rhs;
+                            for (const Expr* a : mce->arguments()) {
+                                extract_async_rhs(context, a, state, rhs);
+                            }
+                            for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                                state.slot_tasks.erase(moved);
+                            }
+                            if (recv_slot.is_valid() && recv_slot.key.base_var &&
+                                !state.escaped_vars.count(recv_slot.key.base_var)) {
+                                if (!recv_slot.is_subobject) {
+                                    state.slot_tasks.erase(recv_slot.key);
+                                }
+                                if (!rhs.tasks.empty()) {
+                                    auto& dst = state.slot_tasks[recv_slot.key];
+                                    for (const CallExpr* c : rhs.tasks) dst.insert(c);
+                                }
+                            } else {
+                                mark_async_tasks_escaped(rhs.tasks, collect);
+                            }
+                            return;
+                        }
+                        if (mname == "has_value" || mname == "value") {
+                            if (mname == "value") {
+                                ResolvedFutureSlot base = resolve_async_slot(context, recv, state);
+                                if (base.is_valid()) {
+                                    base.is_subobject = true;
+                                    state.expr_aliases[call] = base;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    if (md->getOverloadedOperator() == OO_Subscript ||
+                        md->getOverloadedOperator() == OO_Star ||
+                        md->getOverloadedOperator() == OO_Arrow) {
+                        ResolvedFutureSlot base = resolve_async_slot(context, recv, state);
+                        if (base.is_valid()) {
+                            base.is_subobject = true;
+                            state.expr_aliases[call] = base;
+                        }
+                        return;
+                    }
+                    if (md->getOverloadedOperator() == OO_PlusPlus ||
+                        md->getOverloadedOperator() == OO_MinusMinus ||
+                        md->getOverloadedOperator() == OO_EqualEqual ||
+                        md->getOverloadedOperator() == OO_ExclaimEqual ||
+                        md->getOverloadedOperator() == OO_Less ||
+                        md->getOverloadedOperator() == OO_LessEqual ||
+                        md->getOverloadedOperator() == OO_Greater ||
+                        md->getOverloadedOperator() == OO_GreaterEqual ||
+                        md->getOverloadedOperator() == OO_Spaceship) {
+                        return;
+                    }
+                    // Unknown member call on a tracked local receiver: if non-const or
+                    // shared_future/container, receiver's tasks may escape.
+                    ResolvedFutureSlot recv_slot = resolve_async_slot(context, recv, state);
+                    if (recv_slot.is_valid() &&
+                        (!md->isConst() || !recv_slot.is_exact_unique_future())) {
+                        mark_async_slot_escaped(recv_slot.key, state, collect);
+                    }
+                }
+            }
+
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call)) {
+                if ((op->getOperator() == OO_Subscript || op->getOperator() == OO_Star ||
+                     op->getOperator() == OO_Arrow) &&
+                    op->getNumArgs() >= 1) {
+                    ResolvedFutureSlot base = resolve_async_slot(context, op->getArg(0), state);
+                    if (base.is_valid()) {
+                        base.is_subobject = true;
+                        state.expr_aliases[call] = base;
+                    }
+                    return;
+                }
+                if (op->getOperator() == OO_PlusPlus || op->getOperator() == OO_MinusMinus ||
+                    op->getOperator() == OO_EqualEqual || op->getOperator() == OO_ExclaimEqual ||
+                    op->getOperator() == OO_Less || op->getOperator() == OO_LessEqual ||
+                    op->getOperator() == OO_Greater || op->getOperator() == OO_GreaterEqual ||
+                    op->getOperator() == OO_Spaceship) {
+                    return;
+                }
+            }
+
+            const FunctionDecl* callee = call->getDirectCallee();
+            if (callee && callee->getIdentifier() &&
+                is_in_std_namespace(callee->getDeclContext())) {
+                const llvm::StringRef fname = callee->getName();
+                if ((fname == "move" || fname == "forward") && call->getNumArgs() == 1) {
+                    return;
+                }
+                if ((fname == "invoke" || fname == "invoke_r") && call->getNumArgs() >= 2) {
+                    const auto targets = resolve_call_targets(context, call);
+                    if (!targets.empty()) {
+                        bool all_safe_future_methods = true;
+                        bool all_wait_or_get = true;
+                        bool any_share = false;
+                        const Expr* recv_expr = nullptr;
+                        for (const ResolvedCallTarget& t : targets) {
+                            const auto* md = dyn_cast_or_null<CXXMethodDecl>(t.callee);
+                            if (!md || !md->getIdentifier() ||
+                                !is_std_future_record(md->getParent())) {
+                                all_safe_future_methods = false;
+                                break;
+                            }
+                            const llvm::StringRef mname = md->getName();
+                            if (mname == "share") {
+                                any_share = true;
+                                all_wait_or_get = false;
+                                recv_expr = t.receiver;
+                            } else if (mname == "get" || mname == "wait") {
+                                recv_expr = t.receiver;
+                            } else if (mname == "valid" || mname == "wait_for" ||
+                                       mname == "wait_until") {
+                                all_wait_or_get = false;
+                            } else {
+                                all_safe_future_methods = false;
+                                break;
+                            }
+                        }
+                        if (all_safe_future_methods) {
+                            if (any_share && recv_expr) {
+                                AsyncRhsInfo rhs;
+                                extract_async_rhs(context, recv_expr, state, rhs);
+                                for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                                    state.slot_tasks.erase(moved);
+                                }
+                                if (!rhs.tasks.empty()) {
+                                    state.expr_tasks[call] = std::move(rhs.tasks);
+                                } else {
+                                    state.expr_tasks.erase(call);
+                                }
+                            } else if (all_wait_or_get && recv_expr) {
+                                ResolvedFutureSlot slot =
+                                    resolve_async_slot(context, recv_expr, state);
+                                if (slot.is_exact_unique_future() ||
+                                    slot.is_exact_shared_future()) {
+                                    state.slot_tasks.erase(slot.key);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                if (fname == "get" && call->getNumArgs() == 1) {
+                    ResolvedFutureSlot base = resolve_async_slot(context, call->getArg(0), state);
+                    if (base.is_valid()) {
+                        base.is_subobject = true;
+                        state.expr_aliases[call] = base;
+                    }
+                    return;
+                }
+                if (fname == "make_pair" || fname == "make_tuple" || fname == "make_optional") {
+                    AsyncRhsInfo rhs;
+                    for (const Expr* a : call->arguments()) {
+                        extract_async_rhs(context, a, state, rhs);
+                    }
+                    for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                        state.slot_tasks.erase(moved);
+                    }
+                    if (!rhs.tasks.empty()) {
+                        state.expr_tasks[call] = std::move(rhs.tasks);
+                    } else {
+                        state.expr_tasks.erase(call);
+                    }
+                    return;
+                }
+                if ((fname == "addressof" || fname == "ref" || fname == "cref") &&
+                    call->getNumArgs() == 1) {
+                    ResolvedFutureSlot slot = resolve_async_slot(context, call->getArg(0), state);
+                    if (slot.is_valid() &&
+                        !(fname == "cref" && slot.is_exact_unique_future())) {
+                        mark_async_slot_escaped(slot.key, state, collect);
+                    }
+                    return;
+                }
+                if (fname == "swap" && call->getNumArgs() == 2) {
+                    ResolvedFutureSlot s0 = resolve_async_slot(context, call->getArg(0), state);
+                    ResolvedFutureSlot s1 = resolve_async_slot(context, call->getArg(1), state);
+                    if (s0.is_valid() && s1.is_valid()) {
+                        auto t0 = state.slot_tasks.count(s0.key) ? state.slot_tasks[s0.key]
+                                                                 : llvm::SmallPtrSet<const CallExpr*, 4>{};
+                        auto t1 = state.slot_tasks.count(s1.key) ? state.slot_tasks[s1.key]
+                                                                 : llvm::SmallPtrSet<const CallExpr*, 4>{};
+                        if ((s0.key.base_var && state.escaped_vars.count(s0.key.base_var)) ||
+                            (s1.key.base_var && state.escaped_vars.count(s1.key.base_var))) {
+                            mark_async_tasks_escaped(t0, collect);
+                            mark_async_tasks_escaped(t1, collect);
+                        }
+                        if (!t1.empty()) {
+                            state.slot_tasks[s0.key] = std::move(t1);
+                        } else if (!s0.is_subobject) {
+                            state.slot_tasks.erase(s0.key);
+                        }
+                        if (!t0.empty()) {
+                            state.slot_tasks[s1.key] = std::move(t0);
+                        } else if (!s1.is_subobject) {
+                            state.slot_tasks.erase(s1.key);
+                        }
+                    } else {
+                        if (s0.is_valid()) {
+                            mark_async_slot_escaped(s0.key, state, collect);
+                            if (s0.is_exact_unique_future()) state.slot_tasks.erase(s0.key);
+                        }
+                        if (s1.is_valid()) {
+                            mark_async_slot_escaped(s1.key, state, collect);
+                            if (s1.is_exact_unique_future()) state.slot_tasks.erase(s1.key);
+                        }
+                    }
+                    return;
+                }
+                if (fname == "exchange" && call->getNumArgs() == 2) {
+                    ResolvedFutureSlot lhs = resolve_async_slot(context, call->getArg(0), state);
+                    AsyncRhsInfo old_info;
+                    extract_async_rhs(context, call->getArg(0), state, old_info);
+                    AsyncRhsInfo new_info;
+                    extract_async_rhs(context, call->getArg(1), state, new_info);
+                    for (const FutureSlotKey& moved : new_info.definite_unique_moved_keys) {
+                        state.slot_tasks.erase(moved);
+                    }
+                    if (lhs.is_valid()) {
+                        if (lhs.key.base_var && state.escaped_vars.count(lhs.key.base_var)) {
+                            mark_async_tasks_escaped(new_info.tasks, collect);
+                        }
+                        if (lhs.is_exact_unique_future() || lhs.is_exact_shared_future()) {
+                            if (!new_info.tasks.empty()) {
+                                state.slot_tasks[lhs.key] = std::move(new_info.tasks);
+                            } else {
+                                state.slot_tasks.erase(lhs.key);
+                            }
+                        } else if (!new_info.tasks.empty()) {
+                            auto& dst = state.slot_tasks[lhs.key];
+                            for (const CallExpr* c : new_info.tasks) dst.insert(c);
+                        }
+                    } else {
+                        mark_async_tasks_escaped(new_info.tasks, collect);
+                    }
+                    if (!old_info.tasks.empty()) {
+                        state.expr_tasks[call] = std::move(old_info.tasks);
+                    } else {
+                        state.expr_tasks.erase(call);
+                    }
+                    return;
+                }
+            }
+
+            // Unknown call: any argument carrying active async tasks escapes unless
+            // passed by `const std::future<T>&`.
+            const unsigned arg_offset = callee ? call_expr_param_arg_offset(call, callee) : 0;
+            for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
+                const unsigned pidx = i - arg_offset;
+                if (callee && param_is_const_unique_future_lval_ref(callee, pidx)) {
+                    continue;
+                }
+                AsyncRhsInfo arg_rhs;
+                extract_async_rhs(context, call->getArg(i), state, arg_rhs);
+                for (const FutureSlotKey& moved : arg_rhs.definite_unique_moved_keys) {
+                    state.slot_tasks.erase(moved);
+                }
+                mark_async_tasks_escaped(arg_rhs.tasks, collect);
+                const bool may_mutate_slot =
+                    !callee || pidx >= callee->getNumParams() ||
+                    (callee->getParamDecl(pidx)->getType()->isReferenceType() &&
+                     !callee->getParamDecl(pidx)->getType().getNonReferenceType().isConstQualified()) ||
+                    callee->getParamDecl(pidx)->getType()->isPointerType();
+                if (may_mutate_slot) {
+                    ResolvedFutureSlot slot = resolve_async_slot(context, call->getArg(i), state);
+                    if (slot.is_valid()) {
+                        mark_async_slot_escaped(slot.key, state, collect);
+                    }
+                }
+            }
+            return;
+        }
+
+        for (const Stmt* child : s->children()) {
+            if (child) {
+                eval_async_stmt(child, state, collect, cfg_stmts, unevaluated_stmts, false,
+                                seen_async_calls, default_depth);
+            }
+        }
+    }
+
+    void eval_async_cfg_elem(const CFGElement& elem,
+                             AsyncCfgState& cur,
+                             bool collect,
+                             const llvm::DenseSet<const Stmt*>& cfg_stmts,
+                             const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
+                             llvm::SmallPtrSetImpl<const CallExpr*>& seen_async_calls) {
+        if (const auto cs = elem.getAs<CFGStmt>()) {
+            const Stmt* st = cs->getStmt();
+            if (collect && context.getLangOpts().CXXExceptions && st &&
+                !unevaluated_stmts.count(st) && !is_direct_future_wait_or_get_stmt(st) &&
+                !cur.slot_tasks.empty() && stmt_may_throw(st, cfg_stmts)) {
+                record_async_live_at_point(cur, /*dying_var=*/nullptr, /*is_exit_or_throw=*/true);
+            }
+            eval_async_stmt(st, cur, collect, cfg_stmts, unevaluated_stmts, true, seen_async_calls);
+        } else if (const auto init_elem = elem.getAs<CFGInitializer>()) {
+            if (const CXXCtorInitializer* ci = init_elem->getInitializer()) {
+                if (const Expr* init_expr = ci->getInit()) {
+                    eval_async_stmt(init_expr, cur, collect, cfg_stmts, unevaluated_stmts, false,
+                                    seen_async_calls);
+                    if (const FieldDecl* fd = ci->getMember();
+                        fd && !fd->getType()->isReferenceType()) {
+                        AsyncRhsInfo rhs;
+                        extract_async_rhs(context, init_expr, cur, rhs);
+                        for (const FutureSlotKey& moved : rhs.definite_unique_moved_keys) {
+                            cur.slot_tasks.erase(moved);
+                        }
+                        if (!rhs.tasks.empty()) {
+                            cur.slot_tasks[FutureSlotKey::make_this_field(fd)] =
+                                std::move(rhs.tasks);
+                        }
+                    }
+                }
+            }
+        } else if (const auto dtor = elem.getAs<CFGAutomaticObjDtor>()) {
+            if (const VarDecl* vd = dtor->getVarDecl()) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                const FutureSlotKey lk = FutureSlotKey::make_local(canon);
+                if (collect) {
+                    if (auto it = cur.slot_tasks.find(lk); it != cur.slot_tasks.end()) {
+                        for (const CallExpr* c : it->second) {
+                            async_escape_info[c].live_owners.insert(canon);
+                        }
+                    }
+                }
+                cur.slot_tasks.erase(lk);
+                cur.ref_aliases.erase(canon);
+                cur.escaped_vars.erase(canon);
+            }
+        } else if (const auto life = elem.getAs<CFGLifetimeEnds>()) {
+            if (const VarDecl* vd = life->getVarDecl()) {
+                const VarDecl* canon = vd->getCanonicalDecl();
+                const FutureSlotKey lk = FutureSlotKey::make_local(canon);
+                if (collect && !cur.slot_tasks.empty()) {
+                    record_async_live_at_point(cur, canon, /*is_exit_or_throw=*/false);
+                    if (auto it = cur.slot_tasks.find(lk); it != cur.slot_tasks.end()) {
+                        for (const CallExpr* c : it->second) {
+                            async_escape_info[c].live_owners.insert(canon);
+                        }
+                    }
+                }
+                cur.slot_tasks.erase(lk);
+                cur.ref_aliases.erase(canon);
+                cur.escaped_vars.erase(canon);
+            }
+        }
+    }
+
+    void analyze_async_future_escape_cfg(const FunctionDecl* fn) {
+        if (!fn || !fn->doesThisDeclarationHaveABody() || fn->isDependentContext()) return;
+        if (!analyzed_async_cfg_fns.insert(fn).second) return;
+        Stmt* body = fn->getBody();
+        if (!body) return;
+        if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
+
+        AsyncCallDetector detector(context);
+        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                if (ci && ci->getInit()) {
+                    detector.TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                }
+            }
+        }
+        detector.TraverseStmt(body);
+        if (!detector.has_async_call()) return;
+
+        CFG::BuildOptions opts;
+        opts.AddImplicitDtors = true;
+        opts.AddTemporaryDtors = false;
+        opts.AddLifetime = true;
+        opts.AddInitializers = isa<CXXConstructorDecl>(fn);
+
+        const std::unique_ptr<CFG> cfg = CFG::buildCFG(fn, body, &context, opts);
+        if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) {
+            // Conservative fallback: check stack borrows on all std::async calls in fn.
+            class AsyncFallbackCollector : public RecursiveASTVisitor<AsyncFallbackCollector> {
+                const ASTContext& ctx;
+                ConcurrencyGateVisitor& owner;
+
+            public:
+                AsyncFallbackCollector(const ASTContext& ctx, ConcurrencyGateVisitor& owner)
+                    : ctx(ctx), owner(owner) {}
+                bool TraverseLambdaExpr(LambdaExpr* le) {
+                    if (!le) return true;
+                    for (Expr* init : le->capture_inits()) {
+                        if (init && !TraverseStmt(init)) return false;
+                    }
+                    return true;
+                }
+                bool TraverseCXXRecordDecl(CXXRecordDecl*) { return true; }
+                bool VisitCallExpr(const CallExpr* call) {
+                    if (is_std_async_call(ctx, call)) {
+                        owner.async_escape_info[call].escapes_fn = true;
+                        owner.stack_checked_async_calls.insert(call);
+                    }
+                    return true;
+                }
+            };
+            AsyncFallbackCollector fallback(context, *this);
+            if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+                for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                    if (ci && ci->getInit()) {
+                        fallback.TraverseStmt(const_cast<Expr*>(ci->getInit()));
+                    }
+                }
+            }
+            fallback.TraverseStmt(body);
+            return;
+        }
+        const unsigned num_blocks = cfg->getNumBlockIDs();
+
+        llvm::BitVector reachable(num_blocks, false);
+        llvm::SmallVector<const CFGBlock*, 64> stack;
+        stack.push_back(&cfg->getEntry());
+        reachable.set(cfg->getEntry().getBlockID());
+        while (!stack.empty()) {
+            const CFGBlock* b = stack.pop_back_val();
+            const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+            const bool skip_consteval = consteval_if && consteval_if->isConsteval();
+            const unsigned active_idx =
+                (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
+            unsigned succ_idx = 0;
+            for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                if (skip_consteval && succ_idx != active_idx) {
+                    ++succ_idx;
+                    continue;
+                }
+                const CFGBlock* s = succ.getReachableBlock();
+                if (s && !reachable.test(s->getBlockID())) {
+                    reachable.set(s->getBlockID());
+                    stack.push_back(s);
+                }
+                ++succ_idx;
+            }
+        }
+
+        llvm::DenseSet<const Stmt*> cfg_stmts;
+        llvm::DenseSet<const Stmt*> unevaluated_stmts;
+        if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
+            for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
+                if (ci && ci->getInit()) {
+                    collect_unevaluated_stmts(ci->getInit(), unevaluated_stmts);
+                }
+            }
+        }
+        collect_unevaluated_stmts(body, unevaluated_stmts);
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            for (const CFGElement& elem : *b) {
+                if (const auto cs = elem.getAs<CFGStmt>()) {
+                    cfg_stmts.insert(cs->getStmt());
+                }
+            }
+        }
+
+        std::vector<AsyncCfgState> in_states(num_blocks);
+        const unsigned entry_bid = cfg->getEntry().getBlockID();
+        in_states[entry_bid].initialized = true;
+
+        llvm::BitVector in_worklist(num_blocks, false);
+        std::deque<const CFGBlock*> worklist;
+        worklist.push_back(&cfg->getEntry());
+        in_worklist.set(entry_bid);
+
+        llvm::SmallPtrSet<const CallExpr*, 8> seen_async_calls;
+        const unsigned max_steps = num_blocks * 16 + 64;
+        unsigned steps = 0;
+        while (!worklist.empty() && steps < max_steps) {
+            ++steps;
+            const CFGBlock* b = worklist.front();
+            worklist.pop_front();
+            const unsigned bid = b->getBlockID();
+            in_worklist.reset(bid);
+            if (!in_states[bid].initialized) continue;
+
+            AsyncCfgState cur = in_states[bid];
+            for (const CFGElement& elem : *b) {
+                eval_async_cfg_elem(elem, cur, /*collect=*/false, cfg_stmts, unevaluated_stmts,
+                                    seen_async_calls);
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_async_stmt(tc, cur, /*collect=*/false, cfg_stmts, unevaluated_stmts, true,
+                                    seen_async_calls);
+                }
+            }
+
+            if (!b->hasNoReturnElement()) {
+                const auto* consteval_if = dyn_cast_or_null<IfStmt>(b->getTerminatorStmt());
+                const bool skip_consteval = consteval_if && consteval_if->isConsteval();
+                const unsigned active_idx =
+                    (skip_consteval && consteval_if->isNegatedConsteval()) ? 0u : 1u;
+                unsigned succ_idx = 0;
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    if (skip_consteval && succ_idx != active_idx) {
+                        ++succ_idx;
+                        continue;
+                    }
+                    const CFGBlock* s = succ.getReachableBlock();
+                    if (s && reachable.test(s->getBlockID())) {
+                        const unsigned sid = s->getBlockID();
+                        if (in_states[sid].join_from(cur)) {
+                            if (!in_worklist.test(sid)) {
+                                in_worklist.set(sid);
+                                worklist.push_back(s);
+                            }
+                        }
+                    }
+                    ++succ_idx;
+                }
+            }
+        }
+
+        // Collection pass over converged states.
+        const CFGBlock* exit_block = &cfg->getExit();
+        for (const CFGBlock* b : *cfg) {
+            if (!b || !reachable.test(b->getBlockID())) continue;
+            if (!in_states[b->getBlockID()].initialized) continue;
+
+            AsyncCfgState cur = in_states[b->getBlockID()];
+            for (const CFGElement& elem : *b) {
+                eval_async_cfg_elem(elem, cur, /*collect=*/true, cfg_stmts, unevaluated_stmts,
+                                    seen_async_calls);
+            }
+            if (const Stmt* tc = b->getTerminatorCondition()) {
+                if (!cfg_stmts.count(tc)) {
+                    eval_async_stmt(tc, cur, /*collect=*/true, cfg_stmts, unevaluated_stmts, true,
+                                    seen_async_calls);
+                }
+            }
+            if (!b->hasNoReturnElement() && !cur.slot_tasks.empty()) {
+                for (const CFGBlock::AdjacentBlock& succ : b->succs()) {
+                    if (succ.getReachableBlock() == exit_block) {
+                        record_async_live_at_point(cur, /*dying_var=*/nullptr,
+                                                   /*is_exit_or_throw=*/true);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Finalize which std::async calls in `fn` require stack-borrow checking.
+        bool need_lifetime_map = false;
+        for (const CallExpr* call : seen_async_calls) {
+            spawn_enclosing_fn[call] = fn;
+            auto it = async_escape_info.find(call);
+            if (it == async_escape_info.end()) continue;
+            if (it->second.escapes_fn) {
+                stack_checked_async_calls.insert(call);
+            } else if (!it->second.live_owners.empty()) {
+                need_lifetime_map = true;
+            }
+        }
+        if (need_lifetime_map) {
+            const LocalLifetimeMap& lmap = get_or_build_lifetime_map(fn);
+            for (const CallExpr* call : seen_async_calls) {
+                auto it = async_escape_info.find(call);
+                if (it == async_escape_info.end() || it->second.escapes_fn ||
+                    it->second.live_owners.empty()) {
+                    continue;
+                }
+                if (!lmap.all_in_scope_locals_outlive_owners(call, it->second.live_owners)) {
+                    stack_checked_async_calls.insert(call);
                 }
             }
         }
@@ -27352,7 +29874,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (collect && cd && !cd->isCopyOrMoveConstructor() && ctor->getNumArgs() > 0) {
                 const bool is_spawn =
                     has_any_annotation(cd, kAnnSpawnThread) ||
-                    (is_std_thread_record(cd->getParent()) && detached_thread_ctors.count(ctor));
+                    (is_std_thread_record(cd->getParent()) &&
+                     (detached_thread_ctors.count(ctor) ||
+                      stack_checked_jthread_ctors.count(ctor)));
                 if (is_spawn) {
                     for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
                         record_spawn_arg_prov(ctor->getArg(i), /*is_pthread_arg=*/false, prov_ctx);
@@ -27392,6 +29916,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         call->getNumArgs() >= target.arg_offset + 4) {
                         record_spawn_arg_prov(call->getArg(target.arg_offset + 3),
                                               /*is_pthread_arg=*/true, prov_ctx);
+                    }
+                    if (fn->getIdentifier() && fn->getName() == "async" &&
+                        is_in_std_namespace(fn->getDeclContext()) &&
+                        stack_checked_async_calls.count(call)) {
+                        for (unsigned i = target.arg_offset; i < call->getNumArgs(); ++i) {
+                            record_spawn_arg_prov(call->getArg(i), /*is_pthread_arg=*/false,
+                                                  prov_ctx);
+                        }
                     }
                 }
             }
@@ -27776,7 +30308,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!body) return;
         if (!safecpp_plugin::is_in_scope(context, checkout, fn->getLocation())) return;
 
-        StackEscapeBoundaryDetector detector(context, detached_thread_ctors);
+        StackEscapeBoundaryDetector detector(context, detached_thread_ctors,
+                                             stack_checked_jthread_ctors,
+                                             stack_checked_async_calls);
         if (const auto* ctor_fn = dyn_cast<CXXConstructorDecl>(fn)) {
             for (const CXXCtorInitializer* ci : ctor_fn->inits()) {
                 if (ci && ci->getInit()) {
@@ -27992,9 +30526,10 @@ public:
                                                        : fn->getCanonicalDecl());
         }
         if (fn->doesThisDeclarationHaveABody() && !fn->isDependentContext()) {
-            // Pre-scan via CFG reaching-constructions for detached std::thread /
-            // std::jthread objects.
+            // Pre-scan via CFG reaching-constructions for detached/escaping
+            // std::thread / std::jthread objects and escaping std::async futures.
             analyze_thread_detach_cfg(fn);
+            analyze_async_future_escape_cfg(fn);
 
             // Run flow-sensitive CFG stack-provenance analysis for functions
             // containing stack-checked spawn boundaries.
@@ -28031,13 +30566,31 @@ public:
         const bool is_annotated_spawn = has_any_annotation(cd, kAnnSpawnThread);
         if (!is_std_thread_like && !is_annotated_spawn) return true;
 
+        const bool is_detached_or_escaped =
+            is_std_thread_like && detached_thread_ctors.count(ctor);
+        const bool is_outliving_jthread =
+            is_std_thread_like && !is_detached_or_escaped &&
+            stack_checked_jthread_ctors.count(ctor);
         const bool check_stack =
-            is_annotated_spawn || (is_std_thread_like && detached_thread_ctors.count(ctor));
+            is_annotated_spawn || is_detached_or_escaped || is_outliving_jthread;
+        const ActiveOwnerFilter* prev_filter = active_owner_filter;
+        ActiveOwnerFilter local_filter;
+        if (is_outliving_jthread) {
+            if (auto fn_it = spawn_enclosing_fn.find(ctor); fn_it != spawn_enclosing_fn.end()) {
+                if (auto own_it = jthread_live_owners.find(ctor);
+                    own_it != jthread_live_owners.end() && !own_it->second.empty()) {
+                    local_filter.lifetime_map = &get_or_build_lifetime_map(fn_it->second);
+                    local_filter.live_owners = &own_it->second;
+                    active_owner_filter = &local_filter;
+                }
+            }
+        }
         for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
             const bool param_ref = is_annotated_spawn && param_is_explicit_ref(cd, i);
             check_thread_arg(ctor->getArg(i), ctor->getBeginLoc(), ctor->getSourceRange(),
                              check_stack, /*is_pthread_arg=*/false, param_ref);
         }
+        active_owner_filter = prev_filter;
         return true;
     }
 
@@ -28123,12 +30676,32 @@ public:
                 const bool is_deferred_only =
                     call->getNumArgs() >= arg_offset + 2 &&
                     is_provably_deferred_launch(context, call->getArg(arg_offset));
-                if (!is_deferred_only) {
+                const bool check_stack = stack_checked_async_calls.count(call) != 0;
+                if (!is_deferred_only || check_stack) {
+                    const bool prev_suppress = suppress_send_sync_diag;
+                    if (is_deferred_only) suppress_send_sync_diag = true;
+                    const ActiveOwnerFilter* prev_filter = active_owner_filter;
+                    ActiveOwnerFilter local_filter;
+                    if (check_stack) {
+                        if (auto esc_it = async_escape_info.find(call);
+                            esc_it != async_escape_info.end() && !esc_it->second.escapes_fn &&
+                            !esc_it->second.live_owners.empty()) {
+                            if (auto fn_it = spawn_enclosing_fn.find(call);
+                                fn_it != spawn_enclosing_fn.end()) {
+                                local_filter.lifetime_map =
+                                    &get_or_build_lifetime_map(fn_it->second);
+                                local_filter.live_owners = &esc_it->second.live_owners;
+                                active_owner_filter = &local_filter;
+                            }
+                        }
+                    }
                     for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
                         check_thread_arg(call->getArg(i), call->getExprLoc(),
-                                         call->getSourceRange(), /*check_stack=*/false,
+                                         call->getSourceRange(), check_stack,
                                          /*is_pthread_arg=*/false, /*param_is_lval_ref=*/false);
                     }
+                    active_owner_filter = prev_filter;
+                    suppress_send_sync_diag = prev_suppress;
                 }
             }
 

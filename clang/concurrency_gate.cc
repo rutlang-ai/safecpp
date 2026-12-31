@@ -22100,6 +22100,110 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
+    static bool stmt_contains_goto(const Stmt* s) {
+        if (!s || isa<LambdaExpr>(s)) return false;
+        if (isa<GotoStmt>(s) || isa<IndirectGotoStmt>(s)) return true;
+        for (const Stmt* ch : s->children()) {
+            if (ch && stmt_contains_goto(ch)) return true;
+        }
+        return false;
+    }
+
+    bool expr_is_noreturn_call(const Expr* e) {
+        if (!e) return false;
+        while (e) {
+            if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else if (const auto* p = dyn_cast<ParenExpr>(e)) {
+                e = p->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e)) {
+                e = ice->getSubExpr();
+            } else if (const auto* ce = dyn_cast<ExplicitCastExpr>(e)) {
+                e = ce->getSubExpr();
+            } else {
+                break;
+            }
+        }
+        if (!e) return false;
+        if (const auto* call = dyn_cast<CallExpr>(e)) {
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                if (const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce)) {
+                    if (md->isNoReturn() && is_virtual_call_devirtualized(mce, md)) {
+                        return true;
+                    }
+                }
+            } else if (const FunctionDecl* callee = call->getDirectCallee()) {
+                if (callee->isNoReturn()) return true;
+            }
+            if (const Expr* ce = call->getCallee()) {
+                QualType cty = ce->getType().getNonReferenceType();
+                if (cty->isPointerType()) cty = cty->getPointeeType();
+                if (const auto* ft = cty->getAs<FunctionType>()) {
+                    if (ft->getNoReturnAttr()) return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* bo = dyn_cast<BinaryOperator>(e); bo && bo->getOpcode() == BO_Comma) {
+            return expr_is_noreturn_call(bo->getLHS()) || expr_is_noreturn_call(bo->getRHS());
+        }
+        if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+            return expr_is_noreturn_call(co->getTrueExpr()) &&
+                   expr_is_noreturn_call(co->getFalseExpr());
+        }
+        return false;
+    }
+
+    bool stmt_cannot_fall_through_impl(const Stmt* s) {
+        if (!s) return false;
+        if (isa<ReturnStmt>(s) || isa<CXXThrowExpr>(s)) return true;
+        if (const auto* e = dyn_cast<Expr>(s)) {
+            return expr_is_noreturn_call(e);
+        }
+        if (const auto* as = dyn_cast<AttributedStmt>(s)) {
+            return stmt_cannot_fall_through_impl(as->getSubStmt());
+        }
+        if (const auto* ls = dyn_cast<LabelStmt>(s)) {
+            return stmt_cannot_fall_through_impl(ls->getSubStmt());
+        }
+        if (const auto* cs = dyn_cast<CompoundStmt>(s)) {
+            for (const Stmt* sub : cs->body()) {
+                if (stmt_cannot_fall_through_impl(sub)) return true;
+            }
+            return false;
+        }
+        if (const auto* is = dyn_cast<IfStmt>(s)) {
+            if (is->isConstexpr()) {
+                if (std::optional<const Stmt*> active = is->getNondiscardedCase(context)) {
+                    return *active != nullptr && stmt_cannot_fall_through_impl(*active);
+                }
+                return false;
+            }
+            if (is->isConsteval()) {
+                const Stmt* active_branch =
+                    is->isNegatedConsteval() ? is->getThen() : is->getElse();
+                return active_branch != nullptr && stmt_cannot_fall_through_impl(active_branch);
+            }
+            return is->getThen() != nullptr && is->getElse() != nullptr &&
+                   stmt_cannot_fall_through_impl(is->getThen()) &&
+                   stmt_cannot_fall_through_impl(is->getElse());
+        }
+        if (const auto* ts = dyn_cast<CXXTryStmt>(s)) {
+            if (!stmt_cannot_fall_through_impl(ts->getTryBlock())) return false;
+            for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
+                const CXXCatchStmt* h = ts->getHandler(i);
+                if (!h || !stmt_cannot_fall_through_impl(h->getHandlerBlock())) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool stmt_cannot_fall_through(const Stmt* s) {
+        if (!s || stmt_contains_goto(s)) return false;
+        return stmt_cannot_fall_through_impl(s);
+    }
+
     bool function_may_throw(const FunctionDecl* fn,
                             llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
                             unsigned depth = 0) {
@@ -22135,16 +22239,77 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         bool may_throw = false;
         const llvm::DenseSet<const Stmt*> empty_cfg_stmts;
-        if (const auto* ctor_def = dyn_cast<CXXConstructorDecl>(def)) {
-            const bool has_fn_try_catch_all = [&]() {
-                const auto* ts = dyn_cast<CXXTryStmt>(def->getBody());
-                if (!ts) return false;
-                for (unsigned i = 0; i < ts->getNumHandlers(); ++i) {
-                    if (ts->getHandler(i)->getExceptionDecl() == nullptr) return true;
+        const auto* ctor_def = dyn_cast<CXXConstructorDecl>(def);
+        const auto* dtor_def = dyn_cast<CXXDestructorDecl>(def);
+        const auto* fn_try = (ctor_def || dtor_def) ? dyn_cast<CXXTryStmt>(def->getBody()) : nullptr;
+
+        if (fn_try) {
+            // Per C++ [except.handle], reaching the end of a handler of a constructor
+            // or destructor function-try-block implicitly rethrows the current exception.
+            // The try region (ctor-initializers, try compound-statement, and for
+            // destructors, subobject destructors) is only suppressed when a catch-all
+            // handler exists AND no handler can reach its closing brace.
+            bool has_catch_all = false;
+            bool all_handlers_exit = true;
+            for (unsigned i = 0; i < fn_try->getNumHandlers(); ++i) {
+                const CXXCatchStmt* h = fn_try->getHandler(i);
+                if (!h) {
+                    all_handlers_exit = false;
+                    continue;
                 }
-                return false;
-            }();
-            if (!has_fn_try_catch_all) {
+                if (h->getExceptionDecl() == nullptr) {
+                    has_catch_all = true;
+                }
+                if (!stmt_cannot_fall_through(h->getHandlerBlock())) {
+                    all_handlers_exit = false;
+                }
+            }
+            const bool suppresses_try_region = has_catch_all && all_handlers_exit;
+
+            if (!suppresses_try_region) {
+                if (ctor_def) {
+                    for (const CXXCtorInitializer* ci : ctor_def->inits()) {
+                        if (ci && ci->getInit() &&
+                            stmt_may_throw_impl(ci->getInit(), empty_cfg_stmts, /*is_top=*/true,
+                                                active, depth + 1, /*default_depth=*/0,
+                                                /*respect_catch_all=*/true)) {
+                            may_throw = true;
+                            break;
+                        }
+                    }
+                }
+                if (!may_throw) {
+                    may_throw = stmt_may_throw_impl(fn_try->getTryBlock(), empty_cfg_stmts,
+                                                    /*is_top=*/true, active, depth + 1,
+                                                    /*default_depth=*/0,
+                                                    /*respect_catch_all=*/true);
+                }
+                if (!may_throw && dtor_def) {
+                    may_throw =
+                        record_subobject_dtors_may_throw(dtor_def->getParent(), active, depth + 1);
+                }
+            }
+            if (!may_throw) {
+                for (unsigned i = 0; i < fn_try->getNumHandlers(); ++i) {
+                    const CXXCatchStmt* h = fn_try->getHandler(i);
+                    if (!h) continue;
+                    if (const VarDecl* ex_vd = h->getExceptionDecl();
+                        ex_vd && !ex_vd->getType()->isReferenceType() &&
+                        type_dtor_may_throw(ex_vd->getType(), /*virtual_dispatch=*/false, active,
+                                            depth + 1)) {
+                        may_throw = true;
+                        break;
+                    }
+                    if (stmt_may_throw_impl(h->getHandlerBlock(), empty_cfg_stmts, /*is_top=*/true,
+                                            active, depth + 1, /*default_depth=*/0,
+                                            /*respect_catch_all=*/true)) {
+                        may_throw = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            if (ctor_def) {
                 for (const CXXCtorInitializer* ci : ctor_def->inits()) {
                     if (ci && ci->getInit() &&
                         stmt_may_throw_impl(ci->getInit(), empty_cfg_stmts, /*is_top=*/true,
@@ -22155,14 +22320,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
             }
-        }
-        if (!may_throw) {
-            may_throw = stmt_may_throw_impl(def->getBody(), empty_cfg_stmts, /*is_top=*/true,
-                                            active, depth + 1, /*default_depth=*/0,
-                                            /*respect_catch_all=*/true);
-        }
-        if (!may_throw) {
-            if (const auto* dtor_def = dyn_cast<CXXDestructorDecl>(def)) {
+            if (!may_throw) {
+                may_throw = stmt_may_throw_impl(def->getBody(), empty_cfg_stmts, /*is_top=*/true,
+                                                active, depth + 1, /*default_depth=*/0,
+                                                /*respect_catch_all=*/true);
+            }
+            if (!may_throw && dtor_def) {
                 may_throw =
                     record_subobject_dtors_may_throw(dtor_def->getParent(), active, depth + 1);
             }

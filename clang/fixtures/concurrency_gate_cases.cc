@@ -21306,4 +21306,310 @@ struct EhDtorMemberCleanNoexcept {
 
 }  // namespace r56_eh_implicit_dtor
 
+namespace r57_fn_try_block_implicit_rethrow {
+
+int may_throw_int();
+[[noreturn]] void rethrow_helper() { throw 99; }
+[[noreturn]] void noreturn_nothrow_die() noexcept;
+bool g_cond = false;
+std::mutex g_mtx;
+
+// Exact Codex reproducer: reaching the end of a constructor function-try-block
+// handler implicitly rethrows per C++ [except.handle]/14.
+struct X {
+    X() try {
+        throw 42;
+    } catch (...) {
+    }
+};
+
+struct InitThrow {
+    int v;
+    InitThrow() try : v(may_throw_int()) {
+    } catch (...) {
+    }
+};
+
+struct NsdmiThrow {
+    int v = may_throw_int();
+    NsdmiThrow() try {
+    } catch (...) {
+    }
+};
+
+struct BaseThrow {
+    BaseThrow() { throw 1; }
+};
+
+struct DerivedFTB : BaseThrow {
+    DerivedFTB() try : BaseThrow() {
+    } catch (...) {
+    }
+};
+
+struct CtorThrowNoReturn {
+    CtorThrowNoReturn() try {
+        throw 42;
+    } catch (...) {
+        rethrow_helper();
+    }
+};
+
+struct DtorFTB {
+    ~DtorFTB() noexcept(false) try {
+        throw 42;
+    } catch (...) {
+    }
+};
+
+struct DtorCondRet {
+    ~DtorCondRet() noexcept(false) try {
+        throw 42;
+    } catch (...) {
+        if (g_cond) return;
+    }
+};
+
+struct DtorTypedFalloff {
+    ~DtorTypedFalloff() noexcept(false) try {
+        throw 42;
+    } catch (int) {
+    } catch (...) {
+        return;
+    }
+};
+
+struct ThrowingSub {
+    ~ThrowingSub() noexcept(false) { throw 7; }
+};
+
+struct DtorSubFalloff {
+    ThrowingSub s;
+    ~DtorSubFalloff() noexcept(false) try {
+    } catch (...) {
+    }
+};
+
+struct DtorHandlerThrows {
+    ~DtorHandlerThrows() noexcept(false) try {
+        throw 42;
+    } catch (...) {
+        (void)may_throw_int();
+        return;
+    }
+};
+
+struct CtorOwnFTBLeak {
+    CtorOwnFTBLeak(std::mutex& m) try {
+        m.lock();
+        throw 42;
+    } catch (...) {
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+struct CtorOwnFTBClean {
+    CtorOwnFTBClean(std::mutex& m) try {
+        m.lock();
+        throw 42;
+    } catch (...) {
+        m.unlock();
+    }
+};
+
+struct DtorOwnFTBLeak {
+    ~DtorOwnFTBLeak() noexcept(false) try {
+        g_mtx.lock();
+        throw 42;
+    } catch (...) {
+    } // expected-warning {{mutex locked without matching unlock on exit path}}
+};
+
+struct DtorOwnFTBClean {
+    ~DtorOwnFTBClean() noexcept(false) try {
+        g_mtx.lock();
+        throw 42;
+    } catch (...) {
+        g_mtx.unlock();
+        return;
+    }
+};
+
+// --- Positive (diagnosed) tests ---
+
+void ctor_ftb_body_throw_leak(std::mutex& m) {
+    m.lock();
+    X x; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void ctor_ftb_init_throw_leak(std::mutex& m) {
+    m.lock();
+    InitThrow x; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void ctor_ftb_nsdmi_throw_leak(std::mutex& m) {
+    m.lock();
+    NsdmiThrow x; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void ctor_ftb_base_throw_leak(std::mutex& m) {
+    m.lock();
+    DerivedFTB x; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void ctor_ftb_throwing_noreturn_handler_leak(std::mutex& m) {
+    m.lock();
+    CtorThrowNoReturn x; // expected-warning {{mutex locked without matching unlock on exit path}}
+    (void)x;
+    m.unlock();
+}
+
+void dtor_ftb_falloff_leak(std::mutex& m) {
+    m.lock();
+    { DtorFTB x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_ftb_cond_return_leak(std::mutex& m) {
+    m.lock();
+    { DtorCondRet x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_ftb_typed_handler_falloff_leak(std::mutex& m) {
+    m.lock();
+    { DtorTypedFalloff x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_ftb_subobject_falloff_leak(std::mutex& m) {
+    m.lock();
+    { DtorSubFalloff x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+void dtor_ftb_handler_throws_before_return_leak(std::mutex& m) {
+    m.lock();
+    { DtorHandlerThrows x; (void)x; } // expected-warning {{mutex locked without matching unlock on exit path}}
+    m.unlock();
+}
+
+// --- Negative (0 FP) controls ---
+
+struct SwallowDtor {
+    ~SwallowDtor() noexcept(false) try {
+        throw 42;
+    } catch (...) {
+        return;
+    }
+};
+
+struct SwallowAllDtor {
+    ~SwallowAllDtor() noexcept(false) try {
+        throw 42;
+    } catch (int) {
+        return;
+    } catch (...) {
+        return;
+    }
+};
+
+struct SwallowBranchDtor {
+    ~SwallowBranchDtor() noexcept(false) try {
+        throw 42;
+    } catch (...) {
+        if (g_cond) {
+            return;
+        } else {
+            return;
+        }
+    }
+};
+
+struct SwallowSubDtor {
+    ThrowingSub s;
+    ~SwallowSubDtor() noexcept(false) try {
+    } catch (...) {
+        return;
+    }
+};
+
+struct NoexceptDtorFTB {
+    ~NoexceptDtorFTB() try {
+        throw 42;
+    } catch (...) {
+    }
+};
+
+struct CleanCtor {
+    int v;
+    CleanCtor() try : v(1) {
+        int a = 1;
+        (void)a;
+    } catch (...) {
+    }
+};
+
+struct NestedTryInCtorFTB {
+    NestedTryInCtorFTB() try {
+        try {
+            throw 42;
+        } catch (...) {
+        }
+    } catch (...) {
+    }
+};
+
+struct TerminateCtor {
+    TerminateCtor() try {
+        throw 42;
+    } catch (...) {
+        noreturn_nothrow_die();
+    }
+};
+
+struct InnerTryCtor {
+    InnerTryCtor() {
+        try {
+            throw 42;
+        } catch (...) {
+        }
+    }
+};
+
+void ok_ftb() try {
+    throw 42;
+} catch (...) {
+}
+
+void fn_try_block_negative_controls_ok(std::mutex& m) {
+    m.lock();
+    { SwallowDtor x; (void)x; }
+    { SwallowAllDtor x; (void)x; }
+    { SwallowBranchDtor x; (void)x; }
+    { SwallowSubDtor x; (void)x; }
+    { NoexceptDtorFTB x; (void)x; }
+    { CleanCtor x; (void)x; }
+    { NestedTryInCtorFTB x; (void)x; }
+    { TerminateCtor x; (void)x; }
+    { InnerTryCtor x; (void)x; }
+    ok_ftb();
+    m.unlock();
+}
+
+void ctor_ftb_raii_guard_ok(std::mutex& m) {
+    std::lock_guard<std::mutex> lk(m);
+    X x;
+    (void)x;
+}
+
+}  // namespace r57_fn_try_block_implicit_rethrow
+
 #pragma clang diagnostic pop

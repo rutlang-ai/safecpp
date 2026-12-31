@@ -1738,6 +1738,121 @@ bool is_ranges_range_arg(const Expr* arg) {
     return is_non_owning_view_type(ty) || is_container_record_type(ty);
 }
 
+struct StdForEachCallableResult {
+    const Expr* callable_arg = nullptr;
+    unsigned callable_arg_idx = 0;
+    // Set for `std::ranges::for_each` / `std::ranges::for_each_n` returning
+    // `std::ranges::in_fun_result<I, Fun>` (where `.fun` holds the returned callable).
+    // Empty for non-policy `std::for_each(first, last, f)` which returns `f` directly.
+    std::optional<unsigned> result_field_index;
+    const FieldDecl* result_fun_field = nullptr;
+};
+
+std::optional<StdForEachCallableResult> extract_std_for_each_callable_result(
+    const CallExpr* call) {
+    const std::optional<StdAlgorithmCall> alg = decode_std_algorithm_call(call);
+    if (!alg) return std::nullopt;
+
+    if (!alg->is_ranges) {
+        // Non-policy 3-arg `std::for_each(first, last, f)` returns `UnaryFunc` by value.
+        // Execution-policy 4-arg `std::for_each(policy, first, last, f)` has `first_arg == 1`
+        // and returns `void`; `std::for_each_n` returns an iterator.
+        if (alg->name != "for_each" || alg->first_arg != 0 || alg->num_args != 3 ||
+            call->getNumArgs() != 3) {
+            return std::nullopt;
+        }
+        if (call->getType().isNull() || call->getType()->isVoidType()) {
+            return std::nullopt;
+        }
+        const Expr* fn_arg = call->getArg(2);
+        if (!fn_arg) return std::nullopt;
+        return StdForEachCallableResult{fn_arg, 2u, std::nullopt, nullptr};
+    }
+
+    if (alg->name != "for_each" && alg->name != "for_each_n") {
+        return std::nullopt;
+    }
+    const QualType ret_ty = call->getType().getNonReferenceType().getCanonicalType();
+    const CXXRecordDecl* ret_rd = ret_ty.isNull() ? nullptr : ret_ty->getAsCXXRecordDecl();
+    if (!ret_rd || !ret_rd->getIdentifier() || !is_in_std_ranges_namespace(ret_rd) ||
+        ret_rd->getName() != "in_fun_result") {
+        return std::nullopt;
+    }
+
+    unsigned fun_field_idx = 1u;
+    const FieldDecl* fun_fd = nullptr;
+    if (ret_rd->hasDefinition()) {
+        for (const FieldDecl* fd : ret_rd->fields()) {
+            if (fd && fd->getIdentifier() && fd->getName() == "fun") {
+                fun_fd = fd;
+                fun_field_idx = fd->getFieldIndex();
+                break;
+            }
+        }
+    }
+
+    unsigned fn_idx = 0;
+    if (alg->name == "for_each_n") {
+        if (alg->num_args < 3) return std::nullopt;
+        fn_idx = alg->first_arg + 2;
+    } else {
+        if (alg->num_args < 2) return std::nullopt;
+        if (alg->num_args == 2) {
+            fn_idx = alg->first_arg + 1;
+        } else if (alg->num_args >= 4) {
+            fn_idx = alg->first_arg + 2;
+        } else {
+            // 3 arguments: either `(r, f, proj)` (real STL with default/explicit projection)
+            // or `(first, last, f)` (3-arg iterator overload without projection).
+            const Expr* arg0 = call->getArg(alg->first_arg);
+            const Expr* arg1 = call->getArg(alg->first_arg + 1);
+            const Expr* arg2 = call->getArg(alg->first_arg + 2);
+            if ((arg2 && isa<CXXDefaultArgExpr>(arg2)) || is_ranges_range_arg(arg0)) {
+                fn_idx = alg->first_arg + 1;
+            } else {
+                const QualType fun_ty = fun_fd
+                                            ? fun_fd->getType()
+                                                  .getNonReferenceType()
+                                                  .getCanonicalType()
+                                                  .getUnqualifiedType()
+                                            : QualType();
+                const QualType arg1_ty = arg1
+                                             ? arg1->getType()
+                                                   .getNonReferenceType()
+                                                   .getCanonicalType()
+                                                   .getUnqualifiedType()
+                                             : QualType();
+                const QualType arg2_ty = arg2
+                                             ? arg2->getType()
+                                                   .getNonReferenceType()
+                                                   .getCanonicalType()
+                                                   .getUnqualifiedType()
+                                             : QualType();
+                if (!fun_ty.isNull() && fun_ty == arg1_ty && fun_ty != arg2_ty) {
+                    fn_idx = alg->first_arg + 1;
+                } else if (!fun_ty.isNull() && fun_ty == arg2_ty && fun_ty != arg1_ty) {
+                    fn_idx = alg->first_arg + 2;
+                } else {
+                    const QualType arg0_ty =
+                        arg0 ? arg0->getType().getNonReferenceType().getCanonicalType()
+                             : QualType();
+                    if (!arg0_ty.isNull() &&
+                        (arg0_ty->isPointerType() || is_iterator_like_type(arg0_ty))) {
+                        fn_idx = alg->first_arg + 2;
+                    } else {
+                        fn_idx = alg->first_arg + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (fn_idx >= call->getNumArgs()) return std::nullopt;
+    const Expr* fn_arg = call->getArg(fn_idx);
+    if (!fn_arg) return std::nullopt;
+    return StdForEachCallableResult{fn_arg, fn_idx, fun_field_idx, fun_fd};
+}
+
 bool is_std_first_range_iter_algo_name(llvm::StringRef name, bool is_ranges) {
     if (name == "find" || name == "find_if" || name == "find_if_not" || name == "find_end" ||
         name == "find_first_of" || name == "adjacent_find" || name == "search" ||
@@ -4972,6 +5087,22 @@ private:
         return stripped && decays_to_non_owning_pointer(stripped->getType());
     }
 
+    static const Expr* extract_ranges_for_each_fun_member_callable(const Expr* e) {
+        const auto* me = dyn_cast_or_null<MemberExpr>(e);
+        if (!me || me->isArrow()) return nullptr;
+        const auto* fd = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+        if (!fd || !fd->getIdentifier() || fd->getName() != "fun") return nullptr;
+        const Expr* base = strip_smart_ptr_value_wrappers(me->getBase());
+        const auto* base_call = dyn_cast_or_null<CallExpr>(base);
+        if (!base_call) return nullptr;
+        if (const std::optional<StdForEachCallableResult> fe =
+                extract_std_for_each_callable_result(base_call);
+            fe && fe->result_field_index.has_value()) {
+            return fe->callable_arg;
+        }
+        return nullptr;
+    }
+
     static bool is_std_from_range_ctor(const CXXConstructExpr* ctor) {
         if (!ctor || ctor->getNumArgs() < 2) return false;
         const CXXConstructorDecl* cd = ctor->getConstructor();
@@ -7212,6 +7343,36 @@ private:
                 }
                 return;
             }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                const Expr* arg_f = fe->callable_arg;
+                if (arg_f && !isa<CXXDefaultArgExpr>(arg_f) &&
+                    !expr_decays_to_non_owning_pointer(arg_f)) {
+                    ContainerKey target_ck = dst_ck;
+                    QualType target_ty = arg_f->getType().getNonReferenceType();
+                    if (fe->result_field_index) {
+                        if (target_ck.steps.size() >= kMaxContainerPathDepth) return;
+                        target_ck.steps.push_back(
+                            fe->result_fun_field
+                                ? make_member_container_step(fe->result_fun_field)
+                                : ContainerStep::make_index(*fe->result_field_index));
+                        if (fe->result_fun_field) {
+                            target_ty = fe->result_fun_field->getType().getNonReferenceType();
+                        }
+                    }
+                    install_weak_ptr_subobjects_from_expr(target_ck, target_ty, arg_f, st,
+                                                          depth + 1);
+                }
+                return;
+            }
+        }
+
+        if (const Expr* fe_fun = extract_ranges_for_each_fun_member_callable(stripped)) {
+            if (!isa<CXXDefaultArgExpr>(fe_fun) && !expr_decays_to_non_owning_pointer(fe_fun)) {
+                install_weak_ptr_subobjects_from_expr(
+                    dst_ck, fe_fun->getType().getNonReferenceType(), fe_fun, st, depth + 1);
+            }
+            return;
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
@@ -7569,6 +7730,30 @@ private:
                     }
                     add_expr_subobj(ContainerStep::make_index(i), arg_i, !arg_i->isLValue());
                 }
+            } else if (const std::optional<StdForEachCallableResult> fe =
+                           extract_std_for_each_callable_result(call)) {
+                const Expr* arg_f = fe->callable_arg;
+                if (arg_f && !isa<CXXDefaultArgExpr>(arg_f) &&
+                    !expr_decays_to_non_owning_pointer(arg_f)) {
+                    const std::optional<ContainerStep> step =
+                        fe->result_field_index
+                            ? std::optional<ContainerStep>(
+                                  fe->result_fun_field
+                                      ? make_member_container_step(fe->result_fun_field)
+                                      : ContainerStep::make_index(*fe->result_field_index))
+                            : std::nullopt;
+                    const size_t start_idx = ts.subobjects.size();
+                    add_expr_subobj(step, arg_f, !arg_f->isLValue());
+                    const bool callable_may_mutate =
+                        callable_expr_may_mutate_owned_smart_ptrs(arg_f);
+                    for (size_t k = start_idx; k < ts.subobjects.size(); ++k) {
+                        if (callable_may_mutate || ts.subobjects[k].state.may_mutate_on_call) {
+                            ts.subobjects[k].state.may_be_empty = true;
+                            ts.subobjects[k].state.guaranteed_shared_keys.clear();
+                            ts.subobjects[k].state.all_elems_must_own = false;
+                        }
+                    }
+                }
             }
         } else if (const auto* le = dyn_cast<LambdaExpr>(sub)) {
             for_each_lambda_by_value_capture(
@@ -7760,6 +7945,11 @@ private:
         if (const auto* call = dyn_cast<CallExpr>(u)) {
             if (call->getNumArgs() == 1 && is_std_identity_ref_call(call)) {
                 return callable_expr_may_mutate_owned_smart_ptrs(call->getArg(0), depth + 1);
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call);
+                fe && !fe->result_field_index) {
+                return callable_expr_may_mutate_owned_smart_ptrs(fe->callable_arg, depth + 1);
             }
         }
         if (const auto* le = dyn_cast<LambdaExpr>(u)) {
@@ -8083,6 +8273,19 @@ private:
                 }
                 return;
             }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                if (fe->callable_arg && !isa<CXXDefaultArgExpr>(fe->callable_arg)) {
+                    extract_ref_callable_targets(fe->callable_arg, st, out, depth + 1);
+                }
+                return;
+            }
+        }
+        if (const Expr* fe_fun = extract_ranges_for_each_fun_member_callable(u)) {
+            if (!isa<CXXDefaultArgExpr>(fe_fun)) {
+                extract_ref_callable_targets(fe_fun, st, out, depth + 1);
+            }
+            return;
         }
 
         bool rw_const = false;
@@ -8887,6 +9090,27 @@ private:
                 }
                 return;
             }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                const Expr* arg_f = fe->callable_arg;
+                if (arg_f && !isa<CXXDefaultArgExpr>(arg_f) &&
+                    !expr_decays_to_non_owning_pointer(arg_f)) {
+                    const size_t start_idx = out.states.size();
+                    collect_inserted_smart_ptr_states(arg_f, !arg_f->isLValue(),
+                                                      /*allow_raw_ptr_adopt=*/false,
+                                                      raw_adopt_is_shared, st, out, depth + 1);
+                    const bool callable_may_mutate =
+                        callable_expr_may_mutate_owned_smart_ptrs(arg_f);
+                    for (size_t k = start_idx; k < out.states.size(); ++k) {
+                        if (callable_may_mutate || out.states[k].may_mutate_on_call) {
+                            out.states[k].may_be_empty = true;
+                            out.states[k].guaranteed_shared_keys.clear();
+                            out.states[k].all_elems_must_own = false;
+                        }
+                    }
+                }
+                return;
+            }
             if (const FunctionDecl* callee = call->getDirectCallee()) {
                 if (callee->isInStdNamespace() && callee->getIdentifier()) {
                     const llvm::StringRef fname = callee->getName();
@@ -8913,6 +9137,25 @@ private:
                     }
                 }
             }
+        }
+
+        if (const Expr* fe_fun = extract_ranges_for_each_fun_member_callable(e)) {
+            if (!isa<CXXDefaultArgExpr>(fe_fun) && !expr_decays_to_non_owning_pointer(fe_fun)) {
+                const size_t start_idx = out.states.size();
+                collect_inserted_smart_ptr_states(fe_fun, !fe_fun->isLValue(),
+                                                  /*allow_raw_ptr_adopt=*/false,
+                                                  raw_adopt_is_shared, st, out, depth + 1);
+                const bool callable_may_mutate =
+                    callable_expr_may_mutate_owned_smart_ptrs(fe_fun);
+                for (size_t k = start_idx; k < out.states.size(); ++k) {
+                    if (callable_may_mutate || out.states[k].may_mutate_on_call) {
+                        out.states[k].may_be_empty = true;
+                        out.states[k].guaranteed_shared_keys.clear();
+                        out.states[k].all_elems_must_own = false;
+                    }
+                }
+            }
+            return;
         }
 
         const QualType ty = e->getType().getNonReferenceType().getCanonicalType();
@@ -10241,7 +10484,8 @@ private:
                 }
                 if (src_arg) {
                     if (isa<LambdaExpr>(src_arg) || isa<InitListExpr>(src_arg) ||
-                        isa<ArrayInitLoopExpr>(src_arg)) {
+                        isa<ArrayInitLoopExpr>(src_arg) ||
+                        extract_ranges_for_each_fun_member_callable(src_arg) != nullptr) {
                         install_smart_ptr_subobjects_from_expr(dst_ck, canon, src_arg, st,
                                                                depth + 1);
                         return;
@@ -10455,6 +10699,56 @@ private:
                 }
                 return;
             }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                const Expr* arg_f = fe->callable_arg;
+                if (arg_f && !isa<CXXDefaultArgExpr>(arg_f) &&
+                    !expr_decays_to_non_owning_pointer(arg_f)) {
+                    ContainerKey target_ck = dst_ck;
+                    QualType target_ty = arg_f->getType().getNonReferenceType();
+                    if (fe->result_field_index) {
+                        if (target_ck.steps.size() >= kMaxContainerPathDepth) return;
+                        target_ck.steps.push_back(
+                            fe->result_fun_field
+                                ? make_member_container_step(fe->result_fun_field)
+                                : ContainerStep::make_index(*fe->result_field_index));
+                        if (fe->result_fun_field) {
+                            target_ty = fe->result_fun_field->getType().getNonReferenceType();
+                        }
+                    }
+                    install_smart_ptr_subobjects_from_expr(target_ck, target_ty, arg_f, st,
+                                                           depth + 1);
+                    const bool callable_may_mutate =
+                        callable_expr_may_mutate_owned_smart_ptrs(arg_f);
+                    for (auto& entry : st.smart_ptr_pointees) {
+                        if (target_ck.is_prefix_of(entry.first) &&
+                            (callable_may_mutate || entry.second.may_mutate_on_call)) {
+                            entry.second.may_be_empty = true;
+                            entry.second.guaranteed_shared_keys.clear();
+                            entry.second.all_elems_must_own = false;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        if (const Expr* fe_fun = extract_ranges_for_each_fun_member_callable(stripped)) {
+            if (!isa<CXXDefaultArgExpr>(fe_fun) && !expr_decays_to_non_owning_pointer(fe_fun)) {
+                install_smart_ptr_subobjects_from_expr(
+                    dst_ck, fe_fun->getType().getNonReferenceType(), fe_fun, st, depth + 1);
+                const bool callable_may_mutate =
+                    callable_expr_may_mutate_owned_smart_ptrs(fe_fun);
+                for (auto& entry : st.smart_ptr_pointees) {
+                    if (dst_ck.is_prefix_of(entry.first) &&
+                        (callable_may_mutate || entry.second.may_mutate_on_call)) {
+                        entry.second.may_be_empty = true;
+                        entry.second.guaranteed_shared_keys.clear();
+                        entry.second.all_elems_must_own = false;
+                    }
+                }
+            }
+            return;
         }
 
         if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
@@ -10708,9 +11002,11 @@ private:
         }
 
         // Direct element-wise initializers (`std::pair(...)`, `std::tuple(...)`,
-        // `std::make_pair(...)`, `std::make_tuple(...)`, aggregate `InitListExpr`, `std::array`).
+        // `std::make_pair(...)`, `std::make_tuple(...)`, `std::ranges::for_each(...)`,
+        // aggregate `InitListExpr`, `std::array`).
         const Expr* const* elem_inits = nullptr;
         unsigned num_elem_inits = 0;
+        std::optional<StdForEachCallableResult> ranges_for_each_init;
         if (const auto* ctor = dyn_cast<CXXConstructExpr>(stripped)) {
             const CXXConstructorDecl* cd = ctor->getConstructor();
             const CXXRecordDecl* crd = cd ? cd->getParent() : nullptr;
@@ -10725,6 +11021,10 @@ private:
                 (callee->getName() == "make_pair" || callee->getName() == "make_tuple")) {
                 elem_inits = call->getArgs();
                 num_elem_inits = call->getNumArgs();
+            } else if (const std::optional<StdForEachCallableResult> fe =
+                           extract_std_for_each_callable_result(call);
+                       fe && fe->result_field_index.has_value()) {
+                ranges_for_each_init = fe;
             }
         } else if (const auto* ile = dyn_cast<InitListExpr>(stripped)) {
             const InitListExpr* elems = ile;
@@ -10745,15 +11045,30 @@ private:
             if (tuple_type_element_is_reference(dd_ty, cur_idx)) continue;
             const QualType bty = bd->getType().getNonReferenceType().getCanonicalType();
             const CXXRecordDecl* brd = bty->getAsCXXRecordDecl();
+            const bool is_ranges_for_each_fun =
+                ranges_for_each_init && *ranges_for_each_init->result_field_index == cur_idx;
             const Expr* elem_init =
-                (elem_inits && cur_idx < num_elem_inits) ? elem_inits[cur_idx] : nullptr;
+                is_ranges_for_each_fun
+                    ? ranges_for_each_init->callable_arg
+                    : ((elem_inits && cur_idx < num_elem_inits) ? elem_inits[cur_idx] : nullptr);
             if (is_std_owning_smart_ptr_record(brd)) {
                 bind_from_elem_expr(canonical_value_decl(bd), brd, elem_init);
             } else if (elem_init) {
-                install_smart_ptr_subobjects_from_expr(ContainerKey{canonical_value_decl(bd), {}},
-                                                       bty, elem_init, st);
-                install_weak_ptr_subobjects_from_expr(ContainerKey{canonical_value_decl(bd), {}},
-                                                      bty, elem_init, st);
+                const ContainerKey bd_ck{canonical_value_decl(bd), {}};
+                install_smart_ptr_subobjects_from_expr(bd_ck, bty, elem_init, st);
+                install_weak_ptr_subobjects_from_expr(bd_ck, bty, elem_init, st);
+                if (is_ranges_for_each_fun) {
+                    const bool callable_may_mutate =
+                        callable_expr_may_mutate_owned_smart_ptrs(elem_init);
+                    for (auto& entry : st.smart_ptr_pointees) {
+                        if (bd_ck.is_prefix_of(entry.first) &&
+                            (callable_may_mutate || entry.second.may_mutate_on_call)) {
+                            entry.second.may_be_empty = true;
+                            entry.second.guaranteed_shared_keys.clear();
+                            entry.second.all_elems_must_own = false;
+                        }
+                    }
+                }
             } else if (is_std_weak_ptr_record(brd)) {
                 set_weak_ptr_pointee_exact(ContainerKey{canonical_value_decl(bd), {}},
                                            SmartPtrPointeeState::make_empty(/*shared=*/true), st);
@@ -15682,11 +15997,19 @@ private:
                     }
                     return out;
                 }
+                if (isa<CXXConversionDecl>(md) && is_std_ranges_result_type(obj_ty) &&
+                    is_std_ranges_result_type(mcall->getType())) {
+                    return extract_expr_callback_lifetime(obj, st, depth + 1);
+                }
             }
         }
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_identity_ref_call(call)) {
                 return extract_expr_callback_lifetime(call->getArg(0), st, depth + 1);
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                return extract_expr_callback_lifetime(fe->callable_arg, st, depth + 1);
             }
             if (const Expr* iter_arg = extract_iter_move_arg(call)) {
                 const CallbackSlotTargetSet targets = resolve_callback_ptr_targets(iter_arg, st);
@@ -16603,6 +16926,11 @@ private:
                 }
                 return false;
             }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call);
+                fe && !fe->result_field_index) {
+                return expr_borrows_local_storage(fe->callable_arg, st, depth + 1);
+            }
             if (call->getNumArgs() == 1) {
                 if (is_std_identity_ref_call(call) || is_std_pointer_identity_call(call) ||
                     is_std_to_address_call(call)) {
@@ -17092,6 +17420,10 @@ private:
                     }
                     return out;
                 }
+                if (isa<CXXConversionDecl>(md) && is_std_ranges_result_type(obj->getType()) &&
+                    is_std_ranges_result_type(mcall->getType())) {
+                    return eval_ctor_expr_capture_tree(obj, env, st, visited_ctors, depth + 1);
+                }
             }
             if (can_hold_callback_capture(mcall->getType())) {
                 if (obj &&
@@ -17115,6 +17447,19 @@ private:
             if (is_std_identity_ref_call(call)) {
                 return eval_ctor_expr_capture_tree(call->getArg(0), env, st, visited_ctors,
                                                    depth + 1);
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                const CaptureStateTree fun_tree =
+                    eval_ctor_expr_capture_tree(fe->callable_arg, env, st, visited_ctors,
+                                                depth + 1);
+                if (fe->result_field_index) {
+                    if (!fun_tree.empty()) {
+                        out.add_shifted(CaptureElemPath{*fe->result_field_index}, fun_tree);
+                    }
+                    return out;
+                }
+                return fun_tree;
             }
             if (is_std_bind_wrapper_call(call)) {
                 for (const Expr* arg : call->arguments()) {
@@ -17999,12 +18344,28 @@ private:
                     }
                     return out;
                 }
+                if (isa<CXXConversionDecl>(md) && is_std_ranges_result_type(obj_ty) &&
+                    is_std_ranges_result_type(mcall->getType())) {
+                    return extract_expr_capture_tree(obj, st, depth + 1);
+                }
             }
         }
 
         if (const auto* call = dyn_cast<CallExpr>(e)) {
             if (is_std_identity_ref_call(call)) {
                 return extract_expr_capture_tree(call->getArg(0), st, depth + 1);
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                const CaptureStateTree fun_tree =
+                    extract_expr_capture_tree(fe->callable_arg, st, depth + 1);
+                if (fe->result_field_index) {
+                    if (!fun_tree.empty()) {
+                        out.add_shifted(CaptureElemPath{*fe->result_field_index}, fun_tree);
+                    }
+                    return out;
+                }
+                return fun_tree;
             }
             if (const Expr* iter_arg = extract_iter_move_arg(call)) {
                 const CallbackSlotTargetSet targets =
@@ -18147,9 +18508,18 @@ private:
             if (rd && !is_std_array_type(ty)) {
                 if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
                     const unsigned num_bases = rd->getNumBases();
+                    llvm::SmallVector<const FieldDecl*, 8> fields(rd->field_begin(),
+                                                                  rd->field_end());
                     for (unsigned i = 0; i < ile->getNumInits(); ++i) {
-                        const CaptureStateTree elem =
+                        CaptureStateTree elem =
                             extract_expr_capture_tree(ile->getInit(i), st, depth + 1);
+                        if (i >= num_bases && (i - num_bases) < fields.size()) {
+                            const FieldDecl* fd = fields[i - num_bases];
+                            if (fd && fd->getType()->isReferenceType() &&
+                                expr_refers_to_local_storage(ile->getInit(i), st)) {
+                                elem.has_root_local_borrow = true;
+                            }
+                        }
                         if (elem.empty()) continue;
                         if (i < num_bases) {
                             out.join_from(elem);
@@ -18187,9 +18557,18 @@ private:
             if (rd && !is_std_array_type(ty)) {
                 if (const std::optional<unsigned> base_offset = record_base_field_offset(rd)) {
                     const unsigned num_bases = rd->getNumBases();
+                    llvm::SmallVector<const FieldDecl*, 8> fields(rd->field_begin(),
+                                                                  rd->field_end());
                     for (unsigned i = 0; i < inits.size(); ++i) {
-                        const CaptureStateTree elem =
+                        CaptureStateTree elem =
                             extract_expr_capture_tree(inits[i], st, depth + 1);
+                        if (i >= num_bases && (i - num_bases) < fields.size()) {
+                            const FieldDecl* fd = fields[i - num_bases];
+                            if (fd && fd->getType()->isReferenceType() &&
+                                expr_refers_to_local_storage(inits[i], st)) {
+                                elem.has_root_local_borrow = true;
+                            }
+                        }
                         if (elem.empty()) continue;
                         if (i < num_bases) {
                             out.join_from(elem);
@@ -18362,10 +18741,26 @@ private:
         if (!le) return false;
         for (const LambdaCapture& cap : le->captures()) {
             const LambdaCaptureKind kind = cap.getCaptureKind();
-            if (kind == LCK_ByRef || kind == LCK_This) return true;
+            if (kind == LCK_This) return true;
+            if (kind == LCK_ByRef && !le->isInitCapture(&cap)) {
+                if (const auto* pvd = dyn_cast_or_null<ParmVarDecl>(cap.getCapturedVar());
+                    pvd && pvd->getType()->isReferenceType()) {
+                    // Capturing a caller-owned reference parameter by reference does not borrow
+                    // local stack storage of the current function; still fall through to check
+                    // whether the parameter carries tracked local capture state.
+                } else {
+                    return true;
+                }
+            }
             if (le->isInitCapture(&cap) && cap.capturesVariable()) {
                 if (const ValueDecl* vd = cap.getCapturedVar()) {
-                    if (vd->getType()->isReferenceType()) return true;
+                    if (vd->getType()->isReferenceType()) {
+                        const auto* var = dyn_cast<VarDecl>(vd);
+                        if (!var || !var->getInit() ||
+                            expr_refers_to_local_storage(var->getInit(), st)) {
+                            return true;
+                        }
+                    }
                     if (const auto* var = dyn_cast<VarDecl>(vd)) {
                         if (const Expr* init = var->getInit()) {
                             const CaptureStateTree init_tree = extract_expr_capture_tree(init, st);
@@ -18576,6 +18971,11 @@ private:
             if (const auto* mcall = dyn_cast<CXXMemberCallExpr>(call)) {
                 const Expr* obj = mcall->getImplicitObjectArgument();
                 const CXXMethodDecl* md = mcall->getMethodDecl();
+                if (obj && md && isa<CXXConversionDecl>(md) &&
+                    is_std_ranges_result_type(obj->getType()) &&
+                    is_std_ranges_result_type(mcall->getType())) {
+                    return find_escaping_lambda(obj, st);
+                }
                 if (obj &&
                     (is_std_array_type(obj->getType()) ||
                      is_std_sequence_or_map_container_type(obj->getType()) ||
@@ -18586,6 +18986,14 @@ private:
                     }
                     return std::nullopt;
                 }
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                if (auto found = find_escaping_lambda(fe->callable_arg, st)) return found;
+                if (extract_expr_capture_tree(fe->callable_arg, st).any_ref_lambda()) {
+                    return std::make_pair(call->getExprLoc(), call->getSourceRange());
+                }
+                return std::nullopt;
             }
             if (is_std_bind_wrapper_call(call)) {
                 for (const Expr* arg : call->arguments()) {
@@ -20540,6 +20948,10 @@ private:
                 elem_tree.has_root_local_borrow = false;
             }
             store_decl_capture_tree(cbd, elem_tree, st);
+            if (elem_tree.any_ref_lambda()) {
+                const CallbackLocalLifetime lt = extract_expr_callback_lifetime(init, st);
+                overwrite_slot_callback_lifetime(CallbackSlotTarget{cbd, {}}, lt, st);
+            }
         }
     }
 
@@ -22829,6 +23241,22 @@ private:
             if (is_std_identity_ref_call(call)) {
                 eval_algo_callable_return_expr(call->getArg(0), op_fn, env, st, out_tree, out_lt,
                                                depth + 1);
+                return;
+            }
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call)) {
+                CaptureStateTree fun_tree;
+                CallbackLocalLifetime fun_lt;
+                eval_algo_callable_return_expr(fe->callable_arg, op_fn, env, st, fun_tree, fun_lt,
+                                               depth + 1);
+                if (fe->result_field_index) {
+                    if (!fun_tree.empty()) {
+                        out_tree.add_shifted(CaptureElemPath{*fe->result_field_index}, fun_tree);
+                    }
+                } else {
+                    out_tree.join_from(fun_tree);
+                }
+                out_lt.join_from(fun_lt);
                 return;
             }
             if (is_std_bind_wrapper_call(call)) {
@@ -28865,6 +29293,28 @@ private:
                 }
             }
 
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(ocall);
+                fe && discarded_smart_ptr_exprs.count(ocall) &&
+                !cfg_temp_dtor_subexprs.count(ocall)) {
+                if (fe->callable_arg && !isa<CXXDefaultArgExpr>(fe->callable_arg) &&
+                    !expr_decays_to_non_owning_pointer(fe->callable_arg)) {
+                    InsertedSmartPtrCollection discarded;
+                    collect_inserted_smart_ptr_states(fe->callable_arg,
+                                                      !fe->callable_arg->isLValue(),
+                                                      /*allow_raw_ptr_adopt=*/false,
+                                                      /*raw_adopt_is_shared=*/false, st, discarded);
+                    for (const auto& dk : discarded.composite_detach_keys) {
+                        set_smart_ptr_pointee_exact(
+                            dk.first, SmartPtrPointeeState::make_empty(dk.second), st);
+                    }
+                    const ContainerKeyList empty_excl;
+                    for (const SmartPtrPointeeState& sp : discarded.states) {
+                        invalidate_smart_ptr_pointees(sp.keys, sp.is_shared, empty_excl, st);
+                    }
+                }
+            }
+
             record_prvalue_smart_ptr_call_pointee(ocall, st);
             if (is_noreturn_call(ocall)) st.terminated = true;
             return;
@@ -30548,6 +30998,28 @@ private:
                 const ContainerKeyList empty_excl;
                 for (const SmartPtrPointeeState& sp : discarded.states) {
                     invalidate_smart_ptr_pointees(sp.keys, sp.is_shared, empty_excl, st);
+                }
+            }
+
+            if (const std::optional<StdForEachCallableResult> fe =
+                    extract_std_for_each_callable_result(call);
+                fe && discarded_smart_ptr_exprs.count(call) &&
+                !cfg_temp_dtor_subexprs.count(call)) {
+                if (fe->callable_arg && !isa<CXXDefaultArgExpr>(fe->callable_arg) &&
+                    !expr_decays_to_non_owning_pointer(fe->callable_arg)) {
+                    InsertedSmartPtrCollection discarded;
+                    collect_inserted_smart_ptr_states(fe->callable_arg,
+                                                      !fe->callable_arg->isLValue(),
+                                                      /*allow_raw_ptr_adopt=*/false,
+                                                      /*raw_adopt_is_shared=*/false, st, discarded);
+                    for (const auto& dk : discarded.composite_detach_keys) {
+                        set_smart_ptr_pointee_exact(
+                            dk.first, SmartPtrPointeeState::make_empty(dk.second), st);
+                    }
+                    const ContainerKeyList empty_excl;
+                    for (const SmartPtrPointeeState& sp : discarded.states) {
+                        invalidate_smart_ptr_pointees(sp.keys, sp.is_shared, empty_excl, st);
+                    }
                 }
             }
 

@@ -10815,6 +10815,321 @@ int bad_case() {
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
 
+    def test_lifetime_ext_r57_for_each_callable_capture_and_ownership(self):
+        src = self.root / 'lifetime_ext_r57_for_each.cc'
+        src.write_text('''#include <algorithm>
+#include <functional>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+int r57_g_val = 7;
+
+int r57_add_ref(int& a, int b) { return a + b; }
+
+// --- 0-FP controls ---
+auto ok_by_value_capture() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(), [x](int) { return x; });
+    return fn;
+}
+
+auto ok_ref_param_and_static_global(std::vector<int>& v, int& param) {
+    static int s_val = 9;
+    auto f1 = std::for_each(v.begin(), v.end(), [&param](int) { return param; });
+    auto f2 = std::for_each(v.begin(), v.end(), [&](int) { return s_val + r57_g_val; });
+    return std::make_pair(f1, f2);
+}
+
+int ok_discarded_and_local_non_escaping() {
+    int x = 1;
+    std::vector<int> v{1, 2};
+    std::for_each(v.begin(), v.end(), [&x](int i) { x += i; });
+    auto fn = std::for_each(v.begin(), v.end(), [&x](int i) { x += i; return x; });
+    auto [it, rfn] = std::ranges::for_each(v, [&x](int i) { x += i; return x; });
+    (void)it;
+    return fn(1) + rfn(2);
+}
+
+auto ok_for_each_n_returns_iterator(std::vector<int>& param_v) {
+    int x = 1;
+    return std::for_each_n(param_v.begin(), 1, [&x](int i) { x += i; });
+}
+
+auto ok_ranges_for_each_return_iterator_only(std::vector<int>& param_v) {
+    int x = 1;
+    auto [it1, fn1] = std::ranges::for_each(param_v, [](int) {});
+    (void)fn1;
+    auto [it2, fn2] = std::ranges::for_each(param_v, [&x](int i) { x += i; });
+    (void)fn2;
+    auto it3 = std::ranges::for_each(param_v, [&x](int i) { x += i; }).in;
+    return std::make_tuple(it1, it2, it3);
+}
+
+auto ok_ranges_for_each_ref_projection_only(std::vector<int>& param_v) {
+    int x = 1;
+    return std::ranges::for_each(param_v, [](int) {}, [&x](int i) { return i + x; });
+}
+
+int ok_smart_ptr_ownership_retained() {
+    std::vector<int> v{1};
+    int acc = 0;
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(v.begin(), v.end(), [p](int) {});
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(v.begin(), v.end(), [u = std::move(p)](int) {});
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(v, [p](int) {});
+        (void)vit;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::ranges::for_each(v, [p](int) {}).fun;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(v.begin(), 1, [p](int) {});
+        (void)vit;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    return acc;
+}
+
+// --- Positive (0-FN) cases: escaping lambda ---
+#ifdef TEST_R57_CODEX_DIRECT_BAD
+auto bad_case() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+}
+#endif
+
+#ifdef TEST_R57_LOCAL_ASSIGNED_BAD
+auto bad_case() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+    return fn;
+}
+#endif
+
+#ifdef TEST_R57_NESTED_FOR_EACH_BAD
+auto bad_case() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(),
+                         std::for_each(v.begin(), v.end(), [&x](int) { return x; }));
+}
+#endif
+
+#ifdef TEST_R57_BIND_IN_FOR_EACH_BAD
+auto bad_case() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(),
+                            std::bind(r57_add_ref, std::ref(x), std::placeholders::_1));
+    return fn;
+}
+#endif
+
+#ifdef TEST_R57_C20_BIND_FRONT_IN_FOR_EACH_BAD
+auto bad_case() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), std::bind_front(r57_add_ref, std::ref(x)));
+}
+#endif
+
+#ifdef TEST_R57_EXPIRED_SCOPE_BAD
+int bad_case() {
+    std::vector<int> v{1};
+    std::function<int(int)> cb;
+    {
+        int x = 42;
+        cb = std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+    }
+    return cb(1);
+}
+#endif
+
+#ifdef TEST_R57_RANGES_DIRECT_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; });
+}
+#endif
+
+#ifdef TEST_R57_RANGES_DOT_FUN_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; }).fun;
+}
+#endif
+
+#ifdef TEST_R57_RANGES_LOCAL_DOT_FUN_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    auto r = std::ranges::for_each(v, [&x](int) { return x; });
+    return r.fun;
+}
+#endif
+
+#ifdef TEST_R57_RANGES_SB_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    auto [it, fn] = std::ranges::for_each(v, [&x](int) { return x; });
+    (void)it;
+    return fn;
+}
+#endif
+
+#ifdef TEST_R57_RANGES_ITER_PAIR_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v.begin(), v.end(), [&x](int) { return x; }).fun;
+}
+#endif
+
+#ifdef TEST_R57_RANGES_FOR_EACH_N_DIRECT_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each_n(v.begin(), 1, [&x](int) { return x; });
+}
+#endif
+
+#ifdef TEST_R57_RANGES_FOR_EACH_N_SB_BAD
+auto bad_case(std::vector<int>& v) {
+    int x = 42;
+    auto [it, fn] = std::ranges::for_each_n(v.begin(), 1, [&x](int) { return x; });
+    (void)it;
+    return fn;
+}
+#endif
+
+// --- Positive (0-FN) cases: smart-pointer invalidation ---
+#ifdef TEST_R57_SP_DISCARDED_BAD
+int bad_case() {
+    std::vector<int> v{1};
+    auto p = std::make_unique<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    (void)std::for_each(v.begin(), v.end(), [u = std::move(p)](int) {});
+    return *it;
+}
+#endif
+
+#ifdef TEST_R57_SP_MUTABLE_RESET_BAD
+int bad_case() {
+    std::vector<int> v{1};
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto keep = std::for_each(v.begin(), v.end(), [p](int) mutable { p.reset(); });
+    p.reset();
+    (void)keep;
+    return *it;
+}
+#endif
+
+#ifdef TEST_R57_SP_RANGES_IN_ONLY_BAD
+int bad_case() {
+    std::vector<int> v{1};
+    auto p = std::make_shared<std::vector<int>>(1, 42);
+    auto it = p->begin();
+    auto vit = std::ranges::for_each(v, [sp = std::move(p)](int) {}).in;
+    (void)vit;
+    return *it;
+}
+#endif
+''')
+        stdlibs = [[]]
+        libcxx_probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <algorithm>\n#include <functional>\n#include <memory>\n#include <tuple>\n#include <utility>\n#include <vector>\n',
+            text=True,
+            capture_output=True,
+        )
+        if libcxx_probe.returncode == 0:
+            stdlibs.append(['-stdlib=libc++'])
+
+        esc_msg = 'escaping lambda captures local variable or this by reference'
+        inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
+        esc_cases_c23 = [
+            '-DTEST_R57_CODEX_DIRECT_BAD',
+            '-DTEST_R57_LOCAL_ASSIGNED_BAD',
+            '-DTEST_R57_NESTED_FOR_EACH_BAD',
+            '-DTEST_R57_BIND_IN_FOR_EACH_BAD',
+            '-DTEST_R57_EXPIRED_SCOPE_BAD',
+            '-DTEST_R57_RANGES_DIRECT_BAD',
+            '-DTEST_R57_RANGES_DOT_FUN_BAD',
+            '-DTEST_R57_RANGES_LOCAL_DOT_FUN_BAD',
+            '-DTEST_R57_RANGES_SB_BAD',
+            '-DTEST_R57_RANGES_ITER_PAIR_BAD',
+            '-DTEST_R57_RANGES_FOR_EACH_N_DIRECT_BAD',
+            '-DTEST_R57_RANGES_FOR_EACH_N_SB_BAD',
+        ]
+        esc_cases_c20 = [
+            '-DTEST_R57_C20_BIND_FRONT_IN_FOR_EACH_BAD',
+        ]
+        inv_cases_c23 = [
+            '-DTEST_R57_SP_DISCARDED_BAD',
+            '-DTEST_R57_SP_MUTABLE_RESET_BAD',
+            '-DTEST_R57_SP_RANGES_IN_ONLY_BAD',
+        ]
+        for stdlib_flags in stdlibs:
+            label = stdlib_flags[0] if stdlib_flags else 'libstdc++'
+            with self.subTest(stdlib=label, std='c++23', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags)
+            with self.subTest(stdlib=label, std='c++20', case='negative'):
+                self.run_cli(0, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags)
+            for define in esc_cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(esc_msg, out)
+            for define in esc_cases_c20:
+                with self.subTest(stdlib=label, std='c++20', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++20', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(esc_msg, out)
+            for define in inv_cases_c23:
+                with self.subTest(stdlib=label, std='c++23', define=define):
+                    out = self.run_cli(
+                        1, '--checks', 'lifetime-ext', src, '--', '-std=c++23', *stdlib_flags,
+                        define
+                    )
+                    self.assertIn('lifetime-ext=1', out)
+                    self.assertIn(inv_msg, out)
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])

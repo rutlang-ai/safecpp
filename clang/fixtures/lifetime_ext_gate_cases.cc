@@ -2574,6 +2574,16 @@ template <typename FwdIt, typename OutIt>
 OutIt rotate_copy(FwdIt, FwdIt, FwdIt, OutIt d_first) {
     return d_first;
 }
+template <typename InIt, typename UnaryFunc>
+UnaryFunc for_each(InIt, InIt, UnaryFunc f) {
+    return std::move(f);
+}
+template <typename Policy, typename FwdIt, typename UnaryFunc>
+void for_each(Policy&&, FwdIt, FwdIt, UnaryFunc) {}
+template <typename InIt, typename Size, typename UnaryFunc>
+InIt for_each_n(InIt first, Size, UnaryFunc) {
+    return first;
+}
 template <typename InIt1, typename InIt2, typename OutIt>
 OutIt set_union(InIt1, InIt1, InIt2, InIt2, OutIt d_first) {
     return d_first;
@@ -2654,6 +2664,15 @@ template <typename I, typename F>
 struct [[clang::annotate("safecpp.allow_view_field")]] in_fun_result {
     I in;
     F fun;
+
+    template <typename I2, typename F2>
+    operator in_fun_result<I2, F2>() const& {
+        return {in, fun};
+    }
+    template <typename I2, typename F2>
+    operator in_fun_result<I2, F2>() && {
+        return {std::move(in), std::move(fun)};
+    }
 };
 
 template <typename I1, typename I2>
@@ -3172,13 +3191,34 @@ struct __shift_right_fn {
 };
 inline constexpr __shift_right_fn shift_right{};
 
+struct __identity_fn {
+    template <typename T>
+    constexpr T&& operator()(T&& t) const noexcept {
+        return static_cast<T&&>(t);
+    }
+};
+
 struct __for_each_fn {
-    template <typename R, typename F>
-    auto operator()(R&& r, F f) const {
-        return in_fun_result<decltype(r.begin()), F>{r.begin(), f};
+    template <typename R, typename F, typename Proj = __identity_fn>
+    requires requires(R& rr) { rr.begin(); }
+    auto operator()(R&& r, F f, Proj = {}) const {
+        return in_fun_result<decltype(r.begin()), F>{r.begin(), std::move(f)};
+    }
+    template <typename I, typename S, typename F, typename Proj = __identity_fn>
+    requires (!requires(I& rr) { rr.begin(); })
+    auto operator()(I first, S, F f, Proj = {}) const {
+        return in_fun_result<I, F>{first, std::move(f)};
     }
 };
 inline constexpr __for_each_fn for_each{};
+
+struct __for_each_n_fn {
+    template <typename I, typename Size, typename F, typename Proj = __identity_fn>
+    auto operator()(I first, Size, F f, Proj = {}) const {
+        return in_fun_result<I, F>{first, std::move(f)};
+    }
+};
+inline constexpr __for_each_n_fn for_each_n{};
 
 struct __minmax_element_fn {
     template <typename R>
@@ -25220,6 +25260,435 @@ int bad_r56_decayed_array_bound_arguments() {
         auto keep = std::bind_front([](auto*) {}, box.owners);
         box.owners[0].reset();
         (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    return acc;
+}
+
+// --- Round 57: Preserve capture state & smart-pointer ownership in std::for_each / ranges::for_each / ranges::for_each_n ---
+
+int r57_g_val = 7;
+
+int r57_add_ref(int& a, int b) { return a + b; }
+int r57_add_val(int a, int b) { return a + b; }
+
+template <typename F>
+struct R57FnWrap {
+    F f;
+    int operator()(int i) const { return f(i); }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R57PtrFn {
+    int* p;
+    int operator()(int) const { return *p; }
+};
+
+struct [[clang::annotate("safecpp.allow_view_field")]] R57RefFn {
+    int& r;
+    int operator()(int) const { return r; }
+};
+
+template <typename F1, typename F2>
+struct R57TwoCallbacks {
+    F1 bad_cb;
+    F2 good_cb;
+    int operator()(int i) const { return bad_cb(i) + good_cb(i); }
+};
+
+struct R57CtorForEachHolder {
+    std::function<int(int)> cb;
+    template <typename F>
+    R57CtorForEachHolder(std::vector<int>& v, F f) : cb(std::for_each(v.begin(), v.end(), f)) {}
+};
+
+struct R57MemberThis {
+    int val = 5;
+    auto bad_for_each_this() {
+        std::vector<int> v{1};
+        return std::for_each(v.begin(), v.end(), [this](int) { return val; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+    auto bad_ranges_for_each_this() {
+        std::vector<int> v{1};
+        return std::ranges::for_each(v, [this](int) { return val; }).fun; // expected-warning {{escaping lambda captures local variable or this by reference}}
+    }
+};
+
+// Exact Codex reproducer: direct return of std::for_each with ref-capturing lambda.
+auto bad_r57_codex_for_each_direct() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), [&x](int) { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// Local-assigned std::for_each result returned.
+auto bad_r57_for_each_local_var() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+    return fn; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// Pre-existing local lambda variable passed into std::for_each.
+auto bad_r57_for_each_existing_lambda_var() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto orig = [&x](int) { return x; };
+    return std::for_each(v.begin(), v.end(), orig); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// Nested std::for_each returning ref-capturing lambda.
+auto bad_r57_nested_for_each() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), std::for_each(v.begin(), v.end(), [&x](int) { return x; })); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// std::for_each with std::bind_front / std::bind capturing local reference.
+auto bad_r57_for_each_bind_front() {
+    int x = 42;
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), std::bind_front(r57_add_ref, std::ref(x))); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_for_each_bind_local() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(), std::bind(r57_add_ref, std::ref(x), std::placeholders::_1));
+    return fn; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// std::for_each with std::function, pair/tuple, and struct holding lambda/pointer/reference.
+std::function<int(int)> bad_r57_for_each_std_function() {
+    int x = 42;
+    std::vector<int> v{1};
+    std::function<int(int)> out;
+    out = std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+    return out; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_for_each_in_pair() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto pr = std::make_pair(1, std::for_each(v.begin(), v.end(), [&x](int) { return x; }));
+    return pr.second; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_for_each_wrapped_struct_lambda() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto w = std::for_each(v.begin(), v.end(), R57FnWrap{[&x](int) { return x; }});
+    return w; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_for_each_ptr_and_ref_struct_in_lambda() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto pfn = std::for_each(v.begin(), v.end(), R57PtrFn{&x});
+    auto rfn = std::for_each(v.begin(), v.end(), R57RefFn{x});
+    auto c1 = [pfn](int i) { return pfn(i); };
+    auto c2 = [rfn](int i) { return rfn(i); };
+    return std::make_pair(c1, c2); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::function<int(int)> bad_r57_for_each_ctor_member() {
+    int x = 42;
+    std::vector<int> v{1};
+    R57CtorForEachHolder h(v, [&x](int) { return x; });
+    return h.cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// Expired inner-scope call via std::for_each and std::ranges::for_each.
+int bad_r57_for_each_expired_scope_call() {
+    std::vector<int> v{1};
+    std::function<int(int)> cb;
+    {
+        int x = 42;
+        cb = std::for_each(v.begin(), v.end(), [&x](int) { return x; });
+    }
+    return cb(1); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+int bad_r57_ranges_for_each_sb_expired_scope_call() {
+    std::vector<int> v{1};
+    std::function<int(int)> cb;
+    {
+        int x = 42;
+        auto [it, fn] = std::ranges::for_each(v, [&x](int) { return x; });
+        (void)it;
+        cb = fn;
+    }
+    return cb(1); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// std::for_each with by-value parameter captured by reference still warns.
+auto bad_r57_for_each_byval_param(int x) {
+    std::vector<int> v{1};
+    return std::for_each(v.begin(), v.end(), [&x](int) { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// std::ranges::for_each and std::ranges::for_each_n escaping paths.
+auto bad_r57_ranges_for_each_direct(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_dot_fun(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; }).fun; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_local_dot_fun(std::vector<int>& v) {
+    int x = 42;
+    auto r = std::ranges::for_each(v, [&x](int) { return x; });
+    return r.fun; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_structured_binding(std::vector<int>& v) {
+    int x = 42;
+    auto [it, fn] = std::ranges::for_each(v, [&x](int) { return x; });
+    (void)it;
+    return fn; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_iter_pair(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v.begin(), v.end(), [&x](int) { return x; }).fun; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_with_proj(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; }, [](int i) { return i; }).fun; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_n_direct(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each_n(v.begin(), 1, [&x](int) { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+auto bad_r57_ranges_for_each_n_sb(std::vector<int>& v) {
+    int x = 42;
+    auto [it, fn] = std::ranges::for_each_n(v.begin(), 1, [&x](int) { return x; });
+    (void)it;
+    return fn; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+std::ranges::in_fun_result<std::vector<int>::iterator, std::function<int(int)>>
+bad_r57_ranges_for_each_converted_result(std::vector<int>& v) {
+    int x = 42;
+    return std::ranges::for_each(v, [&x](int) { return x; }); // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// 0-FP controls for capture propagation.
+auto ok_r57_for_each_by_value_capture() {
+    int x = 42;
+    std::vector<int> v{1};
+    auto fn = std::for_each(v.begin(), v.end(), [x](int) { return x; });
+    return fn;
+}
+
+auto ok_r57_for_each_ref_param_and_static_global(std::vector<int>& v, int& param) {
+    static int s_val = 9;
+    auto f1 = std::for_each(v.begin(), v.end(), [&param](int) { return param; });
+    auto f2 = std::for_each(v.begin(), v.end(), [&](int) { return s_val + r57_g_val; });
+    auto f3 = std::for_each(v.begin(), v.end(), [&r = param](int) { return r; });
+    return std::make_tuple(f1, f2, f3);
+}
+
+int ok_r57_for_each_discarded_and_local_non_escaping() {
+    int x = 1;
+    std::vector<int> v{1, 2};
+    std::for_each(v.begin(), v.end(), [&x](int i) { x += i; });
+    std::for_each(std::execution::seq, v.begin(), v.end(), [&x](int i) { x += i; });
+    auto fn = std::for_each(v.begin(), v.end(), [&x](int i) { x += i; return x; });
+    auto [it, rfn] = std::ranges::for_each(v, [&x](int i) { x += i; return x; });
+    (void)it;
+    return fn(1) + rfn(2);
+}
+
+auto ok_r57_for_each_n_returns_iterator(std::vector<int>& param_v) {
+    int x = 1;
+    return std::for_each_n(param_v.begin(), 1, [&x](int i) { x += i; });
+}
+
+auto ok_r57_ranges_for_each_return_only_iterator(std::vector<int>& param_v) {
+    int x = 1;
+    auto [it1, fn1] = std::ranges::for_each(param_v, [](int) {});
+    (void)fn1;
+    auto [it2, fn2] = std::ranges::for_each(param_v, [&x](int i) { x += i; });
+    (void)fn2;
+    auto r = std::ranges::for_each(param_v, [&x](int i) { x += i; });
+    auto it3 = std::ranges::for_each(param_v, [&x](int i) { x += i; }).in;
+    return std::make_tuple(it1, it2, r.in, it3);
+}
+
+auto ok_r57_ranges_for_each_ref_capturing_projection_only(std::vector<int>& param_v) {
+    int x = 1;
+    return std::ranges::for_each(param_v, [](int) {}, [&x](int i) { return i + x; });
+}
+
+auto ok_r57_for_each_struct_clean_field(std::vector<int>& v) {
+    int x = 42;
+    auto r = std::for_each(v.begin(), v.end(),
+                           R57TwoCallbacks{[&x](int) { return x; }, [](int i) { return i; }});
+    return r.good_cb;
+}
+
+auto bad_r57_for_each_struct_bad_field(std::vector<int>& v) {
+    int x = 42;
+    auto r = std::for_each(v.begin(), v.end(),
+                           R57TwoCallbacks{[&x](int) { return x; }, [](int i) { return i; }});
+    return r.bad_cb; // expected-warning {{escaping lambda captures local variable or this by reference}}
+}
+
+// Smart-pointer ownership retention through std::for_each / ranges::for_each / ranges::for_each_n.
+int ok_r57_for_each_smart_ptr_ownership() {
+    std::vector<int> v{1};
+    int acc = 0;
+
+    // 1. std::for_each retaining shared_ptr by value.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(v.begin(), v.end(), [p](int) {});
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    // 2. std::for_each retaining moved unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(v.begin(), v.end(), [u = std::move(p)](int) {});
+        (void)keep;
+        acc += *it;
+    }
+
+    // 3. std::for_each retaining moved local callable holding unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [u = std::move(p)](int) {};
+        auto keep = std::for_each(v.begin(), v.end(), std::move(fn));
+        (void)keep;
+        acc += *it;
+    }
+
+    // 4. std::ranges::for_each result object, structured binding, and .fun member.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto r = std::ranges::for_each(v, [p](int) {});
+        p.reset();
+        (void)r;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(v, [p](int) {});
+        (void)vit;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::ranges::for_each(v, [p](int) {}).fun;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::ranges::for_each(v, [u = std::move(p)](int) {}).fun;
+        (void)keep;
+        acc += *it;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each_n(v.begin(), 1, [p](int) {});
+        (void)vit;
+        p.reset();
+        (void)keep;
+        acc += *it;
+    }
+
+    return acc;
+}
+
+int bad_r57_for_each_smart_ptr_dangling() {
+    std::vector<int> v{1};
+    int acc = 0;
+
+    // 1. Discarded std::for_each destroys moved unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::for_each(v.begin(), v.end(), [u = std::move(p)](int) {});
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 2. Discarded std::ranges::for_each destroys moved unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::ranges::for_each(v, [u = std::move(p)](int) {});
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 3. Keeping only `.in` discards `.fun` and destroys moved unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto vit = std::ranges::for_each(v, [u = std::move(p)](int) {}).in;
+        (void)vit;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 4. Mutable lambda invoked by std::for_each may reset its captured shared_ptr.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto keep = std::for_each(v.begin(), v.end(), [p](int) mutable { p.reset(); });
+        p.reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 5. Mutable lambda invoked by std::ranges::for_each structured binding may reset shared_ptr.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto [vit, keep] = std::ranges::for_each(v, [p](int) mutable { p.reset(); });
+        (void)vit;
+        p.reset();
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 6. Scope exit of keep destroys last shared_ptr owner.
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        {
+            auto keep = std::for_each(v.begin(), v.end(), [p](int) {});
+            p.reset();
+            (void)keep;
+        }
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+
+    // 7. Moved local callable discarded by std::for_each destroys unique_ptr.
+    {
+        auto p = std::make_unique<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        auto fn = [u = std::move(p)](int) {};
+        (void)std::for_each(v.begin(), v.end(), std::move(fn));
         acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
     }
 

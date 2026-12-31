@@ -23968,6 +23968,36 @@ void bad_cyclic_throwing_tls(std::mutex& m) {
     m.unlock();
 }
 
+void bad_coinitialized_same_tu(std::mutex& m) {
+    // Non-template dynamically-initialized or non-trivially-destructed TLS
+    // variables alias `_ZTH` to the TU's shared `__tls_init()`, so first
+    // access in a TU with any throwing ordered TLS initializer can throw.
+    // Separate clean-TU 0-FP controls are tested in tests/test_check_cli.py.
+    {
+        m.lock();
+        ConstInitDtor* p = &tl_cid; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)p;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int a = tl_clean; // expected-warning {{mutex locked without matching unlock on exit path}}
+        int b = tl_nt.v; // expected-warning {{mutex locked without matching unlock on exit path}}
+        int c = tl_clean_obj.v; // expected-warning {{mutex locked without matching unlock on exit path}}
+        int d = cyc_clean; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)(a + b + c + d);
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_clean(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)read_nt(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)read_clean_obj(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)cycle_clean_helper(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
 // --- Negative (0 FP) controls ---
 
 void ok_controls(std::mutex& m, Holder& h) {
@@ -23980,18 +24010,7 @@ void ok_controls(std::mutex& m, Holder& h) {
         int e = Holder::tl_ext_ci_mem;
         int f = h.tl_ext_ci_mem;
         int g = tl_tc.a + tl_cb_const.v;
-        ConstInitDtor* p = &tl_cid;
         (void)(a + b + c + d + e + f + g);
-        (void)p;
-        m.unlock();
-    }
-    {
-        m.lock();
-        int a = tl_clean;
-        int b = tl_nt.v;
-        int c = tl_clean_obj.v;
-        int d = cyc_clean;
-        (void)(a + b + c + d);
         m.unlock();
     }
     {
@@ -24000,10 +24019,6 @@ void ok_controls(std::mutex& m, Holder& h) {
         (void)read_zero();
         (void)read_ci();
         (void)read_ext_ci();
-        (void)read_clean();
-        (void)read_nt();
-        (void)read_clean_obj();
-        (void)cycle_clean_helper();
         m.unlock();
     }
     {
@@ -24046,5 +24061,123 @@ void ok_controls(std::mutex& m, Holder& h) {
 }
 
 }  // namespace r64_dynamic_tls_init_throws
+
+namespace r65_coinitialized_tls_throws {
+
+int clean_init() noexcept { return 1; }
+int throwing_init() { throw 1; }
+
+struct TrivialPOD {
+    int a;
+    int b;
+};
+
+struct DtorOnly {
+    int v = 1;
+    constexpr DtorOnly() noexcept = default;
+    ~DtorOnly() noexcept;
+};
+
+// Exact Codex reproducer: `clean` and `other` share TU `__tls_init()`.
+thread_local int clean = clean_init();
+thread_local int other = throwing_init();
+
+// Other TU `__tls_init()` participants.
+constinit thread_local DtorOnly ci_dtor{};
+extern constinit thread_local DtorOnly ext_ci_dtor;
+thread_local TrivialPOD pod_noinit;
+inline thread_local int inl_clean = clean_init();
+
+// Template instantiations (independent `_ZTH`) vs explicit specialization (`__tls_init`).
+template <typename T>
+thread_local int tmpl_clean = clean_init();
+template <>
+thread_local int tmpl_clean<double> = clean_init();
+
+template <typename T>
+thread_local int tmpl_throw = throwing_init();
+
+template <typename T>
+struct TmplHolder {
+    static thread_local int mem_clean;
+};
+template <typename T>
+thread_local int TmplHolder<T>::mem_clean = clean_init();
+
+// Constant-initialized trivial-dtor / no_destroy / GNU __thread controls (no `_ZTW`).
+thread_local int const_val = 42;
+thread_local int zero_val;
+constinit thread_local int ci_val = 7;
+extern constinit thread_local int ext_ci_val;
+thread_local TrivialPOD pod_empty{};
+[[clang::no_destroy]] constinit thread_local DtorOnly nd_ci_dtor{};
+[[clang::no_destroy]] extern constinit thread_local DtorOnly ext_nd_ci_dtor;
+__thread int gnu_tl = 5;
+
+int read_clean() { return clean; }
+int read_ci_dtor() { return ci_dtor.v; }
+int read_ext_ci_dtor() { return ext_ci_dtor.v; }
+int read_pod_noinit() { return pod_noinit.a; }
+int read_inl_clean() { return inl_clean; }
+int read_tmpl_spec_clean() { return tmpl_clean<double>; }
+int read_tmpl_inst_clean() { return tmpl_clean<int>; }
+int read_tmpl_holder_clean() { return TmplHolder<int>::mem_clean; }
+int read_tmpl_inst_throw() { return tmpl_throw<int>; }
+
+void bad_coinitialized_cases(std::mutex& m) {
+    {
+        m.lock();
+        (void)read_clean(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = clean; // expected-warning {{mutex locked without matching unlock on exit path}}
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_ci_dtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_ext_ci_dtor(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_pod_noinit(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_inl_clean(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_tmpl_spec_clean(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_tmpl_inst_throw(); // expected-warning {{mutex locked without matching unlock on exit path}}
+        m.unlock();
+    }
+}
+
+void ok_no_wrapper_and_independent_zth(std::mutex& m) {
+    m.lock();
+    int s = const_val + zero_val + ci_val + ext_ci_val + pod_empty.a +
+            nd_ci_dtor.v + ext_nd_ci_dtor.v + gnu_tl +
+            tmpl_clean<int> + TmplHolder<int>::mem_clean +
+            read_tmpl_inst_clean() + read_tmpl_holder_clean();
+    (void)s;
+    m.unlock();
+}
+
+}  // namespace r65_coinitialized_tls_throws
 
 #pragma clang diagnostic pop

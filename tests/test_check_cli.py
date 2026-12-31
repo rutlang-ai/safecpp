@@ -4707,7 +4707,7 @@ int r64_read_value() { return r64_value; }
 void test_r64_ok(std::mutex& m) {
     {
         m.lock();
-        int x = r64_const + r64_zero + r64_ci + r64_ext_ci + r64_clean + r64_nt.v;
+        int x = r64_const + r64_zero + r64_ci + r64_ext_ci;
         (void)x;
         m.unlock();
     }
@@ -4744,6 +4744,18 @@ void test_r64_bad(std::mutex& m) {
         (void)x;
         m.unlock();
     }
+    {
+        m.lock();
+        int x = r64_clean;
+        (void)x;
+        m.unlock();
+    }
+    {
+        m.lock();
+        int x = r64_nt.v;
+        (void)x;
+        m.unlock();
+    }
 }
 #endif
 ''')
@@ -4752,7 +4764,7 @@ void test_r64_bad(std::mutex& m) {
                      '--', '-fno-exceptions', '-DTEST_BAD_R64_TLS_ALL')
         out_bad = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', r64_src,
                                '--', '-DTEST_BAD_R64_TLS_ALL')
-        self.assertIn('concurrency=4', out_bad)
+        self.assertIn('concurrency=6', out_bad)
         self.assertIn('mutex locked without matching unlock on exit path', out_bad)
 
         probe = subprocess.run(
@@ -4769,8 +4781,262 @@ void test_r64_bad(std::mutex& m) {
             out_bad_libcxx = self.run_cli(
                 1, '--std', 'c++23', '--checks', 'concurrency', r64_src,
                 '--', '-stdlib=libc++', '-DTEST_BAD_R64_TLS_ALL')
-            self.assertIn('concurrency=4', out_bad_libcxx)
+            self.assertIn('concurrency=6', out_bad_libcxx)
             self.assertIn('mutex locked without matching unlock on exit path', out_bad_libcxx)
+
+    def test_concurrency_gate_r65_coinitialized_tls_throws(self) -> None:
+        # 1. Separate clean TU: all TU `__tls_init()` participants are
+        #    non-throwing (even alongside an independent throwing template TLS
+        #    instantiation, which has its own `_ZTH` and does not enter
+        #    `__tls_init()`). Accessing any clean TU TLS must produce 0 FP.
+        clean_src = self.root / 'r65_clean_tu.cc'
+        clean_src.write_text('''
+#include <mutex>
+
+int clean_init() { return 7; }
+int throwing_init() {
+#if defined(__cpp_exceptions)
+    throw 1;
+#else
+    return 1;
+#endif
+}
+
+struct NoThrowObj {
+    int v = 0;
+    NoThrowObj() noexcept {}
+    ~NoThrowObj();
+};
+
+struct CleanCtorObj {
+    int v = 0;
+    CleanCtorObj() : v(3) {}
+};
+
+struct DtorOnly {
+    int v = 1;
+    constexpr DtorOnly() noexcept = default;
+    ~DtorOnly() noexcept;
+};
+
+struct TrivialPOD {
+    int a;
+    int b;
+};
+
+thread_local int tl_clean = clean_init();
+thread_local NoThrowObj tl_nt;
+thread_local CleanCtorObj tl_clean_obj;
+constinit thread_local DtorOnly tl_ci_dtor{};
+inline thread_local int tl_inl_clean = clean_init();
+thread_local TrivialPOD tl_pod_noinit;
+
+int cycle_clean_helper();
+thread_local int tl_cyc_clean = cycle_clean_helper();
+int cycle_clean_helper() { return tl_cyc_clean; }
+
+// Independent per-variable `_ZTH` template instantiation: does not poison
+// the TU's `__tls_init()`, though direct access to `tmpl_throw<int>` itself
+// can still throw.
+template <typename T>
+thread_local int tmpl_throw = throwing_init();
+int use_tmpl_throw() { return tmpl_throw<int>; }
+
+int read_clean() { return tl_clean; }
+int read_nt() { return tl_nt.v; }
+int read_clean_obj() { return tl_clean_obj.v; }
+int read_ci_dtor() { return tl_ci_dtor.v; }
+int read_inl_clean() { return tl_inl_clean; }
+int read_pod_noinit() { return tl_pod_noinit.a; }
+
+void test_clean_tu_ok(std::mutex& m) {
+    m.lock();
+    int s = tl_clean + tl_nt.v + tl_clean_obj.v + tl_ci_dtor.v +
+            tl_inl_clean + tl_pod_noinit.a + tl_cyc_clean +
+            read_clean() + read_nt() + read_clean_obj() +
+            read_ci_dtor() + read_inl_clean() + read_pod_noinit() +
+            cycle_clean_helper();
+    (void)s;
+    m.unlock();
+}
+
+#ifdef TEST_BAD_R65_CLEAN_TU_TMPL
+void test_clean_tu_bad_tmpl(std::mutex& m) {
+    m.lock();
+    (void)use_tmpl_throw();
+    m.unlock();
+}
+#endif
+''')
+
+        # 2. Separate co-initialized throwing TU: exact Codex reproducer plus
+        #    `constinit` non-trivial dtor, `extern constinit` non-trivial dtor,
+        #    uninitialized POD, inline TLS, explicit template specialization,
+        #    and 0-FP controls (`const_val`, `zero_val`, `ci_val`, `ext_ci`,
+        #    `[[clang::no_destroy]]`, and independent clean template `_ZTH`).
+        coinit_src = self.root / 'r65_coinit_throw_tu.cc'
+        coinit_src.write_text('''
+#include <mutex>
+
+int clean_init() noexcept { return 1; }
+int throwing_init() {
+#if defined(__cpp_exceptions)
+    throw 1;
+#else
+    return 1;
+#endif
+}
+
+struct DtorOnly {
+    int v = 1;
+    constexpr DtorOnly() noexcept = default;
+    ~DtorOnly() noexcept;
+};
+
+struct TrivialPOD {
+    int a;
+    int b;
+};
+
+thread_local int clean = clean_init();
+thread_local int other = throwing_init();
+constinit thread_local DtorOnly ci_dtor{};
+extern constinit thread_local DtorOnly ext_ci_dtor;
+thread_local TrivialPOD pod_noinit;
+inline thread_local int inl_clean = clean_init();
+
+template <typename T>
+thread_local int tmpl_clean = clean_init();
+template <>
+thread_local int tmpl_clean<double> = clean_init();
+
+// 0-FP controls in the same throwing TU (no `_ZTW` or independent `_ZTH`).
+thread_local int const_val = 42;
+thread_local int zero_val;
+constinit thread_local int ci_val = 7;
+extern constinit thread_local int ext_ci_val;
+thread_local TrivialPOD pod_empty{};
+[[clang::no_destroy]] constinit thread_local DtorOnly nd_ci_dtor{};
+[[clang::no_destroy]] extern constinit thread_local DtorOnly ext_nd_ci_dtor;
+
+int read_clean() { return clean; }
+int read_ci_dtor() { return ci_dtor.v; }
+int read_ext_ci_dtor() { return ext_ci_dtor.v; }
+int read_pod_noinit() { return pod_noinit.a; }
+int read_inl_clean() { return inl_clean; }
+int read_tmpl_spec() { return tmpl_clean<double>; }
+int read_tmpl_inst() { return tmpl_clean<int>; }
+
+void test_coinit_ok(std::mutex& m) {
+    m.lock();
+    int s = const_val + zero_val + ci_val + ext_ci_val + pod_empty.a +
+            nd_ci_dtor.v + ext_nd_ci_dtor.v + tmpl_clean<int> + read_tmpl_inst();
+    (void)s;
+    m.unlock();
+}
+
+#ifdef TEST_BAD_R65_COINIT
+void test_coinit_bad(std::mutex& m) {
+    {
+        m.lock();
+        (void)read_clean();
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_ci_dtor();
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_ext_ci_dtor();
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_pod_noinit();
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_inl_clean();
+        m.unlock();
+    }
+    {
+        m.lock();
+        (void)read_tmpl_spec();
+        m.unlock();
+    }
+}
+#endif
+''')
+
+        # 3. Unreferenced static/inline throwing TLS in the same TU still enters
+        #    `__tls_init()` and causes `read_clean()` to warn.
+        unreferenced_src = self.root / 'r65_unreferenced_throw_tu.cc'
+        unreferenced_src.write_text('''
+#include <mutex>
+
+int clean_init() noexcept { return 1; }
+int throwing_init() {
+#if defined(__cpp_exceptions)
+    throw 1;
+#else
+    return 1;
+#endif
+}
+
+thread_local int clean = clean_init();
+static thread_local int unused_throw = throwing_init();
+
+int read_clean() { return clean; }
+
+void test_unreferenced_bad(std::mutex& m) {
+    m.lock();
+    (void)read_clean();
+    m.unlock();
+}
+''')
+
+        def run_suite(extra_flags: list[str]) -> None:
+            # Clean TU: 0 FP on all TU TLS vars, 0 FN on throwing template TLS.
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', clean_src,
+                         '--', *extra_flags)
+            out_clean_tmpl = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', clean_src,
+                '--', *extra_flags, '-DTEST_BAD_R65_CLEAN_TU_TMPL')
+            self.assertIn('concurrency=1', out_clean_tmpl)
+            self.assertIn('mutex locked without matching unlock on exit path', out_clean_tmpl)
+
+            # Co-initialized throwing TU: 0 FP on controls, 0 FP with -fno-exceptions,
+            # 0 FN on all 6 co-initialized cases.
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', coinit_src,
+                         '--', *extra_flags)
+            self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', coinit_src,
+                         '--', *extra_flags, '-fno-exceptions', '-DTEST_BAD_R65_COINIT')
+            out_coinit = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', coinit_src,
+                '--', *extra_flags, '-DTEST_BAD_R65_COINIT')
+            self.assertIn('concurrency=6', out_coinit)
+            self.assertIn('mutex locked without matching unlock on exit path', out_coinit)
+
+            # Unreferenced throwing TLS in same TU.
+            out_unref = self.run_cli(
+                1, '--std', 'c++23', '--checks', 'concurrency', unreferenced_src,
+                '--', *extra_flags)
+            self.assertIn('concurrency=1', out_unref)
+            self.assertIn('mutex locked without matching unlock on exit path', out_unref)
+
+        run_suite([])
+
+        probe = subprocess.run(
+            ['clang++', '-std=c++23', '-stdlib=libc++', '-fsyntax-only', '-x', 'c++', '-'],
+            input='#include <mutex>\n',
+            text=True,
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            run_suite(['-stdlib=libc++'])
 
 
 if __name__ == '__main__':

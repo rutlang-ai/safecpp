@@ -15519,6 +15519,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseMap<const FunctionDecl*, bool> fn_may_throw_cache;
     llvm::DenseMap<const VarDecl*, bool> tls_init_may_throw_cache;
     llvm::SmallPtrSet<const VarDecl*, 8> active_tls_vars;
+    llvm::DenseSet<const VarDecl*> tu_tls_init_seen_vars;
+    std::optional<bool> tu_tls_init_may_throw_cache;
+    bool computing_tu_tls_init_may_throw = false;
 
     static bool has_constinit_attr_in_redecls(const VarDecl* vd) {
         if (!vd) return false;
@@ -23783,7 +23786,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 const bool may_throw =
                     record_subobject_dtors_may_throw(dtor_decl->getParent(), active, depth + 1);
                 active.erase(canon);
-                if (active.empty() && active_tls_vars.empty()) {
+                if (active.empty() && active_tls_vars.empty() &&
+                    !computing_tu_tls_init_may_throw) {
                     fn_may_throw_cache[canon] = may_throw;
                 }
                 return may_throw;
@@ -23865,7 +23869,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                 }
                 active.erase(canon);
-                if (active.empty() && active_tls_vars.empty()) {
+                if (active.empty() && active_tls_vars.empty() &&
+                    !computing_tu_tls_init_may_throw) {
                     fn_may_throw_cache[canon] = may_throw;
                 }
                 return may_throw;
@@ -23979,7 +23984,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         }
         active.erase(canon);
-        if (active.empty() && active_tls_vars.empty()) {
+        if (active.empty() && active_tls_vars.empty() && !computing_tu_tls_init_may_throw) {
             fn_may_throw_cache[canon] = may_throw;
         }
         return may_throw;
@@ -24259,45 +24264,155 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return true;
     }
 
-    // An evaluated reference to a non-local C++ `thread_local` variable
-    // (namespace-scope, class static data member, inline/template variable, or
-    // block-scope `extern` declaration) triggers dynamic TLS initialization on
-    // first access in a thread unless the variable is constant-initialized.
-    // Constant-initialized TLS (including `constinit`/`constexpr` and GNU
-    // `__thread` / `TLS_Static`) and non-throwing initializers cannot throw on
-    // access (registering a non-trivial destructor via `__cxa_thread_atexit` is
-    // `nounwind`).
-    bool non_local_tls_var_init_may_throw(const VarDecl* vd,
-                                          llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
-                                          unsigned depth) {
+    enum class NonLocalTlsAccessKind {
+        NoWrapper,
+        ExternalUnknown,
+        IndependentZth,
+        TuTlsInit,
+    };
+
+    // Classify how Clang's Itanium C++ ABI codegen accesses a non-local C++
+    // `thread_local` variable:
+    // - Constant-initialized, trivially destructed TLS (and GNU `__thread` /
+    //   `TLS_Static`) emits direct `@llvm.threadlocal.address` with no wrapper.
+    // - Extern declarations without a TU definition (unless `constinit` with
+    //   trivial destructor) and non-`constinit` / non-trivially-destructed weak
+    //   definitions emit `_ZTW` -> `extern_weak`/`weak` `_ZTH`, which may run
+    //   another TU's `__tls_init()` or dynamic initializer.
+    // - Template instantiations (implicit or explicit instantiations of variable
+    //   templates or static data members of class templates) emit an independent
+    //   per-variable `_ZTH` initializer.
+    // - All other TU-defined dynamic-init or non-trivially-destructed TLS vars
+    //   (including `inline`, `static`, class static members, structured
+    //   bindings, and explicit template specializations) alias `_ZTH` to the
+    //   TU's shared `__tls_init()`, so first access can execute every ordered
+    //   dynamic TLS initializer in the TU.
+    NonLocalTlsAccessKind classify_non_local_tls_access(const VarDecl* vd,
+                                                        const VarDecl*& out_def) const {
+        out_def = nullptr;
         if (!vd || vd->isStaticLocal()) {
-            return false;
+            return NonLocalTlsAccessKind::NoWrapper;
         }
         const VarDecl* def = vd->getDefinition();
         const VarDecl* target = def ? def : vd->getMostRecentDecl();
         if (!target) target = vd;
         if (target->getTLSKind() != VarDecl::TLS_Dynamic) {
-            return false;
+            return NonLocalTlsAccessKind::NoWrapper;
         }
         if (target->isInvalidDecl() || target->getType().isNull() ||
             target->getType()->isDependentType() ||
             (target->getDeclContext() && target->getDeclContext()->isDependentContext())) {
-            return false;
+            return NonLocalTlsAccessKind::NoWrapper;
         }
         if (const Expr* init = target->getInit();
             init && (init->isTypeDependent() || init->isValueDependent() ||
                      init->containsErrors())) {
-            return false;
+            return NonLocalTlsAccessKind::NoWrapper;
         }
-        if (has_constinit_attr_in_redecls(target)) {
-            return false;
-        }
+        const QualType base_ty = context.getBaseElementType(target->getType());
+        const bool incomplete_ty = base_ty.isNull() || base_ty->isIncompleteType();
+        const bool needs_dtor =
+            incomplete_ty || (target->needsDestruction(context) != QualType::DK_none);
+        const bool is_constinit = has_constinit_attr_in_redecls(target);
         if (!def) {
-            return true;
+            if (!needs_dtor && is_constinit) {
+                return NonLocalTlsAccessKind::NoWrapper;
+            }
+            return NonLocalTlsAccessKind::ExternalUnknown;
         }
+        out_def = def;
         if (def->hasAttr<WeakAttr>()) {
-            return true;
+            if (!needs_dtor && is_constinit) {
+                return NonLocalTlsAccessKind::NoWrapper;
+            }
+            return NonLocalTlsAccessKind::ExternalUnknown;
         }
+        const Expr* init = def->getInit();
+        const bool has_const_init = !init || def->hasConstantInitialization();
+        if (!needs_dtor && has_const_init) {
+            return NonLocalTlsAccessKind::NoWrapper;
+        }
+        if (isTemplateInstantiation(def->getTemplateSpecializationKind())) {
+            return NonLocalTlsAccessKind::IndependentZth;
+        }
+        return NonLocalTlsAccessKind::TuTlsInit;
+    }
+
+    void maybe_add_tu_tls_init_var(const VarDecl* vd,
+                                   llvm::SmallVectorImpl<const VarDecl*>& out,
+                                   llvm::DenseSet<const VarDecl*>& seen_vars) const {
+        if (!vd || vd->isStaticLocal()) return;
+        const VarDecl* def = vd->getDefinition();
+        if (!def || def->getTLSKind() != VarDecl::TLS_Dynamic) return;
+        if (def->isInvalidDecl() || def->getType().isNull() ||
+            def->getType()->isDependentType() ||
+            (def->getDeclContext() && def->getDeclContext()->isDependentContext())) {
+            return;
+        }
+        if (isTemplateInstantiation(def->getTemplateSpecializationKind())) {
+            return;
+        }
+        const VarDecl* canon = def->getCanonicalDecl();
+        if (!seen_vars.insert(canon).second) return;
+        if (const Expr* init = def->getInit();
+            init && !init->isTypeDependent() && !init->isValueDependent() &&
+            !init->containsErrors() && !def->hasConstantInitialization()) {
+            out.push_back(def);
+        }
+        if (const auto* dd = dyn_cast<DecompositionDecl>(def)) {
+            for (const BindingDecl* bd : dd->bindings()) {
+                if (bd) {
+                    maybe_add_tu_tls_init_var(bd->getHoldingVar(), out, seen_vars);
+                }
+            }
+        }
+    }
+
+    void collect_tu_tls_init_vars_from_dc(const DeclContext* dc,
+                                          llvm::SmallVectorImpl<const VarDecl*>& out,
+                                          llvm::DenseSet<const VarDecl*>& seen_vars,
+                                          llvm::DenseSet<const Decl*>& seen_decls) const {
+        if (!dc) return;
+        for (const Decl* d : dc->decls()) {
+            if (!d || !seen_decls.insert(d).second) continue;
+            if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                maybe_add_tu_tls_init_var(vd, out, seen_vars);
+            } else if (const auto* ns = dyn_cast<NamespaceDecl>(d)) {
+                collect_tu_tls_init_vars_from_dc(ns, out, seen_vars, seen_decls);
+            } else if (const auto* ls = dyn_cast<LinkageSpecDecl>(d)) {
+                collect_tu_tls_init_vars_from_dc(ls, out, seen_vars, seen_decls);
+            } else if (const auto* ed = dyn_cast<ExportDecl>(d)) {
+                collect_tu_tls_init_vars_from_dc(ed, out, seen_vars, seen_decls);
+            } else if (const auto* rd = dyn_cast<RecordDecl>(d)) {
+                if (!rd->isCompleteDefinition() || rd->isDependentContext()) continue;
+                if (const auto* ctsd = dyn_cast<ClassTemplateSpecializationDecl>(rd);
+                    ctsd && isTemplateInstantiation(ctsd->getTemplateSpecializationKind())) {
+                    continue;
+                }
+                collect_tu_tls_init_vars_from_dc(rd, out, seen_vars, seen_decls);
+            } else if (const auto* ctd = dyn_cast<ClassTemplateDecl>(d)) {
+                for (const ClassTemplateSpecializationDecl* spec : ctd->specializations()) {
+                    if (!spec || !spec->isCompleteDefinition() || spec->isDependentContext()) {
+                        continue;
+                    }
+                    if (isTemplateInstantiation(spec->getTemplateSpecializationKind())) continue;
+                    if (!seen_decls.insert(spec).second) continue;
+                    collect_tu_tls_init_vars_from_dc(spec, out, seen_vars, seen_decls);
+                }
+            } else if (const auto* vtd = dyn_cast<VarTemplateDecl>(d)) {
+                for (const VarTemplateSpecializationDecl* spec : vtd->specializations()) {
+                    if (!spec) continue;
+                    if (isTemplateInstantiation(spec->getTemplateSpecializationKind())) continue;
+                    maybe_add_tu_tls_init_var(spec, out, seen_vars);
+                }
+            }
+        }
+    }
+
+    bool single_tls_var_own_init_may_throw(const VarDecl* def,
+                                           llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                                           unsigned depth) {
+        if (!def) return false;
         const Expr* init = def->getInit();
         if (!init || def->hasConstantInitialization()) {
             return false;
@@ -24314,10 +24429,68 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             init, empty_cfg_stmts, /*is_top=*/true, active, depth + 1,
             /*default_depth=*/0, /*respect_catch_all=*/true);
         active_tls_vars.erase(canon);
-        if (active.empty() && active_tls_vars.empty()) {
+        if (active.empty() && active_tls_vars.empty() && !computing_tu_tls_init_may_throw) {
             tls_init_may_throw_cache[canon] = may_throw;
         }
         return may_throw;
+    }
+
+    bool tu_tls_init_may_throw() {
+        if (tu_tls_init_may_throw_cache.has_value()) {
+            return *tu_tls_init_may_throw_cache;
+        }
+        if (computing_tu_tls_init_may_throw) {
+            return false;
+        }
+        computing_tu_tls_init_may_throw = true;
+        llvm::SmallPtrSet<const VarDecl*, 8> saved_active_tls_vars;
+        std::swap(saved_active_tls_vars, active_tls_vars);
+
+        llvm::SmallVector<const VarDecl*, 16> tu_vars;
+        llvm::DenseSet<const Decl*> seen_decls;
+        tu_tls_init_seen_vars.clear();
+        collect_tu_tls_init_vars_from_dc(
+            context.getTranslationUnitDecl(), tu_vars, tu_tls_init_seen_vars, seen_decls);
+
+        bool may_throw = false;
+        llvm::SmallPtrSet<const FunctionDecl*, 8> local_active;
+        for (const VarDecl* def : tu_vars) {
+            if (single_tls_var_own_init_may_throw(def, local_active, /*depth=*/0)) {
+                may_throw = true;
+                break;
+            }
+        }
+
+        std::swap(saved_active_tls_vars, active_tls_vars);
+        computing_tu_tls_init_may_throw = false;
+        tu_tls_init_may_throw_cache = may_throw;
+        return may_throw;
+    }
+
+    bool non_local_tls_var_init_may_throw(const VarDecl* vd,
+                                          llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                                          unsigned depth) {
+        const VarDecl* def = nullptr;
+        switch (classify_non_local_tls_access(vd, def)) {
+            case NonLocalTlsAccessKind::NoWrapper:
+                return false;
+            case NonLocalTlsAccessKind::ExternalUnknown:
+                return true;
+            case NonLocalTlsAccessKind::IndependentZth:
+                return single_tls_var_own_init_may_throw(def, active, depth);
+            case NonLocalTlsAccessKind::TuTlsInit:
+                if (computing_tu_tls_init_may_throw) {
+                    return false;
+                }
+                if (tu_tls_init_may_throw()) {
+                    return true;
+                }
+                if (tu_tls_init_seen_vars.count(def->getCanonicalDecl())) {
+                    return false;
+                }
+                return single_tls_var_own_init_may_throw(def, active, depth);
+        }
+        return false;
     }
 
     bool non_local_tls_decl_init_may_throw(const ValueDecl* d,

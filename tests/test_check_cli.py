@@ -17761,6 +17761,17 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
     forward(cb);
 }
 '''),
+            'function_reference_unsafe': (1, '''void forward(int (&cb)(const char*)) { cb("ref"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { forward(std::puts); }
+'''),
+            'function_reference_safe': (0, '''int safe_callback(const char*) { return 0; }
+void forward(int (&cb)(const char*)) { cb("ref"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { forward(safe_callback); }
+'''),
+            'function_reference_two_hops': (1, '''void second(int (&cb)(const char*)) { cb("ref"); }
+void first(int (&cb)(const char*)) { second(cb); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { first(std::puts); }
+'''),
             'two_hops': (1, '''void forward1(int (*cb)(const char*)) { cb("unsafe"); }
 void forward2(int (*cb)(const char*)) { forward1(cb); }
 SAFECPP_SIGNAL_HANDLER void handler(int) { forward2(&std::puts); }
@@ -17920,6 +17931,10 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&std::puts); }
 struct Base { Base(int (*cb)(const char*)) { cb("inherited"); } };
 struct Derived : Base { using Base::Base; };
 SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&safe_callback); }
+'''),
+            'inherited_function_reference': (1, '''struct Base { Base(int (&cb)(const char*)) { cb("inherited-ref"); } };
+struct Derived : Base { using Base::Base; };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(std::puts); }
 '''),
             'inherited_out_of_line': (1, '''struct Base {
     Base(int value, int (*cb)(const char*));

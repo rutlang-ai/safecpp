@@ -16186,6 +16186,12 @@ bool is_std_callable_wrapper_factory_call(const Expr* e,
     return false;
 }
 
+bool is_signal_callable_type(QualType ty) {
+    if (ty.isNull() || ty->isDependentType()) return false;
+    return ty->isFunctionPointerType() || ty->isMemberFunctionPointerType() ||
+           (ty->isReferenceType() && ty.getNonReferenceType()->isFunctionType());
+}
+
 bool is_trackable_signal_callable_var(const VarDecl* vd) {
     if (!vd || !vd->hasLocalStorage() || isa<ParmVarDecl>(vd) || vd->isStaticLocal() ||
         vd->isInvalidDecl()) {
@@ -17163,8 +17169,7 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
     LocalVarCollector collector(tracked_locals);
     collector.TraverseStmt(body);
     for (const ParmVarDecl* parm : def->parameters()) {
-        if (parm && (parm->getType()->isFunctionPointerType() ||
-                     parm->getType()->isMemberFunctionPointerType())) {
+        if (parm && is_signal_callable_type(parm->getType())) {
             tracked_locals.insert(parm->getCanonicalDecl());
         }
     }
@@ -19475,8 +19480,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                               ctor->getNumArgs());
                     for (unsigned i = 0; i < count; ++i) {
                         const ParmVarDecl* parm = ctor_def->getParamDecl(i);
-                        if (!parm || (!parm->getType()->isFunctionPointerType() &&
-                                      !parm->getType()->isMemberFunctionPointerType())) {
+                        if (!parm || !is_signal_callable_type(parm->getType())) {
                             continue;
                         }
                         SignalCallableValue value;
@@ -19886,9 +19890,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         for (unsigned pidx = 0; pidx < bound_params; ++pidx) {
                             const unsigned i = callee_arg_offset + pidx;
                             const ParmVarDecl* parm = callee_def->getParamDecl(pidx);
-                            if (!parm ||
-                                (!parm->getType()->isFunctionPointerType() &&
-                                 !parm->getType()->isMemberFunctionPointerType())) {
+                            if (!parm || !is_signal_callable_type(parm->getType())) {
                                 continue;
                             }
                             SignalCallableValue value;

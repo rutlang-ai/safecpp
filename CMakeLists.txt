@@ -34,6 +34,7 @@ if(SAFECPP_BUILD_CLANG_PLUGIN)
         clang/ptr_arith_gate.cc
         clang/resource_leak_gate.cc
         clang/lifetime_ext_gate.cc
+        clang/extra_safety_gate.cc
     )
     set(_safecpp_clang "${LLVM_TOOLS_BINARY_DIR}/clang++")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -397,6 +398,36 @@ if(SAFECPP_BUILD_TESTS)
                     -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
                     -Xclang -add-plugin -Xclang safecpp-lifetime-ext-gate
                     -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/lifetime_ext_gate_cases.cc
+            )
+            add_test(NAME test_safecpp_extra_safety_gate
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -Wno-delete-non-abstract-non-virtual-dtor
+                    -Wno-delete-abstract-non-virtual-dtor
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-extra-safety-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/extra_safety_gate_cases.cc
+            )
+            add_test(NAME test_safecpp_extra_safety_gate_replace_new
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-extra-safety-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/extra_safety_gate_replace_new_cases.cc
+            )
+            add_test(NAME test_safecpp_extra_safety_gate_replace_delete
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-extra-safety-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/extra_safety_gate_replace_delete_cases.cc
+            )
+            add_test(NAME test_safecpp_extra_safety_gate_replace_aligned_sized
+                COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -ferror-limit=0
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -Xclang -load -Xclang $<TARGET_FILE:safecpp_clang_plugin>
+                    -Xclang -add-plugin -Xclang safecpp-extra-safety-gate
+                    -Xclang -verify ${CMAKE_CURRENT_SOURCE_DIR}/clang/fixtures/extra_safety_gate_replace_aligned_sized_cases.cc
             )
             foreach(suite IN ITEMS contract resource view init_contract span loop interval input callback storage_invalidation reentrant)
                 add_test(NAME test_safecpp_uaf_${suite}s

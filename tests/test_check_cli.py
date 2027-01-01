@@ -748,6 +748,7 @@ void take_u32(unsigned int count) { (void)count; }
         all_clean = self.run_cli(0, '--checks', 'all', numeric_src)
         self.assertIn('1 command checked, 0 failed', all_clean)
         self.assertIn('ptr-arith', all_clean)
+        self.assertIn('extra', all_clean)
         self.assertIn('mixed-sign-compare', all_clean)
 
         # -w is preserved for numeric gates (suppressing ordinary compiler warnings)
@@ -12134,6 +12135,193 @@ int bad_case() {
                     )
                     self.assertIn('lifetime-ext=1', out)
                     self.assertIn(inv_msg, out)
+    def test_extra_opt_in_cli_sarif_and_warning_suppression(self):
+        extra_src = self.root / 'extra_cases.cc'
+        extra_src.write_text('''#include "safecpp/linear_type.h"
+#include <cstddef>
+#include <cstring>
+#include <optional>
+extern "C" {
+int rand();
+int scanf(const char*, ...);
+int wscanf(const wchar_t*, ...);
+int fwscanf(void*, const wchar_t*, ...);
+int swscanf(const wchar_t*, const wchar_t*, ...);
+int vwscanf(const wchar_t*, __builtin_va_list);
+int vfwscanf(void*, const wchar_t*, __builtin_va_list);
+int vswscanf(const wchar_t*, const wchar_t*, __builtin_va_list);
+int printf(const char*, ...);
+}
+#ifdef TEST_CONST_CAST
+int* bad_cc(const int* p) { return const_cast<int*>(p); }
+#endif
+#ifdef TEST_SLICING
+struct Base { int a = 0; virtual ~Base() = default; };
+struct Derived : Base { int b = 1; };
+Base bad_slice(Derived d) { return d; }
+#endif
+#ifdef TEST_POLY_DELETE
+struct Poly { virtual void f(); ~Poly(); };
+void bad_del(Poly* p) { delete p; }
+#endif
+#ifdef TEST_SCANF
+void bad_scan(char* buf) { scanf("%s", buf); }
+#endif
+#ifdef TEST_WSCANF_W
+void bad_wscan(wchar_t* buf) { wscanf(L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_FW
+void bad_fwscan(void* stream, wchar_t* buf) { fwscanf(stream, L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_SW
+void bad_swscan(const wchar_t* input, wchar_t* buf) { swscanf(input, L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_VW
+void bad_vwscan(wchar_t* buf, __builtin_va_list ap) { vwscanf(L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_VFW
+void bad_vfwscan(void* stream, wchar_t* buf, __builtin_va_list ap) { vfwscanf(stream, L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_VSW
+void bad_vswscan(const wchar_t* input, wchar_t* buf, __builtin_va_list ap) { vswscanf(input, L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_BOUNDED
+void ok_wscan_bounded(wchar_t* buf) { wscanf(L"%2ls", buf); }
+#endif
+#ifdef TEST_WSCANF_SUPPRESSED
+void ok_wscan_suppressed() { wscanf(L"%*ls"); }
+#endif
+#ifdef TEST_WSCANF_NONASCII
+void bad_wscan_nonascii(wchar_t* buf) { wscanf(L"\u00E9%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_OFFSET
+void bad_wscan_offset(wchar_t* buf) { wscanf(L"prefix%ls" + 6, buf); }
+#endif
+#ifdef TEST_PRNG
+int bad_prng() { return rand(); }
+#endif
+#ifdef TEST_VARIADIC
+int bad_var(int n, ...) { return n; }
+#endif
+#ifdef TEST_MEMCPY_IDENTICAL
+void bad_copy(int* p) { std::memcpy(p, p, sizeof(int)); }
+#endif
+#ifdef TEST_MEMSET_ZERO
+void bad_zero(char* p) { std::memset(p, 0xFF, 0); }
+#endif
+#ifdef TEST_OPTIONAL
+int bad_opt(std::optional<int> o) { return *o; }
+#endif
+#ifdef TEST_OUT_PARAM
+void bad_out(bool ok, SAFECPP_OUT_PARAM int& out) { if (ok) out = 1; }
+#endif
+#ifdef TEST_PADDING
+struct Padded { char c; int x; };
+void bad_pad(char* dst, const Padded* p) { std::memcpy(dst, p, sizeof(*p)); }
+#endif
+#ifdef TEST_FORMAT_SECURITY
+void bad_fmt(const char* s) { printf(s); }
+#endif
+''')
+        # Clean file passes --checks extra.
+        self.assertIn('[extra]', self.run_cli(0, '--checks', 'extra', extra_src))
+
+        # Default 14 checks stay opt-out for extra checks (e.g., const_cast, weak PRNG, out-param).
+        self.run_cli(0, extra_src, '--', '-DTEST_CONST_CAST', '-DTEST_PRNG', '-DTEST_OUT_PARAM')
+
+        # Every incremental diagnostic maps cleanly to safecpp/extra in SARIF with line info.
+        cases = [
+            ('-DTEST_CONST_CAST',
+             'const_cast removes cv-qualification and risks undefined behavior', []),
+            ('-DTEST_SLICING',
+             'object slicing drops derived subobject when copying or assigning by value', []),
+            ('-DTEST_POLY_DELETE',
+             'deleting polymorphic object through class without virtual destructor',
+             ['-Wno-delete-non-abstract-non-virtual-dtor']),
+            ('-DTEST_SCANF',
+             'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_W', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_FW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_SW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VFW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VSW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_OFFSET', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_PRNG',
+             'call to weak PRNG; use a cryptographically secure RNG', []),
+            ('-DTEST_VARIADIC',
+             'C-style variadic function bypasses type safety; use variadic templates', []),
+            ('-DTEST_MEMCPY_IDENTICAL',
+             'memcpy with identical source and destination; use memmove', []),
+            ('-DTEST_MEMSET_ZERO',
+             'memset called with zero length (arguments may be transposed)',
+             ['-Wno-memset-transposed-args']),
+            ('-DTEST_OPTIONAL',
+             'unchecked dereference of optional/expected value', []),
+            ('-DTEST_OUT_PARAM',
+             'SAFECPP_OUT_PARAM parameter may be left uninitialized on return', []),
+            ('-DTEST_PADDING',
+             'raw byte operation on struct with padding bytes may leak uninitialized memory', []),
+        ]
+        report = self.root / 'extra.sarif'
+        for define, message, extra_flags in cases:
+            with self.subTest(define=define):
+                out = self.run_cli(1, '--checks', 'extra', '--sarif', report, extra_src,
+                                   '--', define, *extra_flags)
+                self.assertIn('extra=1', out)
+                self.assertIn(message, out)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([e['ruleId'] for e in entries], ['safecpp/extra'])
+                self.assertIn(message, entries[0]['message']['text'])
+                loc = entries[0]['locations'][0]['physicalLocation']
+                self.assertEqual(loc['artifactLocation']['uri'], 'extra_cases.cc')
+                self.assertGreater(loc['region']['startLine'], 1)
+
+        self.run_cli(0, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_BOUNDED')
+        self.run_cli(0, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_SUPPRESSED')
+        out = self.run_cli(1, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_NONASCII')
+        self.assertIn('extra=1', out)
+
+        # -w and -Xclang -w are stripped for --checks extra so both plugin and -Werror=format-security hold.
+        for suppress in (['-w'], ['-Xclang', '-w']):
+            with self.subTest(mode='plugin_w', suppress=suppress):
+                out = self.run_cli(1, '--checks', 'extra', '--sarif', report, extra_src,
+                                   '--', '-DTEST_PRNG', *suppress)
+                self.assertIn('extra=1', out)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertEqual([e['ruleId'] for e in entries], ['safecpp/extra'])
+
+            with self.subTest(mode='format_security_w', suppress=suppress):
+                out = self.run_cli(1, '--checks', 'extra', '--sarif', report, extra_src,
+                                   '--', '-DTEST_FORMAT_SECURITY', *suppress)
+                self.assertIn('format string is not a string literal', out)
+                entries = json.loads(report.read_text())['runs'][0]['results']
+                self.assertTrue(any(e['ruleId'] == 'safecpp/extra' and
+                                    'format string is not a string literal' in e['message']['text']
+                                    for e in entries), entries)
+                self.assertFalse(any(e['ruleId'] == 'safecpp/clang' for e in entries), entries)
+
+        # Combining --checks default,extra runs the 14 default checks plus opt-in extra.
+        combined = self.run_cli(1, '--checks', 'default,extra', extra_src, '--', '-DTEST_PRNG')
+        self.assertIn('extra=1', combined)
+        self.assertIn('[cfg+borrow, pointer, heap, allocator, init, reset, lifetime, shard, '
+                      'sensitive, cstring, null, crypto, stack, type, extra]', combined)
+
+        # --checks all includes opt-in extra alongside default, ptr-arith, and numeric gates.
+        all_out = self.run_cli(1, '--checks', 'all', extra_src, '--', '-DTEST_PRNG')
+        self.assertIn('extra=1', all_out)
+
+        # Quiet driver fallback records count-only safecpp/extra SARIF entry.
+        compiler = self.root / 'quiet-extra-driver'
+        compiler.write_text('#!/bin/sh\necho "safecpp-uaf-complete: extra 2 extra_cases.cc" >&2\n')
+        compiler.chmod(0o755)
+        quiet_out = self.run_cli(1, '--clang', compiler, '--checks', 'extra', '--sarif', report,
+                                 extra_src)
+        self.assertIn('extra=2', quiet_out)
+        entries = json.loads(report.read_text())['runs'][0]['results']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['ruleId'], 'safecpp/extra')
+        self.assertIn('2 extra findings without diagnostic locations', entries[0]['message']['text'])
 
 
 if __name__ == '__main__':

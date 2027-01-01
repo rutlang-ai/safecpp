@@ -63,6 +63,8 @@
 #define SAFECPP_ACQUIRE_RESOURCE(kind) [[clang::annotate("safecpp.acquire_resource:" kind)]]
 #define SAFECPP_RELEASE_RESOURCE(kind) [[clang::annotate("safecpp.release_resource:" kind)]]
 #define SAFECPP_ESCAPE_RESOURCE(kind) [[clang::annotate("safecpp.escape_resource:" kind)]]
+// Out-parameter contract for safecpp-extra-safety-gate.
+#define SAFECPP_OUT_PARAM [[clang::annotate("safecpp.out_param")]]
 #else
 #define SAFECPP_LIFETIMEBOUND
 #define SAFECPP_NOESCAPE
@@ -83,6 +85,7 @@
 #define SAFECPP_ACQUIRE_RESOURCE(kind)
 #define SAFECPP_RELEASE_RESOURCE(kind)
 #define SAFECPP_ESCAPE_RESOURCE(kind)
+#define SAFECPP_OUT_PARAM
 #endif
 
 // The CFG plugin recognizes the guard independently of Clang's support

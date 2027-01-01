@@ -110,6 +110,20 @@ LIFETIME_EXT_MESSAGES = frozenset((
     'use of object after std::move',
 ))
 DANGLING_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)dangling(?:-[a-z0-9-]+)?\b')
+EXTRA_MESSAGES = frozenset((
+    'const_cast removes cv-qualification and risks undefined behavior',
+    'object slicing drops derived subobject when copying or assigning by value',
+    'deleting polymorphic object through class without virtual destructor',
+    'unbounded string specifier in scanf-family function',
+    'call to weak PRNG; use a cryptographically secure RNG',
+    'C-style variadic function bypasses type safety; use variadic templates',
+    'memcpy with identical source and destination; use memmove',
+    'memset called with zero length (arguments may be transposed)',
+    'unchecked dereference of optional/expected value',
+    'SAFECPP_OUT_PARAM parameter may be left uninitialized on return',
+    'raw byte operation on struct with padding bytes may leak uninitialized memory',
+))
+FORMAT_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)format(?:-security|-nonliteral)?\b')
 
 NUMERIC_GATES = {
     'u64-to-i64': (
@@ -225,6 +239,8 @@ def findings(result):
             gate = 'type'
         elif message in LIFETIME_EXT_MESSAGES:
             gate = 'lifetime-ext'
+        elif message in EXTRA_MESSAGES:
+            gate = 'extra'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':
@@ -242,6 +258,9 @@ def findings(result):
             gate = 'ptr-arith'
         if not gate and DANGLING_DIAGNOSTIC.search(message):
             gate = 'lifetime-ext'
+        if not gate and (FORMAT_DIAGNOSTIC.search(message) or
+                         message.startswith('format string is not a string literal')):
+            gate = 'extra'
         yield gate or 'clang', message, (result.cwd / filename).resolve(), int(row), int(column)
     for gate, count in result.counts.items():
         missing = count - seen[gate]

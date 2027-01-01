@@ -16001,8 +16001,9 @@ struct SignalCallableValue {
     llvm::SmallVector<const FunctionDecl*, 2> fns;
     llvm::SmallVector<const CXXRecordDecl*, 2> records;
     llvm::SmallVector<const VarDecl*, 2> var_refs;
+    llvm::SmallVector<const CallExpr*, 1> bind_factories;
 
-    bool empty() const { return fns.empty() && records.empty() && var_refs.empty(); }
+    bool empty() const { return fns.empty() && records.empty() && var_refs.empty() && bind_factories.empty(); }
 
     void add_fn(const FunctionDecl* fn) {
         if (!fn || fns.size() >= kMaxEntries) return;
@@ -16037,20 +16038,28 @@ struct SignalCallableValue {
         }
     }
 
+    void add_bind_factory(const CallExpr* call) {
+        if (!call || bind_factories.size() >= kMaxEntries) return;
+        if (std::find(bind_factories.begin(), bind_factories.end(), call) == bind_factories.end())
+            bind_factories.push_back(call);
+    }
+
     bool merge_from(const SignalCallableValue& other) {
-        const size_t old_sz = fns.size() + records.size() + var_refs.size();
+        const size_t old_sz = fns.size() + records.size() + var_refs.size() + bind_factories.size();
         for (const FunctionDecl* fn : other.fns) add_fn(fn);
         for (const CXXRecordDecl* rd : other.records) add_record(rd);
         for (const VarDecl* vd : other.var_refs) add_var_ref(vd);
-        return (fns.size() + records.size() + var_refs.size()) != old_sz;
+        for (const CallExpr* call : other.bind_factories) add_bind_factory(call);
+        return (fns.size() + records.size() + var_refs.size() + bind_factories.size()) != old_sz;
     }
 };
 
 struct SignalResolvedTargets {
     llvm::SmallVector<const FunctionDecl*, 2> fns;
     llvm::SmallVector<const CXXRecordDecl*, 2> records;
+    llvm::SmallVector<const CallExpr*, 1> bind_factories;
 
-    bool empty() const { return fns.empty() && records.empty(); }
+    bool empty() const { return fns.empty() && records.empty() && bind_factories.empty(); }
 
     void add_fn(const FunctionDecl* fn) {
         if (!fn || fns.size() >= SignalCallableValue::kMaxEntries) return;
@@ -16073,6 +16082,11 @@ struct SignalResolvedTargets {
     void merge_from(const SignalResolvedTargets& other) {
         for (const FunctionDecl* fn : other.fns) add_fn(fn);
         for (const CXXRecordDecl* rd : other.records) add_record(rd);
+        for (const CallExpr* call : other.bind_factories) {
+            if (bind_factories.size() < SignalCallableValue::kMaxEntries &&
+                std::find(bind_factories.begin(), bind_factories.end(), call) == bind_factories.end())
+                bind_factories.push_back(call);
+        }
     }
 };
 
@@ -16405,6 +16419,14 @@ void eval_signal_callable_expr(const ASTContext& ctx,
     const FunctionDecl* nttp_target = nullptr;
     bool is_ref_factory = false;
     if (is_std_callable_wrapper_factory_call(e, factory_arg, nttp_target, is_ref_factory)) {
+        if (const auto* factory_call = dyn_cast_or_null<CallExpr>(strip_wrappers(e));
+            !nttp_target && factory_call && factory_call->getDirectCallee() &&
+            factory_call->getDirectCallee()->getIdentifier() &&
+            (factory_call->getDirectCallee()->getName() == "bind" ||
+             factory_call->getDirectCallee()->getName() == "bind_front" ||
+             factory_call->getDirectCallee()->getName() == "bind_back")) {
+            out.add_bind_factory(factory_call);
+        }
         if (nttp_target) {
             out.add_fn(nttp_target);
             return;
@@ -16571,6 +16593,12 @@ void materialize_signal_callable_targets_impl(
     llvm::SmallPtrSetImpl<const VarDecl*>& visited_vars) {
     for (const FunctionDecl* fn : val.fns) out.add_fn(fn);
     for (const CXXRecordDecl* rd : val.records) out.add_record(rd);
+    for (const CallExpr* call : val.bind_factories) {
+        if (out.bind_factories.size() < SignalCallableValue::kMaxEntries &&
+            std::find(out.bind_factories.begin(), out.bind_factories.end(), call) ==
+                out.bind_factories.end())
+            out.bind_factories.push_back(call);
+    }
     for (const VarDecl* vd : val.var_refs) {
         if (!vd || !visited_vars.insert(vd).second) continue;
         if (state) {
@@ -16716,6 +16744,34 @@ void record_signal_call_targets(const ASTContext& ctx,
                               /*as_ref_target=*/false);
     SignalResolvedTargets resolved;
     materialize_signal_callable_targets(val, state, resolved);
+    if (out_args && is_std_wrapper_call_op(callee) && resolved.bind_factories.size() == 1) {
+        const CallExpr* factory = resolved.bind_factories.front();
+        for (unsigned i = 1; i < factory->getNumArgs(); ++i) {
+            const Expr* arg = factory->getArg(i);
+            const auto* ref_call = dyn_cast_or_null<CallExpr>(strip_wrappers(arg));
+            const FunctionDecl* ref_fn = ref_call ? ref_call->getDirectCallee() : nullptr;
+            const Expr* ref_arg = ref_call && ref_call->getNumArgs() == 1 ? ref_call->getArg(0)
+                                                                          : nullptr;
+            if (!ref_fn || !ref_fn->getIdentifier() || !is_in_std_namespace(ref_fn->getDeclContext()) ||
+                (ref_fn->getName() != "ref" && ref_fn->getName() != "cref") || !ref_arg ||
+                !isa<DeclRefExpr>(strip_wrappers(ref_arg)) ||
+                !(ref_arg->getType()->isFunctionType() || ref_arg->getType()->isFunctionPointerType() ||
+                  ref_arg->getType()->isMemberFunctionPointerType()))
+                continue;
+            SignalCallableValue captured;
+            llvm::SmallPtrSet<const VarDecl*, 8> captured_visited;
+            eval_signal_callable_expr(ctx, arg, state, tracked_locals, captured,
+                                      captured_visited, 0, false);
+            SignalResolvedTargets captured_targets;
+            materialize_signal_callable_targets(captured, state, captured_targets);
+            // Synthetic indices after the invocation arguments preserve the
+            // captured reference value for bind parameter mapping.
+            for (const FunctionDecl* fn : captured_targets.fns)
+                (*out_args)[call][call->getNumArgs() + i].add_fn(fn);
+            for (const CXXRecordDecl* rd : captured_targets.records)
+                (*out_args)[call][call->getNumArgs() + i].add_record(rd);
+        }
+    }
 
     // Handle `std::invoke(&wrapper::operator(), wrapper_obj, args...)`.
     if (is_std_invoke_like && call->getNumArgs() >= 2) {
@@ -19760,13 +19816,120 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 return true;
             }
 
+            const CallExpr* signal_bind_factory(const Expr* expr) const {
+                const Expr* current = expr;
+                for (unsigned depth = 0; current && depth < 8; ++depth) {
+                    current = strip_signal_tuple_forward_expr(current);
+                    if (const auto* call = dyn_cast_or_null<CallExpr>(current)) {
+                        const FunctionDecl* fn = call->getDirectCallee();
+                        if (fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                            (fn->getName() == "bind" || fn->getName() == "bind_front" ||
+                             fn->getName() == "bind_back")) {
+                            return call;
+                        }
+                    }
+                    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(current)) {
+                        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                            current = vd->getInit();
+                            continue;
+                        }
+                    }
+                    if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(current);
+                        ctor && ctor->getConstructor() &&
+                        ctor->getConstructor()->isCopyOrMoveConstructor() &&
+                        ctor->getNumArgs() == 1) {
+                        current = ctor->getArg(0);
+                        continue;
+                    }
+                    return nullptr;
+                }
+                return nullptr;
+            }
+
+            void bind_signal_params(const FunctionDecl* target, bool pmf,
+                                    const CallExpr* factory, const CallExpr* invocation,
+                                    unsigned off, SignalCallableState& out) {
+                if (!target || !factory) return;
+                const FunctionDecl* def = target->getDefinition();
+                if (!def) def = target;
+                const unsigned b = factory->getNumArgs() > 0 ? factory->getNumArgs() - 1 : 0;
+                const unsigned u = invocation && invocation->getNumArgs() >= off
+                                       ? invocation->getNumArgs() - off
+                                       : 0;
+                for (unsigned i = 0; i < def->getNumParams(); ++i) {
+                    const ParmVarDecl* parm = def->getParamDecl(i);
+                    if (!parm || !is_signal_callable_type(parm->getType())) continue;
+                    const unsigned slot = i + (pmf ? 1u : 0u);
+                    unsigned index = 0;
+                    const CallExpr* source = nullptr;
+                    const auto name = factory->getDirectCallee()->getName();
+                    if (name == "bind_back") {
+                        if (slot < u) {
+                            source = invocation;
+                            index = off + slot;
+                        } else if (slot - u < b) {
+                            source = factory;
+                            index = 1 + slot - u;
+                        } else {
+                            continue;
+                        }
+                    } else if (slot < b) {
+                        source = factory;
+                        index = 1 + slot;
+                        if (name == "bind") {
+                            const Expr* expr = strip_signal_tuple_forward_expr(factory->getArg(index));
+                            if (signal_bind_factory(expr)) continue;
+                            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(expr)) {
+                                const auto* vd = dyn_cast<VarDecl>(dre->getDecl());
+                                if (vd && vd->getIdentifier() &&
+                                    is_within_std_namespace(vd->getDeclContext()) &&
+                                    vd->getName().starts_with("_")) {
+                                    unsigned n = 0;
+                                    if (vd->getName().drop_front().getAsInteger(10, n) || n == 0 || n > u)
+                                        continue;
+                                    source = invocation;
+                                    index = off + n - 1;
+                                }
+                            }
+                        }
+                    } else if (name == "bind_front" && slot - b < u) {
+                        source = invocation; index = off + slot - b;
+                    } else {
+                        continue;
+                    }
+                    SignalCallableValue value;
+                    const bool factory_reference_capture =
+                        source == factory && index < factory->getNumArgs() &&
+                        get_std_template_first_type_arg(
+                            factory->getArg(index)->getType().getNonReferenceType(),
+                            "reference_wrapper");
+                    auto it = call_args.find(factory_reference_capture && invocation ? invocation
+                                                                                       : source);
+                    if (it != call_args.end()) {
+                        const unsigned lookup_index = factory_reference_capture && invocation
+                                                          ? invocation->getNumArgs() + index
+                                                          : index;
+                        auto vi = it->second.find(lookup_index);
+                        if (vi != it->second.end()) value = vi->second;
+                    }
+                    if (value.empty() && !factory_reference_capture && source &&
+                        index < source->getNumArgs()) {
+                        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                        eval_signal_callable_expr(owner.context, source->getArg(index), nullptr,
+                                                  nullptr, value, visited, 0, false);
+                    }
+                    if (!value.empty()) out.vars[parm->getCanonicalDecl()] = value;
+                }
+            }
+
             bool check_callee(const FunctionDecl* callee,
                               SourceLocation call_loc,
                               SourceRange call_range,
                               bool& flagged_this_call,
                               const CallExpr* call = nullptr,
                               unsigned arg_offset = 0,
-                              const CXXRecordDecl* receiver_rd = nullptr) {
+                              const CXXRecordDecl* receiver_rd = nullptr,
+                              const SignalCallableState* initial_state = nullptr) {
                 if (!callee || callee->isConsteval()) return true;
 
                 // Explicit destructor call (e.g. `p->~T()`): inspect both body and subobjects.
@@ -19925,8 +20088,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         }
                     }
+                    const SignalCallableState* scan_state = call ? &forwarded : initial_state;
                     if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active,
-                                                 &forwarded)) {
+                                                 scan_state)) {
                         found_unsafe = true;
                         flagged_this_call = true;
                         if (use_root_loc) return false;
@@ -20001,7 +20165,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                   unsigned pmf_arg_offset,
                                                   const Expr* functor_recv_expr,
                                                   const Expr* pmf_recv_expr,
-                                                  bool& any_flagged) -> bool {
+                                                  bool& any_flagged,
+                                                  const CallExpr* bind_factory = nullptr) -> bool {
                     for (const FunctionDecl* target : resolved.fns) {
                         if (!target) continue;
                         const auto* md = dyn_cast<CXXMethodDecl>(target);
@@ -20019,6 +20184,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                  : md->getParent();
                         }
                         bool flagged = false;
+                        SignalCallableState bound_state;
+                        const SignalCallableState* bound_ptr = nullptr;
+                        if (bind_factory) {
+                            bind_signal_params(target, is_pmf, bind_factory, call,
+                                               fwd_arg_offset, bound_state);
+                            bound_ptr = &bound_state;
+                        }
                         bool exact_pmf_path = false;
                         const CXXMethodDecl* exact_pmf_target =
                             is_pmf && md->isVirtual()
@@ -20028,7 +20200,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                exact_pmf_target->getCanonicalDecl() !=
                                                    md->getCanonicalDecl();
                         if (!exact_pmf && !check_callee(target, call_loc, call_range, flagged,
-                                                        fwd_call, eff_arg_offset, target_recv_rd)) {
+                                                        fwd_call, eff_arg_offset, target_recv_rd,
+                                                        bound_ptr)) {
                             return false;
                         }
                         // Calls through a pointer to a virtual member function always
@@ -20135,7 +20308,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                     fwd_arg_offset, fwd_arg_offset + 1,
                                                     wrapper_recv,
                                                     is_ref_wrapper_op ? pmf_recv_expr : nullptr,
-                                                    any_flagged)) {
+                                                    any_flagged,
+                                                    resolved.fns.size() == 1 && resolved.records.empty() &&
+                                                    resolved.bind_factories.size() == 1
+                                                        ? resolved.bind_factories.front()
+                                                        : nullptr)) {
                             return false;
                         }
                         if (any_flagged) return true;

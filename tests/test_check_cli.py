@@ -17776,6 +17776,97 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { first(std::puts); }
 void forward2(int (*cb)(const char*)) { forward1(cb); }
 SAFECPP_SIGNAL_HANDLER void handler(int) { forward2(&std::puts); }
 '''),
+            'bind_placeholder': (1, '''#include <functional>
+void forward(int, int (*cb)(const char*)) { cb("bind"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind(&forward, 1, std::placeholders::_2);
+    bound(0, &std::puts);
+}
+'''),
+            'bind_back_stored': (1, '''#include <functional>
+void forward(int, int (*cb)(const char*)) { cb("back"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    auto bound = std::bind_back(&forward, cb);
+    bound(1);
+}
+'''),
+            'bind_front_unsafe_snapshot': (1, '''#include <functional>
+void forward(int (*cb)(const char*)) { cb("bind"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    auto bound = std::bind_front(&forward, cb);
+    cb = nullptr;
+    bound();
+}
+'''),
+            'bind_front_safe_snapshot': (0, '''#include <functional>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("bind"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    auto bound = std::bind_front(&forward, cb);
+    cb = &std::puts;
+    bound();
+}
+'''),
+            'bind_front_assignment_safe': (0, '''#include <functional>
+using F = int (*)(const char*);
+int safe_callback(const char*) { return 0; }
+void forward(F cb) { cb("assign"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &std::puts);
+    bound = std::bind_front(&forward, &safe_callback);
+    bound();
+}
+'''),
+            'bind_front_assignment_unsafe': (1, '''#include <functional>
+using F = int (*)(const char*);
+int safe_callback(const char*) { return 0; }
+void forward(F cb) { cb("assign"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &safe_callback);
+    bound = std::bind_front(&forward, &std::puts);
+    bound();
+}
+'''),
+            'bind_front_ref_assignment_safe': (0, '''#include <functional>
+using F = int (*)(const char*);
+int safe_callback(const char*) { return 0; }
+void forward(F cb) { cb("assign"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    auto bound = std::bind_front(&forward, std::ref(cb));
+    cb = &safe_callback;
+    bound();
+}
+'''),
+            'bind_front_ref_assignment_unsafe': (1, '''#include <functional>
+using F = int (*)(const char*);
+int safe_callback(const char*) { return 0; }
+void forward(F cb) { cb("assign"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    auto bound = std::bind_front(&forward, std::ref(cb));
+    cb = &std::puts;
+    bound();
+}
+'''),
+            'bind_front_unsafe': (1, '''#include <functional>
+void forward(int (*cb)(const char*)) { cb("bind"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &std::puts);
+    bound();
+}
+'''),
+            'bind_front_safe': (0, '''#include <functional>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("bind"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &safe_callback);
+    bound();
+}
+'''),
             'std_invoke': (1, '''#include <functional>
 void forward(int (*cb)(const char*)) { cb("invoke"); }
 SAFECPP_SIGNAL_HANDLER void handler(int) {
@@ -17888,7 +17979,8 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
             with self.subTest(case=name):
                 src = self.root / f'signal_forwarded_{name}.cc'
                 src.write_text('#include <cstdio>\n#include "safecpp/concurrency.h"\n' + body)
-                result = self.run_cli(status, '--checks', 'concurrency', src)
+                extra = ('--std', 'c++23') if name == 'bind_back_stored' else ()
+                result = self.run_cli(status, '--checks', 'concurrency', *extra, src)
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 

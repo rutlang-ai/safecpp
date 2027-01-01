@@ -4774,6 +4774,52 @@ void bad_later_default() { std::mutex m; m.lock(); BadLaterDefault guard{&m}; }
                              '--', '-fno-exceptions')
         self.assertIn('concurrency=3', noexc)
 
+    def test_concurrency_custom_unlocker_caller_field_mutation(self) -> None:
+        src = self.root / 'custom_unlocker_caller_field_mutation.cc'
+        src.write_text('''
+#include <mutex>
+
+struct Guard {
+    std::mutex* p;
+    int other = 0;
+    ~Guard() { if (p) p->unlock(); }
+};
+
+void bad_direct() { std::mutex m; m.lock(); Guard g{&m}; g.p = nullptr; }
+void bad_replace(std::mutex& n) {
+    std::mutex m; m.lock(); Guard g{&m}; g.p = &n;
+}
+void bad_branch(bool b) {
+    std::mutex m; m.lock(); Guard g{&m}; if (b) g.p = nullptr;
+}
+void bad_alias() {
+    std::mutex m; m.lock(); Guard g{&m}; auto& r = g; r.p = nullptr;
+}
+void good_other() { std::mutex m; m.lock(); Guard g{&m}; g.other = 1; }
+void good_explicit() { std::mutex m; m.lock(); Guard g{&m}; g.p = nullptr; m.unlock(); }
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=4', result)
+        noexc = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                             '--', '-fno-exceptions')
+        self.assertIn('concurrency=4', noexc)
+        nested_src = self.root / 'custom_unlocker_caller_extra.cc'
+        nested_src.write_text('''
+#include <mutex>
+struct Cleanup { std::mutex* p; std::mutex* other=nullptr; ~Cleanup(){if(p)p->unlock();} };
+using M = std::mutex;
+void sibling(M& m, M& n) {
+    m.lock(); Cleanup g{&m}; n.lock(); Cleanup h{&n}; g.p = nullptr; m.unlock();
+}
+struct Multi { M* p; std::unique_lock<M> lk; ~Multi() { if (p) p->unlock(); } };
+void nested(M& m, M& n) {
+    m.lock(); Multi g{&m, {}}; n.lock();
+    g.lk = std::unique_lock<M>(n, std::adopt_lock); g.p = nullptr; m.unlock();
+}
+''')
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', nested_src,
+                     '--', '-fno-exceptions')
+
     def test_concurrency_custom_lambda_unlocker_throw_before_unlock(self) -> None:
         src = self.root / 'custom_lambda_unlocker_throw_before_unlock.cc'
         src.write_text('''

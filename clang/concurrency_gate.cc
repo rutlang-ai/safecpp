@@ -21071,12 +21071,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     static void release_custom_unlocker_var(
         const VarDecl* vd,
         MutexCfgState& state,
-        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars) {
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars,
+        bool root_only = false) {
         if (!vd || !custom_unlocker_vars) return;
         const VarDecl* canon = vd->getCanonicalDecl();
         if (!custom_unlocker_vars->count(canon)) return;
         if (auto it = state.adopted_guards.find(canon); it != state.adopted_guards.end()) {
             for (auto& [tkey, target] : it->second.targets) {
+                if (root_only && !tkey.owner_path.empty()) continue;
                 target.bits = static_cast<uint8_t>((target.bits & ~AdoptedGuard::Owns) |
                                                    AdoptedGuard::Released);
                 target.has_branch_vals = false;
@@ -23830,6 +23832,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             eval_child(bo->getRHS());
             eval_child(bo->getLHS());
             const Expr* lhs_stripped = strip_wrappers(bo->getLHS());
+            if (custom_unlocker_vars) {
+                if (const auto* me = dyn_cast_or_null<MemberExpr>(lhs_stripped)) {
+                    const Expr* base = strip_wrappers(me->getBase());
+                    if (const VarDecl* owner =
+                            extract_guard_var(base, &mutated_ptrs, 0, &context, &state);
+                        owner && custom_unlocker_vars->count(owner->getCanonicalDecl())) {
+                        const CXXRecordDecl* owner_rd =
+                            owner->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                        const CustomUnlockerDtorInfo owner_info =
+                            owner_rd ? analyze_custom_unlocker_dtor(owner_rd->getDestructor())
+                                     : CustomUnlockerDtorInfo{};
+                        const auto* field = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+                        if (owner_info.is_ptr && owner_info.mutex_field && field &&
+                            owner_info.mutex_field->getCanonicalDecl() == field->getCanonicalDecl())
+                            release_custom_unlocker_var(owner, state, custom_unlocker_vars,
+                                                        /*root_only=*/true);
+                    }
+                }
+            }
             const BoolGuardTarget lhs_target = resolve_bool_guard_target(bo->getLHS());
             if (lhs_target.var) {
                 if (lhs_target.var->getType()->isReferenceType()) {

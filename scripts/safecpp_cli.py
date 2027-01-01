@@ -15,7 +15,7 @@ from safecpp_results import Result, SuccessCache, write_sarif
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
 DEFAULT_GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard',
                  'sensitive', 'cstring', 'null', 'crypto', 'stack', 'type')
-OPT_IN_GATES = ('ptr-arith', 'resource', 'concurrency')
+OPT_IN_GATES = ('ptr-arith', 'resource', 'lifetime-ext', 'concurrency')
 NUMERIC_GATES = (
     'u64-to-i64',
     'overflow-result',
@@ -53,10 +53,11 @@ GATE_PLUGINS = {
     **{gate: f'safecpp-uaf-{gate}-gate' for gate in DEFAULT_GATES},
     'ptr-arith': 'safecpp-ptr-arith-gate',
     'resource': 'safecpp-resource-leak-gate',
+    'lifetime-ext': 'safecpp-lifetime-ext-gate',
     'concurrency': 'safecpp-concurrency-gate',
     **NUMERIC_PLUGINS,
 }
-BUILTIN_WARNING_GATES = frozenset({'cfg', 'ptr-arith'})
+BUILTIN_WARNING_GATES = frozenset({'cfg', 'ptr-arith', 'lifetime-ext'})
 COMPLETION = 'safecpp-uaf-complete: '
 
 
@@ -82,6 +83,8 @@ def gate_flags(gates, checkout):
         flags.extend(['-Werror=consumed', '-Werror=thread-safety', '-Werror=return-stack-address'])
     if 'ptr-arith' in gates:
         flags.append('-Werror=array-bounds')
+    if 'lifetime-ext' in gates:
+        flags.extend(['-Werror=dangling', '-Werror=dangling-gsl'])
     for gate in gates:
         plugin = GATE_PLUGINS[gate]
         flags.extend(['-Xclang', '-add-plugin', '-Xclang', plugin])
@@ -289,7 +292,7 @@ def main(argv, *, cfg_only=False):
                             help='comma-separated checks or groups: default (cfg, borrow, pointer, '
                                  'heap, allocator, init, reset, lifetime, shard, sensitive, '
                                  'cstring, null, crypto, stack, type), opt-in ptr-arith, resource, '
-                                 'and concurrency, numeric (u64-to-i64, overflow-result, '
+                                 'lifetime-ext, and concurrency, numeric (u64-to-i64, overflow-result, '
                                  'integer-arithmetic, nodiscard, address-addition, cast-style, '
                                  'str-bound, numeric-accumulator, signed-buffer, u32-parameters, '
                                  'mixed-sign-compare), or all (default: default). '

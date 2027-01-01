@@ -102,6 +102,14 @@ PTR_ARITH_MESSAGES = frozenset((
     'constant array index out of bounds',
 ))
 ARRAY_BOUNDS_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)array-bounds\b')
+LIFETIME_EXT_MESSAGES = frozenset((
+    'persistent struct field stores raw pointer, reference, or non-owning view',
+    'use of iterator, pointer, or view invalidated by container mutation',
+    'escaping lambda captures local variable or this by reference',
+    'coroutine parameter passed by reference or non-owning view may dangle across suspension',
+    'use of object after std::move',
+))
+DANGLING_DIAGNOSTIC = re.compile(r'\[[^\]]*(?:-Werror=|-W)dangling(?:-[a-z0-9-]+)?\b')
 
 NUMERIC_GATES = {
     'u64-to-i64': (
@@ -230,6 +238,8 @@ def findings(result):
             gate = 'type'
         elif message in CONCURRENCY_MESSAGES:
             gate = 'concurrency'
+        elif message in LIFETIME_EXT_MESSAGES:
+            gate = 'lifetime-ext'
         if gate:
             seen[gate] += 1
         elif severity == 'warning':
@@ -245,6 +255,8 @@ def findings(result):
             gate = 'cfg'
         if not gate and ARRAY_BOUNDS_DIAGNOSTIC.search(message):
             gate = 'ptr-arith'
+        if not gate and DANGLING_DIAGNOSTIC.search(message):
+            gate = 'lifetime-ext'
         yield gate or 'clang', message, (result.cwd / filename).resolve(), int(row), int(column)
     for gate, count in result.counts.items():
         missing = count - seen[gate]

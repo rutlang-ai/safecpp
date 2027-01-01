@@ -1,6 +1,7 @@
 #include "gate_common.h"
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -18594,6 +18595,90 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     // Check (c) implementation: Signal handler async-signal-safety
     // -----------------------------------------------------------------------
 
+    // Virtual dispatch support: every complete, non-dependent class definition
+    // in the TU (including local classes and implicit template instantiations),
+    // collected lazily on the first non-devirtualized virtual call reached from a
+    // signal handler. Only used from `finish()`, after the whole TU was parsed.
+    std::vector<const CXXRecordDecl*> signal_tu_records;
+    bool signal_tu_records_built = false;
+    llvm::DenseMap<const CXXRecordDecl*, llvm::SmallVector<const CXXRecordDecl*, 8>>
+        signal_dynamic_records_cache;
+
+    const std::vector<const CXXRecordDecl*>& signal_tu_record_defs() {
+        if (!signal_tu_records_built) {
+            signal_tu_records_built = true;
+            struct RecordCollector : public RecursiveASTVisitor<RecordCollector> {
+                std::vector<const CXXRecordDecl*>& out;
+                explicit RecordCollector(std::vector<const CXXRecordDecl*>& out) : out(out) {}
+                bool shouldVisitTemplateInstantiations() const { return true; }
+                bool VisitCXXRecordDecl(CXXRecordDecl* rd) {
+                    if (rd && rd->isThisDeclarationADefinition() && !rd->isInvalidDecl() &&
+                        !rd->isDependentContext() && !rd->isLambda()) {
+                        out.push_back(rd);
+                    }
+                    return true;
+                }
+            };
+            RecordCollector collector(signal_tu_records);
+            collector.TraverseDecl(context.getTranslationUnitDecl());
+        }
+        return signal_tu_records;
+    }
+
+    // Possible dynamic types of an object whose static type is `static_rd`: the
+    // class itself plus every class defined in the TU that derives from it.
+    llvm::SmallVector<const CXXRecordDecl*, 8> signal_dynamic_records(
+        const CXXRecordDecl* static_rd) {
+        const CXXRecordDecl* base = static_rd ? static_rd->getDefinition() : nullptr;
+        if (!base) return {};
+        base = base->getCanonicalDecl();
+        if (auto it = signal_dynamic_records_cache.find(base);
+            it != signal_dynamic_records_cache.end()) {
+            return it->second;
+        }
+        llvm::SmallVector<const CXXRecordDecl*, 8> out;
+        const CXXRecordDecl* base_def = base->getDefinition();
+        for (const CXXRecordDecl* rd : signal_tu_record_defs()) {
+            if (rd->getCanonicalDecl() == base || rd->isDerivedFrom(base_def)) {
+                out.push_back(rd);
+            }
+        }
+        signal_dynamic_records_cache[base] = out;
+        return out;
+    }
+
+    // Every final overrider of virtual `md` (other than `md` itself) that may be
+    // executed by a virtual call through an object of static type `static_rd`.
+    llvm::SmallVector<const CXXMethodDecl*, 4> signal_virtual_overriders(
+        const CXXMethodDecl* md,
+        const CXXRecordDecl* static_rd) {
+        llvm::SmallVector<const CXXMethodDecl*, 4> out;
+        if (!md || !md->isVirtual() || !md->getParent()) return out;
+        const CXXRecordDecl* parent = md->getParent();
+        const CXXRecordDecl* base = static_rd ? static_rd->getDefinition() : nullptr;
+        if (!base || (base->getCanonicalDecl() != parent->getCanonicalDecl() &&
+                      !base->isDerivedFrom(parent))) {
+            base = parent;
+        }
+        llvm::SmallPtrSet<const CXXMethodDecl*, 8> seen;
+        seen.insert(md->getCanonicalDecl());
+        for (const CXXRecordDecl* rd : signal_dynamic_records(base)) {
+            const CXXMethodDecl* ov = md->getCorrespondingMethodInClass(rd, /*MayBeBase=*/false);
+            if (!ov || ov->isDependentContext()) continue;
+            if (seen.insert(ov->getCanonicalDecl()).second) out.push_back(ov);
+            for (const CXXMethodDecl* candidate : rd->methods()) {
+                if (!candidate || candidate->isDependentContext()) continue;
+                for (const CXXMethodDecl* overridden : candidate->overridden_methods()) {
+                    if (overridden && overridden->getCanonicalDecl() == md->getCanonicalDecl() &&
+                        seen.insert(candidate->getCanonicalDecl()).second) {
+                        out.push_back(candidate);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
     bool scan_type_destructor(QualType ty,
                               unsigned depth,
                               SourceLocation rloc,
@@ -18675,6 +18760,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::SmallPtrSet<const CallExpr*, 8> chained_stream_ops;
             llvm::SmallPtrSet<const FieldDecl*, 8> active_default_inits;
             llvm::SmallPtrSet<const VarDecl*, 8> active_default_args;
+            const FunctionDecl* scanned_fn = nullptr;
             bool found_unsafe = false;
 
             BodyScanner(ConcurrencyGateVisitor& owner,
@@ -19285,6 +19371,150 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                 me->getSourceRange());
             }
 
+            // Dynamic type of `this` while scanning a constructor/destructor body or
+            // member initializer: virtual calls dispatch to the class under
+            // construction/destruction.
+            const CXXRecordDecl* this_dynamic_record() const {
+                if (isa_and_nonnull<CXXConstructorDecl, CXXDestructorDecl>(scanned_fn)) {
+                    return cast<CXXMethodDecl>(scanned_fn)->getParent();
+                }
+                return nullptr;
+            }
+
+            // Exact dynamic class of the object designated by `obj` (an object
+            // glvalue/prvalue, or a pointer to it) when it is statically known:
+            // by-value variables/parameters, by-value data members, prvalues, and
+            // `this` inside a constructor/destructor. Returns nullptr otherwise.
+            const CXXRecordDecl* known_dynamic_record(const Expr* obj,
+                                                      unsigned depth = 0) const {
+                const Expr* e = strip_wrappers(obj);
+                if (!e || depth > 4 || e->isTypeDependent()) return nullptr;
+                if (const auto* cast = dyn_cast<CastExpr>(e)) {
+                    if (const CXXRecordDecl* source =
+                            known_dynamic_record(cast->getSubExpr(), depth + 1)) {
+                        return source;
+                    }
+                }
+                if (e->getType()->isPointerType()) {
+                    if (isa<CXXThisExpr>(e)) return this_dynamic_record();
+                    if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                        uo && uo->getOpcode() == UO_AddrOf) {
+                        return known_dynamic_record(uo->getSubExpr(), depth + 1);
+                    }
+                    return nullptr;
+                }
+                if (const auto* uo = dyn_cast<UnaryOperator>(e);
+                    uo && uo->getOpcode() == UO_Deref) {
+                    if (isa_and_nonnull<CXXThisExpr>(strip_wrappers(uo->getSubExpr()))) {
+                        return this_dynamic_record();
+                    }
+                    return nullptr;
+                }
+                bool exact = e->isPRValue();
+                if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+                    const auto* vd = dyn_cast_or_null<VarDecl>(dre->getDecl());
+                    exact = vd && !vd->getType()->isReferenceType();
+                } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
+                    const ValueDecl* d = me->getMemberDecl();
+                    exact = (isa_and_nonnull<FieldDecl>(d) || isa_and_nonnull<VarDecl>(d)) &&
+                            !d->getType()->isReferenceType();
+                }
+                if (!exact) return nullptr;
+                return e->getType()->getAsCXXRecordDecl();
+            }
+
+            const CXXRecordDecl* receiver_conversion_record(const Expr* obj) const {
+                const Expr* e = strip_wrappers(obj);
+                return e ? e->getType()->getAsCXXRecordDecl() : nullptr;
+            }
+
+            // Return the exact final overrider only when the conversion from the
+            // known dynamic class to the receiver's static class has one base path.
+            // Ambiguous diamonds must use the conservative TU-wide scan.
+            const CXXMethodDecl* exact_virtual_target(const CXXMethodDecl* md,
+                                                      const Expr* obj,
+                                                      bool& unambiguous) const {
+                unambiguous = false;
+                const CXXRecordDecl* known = known_dynamic_record(obj);
+                const CXXRecordDecl* receiver = receiver_conversion_record(obj);
+                if (!md || !known || !receiver) return nullptr;
+                CXXBasePaths paths;
+                if (known != receiver &&
+                    (!known->isDerivedFrom(receiver, paths) ||
+                     paths.isAmbiguous(owner.context.getCanonicalTagType(receiver)))) {
+                    return nullptr;
+                }
+                unambiguous = true;
+                return md->getCorrespondingMethodInClass(known, /*MayBeBase=*/false);
+            }
+
+            // A virtual call (member call, member operator call, explicit virtual
+            // destructor call, or call through a pointer-to-member) executes the
+            // final overrider of the dynamic type, not necessarily the statically
+            // named method. Unless the call is devirtualized (qualified name,
+            // `final`, or a statically known dynamic type), scan every overrider
+            // defined in the TU for classes derived from the static receiver class.
+            // Overriders without a visible definition are handled exactly like any
+            // other opaque callee by `check_callee`/`scan_signal_callee`.
+            bool check_virtual_dispatch(const CXXMethodDecl* md,
+                                        const Expr* obj,
+                                        bool qualified,
+                                        const CXXRecordDecl* static_rd,
+                                        const CallExpr* fwd_call,
+                                        unsigned arg_offset,
+                                        SourceLocation call_loc,
+                                        SourceRange call_range,
+                                        bool& flagged_this_call) {
+                if (!md || !md->isVirtual() || qualified || md->isDependentContext()) return true;
+                if (md->hasAttr<FinalAttr>() ||
+                    (md->getParent() && md->getParent()->hasAttr<FinalAttr>())) {
+                    return true;
+                }
+                const CXXRecordDecl* known = known_dynamic_record(obj);
+                if (const auto* dtor = dyn_cast<CXXDestructorDecl>(md)) {
+                    llvm::SmallVector<const CXXRecordDecl*, 8> dyn_records;
+                    if (known) {
+                        dyn_records.push_back(known);
+                    } else {
+                        dyn_records = owner.signal_dynamic_records(
+                            static_rd ? static_rd : dtor->getParent());
+                    }
+                    const CXXRecordDecl* parent = dtor->getParent()->getCanonicalDecl();
+                    for (const CXXRecordDecl* rd : dyn_records) {
+                        if (!rd || rd->getCanonicalDecl() == parent) continue;
+                        bool unsafe = false;
+                        const bool cont = check_dtor_for_type(
+                            owner.context.getCanonicalTagType(rd), call_loc, call_range, &unsafe);
+                        if (unsafe) {
+                            flagged_this_call = true;
+                            return cont;
+                        }
+                    }
+                    return true;
+                }
+                llvm::SmallVector<const CXXMethodDecl*, 4> targets;
+                bool exact_path = false;
+                if (const CXXMethodDecl* exact = exact_virtual_target(md, obj, exact_path);
+                    exact_path) {
+                    if (exact && exact->getCanonicalDecl() != md->getCanonicalDecl()) {
+                        targets.push_back(exact);
+                    }
+                } else {
+                    targets = owner.signal_virtual_overriders(md, static_rd);
+                }
+                for (const CXXMethodDecl* tgt : targets) {
+                    bool flagged = false;
+                    const bool cont = check_callee(tgt, call_loc, call_range, flagged, fwd_call,
+                                                   arg_offset, tgt->getParent());
+                    if (flagged) {
+                        flagged_this_call = true;
+                        return cont;
+                    }
+                    if (!cont) return false;
+                }
+                return true;
+            }
+
             bool check_callee(const FunctionDecl* callee,
                               SourceLocation call_loc,
                               SourceRange call_range,
@@ -19456,8 +19686,24 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                  : md->getParent();
                         }
                         bool flagged = false;
-                        if (!check_callee(target, call_loc, call_range, flagged, fwd_call,
-                                          eff_arg_offset, target_recv_rd)) {
+                        bool exact_pmf_path = false;
+                        const CXXMethodDecl* exact_pmf_target =
+                            is_pmf && md->isVirtual()
+                                ? exact_virtual_target(md, pmf_recv_expr, exact_pmf_path)
+                                : nullptr;
+                        const bool exact_pmf = exact_pmf_path && exact_pmf_target &&
+                                               exact_pmf_target->getCanonicalDecl() !=
+                                                   md->getCanonicalDecl();
+                        if (!exact_pmf && !check_callee(target, call_loc, call_range, flagged,
+                                                        fwd_call, eff_arg_offset, target_recv_rd)) {
+                            return false;
+                        }
+                        // Calls through a pointer to a virtual member function always
+                        // dispatch virtually on the receiver.
+                        if (!flagged && is_pmf && md->isVirtual() &&
+                            !check_virtual_dispatch(md, pmf_recv_expr, /*qualified=*/false,
+                                                    target_recv_rd, fwd_call, eff_arg_offset,
+                                                    call_loc, call_range, flagged)) {
                             return false;
                         }
                         if (flagged) {
@@ -19572,8 +19818,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
 
                 bool flagged = false;
-                const bool cont = check_callee(callee, call_loc, call_range, flagged, call,
+                const auto* virtual_method = dyn_cast<CXXMethodDecl>(callee);
+                const Expr* virtual_receiver = nullptr;
+                bool virtual_qualified = false;
+                if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                    virtual_receiver = mce->getImplicitObjectArgument();
+                    if (const auto* me = dyn_cast_or_null<MemberExpr>(
+                            strip_wrappers(mce->getCallee()))) {
+                        virtual_qualified = me->hasQualifier();
+                    }
+                }
+                bool exact_virtual_path = false;
+                const CXXMethodDecl* exact_target =
+                    virtual_method && virtual_method->isVirtual() && !virtual_qualified
+                        ? exact_virtual_target(virtual_method, virtual_receiver,
+                                               exact_virtual_path)
+                        : nullptr;
+                const bool exact_virtual = exact_virtual_path && exact_target &&
+                                           exact_target->getCanonicalDecl() !=
+                                               virtual_method->getCanonicalDecl();
+                bool cont = exact_virtual
+                                ? true
+                                : check_callee(callee, call_loc, call_range, flagged, call,
                                                /*arg_offset=*/0, recv_rd);
+                if (cont && !flagged) {
+                    if (const auto* vmd = virtual_method; vmd && vmd->isVirtual()) {
+                        if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call)) {
+                            const auto* me =
+                                dyn_cast_or_null<MemberExpr>(strip_wrappers(mce->getCallee()));
+                            cont = check_virtual_dispatch(
+                                vmd, mce->getImplicitObjectArgument(), me && me->hasQualifier(),
+                                recv_rd, call, /*arg_offset=*/0, call_loc, call_range, flagged);
+                        } else if (isa<CXXOperatorCallExpr>(call) && call->getNumArgs() >= 1) {
+                            cont = check_virtual_dispatch(vmd, call->getArg(0), /*qualified=*/false,
+                                                          recv_rd, call, /*arg_offset=*/0, call_loc,
+                                                          call_range, flagged);
+                        }
+                    }
+                }
                 if (flagged && is_stream_shift_op_call(call)) {
                     mark_chained_stream_lhs(call);
                 }
@@ -19582,6 +19864,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         };
 
         BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets);
+        scanner.scanned_fn = def;
         if (ctor_def) {
             for (const CXXCtorInitializer* init : ctor_def->inits()) {
                 if (!init) continue;

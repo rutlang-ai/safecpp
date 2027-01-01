@@ -17771,6 +17771,107 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
     std::invoke(&forward, &std::puts);
 }
 '''),
+            'apply_temporary': (1, '''#include <tuple>
+void forward(int (*cb)(const char*)) { cb("apply"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::apply(&forward, std::tuple{&std::puts});
+}
+'''),
+            'apply_make_tuple': (1, '''#include <tuple>
+void forward(int (*cb)(const char*)) { cb("make"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::apply(&forward, std::make_tuple(&std::puts));
+}
+'''),
+            'apply_snapshot': (1, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("snapshot"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    const auto saved = std::make_tuple(cb);
+    cb = &safe_callback;
+    std::apply(&forward, saved);
+}
+'''),
+            'apply_snapshot_reverse': (0, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("snapshot"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    cb = &safe_callback;
+    const auto saved = std::make_tuple(cb);
+    cb = &std::puts;
+    std::apply(&forward, saved);
+}
+'''),
+            'apply_tie': (1, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("tie"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    const auto saved = std::tie(cb);
+    cb = &std::puts;
+    std::apply(&forward, saved);
+}
+'''),
+            'apply_empty_snapshot': (0, '''#include <tuple>
+using Callback = int (*)(const char*);
+void forward(Callback cb) { if (cb) cb("empty"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    Callback cb = nullptr;
+    const auto saved = std::make_tuple(cb);
+    cb = &std::puts;
+    std::apply(&forward, saved);
+}
+'''),
+            'apply_snapshot_copy_safe': (0, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("copy"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    const auto first = std::make_tuple(cb);
+    cb = &std::puts;
+    const auto second = first;
+    std::apply(&forward, second);
+}
+'''),
+            'apply_moved_snapshot': (1, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("moved"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    const auto saved = std::make_tuple(cb);
+    cb = &safe_callback;
+    std::apply(&forward, std::move(saved));
+}
+'''),
+            'apply_snapshot_copy_unsafe': (1, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("copy"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    const auto first = std::make_tuple(cb);
+    cb = &safe_callback;
+    const auto second = first;
+    std::apply(&forward, second);
+}
+'''),
+            'apply_safe': (0, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("safe"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::apply(&forward, std::tuple{&safe_callback});
+}
+'''),
+            'apply_multiple': (1, '''#include <tuple>
+int safe_callback(const char*) { return 0; }
+void forward(int (*first)(const char*), int (*second)(const char*)) {
+    second("multiple");
+}
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::apply(&forward, std::tuple{&safe_callback, &std::puts});
+}
+'''),
         }
         for name, (status, body) in cases.items():
             with self.subTest(case=name):

@@ -16078,6 +16078,7 @@ struct SignalResolvedTargets {
 
 struct SignalCallableState {
     llvm::DenseMap<const VarDecl*, SignalCallableValue> vars;
+    llvm::DenseMap<const VarDecl*, llvm::DenseMap<unsigned, SignalCallableValue>> tuple_vars;
     llvm::DenseMap<const VarDecl*, const VarDecl*> ref_aliases;
     llvm::DenseSet<const VarDecl*> escaped;
 
@@ -16091,6 +16092,12 @@ struct SignalCallableState {
                 changed = true;
             } else {
                 changed |= it->second.merge_from(kv.second);
+            }
+        }
+        for (const auto& kv : other.tuple_vars) {
+            for (const auto& elem : kv.second) {
+                if (elem.second.empty()) continue;
+                changed |= tuple_vars[kv.first][elem.first].merge_from(elem.second);
             }
         }
         for (const auto& kv : other.ref_aliases) {
@@ -16580,6 +16587,18 @@ using SignalCallableCallMap = llvm::DenseMap<const CallExpr*, SignalResolvedTarg
 using SignalCallableArgMap =
     llvm::DenseMap<const CallExpr*, llvm::DenseMap<unsigned, SignalCallableValue>>;
 
+const Expr* strip_signal_tuple_forward_expr(const Expr* e) {
+    e = strip_wrappers(e);
+    while (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
+        const FunctionDecl* fn = call->getDirectCallee();
+        if (!fn || !fn->getIdentifier() || !is_in_std_namespace(fn->getDeclContext()) ||
+            (fn->getName() != "move" && fn->getName() != "forward") ||
+            call->getNumArgs() != 1) break;
+        e = strip_wrappers(call->getArg(0));
+    }
+    return e;
+}
+
 bool is_std_wrapper_call_op(const FunctionDecl* fn) {
     const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
     return md && md->getOverloadedOperator() == OO_Call && md->getParent() &&
@@ -16618,6 +16637,53 @@ void record_signal_call_targets(const ASTContext& ctx,
             for (const FunctionDecl* fn : resolved.fns) materialized.add_fn(fn);
             for (const CXXRecordDecl* rd : resolved.records) materialized.add_record(rd);
             if (!materialized.empty()) (*out_args)[call][i].merge_from(materialized);
+        }
+        // `std::apply` forwards tuple elements to the target, but its library
+        // implementation hides those arguments behind forwarding references.
+        // Record the elements at this CFG point so the target scan can seed its
+        // callable parameters without inspecting the library body.
+        const FunctionDecl* direct = call->getDirectCallee();
+        if (direct && direct->getIdentifier() && direct->getName() == "apply" &&
+            is_in_std_namespace(direct->getDeclContext()) && call->getNumArgs() >= 2) {
+            const Expr* tuple = call->getArg(1);
+            const auto* rd = tuple ? tuple->getType()->getAsCXXRecordDecl() : nullptr;
+            unsigned arity = 0;
+            if (rd) (void)get_std_tuple_like_elem_type(rd, 0, &arity);
+            for (unsigned i = 0; i < arity; ++i) {
+                const Expr* elem = resolve_tuple_like_init_elem(tuple, i);
+                if (!elem) continue;
+                SignalCallableValue elem_val;
+                bool immutable_named = false;
+                if (state) {
+                    if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(
+                            strip_signal_tuple_forward_expr(tuple))) {
+                        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                            const bool immutable = vd->getType().isConstQualified();
+                            const QualType elem_ty = get_std_tuple_like_elem_type(rd, i);
+                            immutable_named = immutable && !elem_ty.isNull() &&
+                                              !elem_ty->isReferenceType();
+                            auto tuple_it = state->tuple_vars.find(vd->getCanonicalDecl());
+                            if (immutable && tuple_it != state->tuple_vars.end()) {
+                                auto elem_it = tuple_it->second.find(i);
+                                if (elem_it != tuple_it->second.end()) elem_val = elem_it->second;
+                            }
+                        }
+                    }
+                }
+                llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                if (elem_val.empty()) {
+                    eval_signal_callable_expr(ctx, elem, immutable_named ? nullptr : state,
+                                              immutable_named ? nullptr : tracked_locals, elem_val,
+                                              visited, 0, false);
+                }
+                SignalResolvedTargets elem_targets;
+                materialize_signal_callable_targets(elem_val, immutable_named ? nullptr : state,
+                                                    elem_targets);
+                SignalCallableValue materialized;
+                for (const FunctionDecl* fn : elem_targets.fns) materialized.add_fn(fn);
+                for (const CXXRecordDecl* rec : elem_targets.records) materialized.add_record(rec);
+                if (!materialized.empty()) (*out_args)[call][1 + i].merge_from(materialized);
+            }
         }
     }
     const FunctionDecl* callee = call->getDirectCallee();
@@ -16726,6 +16792,53 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
                                      unevaluated_stmts, false);
             }
             const VarDecl* canon = vd->getCanonicalDecl();
+            if (init) {
+                if (vd->getType().isConstQualified()) {
+                    const auto* tuple_rd = vd->getType()->getAsCXXRecordDecl();
+                    if (tuple_rd) {
+                        unsigned arity = 0;
+                        (void)get_std_tuple_like_elem_type(tuple_rd, 0, &arity);
+                        const Expr* source_expr = strip_wrappers(init);
+                        if (const auto* ctor = dyn_cast_or_null<CXXConstructExpr>(source_expr);
+                            ctor && ctor->getConstructor() &&
+                            ctor->getConstructor()->isCopyOrMoveConstructor() &&
+                            ctor->getNumArgs() == 1) {
+                            source_expr = strip_wrappers(ctor->getArg(0));
+                        }
+                        source_expr = strip_signal_tuple_forward_expr(source_expr);
+                        const VarDecl* source_vd = nullptr;
+                        if (const auto* source_ref = dyn_cast_or_null<DeclRefExpr>(source_expr))
+                            source_vd = dyn_cast<VarDecl>(source_ref->getDecl());
+                        auto source_tuple = source_vd
+                                                ? state.tuple_vars.find(source_vd->getCanonicalDecl())
+                                                : state.tuple_vars.end();
+                        llvm::DenseMap<unsigned, SignalCallableValue> copied_tuple;
+                        const bool has_source = source_vd != nullptr;
+                        if (source_tuple != state.tuple_vars.end()) copied_tuple = source_tuple->second;
+                        state.tuple_vars.erase(canon);
+                        if (has_source) {
+                            state.tuple_vars[canon] = std::move(copied_tuple);
+                        } else {
+                            for (unsigned i = 0; i < arity; ++i) {
+                                const Expr* elem = resolve_tuple_like_init_elem(init, i);
+                                QualType elem_ty = get_std_tuple_like_elem_type(tuple_rd, i);
+                                if (elem_ty.isNull() || elem_ty->isReferenceType()) continue;
+                                SignalCallableValue elem_val;
+                                llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                                eval_signal_callable_expr(ctx, elem, &state, &tracked_locals,
+                                                          elem_val, visited, 0, false);
+                                SignalResolvedTargets elem_targets;
+                                materialize_signal_callable_targets(elem_val, &state,
+                                                                    elem_targets);
+                                for (const FunctionDecl* fn : elem_targets.fns)
+                                    state.tuple_vars[canon][i].add_fn(fn);
+                                for (const CXXRecordDecl* rd : elem_targets.records)
+                                    state.tuple_vars[canon][i].add_record(rd);
+                            }
+                        }
+                    }
+                }
+            }
             if (!tracked_locals.count(canon)) continue;
             if (vd->getType()->isReferenceType()) {
                 if (init) {
@@ -16909,7 +17022,9 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
             }
             if (name == "ref" || name == "cref" || name == "move" || name == "forward" ||
                 name == "as_const" || name == "bind" || name == "bind_front" ||
-                name == "bind_back" || name == "mem_fn" || name == "not_fn") {
+                name == "bind_back" || name == "mem_fn" || name == "not_fn" ||
+                name == "make_tuple" || name == "make_pair" || name == "tie" ||
+                name == "forward_as_tuple") {
                 return;
             }
             if ((name == "invoke" || name == "invoke_r" || name == "apply") &&
@@ -19687,10 +19802,22 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         auto arg_it = call_args.find(call);
                         const unsigned callee_arg_offset =
                             arg_offset ? arg_offset : call_expr_param_arg_offset(call, callee);
-                        const unsigned available_args =
+                        unsigned available_args =
                             callee_arg_offset <= call->getNumArgs()
                                 ? call->getNumArgs() - callee_arg_offset
                                 : 0;
+                        if (call && arg_offset > 0 && call->getNumArgs() >= 2 &&
+                            call->getDirectCallee() &&
+                            call->getDirectCallee()->getIdentifier() &&
+                            call->getDirectCallee()->getName() == "apply") {
+                            unsigned tuple_arity = 0;
+                            if (const auto* tuple_rd =
+                                    call->getArg(1)->getType()->getAsCXXRecordDecl()) {
+                                (void)get_std_tuple_like_elem_type(tuple_rd, 0, &tuple_arity);
+                            }
+                            const unsigned tuple_skip = arg_offset - 1;
+                            available_args = tuple_arity > tuple_skip ? tuple_arity - tuple_skip : 0;
+                        }
                         const unsigned bound_params =
                             callee_def ? std::min(callee_def->getNumParams(), available_args) : 0;
                         for (unsigned pidx = 0; pidx < bound_params; ++pidx) {
@@ -19707,6 +19834,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 if (value_it != arg_it->second.end()) value = value_it->second;
                             }
                             if (value.empty()) {
+                                if (call && arg_offset > 0 && call->getNumArgs() >= 2 &&
+                                    call->getDirectCallee() &&
+                                    call->getDirectCallee()->getIdentifier() &&
+                                    call->getDirectCallee()->getName() == "apply") {
+                                    const unsigned tuple_idx = i - 1;
+                                    const Expr* elem = resolve_tuple_like_init_elem(
+                                        call->getArg(1), tuple_idx);
+                                    llvm::SmallPtrSet<const VarDecl*, 8> elem_visited;
+                                    eval_signal_callable_expr(owner.context, elem, nullptr, nullptr,
+                                                              value, elem_visited, 0, false);
+                                }
+                            }
+                            if (value.empty() &&
+                                !(call && arg_offset > 0 && call->getNumArgs() >= 2 &&
+                                  call->getDirectCallee() &&
+                                  call->getDirectCallee()->getIdentifier() &&
+                                  call->getDirectCallee()->getName() == "apply")) {
                                 llvm::SmallPtrSet<const VarDecl*, 8> visited;
                                 eval_signal_callable_expr(owner.context, call->getArg(i), nullptr,
                                                           nullptr, value, visited, 0, false);
@@ -19899,9 +20043,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     is_in_std_namespace(callee->getDeclContext()) && call->getNumArgs() >= 2) {
                     const SignalResolvedTargets resolved = resolve_for_call(call->getArg(0));
                     bool any_flagged = false;
-                    if (!check_resolved_targets(resolved, /*fwd_call=*/nullptr,
-                                                /*fwd_arg_offset=*/0, /*pmf_arg_offset=*/0,
-                                                call->getArg(0), /*pmf_recv_expr=*/nullptr,
+                    if (!check_resolved_targets(resolved, call, /*fwd_arg_offset=*/1,
+                                                /*pmf_arg_offset=*/2, call->getArg(0),
+                                                resolve_tuple_like_init_elem(call->getArg(1), 0),
                                                 any_flagged)) {
                         return false;
                     }

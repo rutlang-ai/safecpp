@@ -16577,6 +16577,8 @@ void materialize_signal_callable_targets(const SignalCallableValue& val,
 }
 
 using SignalCallableCallMap = llvm::DenseMap<const CallExpr*, SignalResolvedTargets>;
+using SignalCallableArgMap =
+    llvm::DenseMap<const CallExpr*, llvm::DenseMap<unsigned, SignalCallableValue>>;
 
 bool is_std_wrapper_call_op(const FunctionDecl* fn) {
     const auto* md = dyn_cast_or_null<CXXMethodDecl>(fn);
@@ -16599,8 +16601,25 @@ void record_signal_call_targets(const ASTContext& ctx,
                                 const CallExpr* call,
                                 const SignalCallableState* state,
                                 const llvm::DenseSet<const VarDecl*>* tracked_locals,
-                                SignalCallableCallMap& out_map) {
+                                SignalCallableCallMap& out_map,
+                                SignalCallableArgMap* out_args = nullptr) {
     if (!call) return;
+    if (out_args) {
+        // Capture the callable arguments at this CFG point, before any call
+        // side effects invalidate or overwrite their source locals.
+        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+            SignalCallableValue arg_val;
+            llvm::SmallPtrSet<const VarDecl*, 8> visited;
+            eval_signal_callable_expr(ctx, call->getArg(i), state, tracked_locals, arg_val,
+                                      visited, /*depth=*/0, /*as_ref_target=*/false);
+            SignalResolvedTargets resolved;
+            materialize_signal_callable_targets(arg_val, state, resolved);
+            SignalCallableValue materialized;
+            for (const FunctionDecl* fn : resolved.fns) materialized.add_fn(fn);
+            for (const CXXRecordDecl* rd : resolved.records) materialized.add_record(rd);
+            if (!materialized.empty()) (*out_args)[call][i].merge_from(materialized);
+        }
+    }
     const FunctionDecl* callee = call->getDirectCallee();
     const Expr* target_expr = nullptr;
     bool is_std_invoke_like = false;
@@ -16682,6 +16701,7 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
                           SignalCallableState& state,
                           const llvm::DenseSet<const VarDecl*>& tracked_locals,
                           SignalCallableCallMap* collect_calls,
+                          SignalCallableArgMap* collect_args,
                           const llvm::DenseSet<const Stmt*>& cfg_stmts,
                           const llvm::DenseSet<const Stmt*>& unevaluated_stmts,
                           bool is_top_level) {
@@ -16690,7 +16710,7 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
 
     if (const auto* le = dyn_cast<LambdaExpr>(s)) {
         for (const Expr* init : le->capture_inits()) {
-            eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
         }
         return;
@@ -16702,7 +16722,7 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
             if (!vd) continue;
             const Expr* init = vd->getInit();
             if (init) {
-                eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, cfg_stmts,
+                eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                      unevaluated_stmts, false);
             }
             const VarDecl* canon = vd->getCanonicalDecl();
@@ -16746,14 +16766,14 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
     if (const auto* me = dyn_cast<MemberExpr>(s); me && me->isArrow()) {
         if (const auto* uo = dyn_cast_or_null<UnaryOperator>(strip_wrappers(me->getBase()));
             uo && uo->getOpcode() == UO_AddrOf) {
-            eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls,
+            eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls, collect_args,
                                  cfg_stmts, unevaluated_stmts, false);
             return;
         }
     }
 
     if (const auto* uo = dyn_cast<UnaryOperator>(s)) {
-        eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls, cfg_stmts,
+        eval_signal_cfg_stmt(ctx, uo->getSubExpr(), state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                              unevaluated_stmts, false);
         if (uo->getOpcode() == UO_AddrOf) {
             if (const VarDecl* target_vd =
@@ -16817,20 +16837,20 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
         is_within_std_namespace(assign.lhs_record->getDeclContext())) {
         if (assign.is_invoke) {
             eval_signal_cfg_stmt(ctx, assign.call->getCallee(), state, tracked_locals,
-                                 collect_calls, cfg_stmts, unevaluated_stmts, false);
+                                 collect_calls, collect_args, cfg_stmts, unevaluated_stmts, false);
             for (const Expr* a : assign.call->arguments()) {
-                eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+                eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                      unevaluated_stmts, false);
             }
         } else if (isa<CXXMemberCallExpr>(assign.call)) {
-            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
-            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
         } else {
-            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, assign.rhs, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
-            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, assign.lhs, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
         }
         apply_assignment(assign.lhs, assign.rhs);
@@ -16838,24 +16858,25 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
     }
 
     if (const auto* bo = dyn_cast<BinaryOperator>(s); bo && bo->getOpcode() == BO_Assign) {
-        eval_signal_cfg_stmt(ctx, bo->getRHS(), state, tracked_locals, collect_calls, cfg_stmts,
+        eval_signal_cfg_stmt(ctx, bo->getRHS(), state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                              unevaluated_stmts, false);
-        eval_signal_cfg_stmt(ctx, bo->getLHS(), state, tracked_locals, collect_calls, cfg_stmts,
+        eval_signal_cfg_stmt(ctx, bo->getLHS(), state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                              unevaluated_stmts, false);
         apply_assignment(bo->getLHS(), bo->getRHS());
         return;
     }
 
     if (const auto* call = dyn_cast<CallExpr>(s)) {
-        eval_signal_cfg_stmt(ctx, call->getCallee(), state, tracked_locals, collect_calls,
+        eval_signal_cfg_stmt(ctx, call->getCallee(), state, tracked_locals, collect_calls, collect_args,
                              cfg_stmts, unevaluated_stmts, false);
         for (const Expr* a : call->arguments()) {
-            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
         }
 
         if (collect_calls) {
-            record_signal_call_targets(ctx, call, &state, &tracked_locals, *collect_calls);
+            record_signal_call_targets(ctx, call, &state, &tracked_locals, *collect_calls,
+                                       collect_args);
         }
 
         const FunctionDecl* callee = call->getDirectCallee();
@@ -16955,7 +16976,8 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
 
     if (const auto* ctor = dyn_cast<CXXConstructExpr>(s)) {
         for (const Expr* a : ctor->arguments()) {
-            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, a, state, tracked_locals, collect_calls, collect_args,
+                                 cfg_stmts,
                                  unevaluated_stmts, false);
         }
         const CXXConstructorDecl* cd = ctor->getConstructor();
@@ -16973,7 +16995,7 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
 
     for (const Stmt* child : s->children()) {
         if (child) {
-            eval_signal_cfg_stmt(ctx, child, state, tracked_locals, collect_calls, cfg_stmts,
+            eval_signal_cfg_stmt(ctx, child, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
         }
     }
@@ -16981,7 +17003,9 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
 
 void analyze_signal_callable_bindings(ASTContext& ctx,
                                       const FunctionDecl* def,
-                                      SignalCallableCallMap& out_call_targets) {
+                                      SignalCallableCallMap& out_call_targets,
+                                      SignalCallableArgMap* out_call_args = nullptr,
+                                      const SignalCallableState* initial_state = nullptr) {
     if (!def || !def->hasBody() || def->isDependentContext()) return;
     Stmt* body = def->getBody();
 
@@ -17004,6 +17028,12 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
     llvm::DenseSet<const VarDecl*> tracked_locals;
     LocalVarCollector collector(tracked_locals);
     collector.TraverseStmt(body);
+    for (const ParmVarDecl* parm : def->parameters()) {
+        if (parm && (parm->getType()->isFunctionPointerType() ||
+                     parm->getType()->isMemberFunctionPointerType())) {
+            tracked_locals.insert(parm->getCanonicalDecl());
+        }
+    }
     if (tracked_locals.empty()) return;
 
     CFG::BuildOptions opts;
@@ -17058,6 +17088,7 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
     std::deque<const CFGBlock*> worklist;
 
     const CFGBlock* entry = &cfg->getEntry();
+    if (initial_state) in_states[entry->getBlockID()] = *initial_state;
     visited_block.set(entry->getBlockID());
     in_worklist.set(entry->getBlockID());
     worklist.push_back(entry);
@@ -17072,7 +17103,8 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
         for (const CFGElement& elem : *b) {
             if (const auto cs = elem.getAs<CFGStmt>()) {
                 eval_signal_cfg_stmt(ctx, cs->getStmt(), cur, tracked_locals,
-                                     /*collect_calls=*/nullptr, cfg_stmts, unevaluated_stmts,
+                                     /*collect_calls=*/nullptr, /*collect_args=*/nullptr,
+                                     cfg_stmts, unevaluated_stmts,
                                      /*is_top_level=*/true);
             }
         }
@@ -17114,7 +17146,8 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
         for (const CFGElement& elem : *b) {
             if (const auto cs = elem.getAs<CFGStmt>()) {
                 eval_signal_cfg_stmt(ctx, cs->getStmt(), cur, tracked_locals, &out_call_targets,
-                                     cfg_stmts, unevaluated_stmts, /*is_top_level=*/true);
+                                     out_call_args, cfg_stmts, unevaluated_stmts,
+                                     /*is_top_level=*/true);
             }
         }
     }
@@ -18758,7 +18791,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             unsigned depth,
                             SourceLocation root_loc,
                             SourceRange root_range,
-                            llvm::SmallPtrSetImpl<const FunctionDecl*>& active) {
+                            llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                            const SignalCallableState* initial_state = nullptr) {
         if (!fn || depth > 4 || fn->isConsteval()) return false;
         const FunctionDecl* def = fn->getDefinition();
         if (!def) return false;
@@ -18768,8 +18802,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!active.insert(def).second) return false;
 
         SignalCallableCallMap call_targets;
+        SignalCallableArgMap call_args;
         if (def->hasBody() && !def->isDependentContext()) {
-            analyze_signal_callable_bindings(context, def, call_targets);
+            analyze_signal_callable_bindings(context, def, call_targets, &call_args, initial_state);
         }
 
         struct BodyScanner : public RecursiveASTVisitor<BodyScanner> {
@@ -18780,6 +18815,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             SourceRange root_range;
             llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
             const SignalCallableCallMap& call_targets;
+            const SignalCallableArgMap& call_args;
             llvm::SmallPtrSet<const Expr*, 8> handled_temps;
             llvm::SmallPtrSet<const CXXConstructExpr*, 8> handled_ctors;
             llvm::SmallPtrSet<const CallExpr*, 8> chained_stream_ops;
@@ -18793,14 +18829,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         SourceLocation root_loc,
                         SourceRange root_range,
                         llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
-                        const SignalCallableCallMap& call_targets)
+                        const SignalCallableCallMap& call_targets,
+                        const SignalCallableArgMap& call_args)
                 : owner(owner),
                   depth(depth),
                   use_root_loc(depth > 0),
                   root_loc(root_loc),
                   root_range(root_range),
                   active(active),
-                  call_targets(call_targets) {}
+                  call_targets(call_targets),
+                  call_args(call_args) {}
 
             // Scan lambda capture initializers (which execute immediately when the
             // closure is constructed), while skipping the uninvoked lambda body and
@@ -19642,7 +19680,44 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (depth < 4) {
                     const SourceLocation rloc = use_root_loc ? root_loc : call_loc;
                     const SourceRange rrange = use_root_loc ? root_range : call_range;
-                    if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active)) {
+                    SignalCallableState forwarded;
+                    if (call) {
+                        const FunctionDecl* callee_def = callee->getDefinition();
+                        if (!callee_def) callee_def = callee;
+                        auto arg_it = call_args.find(call);
+                        const unsigned callee_arg_offset =
+                            arg_offset ? arg_offset : call_expr_param_arg_offset(call, callee);
+                        const unsigned available_args =
+                            callee_arg_offset <= call->getNumArgs()
+                                ? call->getNumArgs() - callee_arg_offset
+                                : 0;
+                        const unsigned bound_params =
+                            callee_def ? std::min(callee_def->getNumParams(), available_args) : 0;
+                        for (unsigned pidx = 0; pidx < bound_params; ++pidx) {
+                            const unsigned i = callee_arg_offset + pidx;
+                            const ParmVarDecl* parm = callee_def->getParamDecl(pidx);
+                            if (!parm ||
+                                (!parm->getType()->isFunctionPointerType() &&
+                                 !parm->getType()->isMemberFunctionPointerType())) {
+                                continue;
+                            }
+                            SignalCallableValue value;
+                            if (arg_it != call_args.end()) {
+                                auto value_it = arg_it->second.find(i);
+                                if (value_it != arg_it->second.end()) value = value_it->second;
+                            }
+                            if (value.empty()) {
+                                llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                                eval_signal_callable_expr(owner.context, call->getArg(i), nullptr,
+                                                          nullptr, value, visited, 0, false);
+                            }
+                            if (!value.empty()) {
+                                forwarded.vars[parm->getCanonicalDecl()] = value;
+                            }
+                        }
+                    }
+                    if (owner.scan_signal_callee(callee, depth + 1, rloc, rrange, active,
+                                                 &forwarded)) {
                         found_unsafe = true;
                         flagged_this_call = true;
                         if (use_root_loc) return false;
@@ -19912,7 +19987,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         };
 
-        BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets);
+        BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets, call_args);
         scanner.scanned_fn = def;
         if (ctor_def) {
             for (const CXXCtorInitializer* init : ctor_def->inits()) {

@@ -17735,6 +17735,51 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { receiver.run(); }
         result = self.run_cli(1, '--checks', 'concurrency', src)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_signal_forwarded_callback_arguments(self):
+        cases = {
+            'direct_unsafe': (1, '''void forward(int (*cb)(const char*)) { cb("unsafe"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { forward(&std::puts); }
+'''),
+            'safe': (0, '''int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("safe"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { forward(&safe_callback); }
+'''),
+            'unused': (0, '''void ignore(int (*cb)(const char*)) { (void)cb; }
+SAFECPP_SIGNAL_HANDLER void handler(int) { ignore(&std::puts); }
+'''),
+            'local_alias': (1, '''void forward(int (*cb)(const char*)) { cb("alias"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    forward(cb);
+}
+'''),
+            'overwrite': (0, '''int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("overwritten"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    cb = &safe_callback;
+    forward(cb);
+}
+'''),
+            'two_hops': (1, '''void forward1(int (*cb)(const char*)) { cb("unsafe"); }
+void forward2(int (*cb)(const char*)) { forward1(cb); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { forward2(&std::puts); }
+'''),
+            'std_invoke': (1, '''#include <functional>
+void forward(int (*cb)(const char*)) { cb("invoke"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::invoke(&forward, &std::puts);
+}
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'signal_forwarded_{name}.cc'
+                src.write_text('#include <cstdio>\n#include "safecpp/concurrency.h"\n' + body)
+                result = self.run_cli(status, '--checks', 'concurrency', src)
+                if status:
+                    self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
     def test_concurrency_async_wait_preserves_nontrivial_dtor_borrow(self):
         src = self.root / 'async_wait_dtor_borrow.cc'
         src.write_text('''#include <future>

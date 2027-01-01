@@ -18189,6 +18189,47 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; auto set = [&cb] {
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_signal_invoke_lambda_callback_arguments(self):
+        cases = {
+            'immediate': (1, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::invoke([cb = &std::puts] { cb("invoke"); });
+}
+'''),
+            'named': (1, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto f = [cb = &std::puts] { cb("invoke"); };
+    std::invoke(f);
+}
+'''),
+            'reference': (1, '''using P = int (*)(const char*);
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    P cb = &std::puts;
+    auto f = [&cb] { cb("invoke"); };
+    std::invoke(f);
+}
+'''),
+            'safe': (0, '''int safe(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::invoke([cb = &safe] { cb("invoke"); });
+}
+'''),
+            'invoke_r': (1, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::invoke_r<int>([cb = &std::puts] { return cb("invoke"); });
+}
+'''),
+            'apply': (1, '''#include <tuple>
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::apply([cb = &std::puts] { cb("apply"); }, std::tuple<>{});
+}
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'signal_invoke_lambda_{name}.cc'
+                src.write_text('#include <cstdio>\n#include <functional>\n#include "safecpp/concurrency.h"\n' + body)
+                result = self.run_cli(status, '--std', 'c++23', '--checks', 'concurrency', src)
+                if status:
+                    self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
     def test_concurrency_signal_constructor_callback_arguments(self):
         cases = {
             'unsafe': (1, '''struct Run { Run(int (*cb)(const char*)) { cb("ctor"); } };

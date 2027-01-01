@@ -16705,8 +16705,11 @@ const Expr* get_std_wrapper_call_receiver(const CallExpr* call) {
     return nullptr;
 }
 
-const LambdaExpr* get_signal_lambda_receiver(const CallExpr* call, bool follow_named_init = true) {
-    const Expr* receiver = strip_wrappers(get_std_wrapper_call_receiver(call));
+const LambdaExpr* get_signal_lambda_receiver(const CallExpr* call,
+                                             bool follow_named_init = true,
+                                             const Expr* explicit_receiver = nullptr) {
+    const Expr* receiver = strip_wrappers(explicit_receiver ? explicit_receiver
+                                                            : get_std_wrapper_call_receiver(call));
     if (follow_named_init) {
         if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(receiver)) {
             if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl()))
@@ -16714,6 +16717,20 @@ const LambdaExpr* get_signal_lambda_receiver(const CallExpr* call, bool follow_n
         }
     }
     return dyn_cast_or_null<LambdaExpr>(strip_wrappers(receiver));
+}
+
+unsigned signal_lambda_capture_slot_base(const CallExpr* call) {
+    if (!call) return 0;
+    unsigned base = call->getNumArgs();
+    const FunctionDecl* callee = call->getDirectCallee();
+    if (callee && callee->getIdentifier() && is_in_std_namespace(callee->getDeclContext()) &&
+        callee->getName() == "apply" && call->getNumArgs() >= 2) {
+        unsigned arity = 0;
+        if (const auto* rd = call->getArg(1)->getType()->getAsCXXRecordDecl())
+            (void)get_std_tuple_like_elem_type(rd, 0, &arity);
+        base += arity;
+    }
+    return base;
 }
 
 void record_signal_call_targets(const ASTContext& ctx,
@@ -17151,9 +17168,19 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
             record_signal_call_targets(ctx, call, &state, &tracked_locals, *collect_calls,
                                        collect_args);
         }
-        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
-            md && md->getParent()->isLambda()) {
-            if (const auto* le = get_signal_lambda_receiver(call)) {
+        const FunctionDecl* direct_callee = call->getDirectCallee();
+        const bool invoke_like =
+            direct_callee && direct_callee->getIdentifier() &&
+            is_in_std_namespace(direct_callee->getDeclContext()) &&
+            (direct_callee->getName() == "invoke" || direct_callee->getName() == "invoke_r" ||
+             direct_callee->getName() == "apply") &&
+            call->getNumArgs() >= 1;
+        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(direct_callee);
+            (md && md->getParent()->isLambda()) || invoke_like) {
+            const Expr* lambda_input =
+                invoke_like ? call->getArg(0) : get_std_wrapper_call_receiver(call);
+            if (const auto* le = get_signal_lambda_receiver(call, true, lambda_input)) {
+                const unsigned capture_slot_base = signal_lambda_capture_slot_base(call);
                 auto cap_it = le->capture_begin();
                 unsigned cap_index = 0;
                 llvm::DenseMap<const VarDecl*, const VarDecl*> byref_sources;
@@ -17173,7 +17200,7 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
                                 byref_sources[captured->getCanonicalDecl()] = source;
                             auto it = state.vars.find(source);
                             if (collect_args && it != state.vars.end())
-                                (*collect_args)[call][call->getNumArgs() + cap_index].merge_from(
+                                (*collect_args)[call][capture_slot_base + cap_index].merge_from(
                                     it->second);
                         }
                     }
@@ -20176,9 +20203,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (call) {
                         const auto* md = dyn_cast<CXXMethodDecl>(callee);
                         if (md && md->getParent() && md->getParent()->isLambda()) {
-                            if (const auto* le = get_signal_lambda_receiver(call, md->isConst());
+                            const Expr* lambda_input = get_std_wrapper_call_receiver(call);
+                            if (!lambda_input && call->getDirectCallee() &&
+                                call->getDirectCallee()->getIdentifier() &&
+                                is_in_std_namespace(call->getDirectCallee()->getDeclContext()) &&
+                                (call->getDirectCallee()->getName() == "invoke" ||
+                                 call->getDirectCallee()->getName() == "invoke_r" ||
+                                 call->getDirectCallee()->getName() == "apply") &&
+                                call->getNumArgs() >= 1)
+                                lambda_input = call->getArg(0);
+                            if (const auto* le =
+                                    get_signal_lambda_receiver(call, md->isConst(), lambda_input);
                                 le && le->getLambdaClass()->getCanonicalDecl() ==
                                           md->getParent()->getCanonicalDecl()) {
+                                const unsigned capture_slot_base =
+                                    signal_lambda_capture_slot_base(call);
                                 auto cap_it = le->capture_begin();
                                 unsigned cap_index = 0;
                                 for (const Expr* init : le->capture_inits()) {
@@ -20201,7 +20240,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                         auto invocation_it = call_args.find(call);
                                         if (invocation_it != call_args.end()) {
                                             auto ref_it = invocation_it->second.find(
-                                                call->getNumArgs() + this_cap_index);
+                                                capture_slot_base + this_cap_index);
                                             if (ref_it != invocation_it->second.end())
                                                 value = ref_it->second;
                                         }

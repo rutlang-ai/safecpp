@@ -18469,6 +18469,53 @@ void launch() {
 ''')
         self.run_cli(0, '--checks', 'concurrency', conditional)
 
+    def test_concurrency_async_get_exception_state_propagation(self):
+        cases = {
+            'unsafe': (1, '''
+#include <future>
+std::future<void> bad_get(std::future<void> f) {
+    int local = 0;
+    try {
+        f.get();
+    } catch (...) {
+        return std::async(std::launch::async, [&local] { ++local; });
+    }
+    return {};
+}
+'''),
+            'safe': (0, '''
+#include <future>
+std::future<void> safe_get(std::future<void> f) {
+    try {
+        f.get();
+    } catch (...) {
+        return std::async(std::launch::async, [] {});
+    }
+    return {};
+}
+'''),
+            'consumed': (0, '''
+#include <future>
+std::future<void> consumed() {
+    int local = 0;
+    auto x = std::async(std::launch::async, [&local] { ++local; });
+    try {
+        x.get();
+    } catch (...) {
+        return x;
+    }
+    return {};
+}
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'async_get_exception_{name}.cc'
+                src.write_text(body)
+                result = self.run_cli(status, '--std', 'c++23', '--checks', 'concurrency', src)
+                if status:
+                    self.assertIn('stack address or local reference passed across thread boundary', result)
+
     def test_concurrency_async_wait_preserves_nontrivial_dtor_borrow(self):
         src = self.root / 'async_wait_dtor_borrow.cc'
         src.write_text('''#include <future>

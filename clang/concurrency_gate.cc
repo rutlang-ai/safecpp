@@ -29967,7 +29967,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     // Check (a.2b) implementation: CFG escape & lifetime analysis for std::async
     // -----------------------------------------------------------------------
 
-    bool is_direct_future_wait_or_get_stmt(const Stmt* s) const {
+    bool is_direct_future_wait_or_get_stmt(const Stmt* s, bool get_only = false) const {
         if (!s) return false;
         const Expr* e = dyn_cast<Expr>(s);
         if (!e) return false;
@@ -29976,7 +29976,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             const CXXMethodDecl* md = resolve_definite_member_call_method(context, mce);
             if (md && md->getIdentifier() && is_std_future_record(md->getParent())) {
                 const llvm::StringRef name = md->getName();
-                return name == "get" || name == "wait";
+                return name == "get" || (!get_only && name == "wait");
             }
         }
         if (const auto* call = dyn_cast_or_null<CallExpr>(e)) {
@@ -29992,7 +29992,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             return false;
                         }
                         const llvm::StringRef mname = md->getName();
-                        if (mname != "get" && mname != "wait") return false;
+                        if (mname != "get" && (get_only || mname != "wait")) return false;
                     }
                     return true;
                 }
@@ -31728,12 +31728,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (exceptions_enabled && !try_stmt_to_block.empty()) {
                     if (const auto cs = elem.getAs<CFGStmt>()) {
                         const Stmt* st = cs->getStmt();
+                        const bool direct_get = is_direct_future_wait_or_get_stmt(
+                            st, /*get_only=*/true);
                         if (st && !unevaluated_stmts.count(st) &&
-                            !is_direct_future_wait_or_get_stmt(st) &&
-                            stmt_may_throw(st, cfg_stmts)) {
+                            (!is_direct_future_wait_or_get_stmt(st) || direct_get) &&
+                            (direct_get || stmt_may_throw(st, cfg_stmts))) {
                             if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(st)) {
                                 if (const CFGBlock* tb = try_stmt_to_block.lookup(ts)) {
                                     AsyncCfgState eh_state = cur;
+                                    if (direct_get)
+                                        eval_async_cfg_elem(elem, eh_state, /*collect=*/false,
+                                                            cfg_stmts, unevaluated_stmts,
+                                                            seen_async_calls);
                                     unwind_async_state_for_eh(eh_state, ts);
                                     enqueue_state(tb, eh_state);
                                 }
@@ -31746,12 +31752,18 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (const Stmt* tc = b->getTerminatorCondition()) {
                 if (!cfg_stmts.count(tc)) {
+                    const bool direct_get = is_direct_future_wait_or_get_stmt(
+                        tc, /*get_only=*/true);
                     if (exceptions_enabled && !try_stmt_to_block.empty() &&
-                        !unevaluated_stmts.count(tc) && !is_direct_future_wait_or_get_stmt(tc) &&
-                        stmt_may_throw(tc, cfg_stmts)) {
+                        !unevaluated_stmts.count(tc) &&
+                        (!is_direct_future_wait_or_get_stmt(tc) || direct_get) &&
+                        (direct_get || stmt_may_throw(tc, cfg_stmts))) {
                         if (const CXXTryStmt* ts = stmt_enclosing_try.lookup(tc)) {
                             if (const CFGBlock* tb = try_stmt_to_block.lookup(ts)) {
                                 AsyncCfgState eh_state = cur;
+                                if (direct_get)
+                                    eval_async_stmt(tc, eh_state, /*collect=*/false, cfg_stmts,
+                                                    unevaluated_stmts, true, seen_async_calls);
                                 unwind_async_state_for_eh(eh_state, ts);
                                 enqueue_state(tb, eh_state);
                             }

@@ -25954,17 +25954,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
-    static CustomUnlockerDtorInfo analyze_custom_unlocker_dtor(const CXXDestructorDecl* dtor) {
+    CustomUnlockerDtorInfo analyze_custom_unlocker_dtor(const CXXDestructorDecl* dtor) {
         CustomUnlockerDtorInfo info;
         if (!dtor || dtor->isTrivial()) return info;
         const FunctionDecl* def = nullptr;
         if (!dtor->hasBody(def) || !def || !def->getBody()) return info;
         const auto* cs = dyn_cast<CompoundStmt>(def->getBody());
         if (!cs) return info;
+        llvm::DenseSet<const Stmt*> empty_cfg_stmts;
         for (const Stmt* st : cs->body()) {
             if (!st) continue;
             if (match_unlocker_call_stmt(st, info)) return info;
             if (const auto* ifs = dyn_cast<IfStmt>(st); ifs && !ifs->getElse()) {
+                if (context.getLangOpts().CXXExceptions && ifs->getInit() &&
+                    stmt_may_throw(ifs->getInit(), empty_cfg_stmts))
+                    return CustomUnlockerDtorInfo{};
                 const Stmt* then_st = ifs->getThen();
                 if (const auto* tcs = dyn_cast_or_null<CompoundStmt>(then_st);
                     tcs && tcs->size() == 1) {
@@ -25977,6 +25981,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return CustomUnlockerDtorInfo{};
             }
+            if (context.getLangOpts().CXXExceptions && stmt_may_throw(st, empty_cfg_stmts))
+                return CustomUnlockerDtorInfo{};
             if (isa<ReturnStmt>(st) || isa<IfStmt>(st) || isa<SwitchStmt>(st) ||
                 isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st) ||
                 isa<GotoStmt>(st) || isa<CXXThrowExpr>(st) || isa<CXXTryStmt>(st)) {

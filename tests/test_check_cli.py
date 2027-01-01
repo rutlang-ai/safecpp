@@ -4662,6 +4662,39 @@ void test_r62_real_bad_all(
             self.assertIn('concurrency=12', out_bad_libcxx)
             self.assertIn('mutex locked without matching unlock on exit path', out_bad_libcxx)
 
+    def test_concurrency_custom_unlocker_throw_before_unlock(self) -> None:
+        src = self.root / 'custom_unlocker_throw_before_unlock.cc'
+        src.write_text('''
+#include <mutex>
+
+void may_throw();
+void no_throw() noexcept;
+
+struct BadUnlocker {
+    std::mutex& m;
+    ~BadUnlocker() noexcept(false) { may_throw(); m.unlock(); }
+};
+
+struct BadIfUnlocker {
+    std::mutex* m;
+    ~BadIfUnlocker() noexcept(false) { if (may_throw(); m) m->unlock(); }
+};
+
+struct NoexceptUnlocker {
+    std::mutex& m;
+    ~NoexceptUnlocker() noexcept { no_throw(); m.unlock(); }
+};
+
+void bad() { std::mutex m; m.lock(); BadUnlocker guard{m}; }
+void bad_if() { std::mutex m; m.lock(); BadIfUnlocker guard{&m}; }
+void good() { std::mutex m; m.lock(); NoexceptUnlocker guard{m}; }
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=2', result)
+        self.assertIn('mutex locked without matching unlock on exit path', result)
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src,
+                     '--', '-fno-exceptions')
+
     def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
         r64_src = self.root / 'r64_dynamic_tls_init.cc'
         r64_src.write_text('''

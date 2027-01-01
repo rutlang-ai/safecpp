@@ -16861,9 +16861,23 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
     if (!is_top_level && cfg_stmts.count(s)) return;
 
     if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+        unsigned capture_index = 0;
         for (const Expr* init : le->capture_inits()) {
             eval_signal_cfg_stmt(ctx, init, state, tracked_locals, collect_calls, collect_args, cfg_stmts,
                                  unevaluated_stmts, false);
+            if (collect_args && init && is_signal_callable_type(init->getType())) {
+                SignalCallableValue value;
+                llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                eval_signal_callable_expr(ctx, init, &state, &tracked_locals, value, visited, 0,
+                                          false);
+                SignalResolvedTargets targets;
+                materialize_signal_callable_targets(value, &state, targets);
+                for (const FunctionDecl* fn : targets.fns)
+                    (*collect_args)[le][capture_index].add_fn(fn);
+                for (const CXXRecordDecl* rd : targets.records)
+                    (*collect_args)[le][capture_index].add_record(rd);
+            }
+            ++capture_index;
         }
         return;
     }
@@ -17235,6 +17249,9 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
         if (parm && is_signal_callable_type(parm->getType())) {
             tracked_locals.insert(parm->getCanonicalDecl());
         }
+    }
+    if (initial_state) {
+        for (const auto& kv : initial_state->vars) tracked_locals.insert(kv.first);
     }
     if (tracked_locals.empty()) return;
 
@@ -20033,6 +20050,52 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const SourceLocation rloc = use_root_loc ? root_loc : call_loc;
                     const SourceRange rrange = use_root_loc ? root_range : call_range;
                     SignalCallableState forwarded;
+                    if (call) {
+                        const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                        if (md && md->getParent() && md->getParent()->isLambda()) {
+                            const Expr* receiver = strip_wrappers(get_std_wrapper_call_receiver(call));
+                            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(receiver);
+                                dre && md->isConst()) {
+                                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl()))
+                                    receiver = vd->getInit();
+                            }
+                            if (const auto* le = dyn_cast_or_null<LambdaExpr>(strip_wrappers(receiver));
+                                le && le->getLambdaClass()->getCanonicalDecl() ==
+                                          md->getParent()->getCanonicalDecl()) {
+                                auto cap_it = le->capture_begin();
+                                unsigned cap_index = 0;
+                                for (const Expr* init : le->capture_inits()) {
+                                    const LambdaCapture* cap =
+                                        cap_it != le->capture_end() ? &*cap_it++ : nullptr;
+                                    SignalCallableValue captured_value;
+                                    auto lambda_args = call_args.find(le);
+                                    if (lambda_args != call_args.end()) {
+                                        auto captured_it = lambda_args->second.find(cap_index);
+                                        if (captured_it != lambda_args->second.end())
+                                            captured_value = captured_it->second;
+                                    }
+                                    ++cap_index;
+                                    if (!cap)
+                                        continue;
+                                    if (!init || !cap->capturesVariable() ||
+                                        cap->getCaptureKind() != LCK_ByCopy ||
+                                        !is_signal_callable_type(init->getType()))
+                                        continue;
+                                    const ValueDecl* vd = cap->getCapturedVar();
+                                    const auto* var = dyn_cast_or_null<VarDecl>(vd);
+                                    if (!var)
+                                        continue;
+                                    SignalCallableValue value = captured_value;
+                                    llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                                    if (value.empty())
+                                        eval_signal_callable_expr(owner.context, init, nullptr, nullptr,
+                                                                  value, visited, 0, false);
+                                    if (!value.empty())
+                                        forwarded.vars[var->getCanonicalDecl()] = value;
+                                }
+                            }
+                        }
+                    }
                     if (call) {
                         const FunctionDecl* callee_def = callee->getDefinition();
                         if (!callee_def) callee_def = callee;

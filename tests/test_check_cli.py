@@ -17776,6 +17776,47 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { first(std::puts); }
 void forward2(int (*cb)(const char*)) { forward1(cb); }
 SAFECPP_SIGNAL_HANDLER void handler(int) { forward2(&std::puts); }
 '''),
+            'lambda_capture_unsafe': (1, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    [cb] { cb("lambda"); }();
+}
+'''),
+            'lambda_capture_safe': (0, '''int safe_callback(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    [cb] { cb("lambda"); }();
+}
+'''),
+            'lambda_capture_named_snapshot': (1, '''
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    auto make = [cb] { cb("lambda"); };
+    cb = nullptr;
+    make();
+}
+'''),
+            'lambda_capture_named_snapshot_safe': (0, '''int safe_callback(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    auto make = [cb] { cb("lambda"); };
+    cb = &std::puts;
+    make();
+}
+'''),
+            'lambda_capture_immediate_overwrite_safe': (0, '''int safe_callback(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    [cb = &std::puts]() mutable { cb = &safe_callback; cb("lambda"); }();
+}
+'''),
+            'lambda_capture_init_unsafe': (1, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    [cb = &std::puts] { cb("lambda"); }();
+}
+'''),
+            'lambda_capture_unused': (0, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    [cb] { (void)cb; }();
+}
+'''),
             'bind_placeholder': (1, '''#include <functional>
 void forward(int, int (*cb)(const char*)) { cb("bind"); }
 SAFECPP_SIGNAL_HANDLER void handler(int) {

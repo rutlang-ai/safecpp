@@ -17795,6 +17795,15 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
     make();
 }
 '''),
+            'lambda_capture_named_unsafe': (1, '''int safe_callback(const char*) { return 0; }
+using P = int (*)(const char*);
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    P cb = &safe_callback;
+    auto make = [&cb] { cb("lambda"); };
+    cb = &std::puts;
+    make();
+}
+'''),
             'lambda_capture_named_snapshot_safe': (0, '''int safe_callback(const char*) { return 0; }
 SAFECPP_SIGNAL_HANDLER void handler(int) {
     auto cb = &safe_callback;
@@ -18075,6 +18084,38 @@ template<class F, class B> bind_back_result<F, B> bind_back(F, B); }
                 else:
                     extra = ()
                 result = self.run_cli(status, '--checks', 'concurrency', *extra, src)
+                if status:
+                    self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
+    def test_concurrency_signal_lambda_reference_callback_arguments(self):
+        cases = {
+            'immediate_unsafe': (1, '''using P = int (*)(const char*);
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; [&cb] { cb("ref"); }(); }
+'''),
+            'named_unsafe': (1, '''using P = int (*)(const char*);
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; auto f = [&cb] { cb("ref"); }; f(); }
+'''),
+            'named_safe': (0, '''using P = int (*)(const char*);
+int safe(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; auto f = [&cb] { cb("ref"); }; cb = &safe; f(); }
+'''),
+            'immediate_safe': (0, '''using P = int (*)(const char*);
+int safe(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &safe; [&cb] { cb("ref"); }(); }
+'''),
+            'reference_alias_unsafe': (1, '''using P = int (*)(const char*);
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; P& alias = cb; [&alias] { alias("ref"); }(); }
+'''),
+            'reference_assignment_safe': (0, '''using P = int (*)(const char*);
+int safe(const char*) { return 0; }
+SAFECPP_SIGNAL_HANDLER void handler(int) { P cb = &std::puts; auto set = [&cb] { cb = &safe; }; set(); [&cb] { cb("ref"); }(); }
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'signal_lambda_reference_{name}.cc'
+                src.write_text('#include <cstdio>\n#include "safecpp/concurrency.h"\n' + body)
+                result = self.run_cli(status, '--checks', 'concurrency', src)
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 

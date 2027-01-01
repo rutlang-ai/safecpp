@@ -16705,6 +16705,17 @@ const Expr* get_std_wrapper_call_receiver(const CallExpr* call) {
     return nullptr;
 }
 
+const LambdaExpr* get_signal_lambda_receiver(const CallExpr* call, bool follow_named_init = true) {
+    const Expr* receiver = strip_wrappers(get_std_wrapper_call_receiver(call));
+    if (follow_named_init) {
+        if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(receiver)) {
+            if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl()))
+                receiver = vd->getInit();
+        }
+    }
+    return dyn_cast_or_null<LambdaExpr>(strip_wrappers(receiver));
+}
+
 void record_signal_call_targets(const ASTContext& ctx,
                                 const CallExpr* call,
                                 const SignalCallableState* state,
@@ -17139,6 +17150,62 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
         if (collect_calls) {
             record_signal_call_targets(ctx, call, &state, &tracked_locals, *collect_calls,
                                        collect_args);
+        }
+        if (const auto* md = dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee());
+            md && md->getParent()->isLambda()) {
+            if (const auto* le = get_signal_lambda_receiver(call)) {
+                auto cap_it = le->capture_begin();
+                unsigned cap_index = 0;
+                llvm::DenseMap<const VarDecl*, const VarDecl*> byref_sources;
+                for (const Expr* init : le->capture_inits()) {
+                    const LambdaCapture* cap =
+                        cap_it != le->capture_end() ? &*cap_it++ : nullptr;
+                    if (cap && cap->getCaptureKind() == LCK_ByRef && cap->capturesVariable() && init &&
+                        is_signal_callable_type(init->getType())) {
+                        const VarDecl* source =
+                            resolve_signal_local_lvalue(init, &state, &tracked_locals);
+                        if (!source)
+                            source = dyn_cast_or_null<VarDecl>(cap->getCapturedVar());
+                        if (source) {
+                            source = source->getCanonicalDecl();
+                            byref_sources[source] = source;
+                            if (const auto* captured = dyn_cast_or_null<VarDecl>(cap->getCapturedVar()))
+                                byref_sources[captured->getCanonicalDecl()] = source;
+                            auto it = state.vars.find(source);
+                            if (collect_args && it != state.vars.end())
+                                (*collect_args)[call][call->getNumArgs() + cap_index].merge_from(
+                                    it->second);
+                        }
+                    }
+                    ++cap_index;
+                }
+
+                // A by-reference lambda may update its source before a later
+                // invocation. Conservatively invalidate direct writes; AST order
+                // does not establish which branch executes.
+                if (!byref_sources.empty()) {
+                    llvm::SmallVector<const Stmt*, 16> pending;
+                    pending.push_back(le->getBody());
+                    while (!pending.empty()) {
+                        const Stmt* current = pending.pop_back_val();
+                        if (!current) continue;
+                        if (isa<LambdaExpr>(current)) continue;
+                        if (const auto* assign = dyn_cast<BinaryOperator>(current);
+                            assign && assign->getOpcode() == BO_Assign) {
+                            const auto* lhs = dyn_cast_or_null<DeclRefExpr>(
+                                strip_wrappers(assign->getLHS()));
+                            const auto* lhs_var = lhs ? dyn_cast<VarDecl>(lhs->getDecl()) : nullptr;
+                            if (lhs_var) {
+                                auto source_it = byref_sources.find(lhs_var->getCanonicalDecl());
+                                if (source_it != byref_sources.end())
+                                    state.vars.erase(source_it->second);
+                            }
+                        }
+                        for (const Stmt* child : current->children())
+                            if (child) pending.push_back(child);
+                    }
+                }
+            }
         }
 
         const FunctionDecl* callee = call->getDirectCallee();
@@ -20109,13 +20176,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (call) {
                         const auto* md = dyn_cast<CXXMethodDecl>(callee);
                         if (md && md->getParent() && md->getParent()->isLambda()) {
-                            const Expr* receiver = strip_wrappers(get_std_wrapper_call_receiver(call));
-                            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(receiver);
-                                dre && md->isConst()) {
-                                if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl()))
-                                    receiver = vd->getInit();
-                            }
-                            if (const auto* le = dyn_cast_or_null<LambdaExpr>(strip_wrappers(receiver));
+                            if (const auto* le = get_signal_lambda_receiver(call, md->isConst());
                                 le && le->getLambdaClass()->getCanonicalDecl() ==
                                           md->getParent()->getCanonicalDecl()) {
                                 auto cap_it = le->capture_begin();
@@ -20123,29 +20184,40 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                 for (const Expr* init : le->capture_inits()) {
                                     const LambdaCapture* cap =
                                         cap_it != le->capture_end() ? &*cap_it++ : nullptr;
-                                    SignalCallableValue captured_value;
-                                    auto lambda_args = call_args.find(le);
-                                    if (lambda_args != call_args.end()) {
-                                        auto captured_it = lambda_args->second.find(cap_index);
-                                        if (captured_it != lambda_args->second.end())
-                                            captured_value = captured_it->second;
-                                    }
-                                    ++cap_index;
+                                    const unsigned this_cap_index = cap_index++;
                                     if (!cap)
                                         continue;
                                     if (!init || !cap->capturesVariable() ||
-                                        cap->getCaptureKind() != LCK_ByCopy ||
+                                        (cap->getCaptureKind() != LCK_ByCopy &&
+                                         cap->getCaptureKind() != LCK_ByRef) ||
                                         !is_signal_callable_type(init->getType()))
                                         continue;
                                     const ValueDecl* vd = cap->getCapturedVar();
                                     const auto* var = dyn_cast_or_null<VarDecl>(vd);
                                     if (!var)
                                         continue;
-                                    SignalCallableValue value = captured_value;
-                                    llvm::SmallPtrSet<const VarDecl*, 8> visited;
-                                    if (value.empty())
-                                        eval_signal_callable_expr(owner.context, init, nullptr, nullptr,
-                                                                  value, visited, 0, false);
+                                    SignalCallableValue value;
+                                    if (cap->getCaptureKind() == LCK_ByRef) {
+                                        auto invocation_it = call_args.find(call);
+                                        if (invocation_it != call_args.end()) {
+                                            auto ref_it = invocation_it->second.find(
+                                                call->getNumArgs() + this_cap_index);
+                                            if (ref_it != invocation_it->second.end())
+                                                value = ref_it->second;
+                                        }
+                                    } else {
+                                        auto lambda_args = call_args.find(le);
+                                        if (lambda_args != call_args.end()) {
+                                            auto captured_it = lambda_args->second.find(this_cap_index);
+                                            if (captured_it != lambda_args->second.end())
+                                                value = captured_it->second;
+                                        }
+                                        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                                        if (value.empty())
+                                            eval_signal_callable_expr(owner.context, init, nullptr,
+                                                                      nullptr, value, visited, 0,
+                                                                      false);
+                                    }
                                     if (!value.empty())
                                         forwarded.vars[var->getCanonicalDecl()] = value;
                                 }

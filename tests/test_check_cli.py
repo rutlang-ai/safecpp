@@ -17783,7 +17783,7 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
     bound(0, &std::puts);
 }
 '''),
-            'bind_back_stored': (1, '''#include <functional>
+            'bind_back_stored': (1, '''
 void forward(int, int (*cb)(const char*)) { cb("back"); }
 SAFECPP_SIGNAL_HANDLER void handler(int) {
     auto cb = &std::puts;
@@ -17871,6 +17871,45 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
 void forward(int (*cb)(const char*)) { cb("invoke"); }
 SAFECPP_SIGNAL_HANDLER void handler(int) {
     std::invoke(&forward, &std::puts);
+}
+'''),
+            'std_invoke_bound_unsafe': (1, '''#include <functional>
+void forward(int (*cb)(const char*)) { cb("invoke-bound"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &std::puts);
+    std::invoke(bound);
+}
+'''),
+            'std_invoke_bound_safe': (0, '''#include <functional>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("invoke-bound"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, &safe_callback);
+    std::invoke(bound);
+}
+'''),
+            'std_invoke_bound_live_ref': (1, '''#include <functional>
+int safe_callback(const char*) { return 0; }
+void forward(int (*cb)(const char*)) { cb("invoke-ref"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &safe_callback;
+    auto bound = std::bind_front(&forward, std::ref(cb));
+    cb = &std::puts;
+    std::invoke(bound);
+}
+'''),
+            'std_invoke_bound_mixed': (1, '''#include <functional>
+void forward(int, int (*cb)(const char*)) { cb("invoke-bound"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind_front(&forward, 1);
+    std::invoke(bound, &std::puts);
+}
+'''),
+            'std_invoke_r_bound': (1, '''#include <functional>
+void forward(int (*cb)(const char*)) { cb("invoke-r-bound"); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto bound = std::bind(&forward, &std::puts);
+    std::invoke_r<void>(bound);
 }
 '''),
             'apply_temporary': (1, '''#include <tuple>
@@ -17978,8 +18017,22 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
         for name, (status, body) in cases.items():
             with self.subTest(case=name):
                 src = self.root / f'signal_forwarded_{name}.cc'
-                src.write_text('#include <cstdio>\n#include "safecpp/concurrency.h"\n' + body)
-                extra = ('--std', 'c++23') if name == 'bind_back_stored' else ()
+                header = '#include <cstdio>\n#include "safecpp/concurrency.h"\n'
+                if name == 'bind_back_stored':
+                    header += '''#if defined(__clang__) && defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE == 14
+namespace std { template<class F, class B> struct bind_back_result { void operator()(int) const; };
+template<class F, class B> bind_back_result<F, B> bind_back(F, B); }
+#else
+#include <functional>
+#endif
+'''
+                src.write_text(header + body)
+                if name == 'std_invoke_r_bound' or name == 'bind_back_stored':
+                    extra = ('--std', 'c++23')
+                elif name.startswith('bind_front_') or name.startswith('std_invoke_bound_'):
+                    extra = ('--std', 'c++20')
+                else:
+                    extra = ()
                 result = self.run_cli(status, '--checks', 'concurrency', *extra, src)
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)

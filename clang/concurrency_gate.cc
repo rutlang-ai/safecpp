@@ -16059,6 +16059,12 @@ struct SignalResolvedTargets {
     llvm::SmallVector<const CXXRecordDecl*, 2> records;
     llvm::SmallVector<const CallExpr*, 1> bind_factories;
 
+    const CallExpr* unique_bind_factory() const {
+        return fns.size() == 1 && records.empty() && bind_factories.size() == 1
+                   ? bind_factories.front()
+                   : nullptr;
+    }
+
     bool empty() const { return fns.empty() && records.empty() && bind_factories.empty(); }
 
     void add_fn(const FunctionDecl* fn) {
@@ -16744,7 +16750,8 @@ void record_signal_call_targets(const ASTContext& ctx,
                               /*as_ref_target=*/false);
     SignalResolvedTargets resolved;
     materialize_signal_callable_targets(val, state, resolved);
-    if (out_args && is_std_wrapper_call_op(callee) && resolved.bind_factories.size() == 1) {
+    if (out_args && (is_std_wrapper_call_op(callee) || is_std_invoke_like) &&
+        resolved.bind_factories.size() == 1) {
         const CallExpr* factory = resolved.bind_factories.front();
         for (unsigned i = 1; i < factory->getNumArgs(); ++i) {
             const Expr* arg = factory->getArg(i);
@@ -20199,8 +20206,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         const bool exact_pmf = exact_pmf_path && exact_pmf_target &&
                                                exact_pmf_target->getCanonicalDecl() !=
                                                    md->getCanonicalDecl();
+                        const CallExpr* effective_call = bind_factory ? nullptr : fwd_call;
                         if (!exact_pmf && !check_callee(target, call_loc, call_range, flagged,
-                                                        fwd_call, eff_arg_offset, target_recv_rd,
+                                                        effective_call, eff_arg_offset, target_recv_rd,
                                                         bound_ptr)) {
                             return false;
                         }
@@ -20268,9 +20276,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     const Expr* pmf_recv_expr =
                         (call->getNumArgs() >= 2) ? call->getArg(1) : nullptr;
                     bool any_flagged = false;
+                    const CallExpr* invoke_bind_factory = resolved.unique_bind_factory();
                     if (!check_resolved_targets(resolved, call, /*fwd_arg_offset=*/1,
                                                 /*pmf_arg_offset=*/2, call->getArg(0),
-                                                pmf_recv_expr, any_flagged)) {
+                                                invoke_bind_factory ? nullptr : pmf_recv_expr,
+                                                any_flagged, invoke_bind_factory)) {
                         return false;
                     }
                     if (any_flagged) return true;
@@ -20309,10 +20319,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                                                     wrapper_recv,
                                                     is_ref_wrapper_op ? pmf_recv_expr : nullptr,
                                                     any_flagged,
-                                                    resolved.fns.size() == 1 && resolved.records.empty() &&
-                                                    resolved.bind_factories.size() == 1
-                                                        ? resolved.bind_factories.front()
-                                                        : nullptr)) {
+                                                    resolved.unique_bind_factory())) {
                             return false;
                         }
                         if (any_flagged) return true;

@@ -26137,6 +26137,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (!cd->hasBody(def)) return nullptr;
             const auto* cdef = dyn_cast_or_null<CXXConstructorDecl>(def);
             if (!cdef) return nullptr;
+            if (target_fd->getType()->isPointerType()) {
+                llvm::DenseSet<const FieldDecl*> written_fields;
+                bool unknown_mutation = false;
+                collect_unlocker_field_writes(cdef->getBody(), written_fields, unknown_mutation);
+                bool passed_target = false;
+                for (const CXXCtorInitializer* prior : cdef->inits()) {
+                    if (!prior) continue;
+                    if (prior->getMember() &&
+                        prior->getMember()->getCanonicalDecl() == target_canon) {
+                        passed_target = true;
+                        continue;
+                    }
+                    if (passed_target && prior->getInit()) {
+                        const Expr* member_init = prior->getInit();
+                        if (const auto* default_init =
+                                dyn_cast<CXXDefaultInitExpr>(member_init))
+                            member_init = default_init->getExpr();
+                        collect_unlocker_field_writes(member_init, written_fields,
+                                                      unknown_mutation);
+                    }
+                }
+                if (written_fields.count(target_canon) || unknown_mutation) return nullptr;
+            }
             for (const CXXCtorInitializer* ci : cdef->inits()) {
                 if (!ci || !ci->getMember()) continue;
                 if (ci->getMember()->getCanonicalDecl() != target_canon) continue;

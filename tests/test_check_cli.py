@@ -4732,6 +4732,48 @@ void good_read_only() { std::mutex m; m.lock(); GoodReadOnly guard{&m}; }
                              '--', '-fno-exceptions')
         self.assertIn('concurrency=2', noexc)
 
+    def test_concurrency_custom_unlocker_constructor_mutation(self) -> None:
+        src = self.root / 'custom_unlocker_constructor_mutation.cc'
+        src.write_text('''
+#include <mutex>
+
+struct BadCtor {
+    std::mutex* p;
+    BadCtor(std::mutex* q) : p(q) { p = nullptr; }
+    ~BadCtor() { if (p) p->unlock(); }
+};
+
+struct BadCtorGuarded {
+    std::mutex* p;
+    BadCtorGuarded(std::mutex* q) : p(q) { if (p) p = nullptr; }
+    ~BadCtorGuarded() { if (p) p->unlock(); }
+};
+
+struct GoodCtor {
+    std::mutex* p;
+    int n;
+    GoodCtor(std::mutex* q) : p(q), n(1) {}
+    ~GoodCtor() { if (p) p->unlock(); }
+};
+
+struct BadLaterDefault {
+    std::mutex* p;
+    int n = (p = nullptr, 1);
+    BadLaterDefault(std::mutex* q) : p(q) {}
+    ~BadLaterDefault() { if (p) p->unlock(); }
+};
+
+void bad_ctor() { std::mutex m; m.lock(); BadCtor guard{&m}; }
+void bad_ctor_guarded() { std::mutex m; m.lock(); BadCtorGuarded guard{&m}; }
+void good_ctor() { std::mutex m; m.lock(); GoodCtor guard{&m}; }
+void bad_later_default() { std::mutex m; m.lock(); BadLaterDefault guard{&m}; }
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=3', result)
+        noexc = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                             '--', '-fno-exceptions')
+        self.assertIn('concurrency=3', noexc)
+
     def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
         r64_src = self.root / 'r64_dynamic_tls_init.cc'
         r64_src.write_text('''

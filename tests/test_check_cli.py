@@ -17735,6 +17735,79 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { receiver.run(); }
         result = self.run_cli(1, '--checks', 'concurrency', src)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_signal_quick_exit_callback_safety(self):
+        cases = {
+            'none': (0, '''SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::quick_exit(0);
+}
+'''),
+            'safe': (0, '''void callback() {}
+void register_callback() { std::at_quick_exit(callback); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::quick_exit(0);
+}
+'''),
+            'unsafe': (1, '''void helper() { std::puts("unsafe"); }
+void callback() { helper(); }
+void register_callback() { std::at_quick_exit(callback); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::quick_exit(0);
+}
+'''),
+            'unknown': (1, '''void (*callback)() = nullptr;
+void register_callback() { std::at_quick_exit(callback); }
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    std::quick_exit(0);
+}
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'quick_exit_{name}.cc'
+                src.write_text('#include <cstdio>\n#include <cstdlib>\n#include "safecpp/concurrency.h"\n' + body)
+                result = self.run_cli(status, '--checks', 'concurrency', src)
+                if status:
+                    self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
+    def test_concurrency_signal_quick_exit_constexpr_alias(self):
+        src = self.root / 'quick_exit_constexpr_alias.cc'
+        src.write_text('''#include <cstdlib>
+#include "safecpp/concurrency.h"
+void safe_callback() {}
+constexpr auto alias = &safe_callback;
+void register_callback() { std::at_quick_exit(alias); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { std::quick_exit(0); }
+''')
+        self.run_cli(0, '--checks', 'concurrency', src)
+
+    def test_concurrency_signal_quick_exit_unknown_conditional(self):
+        src = self.root / 'quick_exit_unknown_conditional.cc'
+        src.write_text('''#include <cstdio>
+#include <cstdlib>
+#include "safecpp/concurrency.h"
+void safe_callback() {}
+void (*get_unknown())() { return nullptr; }
+void register_callback(bool select) {
+    std::at_quick_exit(select ? safe_callback : get_unknown());
+}
+SAFECPP_SIGNAL_HANDLER void handler(int) { std::quick_exit(0); }
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', src)
+        self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
+    def test_concurrency_signal_quick_exit_constant_conditional(self):
+        src = self.root / 'quick_exit_constant_conditional.cc'
+        src.write_text('''#include <cstdlib>
+#include "safecpp/concurrency.h"
+void safe_callback() {}
+void (*opaque)() = nullptr;
+void register_callback() {
+    std::at_quick_exit(true ? safe_callback : opaque);
+}
+SAFECPP_SIGNAL_HANDLER void handler(int) { std::quick_exit(0); }
+''')
+        self.run_cli(0, '--checks', 'concurrency', src)
+
     def test_concurrency_signal_virtual_exact_safe_only(self):
         src = self.root / 'signal_virtual_safe.cc'
         src.write_text('''#include <cstdio>

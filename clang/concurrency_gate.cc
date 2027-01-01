@@ -6164,7 +6164,7 @@ bool is_non_async_signal_safe_fn(llvm::StringRef name) {
 
         // Process termination, environment, shell, PRNG, temp files (<cstdlib>)
         // Note: `_exit`, `_Exit`, and `abort` ARE async-signal-safe and intentionally omitted.
-        "exit", "atexit", "quick_exit", "at_quick_exit", "system",
+        "exit", "atexit", "at_quick_exit", "system",
         "setenv", "unsetenv", "putenv", "clearenv",
         "rand", "srand", "random", "srandom", "initstate", "setstate",
         "mkstemp", "mkstemp64", "mkostemp", "mkdtemp", "mktemp", "realpath",
@@ -6240,8 +6240,12 @@ void extract_handler_functions_impl(
     const Expr* e,
     llvm::SmallVectorImpl<const FunctionDecl*>& out,
     llvm::SmallPtrSetImpl<const VarDecl*>& visited,
-    unsigned depth) {
-    if (!e || depth > 16) return;
+    unsigned depth,
+    bool* unresolved) {
+    if (!e || depth > 16) {
+        if (unresolved) *unresolved = true;
+        return;
+    }
 
     auto add_fn = [&out](const FunctionDecl* fn) {
         if (!fn) return;
@@ -6294,7 +6298,10 @@ void extract_handler_functions_impl(
         }
         break;
     }
-    if (!e) return;
+    if (!e) {
+        if (unresolved) *unresolved = true;
+        return;
+    }
 
     if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
         const Expr* cond = co->getCond();
@@ -6302,16 +6309,16 @@ void extract_handler_functions_impl(
         if (cond && !cond->isTypeDependent() && !cond->isValueDependent() &&
             !cond->HasSideEffects(ctx) && cond->EvaluateAsBooleanCondition(cond_val, ctx)) {
             extract_handler_functions_impl(ctx, cond_val ? co->getTrueExpr() : co->getFalseExpr(),
-                                           out, visited, depth + 1);
+                                           out, visited, depth + 1, unresolved);
             return;
         }
-        extract_handler_functions_impl(ctx, co->getTrueExpr(), out, visited, depth + 1);
-        extract_handler_functions_impl(ctx, co->getFalseExpr(), out, visited, depth + 1);
+        extract_handler_functions_impl(ctx, co->getTrueExpr(), out, visited, depth + 1, unresolved);
+        extract_handler_functions_impl(ctx, co->getFalseExpr(), out, visited, depth + 1, unresolved);
         return;
     }
     if (const auto* bco = dyn_cast<BinaryConditionalOperator>(e)) {
-        extract_handler_functions_impl(ctx, bco->getCommon(), out, visited, depth + 1);
-        extract_handler_functions_impl(ctx, bco->getFalseExpr(), out, visited, depth + 1);
+        extract_handler_functions_impl(ctx, bco->getCommon(), out, visited, depth + 1, unresolved);
+        extract_handler_functions_impl(ctx, bco->getFalseExpr(), out, visited, depth + 1, unresolved);
         return;
     }
 
@@ -6328,8 +6335,11 @@ void extract_handler_functions_impl(
         const Expr* init = vd->getAnyInitializer();
         if (!init) return false;
         const VarDecl* canon = vd->getCanonicalDecl();
-        if (!visited.insert(canon).second) return true;
-        extract_handler_functions_impl(ctx, init, out, visited, depth + 1);
+        if (!visited.insert(canon).second) {
+            if (unresolved) *unresolved = true;
+            return true;
+        }
+        extract_handler_functions_impl(ctx, init, out, visited, depth + 1, unresolved);
         visited.erase(canon);
         return true;
     };
@@ -6337,7 +6347,7 @@ void extract_handler_functions_impl(
     if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
         if (const auto* bd = dyn_cast<BindingDecl>(dre->getDecl())) {
             if (const Expr* binding = bd->getBinding()) {
-                extract_handler_functions_impl(ctx, binding, out, visited, depth + 1);
+                extract_handler_functions_impl(ctx, binding, out, visited, depth + 1, unresolved);
             }
             return;
         }
@@ -6347,10 +6357,12 @@ void extract_handler_functions_impl(
         }
         if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
             if (follow_const_var(vd)) return;
+            if (unresolved) *unresolved = true;
         }
     } else if (const auto* me = dyn_cast<MemberExpr>(e)) {
         if (const auto* vd = dyn_cast<VarDecl>(me->getMemberDecl())) {
             if (follow_const_var(vd)) return;
+            if (unresolved) *unresolved = true;
         }
     } else if (const auto* mce = dyn_cast<CXXMemberCallExpr>(e)) {
         // Non-capturing lambda implicitly or explicitly converted to function pointer.
@@ -6374,23 +6386,27 @@ void extract_handler_functions_impl(
                 if (const auto* base = eval.Val.getLValueBase().dyn_cast<const ValueDecl*>()) {
                     if (const auto* fn = dyn_cast<FunctionDecl>(base)) {
                         add_fn(fn);
+                        return;
                     }
                 }
             } else if (eval.Val.isMemberPointer()) {
                 if (const auto* fn = dyn_cast_or_null<FunctionDecl>(
                         eval.Val.getMemberPointerDecl())) {
                     add_fn(fn);
+                    return;
                 }
             }
         }
     }
+    if (unresolved) *unresolved = true;
 }
 
 llvm::SmallVector<const FunctionDecl*, 2> extract_handler_functions(const ASTContext& ctx,
-                                                                    const Expr* e) {
+                                                                    const Expr* e,
+                                                                    bool* unresolved = nullptr) {
     llvm::SmallVector<const FunctionDecl*, 2> out;
     llvm::SmallPtrSet<const VarDecl*, 8> visited;
-    extract_handler_functions_impl(ctx, e, out, visited, /*depth=*/0);
+    extract_handler_functions_impl(ctx, e, out, visited, /*depth=*/0, unresolved);
     return out;
 }
 
@@ -17220,6 +17236,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
     llvm::DenseMap<const FunctionDecl*, LocalLifetimeMap> fn_lifetime_maps;
     llvm::DenseMap<const Stmt*, const FunctionDecl*> spawn_enclosing_fn;
     llvm::SmallPtrSet<const FunctionDecl*, 32> signal_handlers;
+    llvm::SmallPtrSet<const FunctionDecl*, 32> quick_exit_callbacks;
+    bool quick_exit_callback_unknown = false;
     llvm::DenseSet<const FunctionDecl*> analyzed_thread_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> analyzed_async_cfg_fns;
     llvm::DenseSet<const FunctionDecl*> analyzed_stack_cfg_fns;
@@ -19586,6 +19604,30 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             flagged_this_call = true;
                             return report_unsafe(call_loc, call_range);
                         }
+                    }
+                }
+
+                if (callee->getIdentifier() &&
+                    is_global_or_std_context(callee->getDeclContext())) {
+                    const llvm::StringRef fname = callee->getName();
+                    if (fname == "quick_exit") {
+                        if (owner.quick_exit_callback_unknown) {
+                            flagged_this_call = true;
+                            return report_unsafe(call_loc, call_range);
+                        }
+                        for (const FunctionDecl* callback : owner.quick_exit_callbacks) {
+                            const SourceLocation callback_root_loc =
+                                use_root_loc ? root_loc : call_loc;
+                            const SourceRange callback_root_range =
+                                use_root_loc ? root_range : call_range;
+                            if (owner.scan_signal_callee(callback, depth + 1, callback_root_loc,
+                                                         callback_root_range, active)) {
+                                found_unsafe = true;
+                                flagged_this_call = true;
+                                return !use_root_loc;
+                            }
+                        }
+                        return true;
                     }
                 }
 
@@ -32771,6 +32813,13 @@ public:
                     register_signal_handlers(call->getArg(arg_offset + 1));
                 }
             }
+            if (name == "at_quick_exit" && is_global_or_std_context(fn->getDeclContext())) {
+                if (call->getNumArgs() >= arg_offset + 1) {
+                    register_quick_exit_callback(call->getArg(arg_offset));
+                } else {
+                    quick_exit_callback_unknown = true;
+                }
+            }
         }
 
         return true;
@@ -32779,6 +32828,20 @@ public:
     void register_signal_handlers(const Expr* e) {
         for (const FunctionDecl* handler : extract_handler_functions(context, e)) {
             signal_handlers.insert(handler);
+        }
+    }
+
+    void register_quick_exit_callback(const Expr* e) {
+        bool unresolved = false;
+        const auto callbacks = extract_handler_functions(context, e, &unresolved);
+        if (unresolved) quick_exit_callback_unknown = true;
+        if (callbacks.empty()) {
+            quick_exit_callback_unknown = true;
+            return;
+        }
+        for (const FunctionDecl* callback : callbacks) {
+            quick_exit_callbacks.insert(callback);
+            if (!callback || !callback->getDefinition()) quick_exit_callback_unknown = true;
         }
     }
 

@@ -72,6 +72,8 @@ a comma-separated list of individual checks (including opt-in `ptr-arith`,
 | `numeric` | Group shorthand for the 11 opt-in numeric and style gates (`u64-to-i64,overflow-result,integer-arithmetic,nodiscard,address-addition,cast-style,str-bound,numeric-accumulator,signed-buffer,u32-parameters,mixed-sign-compare`). |
 | `all` | Group shorthand enabling all 29 checks (`default` + `ptr-arith` + `resource` + `lifetime-ext` + `concurrency` + `numeric`). |
 
+For signal handlers that call `std::quick_exit`, safety includes visible `std::at_quick_exit` registrations in the current translation unit. Unknown callback targets are treated conservatively, and callback scanning retains the gate's existing recursion-depth limit.
+
 The existing `safecpp-cfg` command runs the same checks as
 `safecpp check --checks cfg`.
 

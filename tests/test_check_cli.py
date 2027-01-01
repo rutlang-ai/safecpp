@@ -4774,6 +4774,41 @@ void bad_later_default() { std::mutex m; m.lock(); BadLaterDefault guard{&m}; }
                              '--', '-fno-exceptions')
         self.assertIn('concurrency=3', noexc)
 
+    def test_concurrency_custom_lambda_unlocker_throw_before_unlock(self) -> None:
+        src = self.root / 'custom_lambda_unlocker_throw_before_unlock.cc'
+        src.write_text('''
+#include <mutex>
+
+void may_throw();
+void no_throw() noexcept;
+
+template <typename F>
+struct Guard {
+    F fn;
+    ~Guard() noexcept(false) { fn(); }
+};
+template <typename F>
+Guard(F) -> Guard<F>;
+
+void bad(std::mutex& m) {
+    m.lock();
+    Guard guard{[&] { may_throw(); m.unlock(); }};
+}
+void good(std::mutex& m) {
+    m.lock();
+    Guard guard{[&] { no_throw(); m.unlock(); }};
+}
+void after_unlock(std::mutex& m) {
+    m.lock();
+    Guard guard{[&] { m.unlock(); may_throw(); }};
+}
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=1', result)
+        self.assertIn('mutex locked without matching unlock on exit path', result)
+        self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src,
+                     '--', '-fno-exceptions')
+
     def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
         r64_src = self.root / 'r64_dynamic_tls_init.cc'
         r64_src.write_text('''

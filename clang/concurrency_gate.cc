@@ -26239,6 +26239,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             const auto* cs = dyn_cast<CompoundStmt>(call_def->getBody());
             if (!cs) return;
+            llvm::DenseSet<const Stmt*> empty_cfg_stmts;
             for (const Stmt* st : cs->body()) {
                 if (!st) continue;
                 if (isa<ReturnStmt>(st) || isa<IfStmt>(st) || isa<SwitchStmt>(st) ||
@@ -26263,6 +26264,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         }
                     }
                 }
+                if (context.getLangOpts().CXXExceptions &&
+                    stmt_may_throw(st, empty_cfg_stmts))
+                    return;
             }
         }
     }

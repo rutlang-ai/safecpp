@@ -18950,6 +18950,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
             const SignalCallableCallMap& call_targets;
             const SignalCallableArgMap& call_args;
+            const SignalCallableState* initial_state;
             llvm::SmallPtrSet<const Expr*, 8> handled_temps;
             llvm::SmallPtrSet<const CXXConstructExpr*, 8> handled_ctors;
             llvm::SmallPtrSet<const CallExpr*, 8> chained_stream_ops;
@@ -18964,7 +18965,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         SourceRange root_range,
                         llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
                         const SignalCallableCallMap& call_targets,
-                        const SignalCallableArgMap& call_args)
+                        const SignalCallableArgMap& call_args,
+                        const SignalCallableState* initial_state)
                 : owner(owner),
                   depth(depth),
                   use_root_loc(depth > 0),
@@ -18972,7 +18974,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                   root_range(root_range),
                   active(active),
                   call_targets(call_targets),
-                  call_args(call_args) {}
+                  call_args(call_args),
+                  initial_state(initial_state) {}
 
             // Scan lambda capture initializers (which execute immediately when the
             // closure is constructed), while skipping the uninvoked lambda body and
@@ -19524,7 +19527,23 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (depth < 4) {
                     const SourceLocation rloc = use_root_loc ? root_loc : icie->getLocation();
                     const SourceRange rrange = use_root_loc ? root_range : icie->getSourceRange();
-                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active)) {
+                    SignalCallableState forwarded;
+                    const FunctionDecl* derived = scanned_fn;
+                    const FunctionDecl* base_def = cd->getDefinition();
+                    if (!base_def) base_def = cd;
+                    const unsigned count = !icie->inheritedFromVBase() && derived && initial_state
+                                               ? std::min<unsigned>(base_def->getNumParams(),
+                                                                    derived->getNumParams())
+                                               : 0;
+                    for (unsigned i = 0; i < count; ++i) {
+                        const ParmVarDecl* base_param = base_def->getParamDecl(i);
+                        const ParmVarDecl* derived_param = derived->getParamDecl(i);
+                        auto it = initial_state->vars.find(derived_param->getCanonicalDecl());
+                        if (base_param && it != initial_state->vars.end())
+                            forwarded.vars[base_param->getCanonicalDecl()] = it->second;
+                    }
+                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active,
+                                                 &forwarded)) {
                         found_unsafe = true;
                         if (use_root_loc) return false;
                     }
@@ -20175,7 +20194,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
         };
 
-        BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets, call_args);
+        BodyScanner scanner(*this, depth, root_loc, root_range, active, call_targets, call_args,
+                            initial_state);
         scanner.scanned_fn = def;
         if (ctor_def) {
             for (const CXXCtorInitializer* init : ctor_def->inits()) {

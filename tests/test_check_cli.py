@@ -17912,6 +17912,27 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&std::puts); }
 void helper(int (*cb)(const char*)) { Body body(cb); }
 SAFECPP_SIGNAL_HANDLER void handler(int) { helper(&std::puts); }
 '''),
+            'inherited_unsafe': (1, '''struct Base { Base(int (*cb)(const char*)) { cb("inherited"); } };
+struct Derived : Base { using Base::Base; };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&std::puts); }
+'''),
+            'inherited_safe': (0, '''int safe_callback(const char*) { return 0; }
+struct Base { Base(int (*cb)(const char*)) { cb("inherited"); } };
+struct Derived : Base { using Base::Base; };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&safe_callback); }
+'''),
+            'inherited_out_of_line': (1, '''struct Base {
+    Base(int value, int (*cb)(const char*));
+};
+Base::Base(int value, int (*cb)(const char*)) { if (value) cb("inherited"); }
+struct Derived : Base { using Base::Base; };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(1, &std::puts); }
+'''),
+            'inherited_virtual_base_field': (1, '''struct Base { Base(int (*cb)(const char*)) { (void)cb; } };
+struct Mid : virtual Base { using Base::Base; int n = std::puts("field"); };
+struct Derived : Mid { using Mid::Mid; };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&std::puts); }
+'''),
         }
         for name, (status, body) in cases.items():
             with self.subTest(case=name):

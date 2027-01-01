@@ -26611,4 +26611,121 @@ int bad_r59_algorithm_by_ref_capture_invalidation() {
     return acc;
 }
 
+int r60_captured_subobjects_and_nested_callbacks() {
+    std::vector<int> input{1};
+    int acc = 0;
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 2> owners{
+            std::make_shared<std::vector<int>>(1, 42),
+            std::make_shared<std::vector<int>>(1, 43)};
+        auto first = owners[0]->begin();
+        auto second = owners[1]->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [&owners](int) { owners[0].reset(); return true; });
+        acc += *first; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+        acc += *second;
+    }
+    {
+        R55SharedHolder holder{std::make_shared<std::vector<int>>(1, 42)};
+        auto it = holder.sp->begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [&holder](int) { holder.sp.reset(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::array<std::vector<int>, 1> rows{std::vector<int>{1}};
+        auto it = rows[0].begin();
+        (void)std::count_if(input.begin(), input.end(),
+                            [&rows](int) { rows[0].clear(); return true; });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto q = std::make_shared<std::vector<int>>(1, 43);
+        std::vector<int> v{1};
+        auto a = p->begin();
+        auto b = q->begin();
+        auto c = v.begin();
+        (void)std::count_if(input.begin(), input.end(), [&](int) {
+            auto deferred = [&] { p.reset(); q->clear(); v.clear(); };
+            (void)deferred;
+            return true;
+        });
+        acc += *a;
+        acc += *b;
+        acc += *c;
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) {
+            auto invoked = [&p] { p.reset(); };
+            invoked();
+            return true;
+        });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) {
+            auto deferred = [x = (p.reset(), 1)] { return x; };
+            (void)deferred;
+            return true;
+        });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+            std::make_shared<std::vector<int>>(1, 42)};
+        auto it = owners[0]->begin();
+        (void)std::count_if(input.begin(), input.end(), [&slots = owners](int) {
+            auto& owner = slots[0];
+            owner.reset();
+            return true;
+        });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        R55SharedHolder holder{std::make_shared<std::vector<int>>(1, 42)};
+        auto it = holder.sp->begin();
+        (void)std::count_if(input.begin(), input.end(), [&holder](int) {
+            auto deferred = [&holder] { holder.sp.reset(); };
+            (void)deferred;
+            return !holder.sp->empty();
+        });
+        acc += *it;
+    }
+    {
+        R55SharedHolder holder{std::make_shared<std::vector<int>>(1, 42)};
+        auto keep = holder.sp;
+        auto it = holder.sp->begin();
+        (void)std::count_if(input.begin(), input.end(), [&holder](int) {
+            std::invoke([&holder] { holder.sp->clear(); });
+            return true;
+        });
+        (void)keep;
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        std::vector<int> v{1};
+        auto it = v.begin();
+        (void)std::count_if(input.begin(), input.end(), [&v](int) {
+            [&v] { v.clear(); }();
+            return true;
+        });
+        acc += *it; // expected-warning {{use of iterator, pointer, or view invalidated by container mutation}}
+    }
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [p](int) mutable {
+            [&p] { p.reset(); }(); // Only the enclosing closure's copy is reset.
+            return true;
+        });
+        acc += *it;
+    }
+    return acc;
+}
+
 }  // namespace lifetime_ext_tests

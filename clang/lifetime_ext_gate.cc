@@ -27895,23 +27895,114 @@ private:
         }
     }
 
-    static bool lambda_body_may_mutate_by_ref_smart_ptr(const LambdaExpr* le,
-                                                        const ValueDecl* body_vd) {
-        if (!le || !body_vd || !le->getBody()) return false;
-        if (body_vd->getType().getNonReferenceType().isConstQualified()) return false;
-
-        struct MutVisitor : RecursiveASTVisitor<MutVisitor> {
-            llvm::SmallVector<const ValueDecl*, 4> targets;
-            bool mutated = false;
-
-            bool is_target(const Expr* e) const {
-                const Expr* u = strip_place_casts(e);
-                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(u)) {
-                    const ValueDecl* cvd = canonical_value_decl(dre->getDecl());
-                    return llvm::is_contained(targets, cvd);
-                }
-                return false;
+    // A lambda expression evaluates its capture initializers, not its body.
+    // Invoked bodies are queued separately so all summaries see the same code.
+    template <typename Derived>
+    struct CallbackVisitor : RecursiveASTVisitor<Derived> {
+        bool TraverseLambdaExpr(LambdaExpr* le) {
+            for (Expr* init : le->capture_inits()) {
+                if (init && !this->getDerived().TraverseStmt(init)) return false;
             }
+            return true;
+        }
+    };
+
+    struct CapturePlace {
+        ContainerKey path;
+        QualType type;
+        llvm::SmallVector<const Expr*, 2> uses;
+    };
+
+    // Resolve paths relative to the lambda's capture, then rebase them on
+    // the caller's storage (including reference aliases and init-captures).
+    struct CaptureUses : CallbackVisitor<CaptureUses> {
+        const LifetimeExtGateVisitor& gate;
+        const CfgState& state;
+        llvm::SmallVectorImpl<const LambdaExpr*>& invoked;
+        llvm::SmallVector<CapturePlace, 4> places;
+
+        CaptureUses(const LifetimeExtGateVisitor& gate, const CfgState& state,
+                    llvm::SmallVectorImpl<const LambdaExpr*>& invoked)
+            : gate(gate), state(state), invoked(invoked) {}
+
+        bool VisitExpr(Expr* e) {
+            if (!e->isGLValue() || e->isTypeDependent() ||
+                !isa<MemberExpr, ArraySubscriptExpr, CallExpr>(e)) return true;
+            const QualType ty = e->getType().getNonReferenceType().getCanonicalType();
+            if (!is_container_record_type(ty)) return true;
+            ContainerKeyList paths;
+            static const CfgState relative;
+            gate.extract_container_keys(e, relative, paths);
+            for (const ContainerKey& path : paths) {
+                if (!path.base || path.steps.empty() ||
+                    !ContainerKey{path.base, {}}.is_prefix_of(path)) continue;
+                auto it = llvm::find_if(places, [&](const CapturePlace& p) {
+                    return p.path == path && p.type == ty;
+                });
+                if (it == places.end()) places.push_back({path, ty, {e}});
+                else it->uses.push_back(e);
+            }
+            return true;
+        }
+
+        bool VisitCallExpr(CallExpr* call) {
+            auto enqueue = [&](const Expr* arg) {
+                gate.collect_invoked_lambda_exprs(arg, state, invoked);
+            };
+            if (const auto* op = dyn_cast<CXXOperatorCallExpr>(call);
+                op && op->getOperator() == OO_Call && op->getNumArgs()) {
+                enqueue(op->getArg(0));
+            }
+            if (const auto* fd = call->getDirectCallee();
+                fd && fd->isInStdNamespace() && fd->getIdentifier() && call->getNumArgs() &&
+                (fd->getName() == "invoke" || fd->getName() == "invoke_r" ||
+                 fd->getName() == "apply")) {
+                enqueue(call->getArg(0));
+            }
+            if (const auto alg = decode_std_algorithm_call(call)) {
+                if (const auto fe = extract_std_for_each_call(call)) {
+                    if (!gate.is_std_for_each_provably_empty(*fe, state)) {
+                        enqueue(fe->callable_arg);
+                        if (fe->proj_arg) enqueue(fe->proj_arg);
+                    }
+                } else if (const auto ac = extract_std_algo_callable_call(call, *alg);
+                           ac && !gate.is_std_algo_callable_provably_empty(*ac, state)) {
+                    for (unsigned i : ac->callable_arg_indices) {
+                        if (i < call->getNumArgs()) enqueue(call->getArg(i));
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    template <typename Derived>
+    struct CaptureSummary : CallbackVisitor<Derived> {
+        llvm::SmallVector<const ValueDecl*, 4> targets;
+        const CapturePlace* place = nullptr;
+
+        bool is_target(const Expr* e) const {
+            const Expr* u = strip_place_casts(e);
+            if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(u)) {
+                return llvm::is_contained(targets, canonical_value_decl(dre->getDecl()));
+            }
+            return llvm::is_contained(place->uses, u);
+        }
+
+        void summarize(const LambdaExpr* le, const CapturePlace& target) {
+            place = &target;
+            if (target.path.steps.empty()) targets.push_back(target.path.base);
+            this->getDerived().TraverseStmt(const_cast<Stmt*>(le->getBody()));
+        }
+    };
+
+    static bool lambda_body_may_mutate_by_ref_smart_ptr(const LambdaExpr* le,
+                                                        const CapturePlace& target) {
+        if (!le || !le->getBody()) return false;
+        if (target.type.isConstQualified()) return false;
+
+        struct MutVisitor : CaptureSummary<MutVisitor> {
+            bool mutated = false;
 
             bool VisitVarDecl(VarDecl* vd) {
                 if (mutated || !vd) return !mutated;
@@ -28060,39 +28151,29 @@ private:
         };
 
         MutVisitor visitor;
-        visitor.targets.push_back(body_vd);
-        visitor.TraverseStmt(const_cast<Stmt*>(le->getBody()));
+        visitor.summarize(le, target);
         return visitor.mutated;
     }
 
     static InvalidationKind lambda_body_by_ref_smart_ptr_pointee_invalidation(
         const LambdaExpr* le,
-        const ValueDecl* body_vd) {
-        if (!le || !body_vd || !le->getBody()) return InvalidationKind::None;
+        const CapturePlace& target) {
+        if (!le || !le->getBody()) return InvalidationKind::None;
 
-        struct PointeeVisitor : RecursiveASTVisitor<PointeeVisitor> {
-            llvm::SmallVector<const ValueDecl*, 4> sp_targets;
+        struct PointeeVisitor : CaptureSummary<PointeeVisitor> {
             InvalidationKind inv = InvalidationKind::None;
-
-            bool is_sp(const Expr* e) const {
-                const Expr* u = strip_place_casts(e);
-                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(u)) {
-                    return llvm::is_contained(sp_targets, canonical_value_decl(dre->getDecl()));
-                }
-                return false;
-            }
 
             bool is_pointee_ptr(const Expr* e) const {
                 const Expr* u = strip_place_casts(e);
                 if (!u) return false;
                 if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(u)) {
                     return oce->getOperator() == OO_Arrow && oce->getNumArgs() >= 1 &&
-                           is_sp(oce->getArg(0));
+                           is_target(oce->getArg(0));
                 }
                 if (const auto* mce = dyn_cast<CXXMemberCallExpr>(u)) {
                     const CXXMethodDecl* md = mce->getMethodDecl();
                     return md && md->getIdentifier() && md->getName() == "get" &&
-                           mce->getNumArgs() == 0 && is_sp(mce->getImplicitObjectArgument());
+                           mce->getNumArgs() == 0 && is_target(mce->getImplicitObjectArgument());
                 }
                 return false;
             }
@@ -28102,7 +28183,7 @@ private:
                 if (!u) return false;
                 if (const auto* oce = dyn_cast<CXXOperatorCallExpr>(u)) {
                     return oce->getOperator() == OO_Star && oce->getNumArgs() >= 1 &&
-                           is_sp(oce->getArg(0));
+                           is_target(oce->getArg(0));
                 }
                 if (const auto* uo = dyn_cast<UnaryOperator>(u)) {
                     return uo->getOpcode() == UO_Deref && is_pointee_ptr(uo->getSubExpr());
@@ -28112,10 +28193,10 @@ private:
 
             bool VisitVarDecl(VarDecl* vd) {
                 if (!vd || !vd->getInit()) return true;
-                if (vd->getType()->isReferenceType() && is_sp(vd->getInit())) {
+                if (vd->getType()->isReferenceType() && is_target(vd->getInit())) {
                     const ValueDecl* cvd = canonical_value_decl(vd);
-                    if (cvd && !llvm::is_contained(sp_targets, cvd)) {
-                        sp_targets.push_back(cvd);
+                    if (cvd && !llvm::is_contained(targets, cvd)) {
+                        targets.push_back(cvd);
                     }
                 }
                 return true;
@@ -28190,8 +28271,7 @@ private:
         };
 
         PointeeVisitor visitor;
-        visitor.sp_targets.push_back(body_vd);
-        visitor.TraverseStmt(const_cast<Stmt*>(le->getBody()));
+        visitor.summarize(le, target);
         return visitor.inv;
     }
 
@@ -28203,24 +28283,15 @@ private:
 
     static LambdaByRefContainerEffects lambda_body_by_ref_container_effects(
         const LambdaExpr* le,
-        const ValueDecl* body_vd,
+        const CapturePlace& target,
         const CXXRecordDecl* cap_rd) {
         LambdaByRefContainerEffects out;
-        if (!le || !body_vd || !le->getBody()) return out;
-        if (body_vd->getType().getNonReferenceType().isConstQualified()) return out;
+        if (!le || !le->getBody()) return out;
+        if (target.type.isConstQualified()) return out;
 
-        struct ContainerVisitor : RecursiveASTVisitor<ContainerVisitor> {
-            llvm::SmallVector<const ValueDecl*, 4> targets;
+        struct ContainerVisitor : CaptureSummary<ContainerVisitor> {
             const CXXRecordDecl* cap_rd = nullptr;
             LambdaByRefContainerEffects eff;
-
-            bool is_target(const Expr* e) const {
-                const Expr* u = strip_place_casts(e);
-                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(u)) {
-                    return llvm::is_contained(targets, canonical_value_decl(dre->getDecl()));
-                }
-                return false;
-            }
 
             bool VisitVarDecl(VarDecl* vd) {
                 if (!vd || !vd->getInit()) return true;
@@ -28321,11 +28392,31 @@ private:
         };
 
         ContainerVisitor visitor;
-        visitor.targets.push_back(body_vd);
         visitor.cap_rd = cap_rd;
         visitor.is_std_container = cap_rd && cap_rd->isInStdNamespace();
-        visitor.TraverseStmt(const_cast<Stmt*>(le->getBody()));
+        visitor.summarize(le, target);
         return visitor.eff;
+    }
+
+    // A nested reference may denote a field of an enclosing closure rather
+    // than the caller's variable. Resetting that copy leaves the original
+    // owner alive, but mutating a shared pointee still affects both.
+    static bool refers_to_callback_copy(const LambdaExpr* le, const ValueDecl* vd,
+                                        llvm::ArrayRef<const LambdaExpr*> invoked) {
+        const DeclContext* dc = le->getLambdaClass()->getDeclContext();
+        while (const auto* method = dyn_cast_or_null<CXXMethodDecl>(dc)) {
+            const auto* outer = method->getParent();
+            if (!outer->isLambda() ||
+                !llvm::any_of(invoked, [&](const LambdaExpr* candidate) {
+                    return candidate->getLambdaClass() == outer;
+                })) break;
+            for (const auto& cap : outer->captures()) {
+                if (cap.capturesVariable() && cap.getCaptureKind() == LCK_ByCopy &&
+                    canonical_value_decl(cap.getCapturedVar()) == vd) return true;
+            }
+            dc = outer->getDeclContext();
+        }
+        return false;
     }
 
     void apply_invoked_callable_by_ref_effects(const Expr* callable_arg, CfgState& st) const {
@@ -28335,8 +28426,11 @@ private:
         }
         llvm::SmallVector<const LambdaExpr*, 2> lambdas;
         collect_invoked_lambda_exprs(callable_arg, st, lambdas);
-        for (const LambdaExpr* le : lambdas) {
-            if (!le) continue;
+        for (size_t index = 0; index < lambdas.size(); ++index) {
+            const LambdaExpr* le = lambdas[index];
+            if (!le || !le->getBody()) continue;
+            CaptureUses uses(*this, st, lambdas);
+            uses.TraverseStmt(const_cast<Stmt*>(le->getBody()));
             for (const LambdaCapture& cap : le->captures()) {
                 if (!cap.capturesVariable()) continue;
                 const ValueDecl* raw_cap_vd = cap.getCapturedVar();
@@ -28347,8 +28441,6 @@ private:
                 if (!is_by_ref) continue;
                 const QualType cap_ty =
                     raw_cap_vd->getType().getNonReferenceType().getCanonicalType();
-                const CXXRecordDecl* cap_rd =
-                    cap_ty.isNull() ? nullptr : cap_ty->getAsCXXRecordDecl();
                 const ValueDecl* body_vd = canonical_value_decl(raw_cap_vd);
                 if (!body_vd) continue;
 
@@ -28370,54 +28462,63 @@ private:
                     return target_cks;
                 };
 
-                if (is_std_owning_smart_ptr_record(cap_rd)) {
-                    const bool mutates_sp = lambda_body_may_mutate_by_ref_smart_ptr(le, body_vd);
-                    const InvalidationKind pt_inv =
-                        lambda_body_by_ref_smart_ptr_pointee_invalidation(le, body_vd);
-                    if (!mutates_sp && pt_inv == InvalidationKind::None) continue;
-                    const ContainerKeyList target_cks = resolve_cap_target_cks();
-                    if (target_cks.empty()) continue;
-                    if (pt_inv != InvalidationKind::None) {
-                        const bool is_shared = is_std_shared_ptr_record(cap_rd);
-                        const SmartPtrPointeeState sp_st = resolve_smart_ptr_pointee_state(
-                            target_cks, /*may_unknown=*/false, is_shared, st);
-                        ContainerKeyList pt_cks = sp_st.keys;
-                        for (const ContainerKey& ck : target_cks) {
-                            if (!find_smart_ptr_pointee(ck, st)) {
-                                add_unique_container_key(pt_cks,
-                                                         make_default_smart_ptr_pointee_key(ck));
+                const bool copied = refers_to_callback_copy(le, body_vd, lambdas);
+                const ContainerKeyList roots = resolve_cap_target_cks();
+                if (roots.empty()) continue;
+                uses.places.push_back({ContainerKey{body_vd, {}}, cap_ty, {}});
+                for (const CapturePlace& target : uses.places) {
+                    if (target.path.base != body_vd) continue;
+                    const CXXRecordDecl* cap_rd = target.type->getAsCXXRecordDecl();
+                    ContainerKeyList target_cks = roots;
+                    for (ContainerKey& ck : target_cks) {
+                        ck.steps.append(target.path.steps.begin(), target.path.steps.end());
+                    }
+                    if (is_std_owning_smart_ptr_record(cap_rd)) {
+                        const bool mutates_sp =
+                            !copied && lambda_body_may_mutate_by_ref_smart_ptr(le, target);
+                        const InvalidationKind pt_inv =
+                            lambda_body_by_ref_smart_ptr_pointee_invalidation(le, target);
+                        if (!mutates_sp && pt_inv == InvalidationKind::None) continue;
+                        if (pt_inv != InvalidationKind::None) {
+                            const bool is_shared = is_std_shared_ptr_record(cap_rd);
+                            const SmartPtrPointeeState sp_st = resolve_smart_ptr_pointee_state(
+                                target_cks, /*may_unknown=*/false, is_shared, st);
+                            ContainerKeyList pt_cks = sp_st.keys;
+                            for (const ContainerKey& ck : target_cks) {
+                                if (!find_smart_ptr_pointee(ck, st)) {
+                                    add_unique_container_key(pt_cks,
+                                                             make_default_smart_ptr_pointee_key(ck));
+                                }
+                            }
+                            if (!pt_cks.empty()) {
+                                st.invalidate_containers(pt_cks, pt_inv);
+                                st.clear_container_size(pt_cks);
                             }
                         }
-                        if (!pt_cks.empty()) {
-                            st.invalidate_containers(pt_cks, pt_inv);
-                            st.clear_container_size(pt_cks);
+                        if (mutates_sp) {
+                            downgrade_named_smart_ptr_owners(target_cks, cap_rd,
+                                                             /*invalidate_old=*/true,
+                                                             /*only_mutable_callable=*/false, st);
                         }
-                    }
-                    if (mutates_sp) {
-                        downgrade_named_smart_ptr_owners(target_cks, cap_rd,
-                                                         /*invalidate_old=*/true,
-                                                         /*only_mutable_callable=*/false, st);
-                    }
-                } else if (is_container_record_type(cap_ty)) {
-                    const LambdaByRefContainerEffects eff =
-                        lambda_body_by_ref_container_effects(le, body_vd, cap_rd);
-                    if (eff.inv_kind == InvalidationKind::None &&
-                        eff.elem_dest == ContainerElemDestructionKind::None &&
-                        !eff.size_may_change) {
-                        continue;
-                    }
-                    const ContainerKeyList target_cks = resolve_cap_target_cks();
-                    if (target_cks.empty()) continue;
-                    if (eff.inv_kind != InvalidationKind::None) {
-                        st.invalidate_containers(target_cks, eff.inv_kind);
-                    }
-                    if (eff.elem_dest != ContainerElemDestructionKind::None) {
-                        destroy_container_elem_smart_ptrs(
-                            target_cks, /*may_unknown=*/false, cap_rd,
-                            eff.elem_dest == ContainerElemDestructionKind::Whole, st);
-                    }
-                    if (eff.size_may_change) {
-                        st.clear_container_size(target_cks);
+                    } else if (!copied && is_container_record_type(target.type)) {
+                        const LambdaByRefContainerEffects eff =
+                            lambda_body_by_ref_container_effects(le, target, cap_rd);
+                        if (eff.inv_kind == InvalidationKind::None &&
+                            eff.elem_dest == ContainerElemDestructionKind::None &&
+                            !eff.size_may_change) {
+                            continue;
+                        }
+                        if (eff.inv_kind != InvalidationKind::None) {
+                            st.invalidate_containers(target_cks, eff.inv_kind);
+                        }
+                        if (eff.elem_dest != ContainerElemDestructionKind::None) {
+                            destroy_container_elem_smart_ptrs(
+                                target_cks, /*may_unknown=*/false, cap_rd,
+                                eff.elem_dest == ContainerElemDestructionKind::Whole, st);
+                        }
+                        if (eff.size_may_change) {
+                            st.clear_container_size(target_cks);
+                        }
                     }
                 }
             }

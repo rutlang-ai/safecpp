@@ -11630,6 +11630,7 @@ int bad_case() {
         src = self.root / 'r59_algo_by_ref_capture_mutation.cc'
         src.write_text('''
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <list>
 #include <memory>
@@ -11645,6 +11646,17 @@ int safe_cases(std::shared_ptr<std::vector<int>>& param_p) {
     std::vector<int> empty;
     std::vector<int> out(2);
     int acc = 0;
+
+    {
+        auto p = std::make_shared<std::vector<int>>(1, 42);
+        auto it = p->begin();
+        (void)std::count_if(input.begin(), input.end(), [&p](int) {
+            auto deferred = [&p] { p.reset(); };
+            (void)deferred;
+            return true;
+        });
+        acc += *it;
+    }
 
     // 1. Read-only [&p] predicates across algorithms, ranges CPOs (including proj), invoke/apply.
     {
@@ -11765,6 +11777,18 @@ int safe_cases(std::shared_ptr<std::vector<int>>& param_p) {
 }
 
 // --- Positive (0-FN) cases ---
+#ifdef TEST_CAPTURED_ELEMENT_RESET
+int bad_case() {
+    std::array<std::shared_ptr<std::vector<int>>, 1> owners{
+        std::make_shared<std::vector<int>>(1, 42)};
+    auto it = owners[0]->begin();
+    std::vector<int> input{1};
+    (void)std::count_if(input.begin(), input.end(),
+                        [&owners](int) { owners[0].reset(); return true; });
+    return *it;
+}
+#endif
+
 #ifdef TEST_R59_CODEX_COUNT_IF_BAD
 int bad_case() {
     auto p = std::make_shared<std::vector<int>>(1, 42);
@@ -12057,6 +12081,7 @@ int bad_case() {
 
         inv_msg = 'use of iterator, pointer, or view invalidated by container mutation'
         cases_c23 = [
+            '-DTEST_CAPTURED_ELEMENT_RESET',
             '-DTEST_R59_CODEX_COUNT_IF_BAD',
             '-DTEST_R59_FIND_IF_BAD',
             '-DTEST_R59_ANY_OF_IMPLICIT_REF_BAD',

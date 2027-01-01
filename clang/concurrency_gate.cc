@@ -2306,6 +2306,47 @@ bool expr_points_to_local_stack(const Expr* e,
                                 const ASTContext& ctx,
                                 unsigned depth = 0,
                                 const StackProvContext* prov = nullptr);
+bool shared_alias_points_to_stack(const Expr* e, const ASTContext& ctx,
+                                  const StackProvContext* prov, unsigned depth = 0) {
+    if (!e || depth > 8) return false;
+    e = strip_wrappers(e);
+    if (!e) return false;
+    if (!get_std_template_first_type_arg(e->getType(), "shared_ptr")) return false;
+    if (const auto* co = dyn_cast<ConditionalOperator>(e)) {
+        bool condition = false;
+        if (co->getCond() && !co->getCond()->HasSideEffects(ctx) &&
+            co->getCond()->EvaluateAsBooleanCondition(condition, ctx))
+            return shared_alias_points_to_stack(condition ? co->getTrueExpr() : co->getFalseExpr(),
+                                                ctx, prov, depth + 1);
+        return shared_alias_points_to_stack(co->getTrueExpr(), ctx, prov, depth + 1) ||
+               shared_alias_points_to_stack(co->getFalseExpr(), ctx, prov, depth + 1);
+    }
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        if (ctor->getNumArgs() == 2 &&
+            get_std_template_first_type_arg(ctor->getArg(0)->getType(), "shared_ptr") &&
+            ctor->getArg(1)->getType()->isPointerType())
+            return expr_points_to_local_stack(ctor->getArg(1), ctx, depth + 1, prov);
+        if (ctor->getNumArgs() == 1)
+            return shared_alias_points_to_stack(ctor->getArg(0), ctx, prov, depth + 1);
+    }
+    if (const auto* call = dyn_cast<CallExpr>(e)) {
+        const FunctionDecl* fn = call->getDirectCallee();
+        if (fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+            (fn->getName() == "move" || fn->getName() == "forward") && call->getNumArgs() == 1)
+            return shared_alias_points_to_stack(call->getArg(0), ctx, prov, depth + 1);
+    }
+    if (const auto* dre = dyn_cast<DeclRefExpr>(e)) {
+        if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+            if (prov && prov->state) {
+                if (auto it = prov->state->ptr_prov.find(vd->getCanonicalDecl());
+                    it != prov->state->ptr_prov.end()) return it->second;
+            }
+            return vd->hasInit() && shared_alias_points_to_stack(vd->getInit(), ctx, prov, depth + 1);
+        }
+    }
+    return false;
+}
+
 bool expr_ref_wrapper_targets_local_stack(const Expr* e,
                                           const ASTContext& ctx,
                                           unsigned depth = 0,
@@ -4108,6 +4149,14 @@ const VarDecl* resolve_definite_ptr_target_var(const Expr* e,
     if (!e || depth > 8) return nullptr;
     e = strip_void_ptr_casts(e);
     if (!e) return nullptr;
+    if (const auto* ctor = dyn_cast<CXXConstructExpr>(e)) {
+        if (ctor->getNumArgs() == 2 &&
+            get_std_template_first_type_arg(ctor->getArg(0)->getType(), "shared_ptr") &&
+            ctor->getArg(1)->getType()->isPointerType())
+            return resolve_definite_ptr_target_var(ctor->getArg(1), state, depth + 1);
+        if (ctor->getNumArgs() == 1)
+            return resolve_definite_ptr_target_var(ctor->getArg(0), state, depth + 1);
+    }
     if (const auto* uo = dyn_cast<UnaryOperator>(e); uo && uo->getOpcode() == UO_AddrOf) {
         return resolve_definite_lval_target_var(uo->getSubExpr(), state, depth + 1);
     }
@@ -18003,6 +18052,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
         // 4. std::shared_ptr<T>
         if (auto inner = get_std_template_first_type_arg(ty, "shared_ptr")) {
+            if (check_stack && !dtor_only &&
+                !(active_owner_filter && has_cfg_prov && cfg_it->second.ptr_target &&
+                  active_owner_filter->var_survives_task(cfg_it->second.ptr_target)) &&
+                (has_cfg_prov ? cfg_it->second.ptr_local
+                              : shared_alias_points_to_stack(stripped, context, nullptr))) {
+                report(loc, range, DiagKind::StackAddr, kDiagStackAddr);
+            }
             if (type_shares_not_sync(context, *inner)) {
                 report(loc, range, DiagKind::NotSync, kDiagNotSync);
             }
@@ -31628,6 +31684,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         ArgStackProv& dst = cfg_arg_prov[arg];
         dst.lval_local |= expr_is_local_stack_lvalue(arg, context, 0, &prov_ctx);
         dst.ptr_local |= expr_points_to_local_stack(arg, context, 0, &prov_ctx);
+        if (get_std_template_first_type_arg(arg->getType(), "shared_ptr"))
+            dst.ptr_local |= shared_alias_points_to_stack(arg, context, &prov_ctx);
         const Expr* ref_inner = nullptr;
         const bool is_ref_call = is_std_ref_or_cref_call(arg, ref_inner);
         const Expr* rw_expr = is_ref_call ? arg : stripped;
@@ -32121,6 +32179,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     } else {
                         state.ref_alias.erase(canon);
                     }
+                } else if (get_std_template_first_type_arg(ty, "shared_ptr")) {
+                    state.ptr_prov[canon] =
+                        init ? shared_alias_points_to_stack(init, context, &prov_ctx) : false;
+                    if (init) {
+                        if (const VarDecl* pt = resolve_definite_ptr_target_var(init, state))
+                            state.ptr_target_var[canon] = pt;
+                        else
+                            state.ptr_target_var.erase(canon);
+                    } else {
+                        state.ptr_target_var.erase(canon);
+                    }
                 } else if (ty->isPointerType()) {
                     state.ptr_prov[canon] =
                         init ? expr_points_to_local_stack(init, context, 0, &prov_ctx) : false;
@@ -32314,6 +32383,21 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return resolve_tracked_slot(assign.lhs, state, unknown_deref);
             };
+            if (get_std_template_first_type_arg(lhs_ty, "shared_ptr")) {
+                eval_stack_assign_children();
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(strip_wrappers(assign.lhs))) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                        const VarDecl* canon = vd->getCanonicalDecl();
+                        state.ptr_prov[canon] =
+                            shared_alias_points_to_stack(assign.rhs, context, &prov_ctx);
+                        if (const VarDecl* pt = resolve_definite_ptr_target_var(assign.rhs, state))
+                            state.ptr_target_var[canon] = pt;
+                        else
+                            state.ptr_target_var.erase(canon);
+                    }
+                }
+                return;
+            }
             if (is_tracked_rw_type(lhs_ty)) {
                 eval_stack_assign_children();
                 const bool rhs_local =
@@ -32408,6 +32492,31 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             for (const Expr* a : call->arguments()) {
                 eval_stack_stmt(a, current_fn, state, collect, cfg_stmts, unevaluated_stmts,
                                 false, default_depth);
+            }
+
+            if (const auto* mce = dyn_cast<CXXMemberCallExpr>(call);
+                mce && mce->getMethodDecl() && mce->getMethodDecl()->getIdentifier() &&
+                mce->getMethodDecl()->getName() == "reset") {
+                if (const auto* dre = dyn_cast_or_null<DeclRefExpr>(
+                        strip_wrappers(mce->getImplicitObjectArgument()))) {
+                    if (const auto* vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                        const VarDecl* canon = vd->getCanonicalDecl();
+                        if (get_std_template_first_type_arg(vd->getType(), "shared_ptr")) {
+                            if (mce->getNumArgs() == 0) {
+                                state.ptr_prov[canon] = false;
+                                state.ptr_target_var.erase(canon);
+                            } else {
+                                state.ptr_prov[canon] = expr_points_to_local_stack(
+                                    mce->getArg(0), context, 0, &prov_ctx);
+                                if (const VarDecl* pt =
+                                        resolve_definite_ptr_target_var(mce->getArg(0), state))
+                                    state.ptr_target_var[canon] = pt;
+                                else
+                                    state.ptr_target_var.erase(canon);
+                            }
+                        }
+                    }
+                }
             }
 
             const FunctionDecl* callee = call->getDirectCallee();

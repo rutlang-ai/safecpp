@@ -18143,6 +18143,103 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { Derived value(&std::puts); }
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_shared_ptr_aliasing_constructor_stack_provenance(self):
+        bad = self.root / 'shared_ptr_aliasing_detached.cc'
+        bad.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch() {
+    auto owner = std::make_shared<int>();
+    int local = 0;
+    std::thread([](std::shared_ptr<int> p) { ++*p; },
+                std::shared_ptr<int>(owner, &local)).detach();
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', bad)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+        safe = self.root / 'shared_ptr_owner_control.cc'
+        safe.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch() {
+    auto owner = std::make_shared<int>();
+    std::thread([](std::shared_ptr<int> p) { ++*p; }, owner).join();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', safe)
+
+        heap_member = self.root / 'shared_ptr_aliasing_heap_member.cc'
+        heap_member.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+struct Holder { int value = 0; };
+void launch() {
+    auto owner = std::make_shared<Holder>();
+    std::thread([](std::shared_ptr<int> p) { ++*p; },
+                std::shared_ptr<int>(owner, &owner->value)).detach();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', heap_member)
+
+        named = self.root / 'shared_ptr_aliasing_named_reassignment.cc'
+        named.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch(bool bad) {
+    auto owner = std::make_shared<int>();
+    int local = 0;
+    std::shared_ptr<int> p = owner;
+    p = bad ? std::shared_ptr<int>(owner, &local) : owner;
+    std::thread([](std::shared_ptr<int> q) { ++*q; }, p).detach();
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', named)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+        reset = self.root / 'shared_ptr_aliasing_reset.cc'
+        reset.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch() {
+    auto owner = std::make_shared<int>();
+    int local = 0;
+    std::shared_ptr<int> p(owner, &local);
+    p.reset();
+    std::thread([](std::shared_ptr<int>) {}, p).detach();
+    p = owner;
+    std::thread([](std::shared_ptr<int> q) { ++*q; }, p).detach();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', reset)
+
+        reset_arg = self.root / 'shared_ptr_reset_argument_safe.cc'
+        reset_arg.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch() {
+    auto owner = std::make_shared<int>();
+    int local = 0;
+    std::shared_ptr<int> p(owner, &local);
+    p.reset(new int(1));
+    std::thread([](std::shared_ptr<int> q) { ++*q; }, p).detach();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', reset_arg)
+
+        conditional = self.root / 'shared_ptr_aliasing_conditional_safe.cc'
+        conditional.write_text('''#include <memory>
+#include <thread>
+#include "safecpp/concurrency.h"
+void launch() {
+    auto owner = std::make_shared<int>();
+    int local = 0;
+    std::shared_ptr<int> p = false ? std::shared_ptr<int>(owner, &local) : owner;
+    std::thread([](std::shared_ptr<int> q) { ++*q; }, p).detach();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', conditional)
+
     def test_concurrency_async_wait_preserves_nontrivial_dtor_borrow(self):
         src = self.root / 'async_wait_dtor_borrow.cc'
         src.write_text('''#include <future>

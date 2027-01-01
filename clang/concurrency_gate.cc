@@ -12181,6 +12181,10 @@ struct AsyncCfgState {
     // Deferred-only std::async tasks that may still be unexecuted (not yet
     // waited/gotten on all reaching paths). Unioned across CFG joins.
     llvm::SmallPtrSet<const CallExpr*, 4> unexecuted_deferred_tasks;
+    // Potentially-async tasks still pending definite execution completion. This
+    // is unioned at CFG joins; deferred tasks remain pending here because their
+    // separate unexecuted_deferred_tasks tracking also controls execution checks.
+    llvm::SmallPtrSet<const CallExpr*, 4> pending_async_tasks;
     // For deferred-only std::async tasks: local variables whose lifetime ended
     // (or was unwound via an EH edge) while the task was still held in a slot.
     // Unioned across CFG joins; transferred into `dying_vars` only if a later
@@ -12248,6 +12252,9 @@ struct AsyncCfgState {
         }
         for (const CallExpr* c : other.unexecuted_deferred_tasks) {
             if (unexecuted_deferred_tasks.insert(c).second) changed = true;
+        }
+        for (const CallExpr* c : other.pending_async_tasks) {
+            if (pending_async_tasks.insert(c).second) changed = true;
         }
         for (const auto& [c, vars] : other.dead_vars_for_task) {
             if (vars.empty()) continue;
@@ -29239,7 +29246,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         if (!collect) return;
         for (const CallExpr* c : tasks) {
             auto& info = async_escape_info[c];
-            if (is_deferred_only_async_call_cached(c)) {
+            if (!state.pending_async_tasks.count(c)) {
+                info.dtor_escapes_fn = true;
+            } else if (is_deferred_only_async_call_cached(c)) {
                 info.dtor_escapes_fn = true;
                 if (deferred_task_may_still_execute(c, state)) {
                     info.escapes_fn = true;
@@ -29304,8 +29313,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (is_deferred) {
                 state.unexecuted_deferred_tasks.erase(def_task);
                 state.dead_vars_for_task.erase(def_task);
+            } else {
+                state.pending_async_tasks.erase(def_task);
             }
-            if (!is_deferred || releases_unique_state) {
+            const bool needs_dtor_provenance =
+                !releases_unique_state && async_call_has_nontrivial_stored_dtor(context, def_task);
+            if ((!is_deferred && !needs_dtor_provenance) || releases_unique_state) {
                 for (auto it = state.slot_tasks.begin(); it != state.slot_tasks.end();) {
                     it->second.erase(def_task);
                     if (it->second.empty()) {
@@ -29336,7 +29349,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 // marking single-slot deferred tasks as already executed.
                 llvm::SmallVector<const CallExpr*, 4> to_erase;
                 for (const CallExpr* c : sit->second) {
-                    if (!is_deferred_only_async_call_cached(c)) {
+                    if (!is_deferred_only_async_call_cached(c) &&
+                        (releases_unique_state ||
+                         !async_call_has_nontrivial_stored_dtor(context, c))) {
                         to_erase.push_back(c);
                     } else if (!state.multi_instance_tasks.count(c)) {
                         bool in_other_slot = false;
@@ -29348,6 +29363,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             }
                         }
                         if (!in_other_slot) {
+                            if (!is_deferred_only_async_call_cached(c)) {
+                                state.pending_async_tasks.erase(c);
+                            }
                             state.unexecuted_deferred_tasks.erase(c);
                             state.dead_vars_for_task.erase(c);
                         }
@@ -29369,7 +29387,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (k.base_this) {
                 for (const CallExpr* c : tasks) {
                     auto& info = async_escape_info[c];
-                    if (is_deferred_only_async_call_cached(c)) {
+                    if (!cur.pending_async_tasks.count(c)) {
+                        info.dtor_escapes_fn = true;
+                    } else if (is_deferred_only_async_call_cached(c)) {
                         info.dtor_escapes_fn = true;
                         if (deferred_task_may_still_execute(c, cur)) {
                             info.escapes_fn = true;
@@ -29380,7 +29400,9 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             } else if (k.base_var) {
                 for (const CallExpr* c : tasks) {
-                    if (is_deferred_only_async_call_cached(c)) {
+                    if (!cur.pending_async_tasks.count(c)) {
+                        async_escape_info[c].dtor_lifetime.live_owners.insert(k.base_var);
+                    } else if (is_deferred_only_async_call_cached(c)) {
                         async_escape_info[c].dtor_lifetime.live_owners.insert(k.base_var);
                     } else {
                         async_escape_info[c].lifetime.live_owners.insert(k.base_var);
@@ -29406,7 +29428,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     if (is_deferred_only_async_call_cached(c)) {
                         async_escape_info[c].dtor_lifetime.live_owners.insert(canon);
                     } else {
-                        async_escape_info[c].lifetime.live_owners.insert(canon);
+                        if (cur.pending_async_tasks.count(c)) {
+                            async_escape_info[c].lifetime.live_owners.insert(canon);
+                        }
+                        if (async_call_has_nontrivial_stored_dtor(context, c)) {
+                            async_escape_info[c].dtor_lifetime.live_owners.insert(canon);
+                        }
                     }
                 }
             } else {
@@ -29426,7 +29453,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             async_escape_info[c].dtor_lifetime.dying_vars.insert(canon);
                         }
                     } else if (collect) {
-                        async_escape_info[c].lifetime.dying_vars.insert(canon);
+                        if (cur.pending_async_tasks.count(c)) {
+                            async_escape_info[c].lifetime.dying_vars.insert(canon);
+                        }
+                        if (async_call_has_nontrivial_stored_dtor(context, c)) {
+                            async_escape_info[c].dtor_lifetime.dying_vars.insert(canon);
+                        }
                     }
                 }
             }
@@ -29952,6 +29984,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
 
             if (is_std_async_call(context, call)) {
                 seen_async_calls.insert(call);
+                state.pending_async_tasks.insert(call);
                 // If an older dynamic instance of this std::async CallExpr is
                 // still live in any tracked slot (e.g. across a loop back-edge),
                 // mark it multi-instance so waiting on one copy does not clear
@@ -32683,28 +32716,13 @@ public:
                     is_provably_deferred_launch(context, call->getArg(arg_offset));
                 const bool check_stack = stack_checked_async_calls.count(call) != 0;
                 if (!is_deferred_only) {
-                    const ActiveOwnerFilter* prev_filter = active_owner_filter;
-                    ActiveOwnerFilter local_filter;
-                    if (check_stack) {
-                        if (auto esc_it = async_escape_info.find(call);
-                            esc_it != async_escape_info.end() && !esc_it->second.escapes_fn &&
-                            !esc_it->second.lifetime.empty()) {
-                            if (auto fn_it = spawn_enclosing_fn.find(call);
-                                fn_it != spawn_enclosing_fn.end()) {
-                                local_filter.lifetime_map =
-                                    &get_or_build_lifetime_map(fn_it->second);
-                                local_filter.lifetime_info = &esc_it->second.lifetime;
-                                active_owner_filter = &local_filter;
-                            }
-                        }
-                    }
                     for (unsigned i = arg_offset; i < call->getNumArgs(); ++i) {
-                        check_thread_arg(call->getArg(i), call->getExprLoc(),
-                                         call->getSourceRange(), check_stack,
+                        check_thread_arg(call->getArg(i), call->getExprLoc(), call->getSourceRange(),
+                                         /*check_stack=*/false,
                                          /*is_pthread_arg=*/false, /*param_is_lval_ref=*/false);
                     }
-                    active_owner_filter = prev_filter;
-                } else if (check_stack) {
+                }
+                if (check_stack) {
                     const bool prev_suppress = suppress_send_sync_diag;
                     suppress_send_sync_diag = true;
                     const ActiveOwnerFilter* prev_filter = active_owner_filter;
@@ -32728,6 +32746,7 @@ public:
                           (!lmap || !lmap->all_in_scope_locals_survive_task(
                                         call, esc_info->dtor_lifetime)))) &&
                         async_call_has_nontrivial_stored_dtor(context, call);
+                    const unsigned callable_offset = is_deferred_only ? arg_offset + 1 : arg_offset;
 
                     if (exec_needed) {
                         ActiveOwnerFilter local_filter;
@@ -32739,7 +32758,7 @@ public:
                         } else {
                             active_owner_filter = nullptr;
                         }
-                        for (unsigned i = arg_offset + 1; i < call->getNumArgs(); ++i) {
+                        for (unsigned i = callable_offset; i < call->getNumArgs(); ++i) {
                             check_thread_arg(call->getArg(i), call->getExprLoc(),
                                              call->getSourceRange(), /*check_stack=*/true,
                                              /*is_pthread_arg=*/false,
@@ -32758,7 +32777,7 @@ public:
                         } else {
                             active_owner_filter = nullptr;
                         }
-                        for (unsigned i = arg_offset + 1; i < call->getNumArgs(); ++i) {
+                        for (unsigned i = callable_offset; i < call->getNumArgs(); ++i) {
                             check_thread_arg(call->getArg(i), call->getExprLoc(),
                                              call->getSourceRange(), /*check_stack=*/true,
                                              /*is_pthread_arg=*/false,

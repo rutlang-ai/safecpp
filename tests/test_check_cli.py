@@ -17735,6 +17735,131 @@ SAFECPP_SIGNAL_HANDLER void handler(int) { receiver.run(); }
         result = self.run_cli(1, '--checks', 'concurrency', src)
         self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_async_wait_preserves_nontrivial_dtor_borrow(self):
+        src = self.root / 'async_wait_dtor_borrow.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct Cleanup { int* p; ~Cleanup() { ++*p; } };
+void bad_wait_then_destroy() {
+    std::future<void> f;
+    {
+        int local = 0;
+        Cleanup c{&local};
+        f = std::async(std::launch::async, [c] {});
+        f.wait();
+    }
+    f = {};
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', src)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+    def test_concurrency_async_wait_nontrivial_capture_execution_borrow_is_safe(self):
+        src = self.root / 'async_wait_nontrivial_capture_execution_safe.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct T { ~T() {} };
+void safe() {
+    std::future<void> f;
+    { int local = 0; T t;
+      f = std::async(std::launch::async, [t, &local] { ++local; });
+      f.wait(); }
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', src)
+
+    def test_concurrency_async_conditional_wait_join_and_skip(self):
+        safe_src = self.root / 'async_conditional_wait_safe.cc'
+        safe_src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct T { ~T() {} };
+void safe(bool condition) {
+    std::future<void> f;
+    { int local = 0; T t;
+      if (condition) f = std::async(std::launch::async, [t, &local] { ++local; });
+      else f = std::async(std::launch::async, [t, &local] { ++local; });
+      f.wait(); }
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', safe_src)
+
+        unsafe_src = self.root / 'async_conditional_wait_unsafe.cc'
+        unsafe_src.write_text(safe_src.read_text().replace(
+            'void safe(bool condition)', 'void unsafe(bool condition)').replace(
+            '      f.wait(); }', '      if (condition) f.wait(); }\n    f = {};'))
+        result = self.run_cli(1, '--checks', 'concurrency', unsafe_src)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+    def test_concurrency_async_completed_execution_only_borrows_are_safe(self):
+        src = self.root / 'async_wait_execution_only.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct Cleanup { int* p; ~Cleanup() { ++*p; } };
+void safe_wait() {
+    std::future<void> f;
+    {
+        int local = 0;
+        f = std::async(std::launch::async, [&local] { (void)local; });
+        f.wait();
+    }
+    f = {};
+}
+void safe_unique_get() {
+    std::future<void> f;
+    int local = 0;
+    Cleanup c{&local};
+    f = std::async(std::launch::async, [c] {});
+    f.get();
+}
+''')
+        self.run_cli(0, '--checks', 'concurrency', src)
+
+    def test_concurrency_async_shared_get_retain_dtor_borrow(self):
+        src = self.root / 'async_shared_conditional_dtor_borrow.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct Cleanup { int* p; ~Cleanup() { ++*p; } };
+void bad_shared_get() {
+    std::shared_future<void> f;
+    { int local = 0; Cleanup c{&local};
+      f = std::async(std::launch::async, [c] {}).share(); f.get(); }
+    f = {};
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', src)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+    def test_concurrency_async_conditional_wait_retain_dtor_borrow(self):
+        src = self.root / 'async_conditional_dtor_borrow.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct Cleanup { int* p; ~Cleanup() { ++*p; } };
+void bad_conditional_wait(bool should_wait) {
+    std::future<void> f;
+    { int local = 0; Cleanup c{&local};
+      f = std::async(std::launch::async, [c] {});
+      if (should_wait) f.wait(); }
+    f = {};
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', src)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
+    def test_concurrency_async_nontrivial_stored_argument_retain_dtor_borrow(self):
+        src = self.root / 'async_argument_dtor_borrow.cc'
+        src.write_text('''#include <future>
+#include "safecpp/concurrency.h"
+struct Cleanup { int* p; ~Cleanup() { ++*p; } };
+void bad_argument() {
+    std::future<void> f;
+    { int local = 0; Cleanup c{&local};
+      f = std::async(std::launch::async, [](Cleanup) {}, c); }
+    f = {};
+}
+''')
+        result = self.run_cli(1, '--checks', 'concurrency', src)
+        self.assertIn('stack address or local reference passed across thread boundary', result)
+
     def test_concurrency_signal_quick_exit_callback_safety(self):
         cases = {
             'none': (0, '''SAFECPP_SIGNAL_HANDLER void handler(int) {

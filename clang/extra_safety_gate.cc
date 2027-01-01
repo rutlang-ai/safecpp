@@ -444,6 +444,10 @@ bool is_weak_prng(llvm::StringRef name) {
 std::optional<unsigned> scanf_format_arg_index(llvm::StringRef name) {
     if (name == "scanf" || name == "vscanf") return 0;
     if (name == "fscanf" || name == "sscanf" || name == "vfscanf" || name == "vsscanf") return 1;
+    if (name == "wscanf" || name == "vwscanf") return 0;
+    if (name == "fwscanf" || name == "swscanf" || name == "vfwscanf" || name == "vswscanf") {
+        return 1;
+    }
     return std::nullopt;
 }
 
@@ -475,6 +479,7 @@ bool is_char_pointer_type(const ASTContext& context, QualType ty) {
     if (pointee->isIncompleteType() || pointee->isDependentType() || pointee->isVoidType()) {
         return false;
     }
+    if (pointee->isWideCharType()) return true;
     return pointee->isCharType() && context.getTypeSizeInChars(pointee).getQuantity() == 1;
 }
 
@@ -605,7 +610,8 @@ void collect_format_literals(const ASTContext& context,
                 const Expr* idx = ase->getIdx();
                 const QualType elem_ty = ase->getType().getCanonicalType().getUnqualifiedType();
                 if (base && idx && !idx->isTypeDependent() && !idx->isValueDependent() &&
-                    elem_ty->isCharType() && is_char_pointer_type(context, base->getType())) {
+                    (elem_ty->isCharType() || elem_ty->isWideCharType()) &&
+                    is_char_pointer_type(context, base->getType())) {
                     if (const auto val = idx->getIntegerConstantExpr(context)) {
                         int64_t next_offset = 0;
                         if (add_checked_format_offset(
@@ -694,17 +700,18 @@ bool unique_ptr_has_builtin_pointer_type(const CXXRecordDecl* rd) {
     return !pty.isNull() && pty->isPointerType();
 }
 
-bool has_unbounded_scanf_specifier(llvm::StringRef fmt) {
+template <typename FormatRange>
+bool has_unbounded_scanf_specifier(const FormatRange& fmt) {
     const size_t n = fmt.size();
     size_t i = 0;
     while (i < n) {
-        if (fmt[i] != '%') {
+        if (fmt[i] != static_cast<uint32_t>('%')) {
             ++i;
             continue;
         }
         ++i;
         if (i >= n) break;
-        if (fmt[i] == '%') {
+        if (fmt[i] == static_cast<uint32_t>('%')) {
             ++i;
             continue;
         }
@@ -715,23 +722,26 @@ bool has_unbounded_scanf_specifier(llvm::StringRef fmt) {
         // Optional POSIX positional argument: digits followed by '$'
         {
             size_t j = i;
-            while (j < n && std::isdigit(static_cast<unsigned char>(fmt[j]))) ++j;
-            if (j > i && j < n && fmt[j] == '$') {
+            while (j < n && fmt[j] <= 0x7f &&
+                   std::isdigit(static_cast<unsigned char>(fmt[j]))) ++j;
+            if (j > i && j < n && fmt[j] == static_cast<uint32_t>('$')) {
                 i = j + 1;
             }
         }
 
         // Optional assignment-suppression '*'
-        if (i < n && fmt[i] == '*') {
+        if (i < n && fmt[i] == static_cast<uint32_t>('*')) {
             suppressed = true;
             ++i;
         }
 
         // Optional maximum field width
-        if (i < n && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+        if (i < n && fmt[i] <= 0x7f &&
+            std::isdigit(static_cast<unsigned char>(fmt[i]))) {
             bool any_nonzero = false;
-            while (i < n && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
-                if (fmt[i] != '0') any_nonzero = true;
+            while (i < n && fmt[i] <= 0x7f &&
+                   std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                if (fmt[i] != static_cast<uint32_t>('0')) any_nonzero = true;
                 ++i;
             }
             if (any_nonzero) has_width = true;
@@ -739,27 +749,29 @@ bool has_unbounded_scanf_specifier(llvm::StringRef fmt) {
 
         // Optional length modifiers: hh, h, ll, l, j, z, t, L, q
         if (i < n) {
-            const char c = fmt[i];
-            if (c == 'h' || c == 'l') {
+            const uint32_t c = fmt[i];
+            if (c == static_cast<uint32_t>('h') || c == static_cast<uint32_t>('l')) {
                 ++i;
                 if (i < n && fmt[i] == c) ++i;
-            } else if (c == 'j' || c == 'z' || c == 't' || c == 'L' || c == 'q') {
+            } else if (c == static_cast<uint32_t>('j') || c == static_cast<uint32_t>('z') ||
+                       c == static_cast<uint32_t>('t') || c == static_cast<uint32_t>('L') ||
+                       c == static_cast<uint32_t>('q')) {
                 ++i;
             }
         }
 
         if (i >= n) break;
-        const char spec = fmt[i];
-        if (spec == 's' || spec == 'S') {
+        const uint32_t spec = fmt[i];
+        if (spec == static_cast<uint32_t>('s') || spec == static_cast<uint32_t>('S')) {
             if (!suppressed && !has_width) return true;
             ++i;
-        } else if (spec == '[') {
+        } else if (spec == static_cast<uint32_t>('[')) {
             if (!suppressed && !has_width) return true;
             ++i;
-            if (i < n && fmt[i] == '^') ++i;
-            if (i < n && fmt[i] == ']') ++i;
-            while (i < n && fmt[i] != ']') ++i;
-            if (i < n && fmt[i] == ']') ++i;
+            if (i < n && fmt[i] == static_cast<uint32_t>('^')) ++i;
+            if (i < n && fmt[i] == static_cast<uint32_t>(']')) ++i;
+            while (i < n && fmt[i] != static_cast<uint32_t>(']')) ++i;
+            if (i < n && fmt[i] == static_cast<uint32_t>(']')) ++i;
         } else {
             ++i;
         }
@@ -8103,15 +8115,32 @@ class ExtraSafetyGateVisitor : public RecursiveASTVisitor<ExtraSafetyGateVisitor
 
         for (const ResolvedFormatLiteral& resolved : literals) {
             const StringLiteral* lit = resolved.literal;
-            if (!lit || lit->getCharByteWidth() != 1) continue;
+            if (!lit || (lit->getCharByteWidth() != 1 && !lit->isWide())) continue;
             if (resolved.offset < 0) continue;
-            const llvm::StringRef raw = lit->getString();
             const uint64_t off = static_cast<uint64_t>(resolved.offset);
-            if (off > raw.size()) continue;
-            llvm::StringRef suffix = raw.drop_front(static_cast<size_t>(off));
-            const size_t nul_pos = suffix.find('\0');
-            if (nul_pos != llvm::StringRef::npos) {
-                suffix = suffix.take_front(nul_pos);
+            if (off > lit->getLength()) continue;
+            llvm::StringRef suffix;
+            if (lit->getCharByteWidth() == 1) {
+                const llvm::StringRef raw = lit->getString();
+                suffix = raw.drop_front(static_cast<size_t>(off));
+                const size_t nul_pos = suffix.find('\0');
+                if (nul_pos != llvm::StringRef::npos) suffix = suffix.take_front(nul_pos);
+            } else {
+                llvm::SmallVector<uint32_t, 64> wide_suffix;
+                wide_suffix.reserve(lit->getLength() - static_cast<size_t>(off));
+                for (size_t i = static_cast<size_t>(off); i < lit->getLength(); ++i) {
+                    const uint32_t unit = lit->getCodeUnit(i);
+                    if (unit == 0) break;
+                    wide_suffix.push_back(unit);
+                }
+                if (has_unbounded_scanf_specifier(wide_suffix)) {
+                    report(call->getExprLoc(),
+                           call->getSourceRange(),
+                           kUnboundedScanf,
+                           kWarnUnboundedScanf);
+                    return;
+                }
+                continue;
             }
             if (has_unbounded_scanf_specifier(suffix)) {
                 report(call->getExprLoc(),

@@ -12144,6 +12144,12 @@ int bad_case() {
 extern "C" {
 int rand();
 int scanf(const char*, ...);
+int wscanf(const wchar_t*, ...);
+int fwscanf(void*, const wchar_t*, ...);
+int swscanf(const wchar_t*, const wchar_t*, ...);
+int vwscanf(const wchar_t*, __builtin_va_list);
+int vfwscanf(void*, const wchar_t*, __builtin_va_list);
+int vswscanf(const wchar_t*, const wchar_t*, __builtin_va_list);
 int printf(const char*, ...);
 }
 #ifdef TEST_CONST_CAST
@@ -12160,6 +12166,36 @@ void bad_del(Poly* p) { delete p; }
 #endif
 #ifdef TEST_SCANF
 void bad_scan(char* buf) { scanf("%s", buf); }
+#endif
+#ifdef TEST_WSCANF_W
+void bad_wscan(wchar_t* buf) { wscanf(L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_FW
+void bad_fwscan(void* stream, wchar_t* buf) { fwscanf(stream, L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_SW
+void bad_swscan(const wchar_t* input, wchar_t* buf) { swscanf(input, L"%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_VW
+void bad_vwscan(wchar_t* buf, __builtin_va_list ap) { vwscanf(L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_VFW
+void bad_vfwscan(void* stream, wchar_t* buf, __builtin_va_list ap) { vfwscanf(stream, L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_VSW
+void bad_vswscan(const wchar_t* input, wchar_t* buf, __builtin_va_list ap) { vswscanf(input, L"%ls", ap); (void)buf; }
+#endif
+#ifdef TEST_WSCANF_BOUNDED
+void ok_wscan_bounded(wchar_t* buf) { wscanf(L"%2ls", buf); }
+#endif
+#ifdef TEST_WSCANF_SUPPRESSED
+void ok_wscan_suppressed() { wscanf(L"%*ls"); }
+#endif
+#ifdef TEST_WSCANF_NONASCII
+void bad_wscan_nonascii(wchar_t* buf) { wscanf(L"\u00E9%ls", buf); }
+#endif
+#ifdef TEST_WSCANF_OFFSET
+void bad_wscan_offset(wchar_t* buf) { wscanf(L"prefix%ls" + 6, buf); }
 #endif
 #ifdef TEST_PRNG
 int bad_prng() { return rand(); }
@@ -12204,6 +12240,13 @@ void bad_fmt(const char* s) { printf(s); }
              ['-Wno-delete-non-abstract-non-virtual-dtor']),
             ('-DTEST_SCANF',
              'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_W', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_FW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_SW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VFW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_VSW', 'unbounded string specifier in scanf-family function', []),
+            ('-DTEST_WSCANF_OFFSET', 'unbounded string specifier in scanf-family function', []),
             ('-DTEST_PRNG',
              'call to weak PRNG; use a cryptographically secure RNG', []),
             ('-DTEST_VARIADIC',
@@ -12233,6 +12276,11 @@ void bad_fmt(const char* s) { printf(s); }
                 loc = entries[0]['locations'][0]['physicalLocation']
                 self.assertEqual(loc['artifactLocation']['uri'], 'extra_cases.cc')
                 self.assertGreater(loc['region']['startLine'], 1)
+
+        self.run_cli(0, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_BOUNDED')
+        self.run_cli(0, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_SUPPRESSED')
+        out = self.run_cli(1, '--checks', 'extra', extra_src, '--', '-DTEST_WSCANF_NONASCII')
+        self.assertIn('extra=1', out)
 
         # -w and -Xclang -w are stripped for --checks extra so both plugin and -Werror=format-security hold.
         for suppress in (['-w'], ['-Xclang', '-w']):

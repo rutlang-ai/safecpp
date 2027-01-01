@@ -17881,6 +17881,46 @@ SAFECPP_SIGNAL_HANDLER void handler(int) {
                 if status:
                     self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
 
+    def test_concurrency_signal_constructor_callback_arguments(self):
+        cases = {
+            'unsafe': (1, '''struct Run { Run(int (*cb)(const char*)) { cb("ctor"); } };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&std::puts); }
+'''),
+            'safe': (0, '''int safe_callback(const char*) { return 0; }
+struct Run { Run(int (*cb)(const char*)) { cb("ctor"); } };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&safe_callback); }
+'''),
+            'unused': (0, '''struct Run { Run(int (*cb)(const char*)) { (void)cb; } };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&std::puts); }
+'''),
+            'overwrite': (0, '''int safe_callback(const char*) { return 0; }
+struct Run { Run(int (*cb)(const char*)) { cb("ctor"); } };
+SAFECPP_SIGNAL_HANDLER void handler(int) {
+    auto cb = &std::puts;
+    cb = &safe_callback;
+    Run run(cb);
+}
+'''),
+            'initializer': (1, '''struct Run { int n; Run(int (*cb)(const char*)) : n(cb("ctor")) {} };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&std::puts); }
+'''),
+            'nested_initializer': (1, '''struct Body { Body(int (*cb)(const char*)) { cb("nested"); } };
+struct Run { Body body; Run(int (*cb)(const char*)) : body(cb) {} };
+SAFECPP_SIGNAL_HANDLER void handler(int) { Run run(&std::puts); }
+'''),
+            'intermediary': (1, '''struct Body { Body(int (*cb)(const char*)) { cb("intermediary"); } };
+void helper(int (*cb)(const char*)) { Body body(cb); }
+SAFECPP_SIGNAL_HANDLER void handler(int) { helper(&std::puts); }
+'''),
+        }
+        for name, (status, body) in cases.items():
+            with self.subTest(case=name):
+                src = self.root / f'signal_constructor_{name}.cc'
+                src.write_text('#include <cstdio>\n#include "safecpp/concurrency.h"\n' + body)
+                result = self.run_cli(status, '--checks', 'concurrency', src)
+                if status:
+                    self.assertIn('call to non-async-signal-safe operation inside signal handler', result)
+
     def test_concurrency_async_wait_preserves_nontrivial_dtor_borrow(self):
         src = self.root / 'async_wait_dtor_borrow.cc'
         src.write_text('''#include <future>

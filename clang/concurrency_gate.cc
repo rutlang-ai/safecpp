@@ -16585,7 +16585,7 @@ void materialize_signal_callable_targets(const SignalCallableValue& val,
 
 using SignalCallableCallMap = llvm::DenseMap<const CallExpr*, SignalResolvedTargets>;
 using SignalCallableArgMap =
-    llvm::DenseMap<const CallExpr*, llvm::DenseMap<unsigned, SignalCallableValue>>;
+    llvm::DenseMap<const Expr*, llvm::DenseMap<unsigned, SignalCallableValue>>;
 
 const Expr* strip_signal_tuple_forward_expr(const Expr* e) {
     e = strip_wrappers(e);
@@ -16738,6 +16738,23 @@ void record_signal_call_targets(const ASTContext& ctx,
 void invalidate_signal_escaped_vars(SignalCallableState& state) {
     for (const VarDecl* vd : state.escaped) {
         state.vars.erase(vd);
+    }
+}
+
+void record_signal_construct_args(const ASTContext& ctx, const CXXConstructExpr* ctor,
+                                  const SignalCallableState* state,
+                                  const llvm::DenseSet<const VarDecl*>* tracked_locals,
+                                  SignalCallableArgMap* out_args) {
+    if (!ctor || !out_args) return;
+    for (unsigned i = 0; i < ctor->getNumArgs(); ++i) {
+        SignalCallableValue value;
+        llvm::SmallPtrSet<const VarDecl*, 8> visited;
+        eval_signal_callable_expr(ctx, ctor->getArg(i), state, tracked_locals, value, visited, 0,
+                                  false);
+        SignalResolvedTargets targets;
+        materialize_signal_callable_targets(value, state, targets);
+        for (const FunctionDecl* fn : targets.fns) (*out_args)[ctor][i].add_fn(fn);
+        for (const CXXRecordDecl* rd : targets.records) (*out_args)[ctor][i].add_record(rd);
     }
 }
 
@@ -17095,6 +17112,8 @@ void eval_signal_cfg_stmt(const ASTContext& ctx,
                                  cfg_stmts,
                                  unevaluated_stmts, false);
         }
+        if (collect_args) record_signal_construct_args(ctx, ctor, &state, &tracked_locals,
+                                                        collect_args);
         const CXXConstructorDecl* cd = ctor->getConstructor();
         if (cd && !is_within_std_namespace(cd->getParent()->getDeclContext())) {
             invalidate_signal_escaped_vars(state);
@@ -17155,7 +17174,7 @@ void analyze_signal_callable_bindings(ASTContext& ctx,
     opts.AddImplicitDtors = false;
     opts.AddTemporaryDtors = false;
     opts.AddLifetime = false;
-    opts.AddInitializers = false;
+    opts.AddInitializers = isa<CXXConstructorDecl>(def);
     const std::unique_ptr<CFG> cfg = CFG::buildCFG(def, body, &ctx, opts);
     if (!cfg || cfg->getNumBlockIDs() == 0 || cfg->getNumBlockIDs() > 4096) return;
 
@@ -19446,7 +19465,32 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (depth < 4) {
                     const SourceLocation rloc = use_root_loc ? root_loc : ctor->getBeginLoc();
                     const SourceRange rrange = use_root_loc ? root_range : ctor->getSourceRange();
-                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active)) {
+                    SignalCallableState forwarded;
+                    const FunctionDecl* ctor_def = cd->getDefinition();
+                    if (!ctor_def) ctor_def = cd;
+                    const unsigned count = std::min<unsigned>(ctor_def->getNumParams(),
+                                                              ctor->getNumArgs());
+                    for (unsigned i = 0; i < count; ++i) {
+                        const ParmVarDecl* parm = ctor_def->getParamDecl(i);
+                        if (!parm || (!parm->getType()->isFunctionPointerType() &&
+                                      !parm->getType()->isMemberFunctionPointerType())) {
+                            continue;
+                        }
+                        SignalCallableValue value;
+                        auto arg_it = call_args.find(ctor);
+                        if (arg_it != call_args.end()) {
+                            auto value_it = arg_it->second.find(i);
+                            if (value_it != arg_it->second.end()) value = value_it->second;
+                        }
+                        if (value.empty()) {
+                            llvm::SmallPtrSet<const VarDecl*, 8> visited;
+                            eval_signal_callable_expr(owner.context, ctor->getArg(i), nullptr,
+                                                      nullptr, value, visited, 0, false);
+                        }
+                        if (!value.empty()) forwarded.vars[parm->getCanonicalDecl()] = value;
+                    }
+                    if (owner.scan_signal_callee(cd, depth + 1, rloc, rrange, active,
+                                                 &forwarded)) {
                         found_unsafe = true;
                         if (use_root_loc) return false;
                     }

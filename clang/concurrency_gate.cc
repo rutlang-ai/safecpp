@@ -26469,7 +26469,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
-    static bool is_virtual_call_devirtualized(const CXXMemberCallExpr* mce,
+    static bool is_virtual_call_devirtualized(const CallExpr* mce,
                                               const CXXMethodDecl* md) {
         if (!md || !md->isVirtual()) return true;
         if (md->hasAttr<FinalAttr>()) return true;
@@ -26480,7 +26480,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             me && me->hasQualifier()) {
             return true;
         }
-        if (const Expr* obj = mce->getImplicitObjectArgument()) {
+        if (const Expr* obj = get_std_wrapper_call_receiver(mce)) {
             if (!obj->getType()->isPointerType()) {
                 const Expr* stripped = strip_wrappers(obj);
                 if (isa_and_nonnull<CXXConstructExpr>(stripped)) return true;
@@ -27195,6 +27195,12 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 return invoke_forwarding_fn_may_throw(callee, active, depth, fwd_depth,
                                                       has_ov ? &local_ov : nullptr);
+            }
+
+            if (const auto* md = dyn_cast<CXXMethodDecl>(callee);
+                isa<CXXOperatorCallExpr>(call) && md && md->isVirtual()) {
+                if (fn_is_declared_nothrow(md) || is_known_nonthrowing_std_fn(md)) return false;
+                if (!is_virtual_call_devirtualized(call, md)) return true;
             }
 
             return function_may_throw(callee, active, depth);

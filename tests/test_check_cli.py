@@ -4855,6 +4855,34 @@ void after_unlock(std::mutex& m) {
         self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src,
                      '--', '-fno-exceptions')
 
+    def test_concurrency_virtual_operator_call_may_throw(self) -> None:
+        src = self.root / 'virtual_operator_call_may_throw.cc'
+        src.write_text('''
+#include <mutex>
+
+struct Base { virtual void operator()(); };
+void Base::operator()() {}
+void fail();
+struct Throwing : Base { void operator()() override { fail(); } };
+struct FinalSafe final : Base { void operator()() noexcept override {} };
+struct Plain { void operator()() {} };
+
+void bad(Base& action) {
+    std::mutex m; m.lock(); action(); m.unlock();
+}
+void safe_final(FinalSafe& action) {
+    std::mutex m; m.lock(); action(); m.unlock();
+}
+void safe_plain() {
+    std::mutex m; m.lock(); Plain action; action(); m.unlock();
+}
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=1', result)
+        noexc = self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src,
+                             '--', '-fno-exceptions')
+        self.assertIn('safecpp check: 1 command checked, 0 failed', noexc)
+
     def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
         r64_src = self.root / 'r64_dynamic_tls_init.cc'
         r64_src.write_text('''

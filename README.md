@@ -8,6 +8,8 @@
 - **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`, `stack_safety.h`, `tagged_union.h`.
 - **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
+See the [safety check roadmap](docs/safety-check-roadmap.md) for lessons from public fixes, proposed checks and acceptance tests.
+
 ## Check C++ lifetimes and initialization with `safecpp check`
 
 Use Python 3, CMake and a Clang compiler matching the LLVM and Clang

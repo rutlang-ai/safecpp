@@ -4695,6 +4695,43 @@ void good() { std::mutex m; m.lock(); NoexceptUnlocker guard{m}; }
         self.run_cli(0, '--std', 'c++23', '--checks', 'concurrency', src,
                      '--', '-fno-exceptions')
 
+    def test_concurrency_custom_unlocker_mutated_mutex_field(self) -> None:
+        src = self.root / 'custom_unlocker_mutated_mutex_field.cc'
+        src.write_text('''
+#include <mutex>
+
+struct BadDirect {
+    std::mutex* p;
+    ~BadDirect() { p = nullptr; if (p) p->unlock(); }
+};
+
+struct BadGuarded {
+    std::mutex* p;
+    ~BadGuarded() { if (p = nullptr; p) p->unlock(); }
+};
+
+struct GoodUnrelated {
+    std::mutex* p;
+    int n = 0;
+    ~GoodUnrelated() { n = 1; if (p) p->unlock(); }
+};
+
+struct GoodReadOnly {
+    std::mutex* p;
+    ~GoodReadOnly() { if (p) p->unlock(); p = nullptr; }
+};
+
+void bad_direct() { std::mutex m; m.lock(); BadDirect guard{&m}; }
+void bad_guarded() { std::mutex m; m.lock(); BadGuarded guard{&m}; }
+void good_unrelated() { std::mutex m; m.lock(); GoodUnrelated guard{&m}; }
+void good_read_only() { std::mutex m; m.lock(); GoodReadOnly guard{&m}; }
+''')
+        result = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src)
+        self.assertIn('concurrency=2', result)
+        noexc = self.run_cli(1, '--std', 'c++23', '--checks', 'concurrency', src,
+                             '--', '-fno-exceptions')
+        self.assertIn('concurrency=2', noexc)
+
     def test_concurrency_gate_r64_dynamic_tls_init_throws(self) -> None:
         r64_src = self.root / 'r64_dynamic_tls_init.cc'
         r64_src.write_text('''

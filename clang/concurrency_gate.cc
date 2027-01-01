@@ -25954,6 +25954,29 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return false;
     }
 
+    static void collect_unlocker_field_writes(
+        const Stmt* s,
+        llvm::DenseSet<const FieldDecl*>& written_fields,
+        bool& unknown_mutation) {
+        if (!s) return;
+        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+            isa<TypeTraitExpr>(s)) return;
+        if (const auto* ice = dyn_cast<ImplicitCastExpr>(s);
+            ice && ice->getCastKind() == CK_LValueToRValue &&
+            isa<MemberExpr>(ice->getSubExpr()->IgnoreParens())) {
+            return;
+        }
+        if (const auto* me = dyn_cast<MemberExpr>(s)) {
+            if (const FieldDecl* fd = extract_this_field_expr(me)) {
+                if (fd->getType()->isPointerType()) written_fields.insert(fd->getCanonicalDecl());
+                return;
+            }
+        }
+        if (isa<CXXThisExpr>(s)) unknown_mutation = true;
+        for (const Stmt* child : s->children())
+            if (child) collect_unlocker_field_writes(child, written_fields, unknown_mutation);
+    }
+
     CustomUnlockerDtorInfo analyze_custom_unlocker_dtor(const CXXDestructorDecl* dtor) {
         CustomUnlockerDtorInfo info;
         if (!dtor || dtor->isTrivial()) return info;
@@ -25962,9 +25985,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const auto* cs = dyn_cast<CompoundStmt>(def->getBody());
         if (!cs) return info;
         llvm::DenseSet<const Stmt*> empty_cfg_stmts;
+        llvm::DenseSet<const FieldDecl*> written_fields;
+        bool unknown_mutation = false;
         for (const Stmt* st : cs->body()) {
             if (!st) continue;
-            if (match_unlocker_call_stmt(st, info)) return info;
+            if (match_unlocker_call_stmt(st, info)) {
+                if (info.is_ptr && info.mutex_field &&
+                    (written_fields.count(info.mutex_field) || unknown_mutation))
+                    return CustomUnlockerDtorInfo{};
+                return info;
+            }
+            collect_unlocker_field_writes(st, written_fields, unknown_mutation);
             if (const auto* ifs = dyn_cast<IfStmt>(st); ifs && !ifs->getElse()) {
                 if (context.getLangOpts().CXXExceptions && ifs->getInit() &&
                     stmt_may_throw(ifs->getInit(), empty_cfg_stmts))
@@ -25977,6 +26008,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 CustomUnlockerDtorInfo inner;
                 if (match_unlocker_call_stmt(then_st, inner) && inner.mutex_field &&
                     inner.is_ptr && is_this_field_truthy_cond(ifs->getCond(), inner.mutex_field)) {
+                    if (written_fields.count(inner.mutex_field) || unknown_mutation)
+                        return CustomUnlockerDtorInfo{};
                     return inner;
                 }
                 return CustomUnlockerDtorInfo{};

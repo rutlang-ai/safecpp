@@ -8,6 +8,7 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/StmtCXX.h"
@@ -21203,12 +21204,162 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return nullptr;
     }
 
-    static void invalidate_call_arg_mutability(
+    const VarDecl* match_custom_unlocker_mutex_field(
+        const Expr* target,
+        const MutexCfgState& state,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars) {
+        if (!custom_unlocker_vars || !target) return nullptr;
+        const Expr* stripped = strip_wrappers(target);
+        const auto* me = dyn_cast_or_null<MemberExpr>(stripped);
+        if (!me) return nullptr;
+        const Expr* base = strip_wrappers(me->getBase());
+        const VarDecl* owner = extract_guard_var(base, &mutated_ptrs, 0, &context, &state);
+        if (!owner || !custom_unlocker_vars->count(owner->getCanonicalDecl())) return nullptr;
+        const CXXRecordDecl* owner_rd =
+            owner->getType().getNonReferenceType()->getAsCXXRecordDecl();
+        const CustomUnlockerDtorInfo owner_info =
+            owner_rd ? analyze_custom_unlocker_dtor(owner_rd->getDestructor())
+                     : CustomUnlockerDtorInfo{};
+        const auto* field = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
+        if (owner_info.is_ptr && owner_info.mutex_field && field &&
+            owner_info.mutex_field->getCanonicalDecl() == field->getCanonicalDecl()) {
+            return owner->getCanonicalDecl();
+        }
+        return nullptr;
+    }
+
+    bool invalidate_custom_unlocker_field_write(
+        const Expr* target,
+        MutexCfgState& state,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars) {
+        const VarDecl* owner =
+            match_custom_unlocker_mutex_field(target, state, mutated_ptrs, custom_unlocker_vars);
+        if (!owner) return false;
+        release_custom_unlocker_var(owner, state, custom_unlocker_vars, /*root_only=*/true);
+        return true;
+    }
+
+    bool extract_custom_unlocker_field_mutex(
+        const Expr* target,
+        const MutexCfgState& state,
+        const llvm::DenseSet<const VarDecl*>& mutated_ptrs,
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars,
+        AdoptedMutex& out) {
+        const VarDecl* owner =
+            match_custom_unlocker_mutex_field(target, state, mutated_ptrs, custom_unlocker_vars);
+        if (!owner) return false;
+        auto it = state.adopted_guards.find(owner);
+        if (it == state.adopted_guards.end()) return false;
+        const AdoptedTargetKey* root_key = nullptr;
+        bool root_is_rec = false;
+        for (const auto& [tkey, target_info] : it->second.targets) {
+            if (!tkey.owner_path.empty()) continue;
+            if (root_key || target_info.bits != AdoptedGuard::Owns) return false;
+            root_key = &tkey;
+            root_is_rec = target_info.is_recursive;
+        }
+        if (!root_key) return false;
+        out = AdoptedMutex{root_key->mutex, root_is_rec};
+        return true;
+    }
+
+    bool is_const_ptr_addressof_use(const Expr* expr) {
+        if (!expr) return false;
+        const Expr* cur_expr = expr;
+        for (unsigned depth = 0; depth < 8; ++depth) {
+            auto parents = context.getParents(*cur_expr);
+            if (parents.size() != 1) return false;
+            const auto& parent = parents[0];
+            if (const auto* pe = parent.get<ParenExpr>()) {
+                cur_expr = pe;
+                continue;
+            }
+            if (const auto* ewc = parent.get<ExprWithCleanups>()) {
+                cur_expr = ewc;
+                continue;
+            }
+            if (const auto* ice = parent.get<ImplicitCastExpr>();
+                ice && (ice->getCastKind() == CK_NoOp || ice->getCastKind() == CK_BitCast)) {
+                cur_expr = ice;
+                continue;
+            }
+            if (const auto* vd = parent.get<VarDecl>()) {
+                return vd->getInit() == cur_expr && vd->getType()->isPointerType() &&
+                       vd->getType()->getPointeeType().isConstQualified();
+            }
+            if (const auto* call = parent.get<CallExpr>()) {
+                auto is_const_ptr_pty = [](QualType pty) {
+                    return pty->isPointerType() && pty->getPointeeType().isConstQualified();
+                };
+                if (const FunctionDecl* fn = call->getDirectCallee()) {
+                    const unsigned off = call_expr_param_arg_offset(call, fn);
+                    for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                        if (call->getArg(i) == cur_expr) {
+                            return i >= off && i - off < fn->getNumParams() &&
+                                   is_const_ptr_pty(fn->getParamDecl(i - off)->getType());
+                        }
+                    }
+                } else if (const Expr* ce = call->getCallee()) {
+                    QualType cty = ce->getType().getNonReferenceType();
+                    if (cty->isPointerType()) cty = cty->getPointeeType();
+                    if (const auto* fpt = cty->getAs<FunctionProtoType>()) {
+                        for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                            if (call->getArg(i) == cur_expr) {
+                                return i < fpt->getNumParams() &&
+                                       is_const_ptr_pty(fpt->getParamType(i));
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    static const Expr* strip_const_addr_wrappers(const Expr* e) {
+        while (e) {
+            if (const auto* pe = dyn_cast<ParenExpr>(e)) {
+                e = pe->getSubExpr();
+            } else if (const auto* ice = dyn_cast<ImplicitCastExpr>(e);
+                       ice && (ice->getCastKind() == CK_NoOp ||
+                               ice->getCastKind() == CK_BitCast)) {
+                e = ice->getSubExpr();
+            } else if (const auto* ewc = dyn_cast<ExprWithCleanups>(e)) {
+                e = ewc->getSubExpr();
+            } else {
+                break;
+            }
+        }
+        return e;
+    }
+
+    static const Expr* unwrap_addr_operand(const Expr* e) {
+        const Expr* inner = strip_const_addr_wrappers(e);
+        if (!inner) return nullptr;
+        if (const auto* uo = dyn_cast<UnaryOperator>(inner); uo && uo->getOpcode() == UO_AddrOf) {
+            return uo->getSubExpr();
+        }
+        if (const auto* call = dyn_cast<CallExpr>(inner)) {
+            const FunctionDecl* fn = call->getDirectCallee();
+            if (fn && fn->getIdentifier() && is_in_std_namespace(fn->getDeclContext()) &&
+                fn->getName() == "addressof" && call->getNumArgs() == 1) {
+                return call->getArg(0);
+            }
+        }
+        return nullptr;
+    }
+
+    void invalidate_call_arg_mutability(
         const Expr* arg,
         QualType pty,
         bool known_param,
         MutexCfgState& state,
-        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars = nullptr) {
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars = nullptr,
+        const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr) {
         if (!arg) return;
         const bool is_non_const_ref =
             !known_param ||
@@ -21222,6 +21373,35 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 state.escaped_ptrs.insert(ptr_vd);
             }
             escape_bool_guard_expr(arg, state, /*erase_now=*/true);
+            if (mutated_ptrs) {
+                const Expr* field_target = arg;
+                while (const Expr* inner = strip_wrappers(field_target)) {
+                    if (const auto* sce = dyn_cast<CXXStaticCastExpr>(inner);
+                        sce && sce->getCastKind() == CK_NoOp) {
+                        field_target = sce->getSubExpr();
+                        continue;
+                    }
+                    if (const auto* call_arg = dyn_cast<CallExpr>(inner)) {
+                        const FunctionDecl* fn = call_arg->getDirectCallee();
+                        if (fn && fn->getIdentifier() &&
+                            is_in_std_namespace(fn->getDeclContext()) &&
+                            call_arg->getNumArgs() == 1 &&
+                            (fn->getName() == "move" || fn->getName() == "forward")) {
+                            field_target = call_arg->getArg(0);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                invalidate_custom_unlocker_field_write(field_target, state, *mutated_ptrs,
+                                                       custom_unlocker_vars);
+            }
+        }
+        if (is_non_const_ptr && mutated_ptrs) {
+            if (const Expr* addr_op = unwrap_addr_operand(arg)) {
+                invalidate_custom_unlocker_field_write(addr_op, state, *mutated_ptrs,
+                                                       custom_unlocker_vars);
+            }
         }
         if (is_non_const_ref || is_non_const_ptr) {
             if (const VarDecl* uvd = resolve_direct_local_var(arg)) {
@@ -21234,10 +21414,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         }
     }
 
-    static void invalidate_call_mutated_ptrs(
+    void invalidate_call_mutated_ptrs(
         const CallExpr* call,
         MutexCfgState& state,
-        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars = nullptr) {
+        const llvm::DenseSet<const VarDecl*>* custom_unlocker_vars = nullptr,
+        const llvm::DenseSet<const VarDecl*>* mutated_ptrs = nullptr) {
         if (!call) return;
         invalidate_escaped_ptrs(state);
         invalidate_escaped_bool_guards(state);
@@ -21276,7 +21457,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 const QualType pty = callee->getParamDecl(param_idx)->getType();
                 invalidate_call_arg_mutability(call->getArg(i), pty, /*known_param=*/true, state,
-                                               custom_unlocker_vars);
+                                               custom_unlocker_vars, mutated_ptrs);
             }
         } else {
             const FunctionProtoType* fpt = nullptr;
@@ -21289,11 +21470,11 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 if (fpt && i < fpt->getNumParams()) {
                     invalidate_call_arg_mutability(call->getArg(i), fpt->getParamType(i),
                                                    /*known_param=*/true, state,
-                                                   custom_unlocker_vars);
+                                                   custom_unlocker_vars, mutated_ptrs);
                 } else {
                     invalidate_call_arg_mutability(call->getArg(i), QualType(),
                                                    /*known_param=*/false, state,
-                                                   custom_unlocker_vars);
+                                                   custom_unlocker_vars, mutated_ptrs);
                 }
             }
         }
@@ -23572,7 +23753,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (nested_temps.empty() && nested_call_temps.empty() && !has_die_owner) {
                 eval_mutex_stmt(sub, state, expr_guards, expr_mutex_ptrs, var_init_ctors,
                                 owner_maps, cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts,
-                                false, next_loc, next_range, default_depth + 1);
+                                false, next_loc, next_range, default_depth + 1,
+                                custom_unlocker_vars);
             } else {
                 auto merged_var_init_ctors = var_init_ctors;
                 GuardExprOwnerMaps merged_maps = owner_maps;
@@ -23601,7 +23783,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
                 eval_mutex_stmt(sub, state, expr_guards, expr_mutex_ptrs, merged_var_init_ctors,
                                 merged_maps, cfg_temp_dtors, mutated_ptrs, diagnose, cfg_stmts,
-                                false, next_loc, next_range, default_depth + 1);
+                                false, next_loc, next_range, default_depth + 1,
+                                custom_unlocker_vars);
                 for (auto it = nested_call_temps.rbegin(); it != nested_call_temps.rend(); ++it) {
                     eval_mutex_temp_dtor(it->second, state, expr_guards);
                 }
@@ -23935,25 +24118,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             eval_child(bo->getRHS());
             eval_child(bo->getLHS());
             const Expr* lhs_stripped = strip_wrappers(bo->getLHS());
-            if (custom_unlocker_vars) {
-                if (const auto* me = dyn_cast_or_null<MemberExpr>(lhs_stripped)) {
-                    const Expr* base = strip_wrappers(me->getBase());
-                    if (const VarDecl* owner =
-                            extract_guard_var(base, &mutated_ptrs, 0, &context, &state);
-                        owner && custom_unlocker_vars->count(owner->getCanonicalDecl())) {
-                        const CXXRecordDecl* owner_rd =
-                            owner->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                        const CustomUnlockerDtorInfo owner_info =
-                            owner_rd ? analyze_custom_unlocker_dtor(owner_rd->getDestructor())
-                                     : CustomUnlockerDtorInfo{};
-                        const auto* field = dyn_cast_or_null<FieldDecl>(me->getMemberDecl());
-                        if (owner_info.is_ptr && owner_info.mutex_field && field &&
-                            owner_info.mutex_field->getCanonicalDecl() == field->getCanonicalDecl())
-                            release_custom_unlocker_var(owner, state, custom_unlocker_vars,
-                                                        /*root_only=*/true);
-                    }
-                }
-            }
+            invalidate_custom_unlocker_field_write(bo->getLHS(), state, mutated_ptrs,
+                                                   custom_unlocker_vars);
             const BoolGuardTarget lhs_target = resolve_bool_guard_target(bo->getLHS());
             if (lhs_target.var) {
                 if (lhs_target.var->getType()->isReferenceType()) {
@@ -24057,6 +24223,13 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             } else if (uo->getOpcode() == UO_AddrOf) {
                 if (const VarDecl* uvd = resolve_direct_local_var(uo->getSubExpr())) {
                     release_custom_unlocker_var(uvd, state, custom_unlocker_vars);
+                } else if (uo->getSubExpr() && !uo->getSubExpr()->getType().isConstQualified()) {
+                    if (const VarDecl* owner = match_custom_unlocker_mutex_field(
+                            uo->getSubExpr(), state, mutated_ptrs, custom_unlocker_vars);
+                        owner && !is_const_ptr_addressof_use(uo)) {
+                        release_custom_unlocker_var(owner, state, custom_unlocker_vars,
+                                                    /*root_only=*/true);
+                    }
                 }
                 if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(uo->getSubExpr())) {
                     state.ptr_aliases.erase(ptr_vd);
@@ -24584,7 +24757,8 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         if (i < cd->getNumParams()) {
                             const QualType pty = cd->getParamDecl(i)->getType();
                             invalidate_call_arg_mutability(ctor->getArg(i), pty,
-                                                           /*known_param=*/true, state);
+                                                           /*known_param=*/true, state,
+                                                           custom_unlocker_vars, &mutated_ptrs);
                             if (!cd->isMoveConstructor() && pty->isRValueReferenceType() &&
                                 !pty.getNonReferenceType().isConstQualified()) {
                                 const OwnedGuardTarget ctor_owner =
@@ -25018,7 +25192,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             } else if (const VarDecl* recv_vd = resolve_direct_local_var(recv)) {
                 release_custom_unlocker_var(recv_vd, state, custom_unlocker_vars);
             }
-            invalidate_call_mutated_ptrs(mce, state, custom_unlocker_vars);
+            invalidate_call_mutated_ptrs(mce, state, custom_unlocker_vars, &mutated_ptrs);
             return;
         }
 
@@ -25045,6 +25219,54 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     return;
                 }
                 if (fname == "swap" && call->getNumArgs() == 2) {
+                    if (is_trackable_mutex_alias_type(call->getArg(0)->getType()) &&
+                        is_trackable_mutex_alias_type(call->getArg(1)->getType())) {
+                        const VarDecl* v0 = resolve_local_mutex_ptr_var(call->getArg(0));
+                        const VarDecl* v1 = resolve_local_mutex_ptr_var(call->getArg(1));
+                        if (v0 && v1 && v0 == v1) return;
+                        AdoptedMutex target0;
+                        AdoptedMutex target1;
+                        const bool has0 =
+                            extract_custom_unlocker_field_mutex(call->getArg(0), state,
+                                                                mutated_ptrs, custom_unlocker_vars,
+                                                                target0) ||
+                            (!match_custom_unlocker_mutex_field(call->getArg(0), state,
+                                                                mutated_ptrs,
+                                                                custom_unlocker_vars) &&
+                             extract_mutex_ptr(context, call->getArg(0), state, expr_mutex_ptrs,
+                                               &mutated_ptrs, target0));
+                        const bool has1 =
+                            extract_custom_unlocker_field_mutex(call->getArg(1), state,
+                                                                mutated_ptrs, custom_unlocker_vars,
+                                                                target1) ||
+                            (!match_custom_unlocker_mutex_field(call->getArg(1), state,
+                                                                mutated_ptrs,
+                                                                custom_unlocker_vars) &&
+                             extract_mutex_ptr(context, call->getArg(1), state, expr_mutex_ptrs,
+                                               &mutated_ptrs, target1));
+                        if (!v0 || !v1) {
+                            invalidate_escaped_ptrs(state);
+                        }
+                        invalidate_custom_unlocker_field_write(call->getArg(0), state, mutated_ptrs,
+                                                               custom_unlocker_vars);
+                        invalidate_custom_unlocker_field_write(call->getArg(1), state, mutated_ptrs,
+                                                               custom_unlocker_vars);
+                        if (v0 && is_trackable_local_mutex_ptr(v0)) {
+                            if (has1) {
+                                state.ptr_aliases[v0] = std::move(target1);
+                            } else {
+                                state.ptr_aliases.erase(v0);
+                            }
+                        }
+                        if (v1 && is_trackable_local_mutex_ptr(v1)) {
+                            if (has0) {
+                                state.ptr_aliases[v1] = std::move(target0);
+                            } else {
+                                state.ptr_aliases.erase(v1);
+                            }
+                        }
+                        return;
+                    }
                     const VarDecl* lhs =
                         extract_guard_var(call->getArg(0), &mutated_ptrs, 0, &context, &state);
                     const MemberGuardRef lhs_mref =
@@ -25066,51 +25288,25 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         swap_guard_slots(state, expr_guards, lhs, lhs_mref, rhs, rhs_mref);
                         return;
                     }
-                    if (is_trackable_mutex_alias_type(call->getArg(0)->getType()) &&
-                        is_trackable_mutex_alias_type(call->getArg(1)->getType())) {
-                        const VarDecl* v0 = resolve_local_mutex_ptr_var(call->getArg(0));
-                        const VarDecl* v1 = resolve_local_mutex_ptr_var(call->getArg(1));
-                        if (v0 && v1 && v0 == v1) return;
-                        AdoptedMutex target0;
-                        AdoptedMutex target1;
-                        const bool has0 = extract_mutex_ptr(context, call->getArg(0), state,
-                                                            expr_mutex_ptrs, &mutated_ptrs,
-                                                            target0);
-                        const bool has1 = extract_mutex_ptr(context, call->getArg(1), state,
-                                                            expr_mutex_ptrs, &mutated_ptrs,
-                                                            target1);
-                        if (!v0 || !v1) {
-                            invalidate_escaped_ptrs(state);
-                        }
-                        if (v0 && is_trackable_local_mutex_ptr(v0)) {
-                            if (has1) {
-                                state.ptr_aliases[v0] = std::move(target1);
-                            } else {
-                                state.ptr_aliases.erase(v0);
-                            }
-                        }
-                        if (v1 && is_trackable_local_mutex_ptr(v1)) {
-                            if (has0) {
-                                state.ptr_aliases[v1] = std::move(target0);
-                            } else {
-                                state.ptr_aliases.erase(v1);
-                            }
-                        }
-                        return;
-                    }
                 } else if (fname == "exchange" && call->getNumArgs() == 2) {
                     const Expr* arg0 = call->getArg(0);
                     const Expr* arg1 = call->getArg(1);
                     if (is_trackable_mutex_alias_type(arg0->getType())) {
                         AdoptedMutex old_target;
-                        if (extract_mutex_ptr(context, arg0, state, expr_mutex_ptrs, &mutated_ptrs,
-                                              old_target)) {
+                        if (extract_custom_unlocker_field_mutex(arg0, state, mutated_ptrs,
+                                                                custom_unlocker_vars, old_target) ||
+                            (!match_custom_unlocker_mutex_field(arg0, state, mutated_ptrs,
+                                                                custom_unlocker_vars) &&
+                             extract_mutex_ptr(context, arg0, state, expr_mutex_ptrs, &mutated_ptrs,
+                                               old_target))) {
                             expr_mutex_ptrs[call] = std::move(old_target);
                         }
                         AdoptedMutex new_target;
                         const bool has_new = extract_mutex_ptr(
                             context, arg1, state, expr_mutex_ptrs, &mutated_ptrs, new_target);
                         const VarDecl* v0 = resolve_local_mutex_ptr_var(arg0);
+                        invalidate_custom_unlocker_field_write(arg0, state, mutated_ptrs,
+                                                               custom_unlocker_vars);
                         if (!v0) {
                             invalidate_escaped_ptrs(state);
                         } else if (is_trackable_local_mutex_ptr(v0)) {
@@ -25379,6 +25575,10 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 } else if (fname == "ref" && call->getNumArgs() == 1) {
                     const Expr* arg0 = call->getArg(0);
                     if (arg0 && !is_tracked_rw_type(arg0->getType())) {
+                        if (!arg0->getType().isConstQualified()) {
+                            invalidate_custom_unlocker_field_write(arg0, state, mutated_ptrs,
+                                                                   custom_unlocker_vars);
+                        }
                         if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(arg0)) {
                             state.escaped_ptrs.insert(ptr_vd);
                         }
@@ -25386,6 +25586,14 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                     }
                     return;
                 } else if (fname == "addressof" && call->getNumArgs() == 1) {
+                    if (call->getArg(0) && !call->getArg(0)->getType().isConstQualified()) {
+                        if (const VarDecl* owner = match_custom_unlocker_mutex_field(
+                                call->getArg(0), state, mutated_ptrs, custom_unlocker_vars);
+                            owner && !is_const_ptr_addressof_use(call)) {
+                            release_custom_unlocker_var(owner, state, custom_unlocker_vars,
+                                                        /*root_only=*/true);
+                        }
+                    }
                     if (const VarDecl* ptr_vd = resolve_local_mutex_ptr_var(call->getArg(0))) {
                         state.ptr_aliases.erase(ptr_vd);
                         state.escaped_ptrs.insert(ptr_vd);
@@ -25828,7 +26036,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             apply_rvalue_ref_guard_args(call, callee, /*start_arg_idx=*/0, state, expr_guards,
                                         mutated_ptrs);
-            invalidate_call_mutated_ptrs(call, state, custom_unlocker_vars);
+            invalidate_call_mutated_ptrs(call, state, custom_unlocker_vars, &mutated_ptrs);
             return;
         }
 

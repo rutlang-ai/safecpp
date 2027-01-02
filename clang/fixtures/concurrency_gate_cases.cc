@@ -26388,4 +26388,236 @@ SAFECPP_SIGNAL_HANDLER void sig_recursive_callback_ok(int sig) {
 
 }  // namespace r71_signal_recursive_callback_cycle
 
+// ---------------------------------------------------------------------------
+// Round 72: invalidate custom guard cleanup on exchange, swap, and field escape
+// ---------------------------------------------------------------------------
+namespace r72_custom_unlocker_field_exchange_and_escape {
+
+struct Cleanup {
+    std::mutex* p;
+    int tag = 0;
+    ~Cleanup() {
+        if (p) p->unlock();
+    }
+};
+
+struct Multi {
+    std::mutex* p;
+    std::unique_lock<std::mutex> lk;
+    ~Multi() {
+        if (p) p->unlock();
+    }
+};
+
+struct ResetRefCtor {
+    explicit ResetRefCtor(std::mutex*& r) { r = nullptr; }
+};
+
+struct ResetPtrCtor {
+    explicit ResetPtrCtor(std::mutex** pp) { *pp = nullptr; }
+};
+
+void reset_ptr_ref(std::mutex*& r) { r = nullptr; }
+void reset_ptr_rval(std::mutex*&& r) { r = nullptr; }
+void reset_ptr_addr(std::mutex** pp) { *pp = nullptr; }
+void iter_swap_like(std::mutex** a, std::mutex** b) {
+    std::mutex* tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+void read_val(std::mutex* p) { (void)p; }
+void read_const_ptr(const std::mutex* p) { (void)p; }
+void read_const_ref(std::mutex* const& p) { (void)p; }
+void read_const_const_ref(const std::mutex* const& p) { (void)p; }
+void read_const_pp(std::mutex* const* pp) { (void)pp; }
+void read_const_const_pp(const std::mutex* const* pp) { (void)pp; }
+void read_const_void(const void* p) { (void)p; }
+void read_void(void* p) { (void)p; }
+
+void bad_exchange_null(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    (void)std::exchange(g.p, nullptr);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_exchange_replace(std::mutex& m, std::mutex& m2) {
+    m.lock();
+    Cleanup g{&m};
+    (void)std::exchange(g.p, &m2);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_exchange_parens(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    (void)std::exchange((g.p), nullptr);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_exchange_ref_alias(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    auto& r = g;
+    (void)std::exchange(r.p, nullptr);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_swap_lhs(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* q = nullptr;
+    std::swap(g.p, q);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_swap_rhs(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* q = nullptr;
+    std::swap(q, g.p);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_ref(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    reset_ptr_ref(g.p);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_rval(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    reset_ptr_rval(static_cast<std::mutex*&&>(g.p));
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_std_move(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    reset_ptr_rval(std::move(g.p));
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_addr(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    reset_ptr_addr(&g.p);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_void(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    read_void(&g.p);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_call_iter_swap(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* q = nullptr;
+    iter_swap_like(&g.p, &q);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ctor_ref(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    ResetRefCtor r(g.p);
+    (void)r;
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ctor_addr(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    ResetPtrCtor r(&g.p);
+    (void)r;
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_addr_escape(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex** pp = &g.p;
+    *pp = nullptr;
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_std_ref_escape(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    auto r = std::ref(g.p);
+    r.get() = nullptr;
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_std_addressof_escape(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    auto* pp = std::addressof(g.p);
+    *pp = nullptr;
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_exchange_nested_preserves_ul(std::mutex& m, std::mutex& n) {
+    m.lock();
+    Multi g{&m, {}};
+    n.lock();
+    g.lk = std::unique_lock<std::mutex>(n, std::adopt_lock);
+    (void)std::exchange(g.p, nullptr);
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void good_exchange_old_unlock(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* old = std::exchange(g.p, nullptr);
+    old->unlock();
+}
+
+void good_swap_lhs_unlock(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* q = nullptr;
+    std::swap(g.p, q);
+    q->unlock();
+}
+
+void good_swap_rhs_unlock(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    std::mutex* q = nullptr;
+    std::swap(q, g.p);
+    q->unlock();
+}
+
+void good_exchange_swap_non_mutex_field(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    int other = 2;
+    (void)std::exchange(g.tag, 1);
+    std::swap(g.tag, other);
+}
+
+void good_exchange_nested_explicit_unlock(std::mutex& m, std::mutex& n) {
+    m.lock();
+    Multi g{&m, {}};
+    n.lock();
+    g.lk = std::unique_lock<std::mutex>(n, std::adopt_lock);
+    (void)std::exchange(g.p, nullptr);
+    m.unlock();
+}
+
+void good_const_inspections(std::mutex& m) {
+    m.lock();
+    Cleanup g{&m};
+    read_val(g.p);
+    read_const_ptr(g.p);
+    read_const_ref(g.p);
+    read_const_const_ref(g.p);
+    read_const_pp(&g.p);
+    read_const_const_pp(&g.p);
+    read_const_void(&g.p);
+    read_const_pp(std::addressof(g.p));
+    std::mutex* const* pp1 = &g.p;
+    const auto* pp2 = std::addressof(g.p);
+    auto cr = std::cref(g.p);
+    (void)pp1;
+    (void)pp2;
+    (void)cr;
+}
+
+void good_plain_ptr_exchange(std::mutex& m) {
+    m.lock();
+    std::mutex* p = &m;
+    std::exchange(p, nullptr)->unlock();
+}
+
+}  // namespace r72_custom_unlocker_field_exchange_and_escape
+
 #pragma clang diagnostic pop

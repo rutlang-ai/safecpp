@@ -26348,6 +26348,47 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             if (child) collect_unlocker_field_writes(child, written_fields, unknown_mutation);
     }
 
+    static bool stmt_has_disallowed_unlocker_control_flow(const Stmt* s) {
+        if (!s) return false;
+        // Skip unevaluated operands and uninvoked bodies.
+        if (isa<UnaryExprOrTypeTraitExpr>(s) || isa<CXXNoexceptExpr>(s) ||
+            isa<RequiresExpr>(s) || isa<TypeTraitExpr>(s)) {
+            return false;
+        }
+        if (const auto* te = dyn_cast<CXXTypeidExpr>(s)) {
+            if (!te->isPotentiallyEvaluated() || te->isTypeOperand()) return false;
+            return stmt_has_disallowed_unlocker_control_flow(te->getExprOperand());
+        }
+        if (const auto* le = dyn_cast<LambdaExpr>(s)) {
+            for (const Expr* init : le->capture_inits()) {
+                if (stmt_has_disallowed_unlocker_control_flow(init)) return true;
+            }
+            return false;
+        }
+        if (isa<ReturnStmt>(s) || isa<IfStmt>(s) || isa<SwitchStmt>(s) ||
+            isa<WhileStmt>(s) || isa<ForStmt>(s) || isa<DoStmt>(s) ||
+            isa<CXXForRangeStmt>(s) || isa<GotoStmt>(s) || isa<IndirectGotoStmt>(s) ||
+            isa<CXXThrowExpr>(s) || isa<CXXTryStmt>(s) || isa<BreakStmt>(s) ||
+            isa<ContinueStmt>(s) || isa<CoreturnStmt>(s) || isa<CoroutineSuspendExpr>(s)) {
+            return true;
+        }
+        if (const auto* ds = dyn_cast<DeclStmt>(s)) {
+            for (const Decl* d : ds->decls()) {
+                if (const auto* vd = dyn_cast<VarDecl>(d)) {
+                    if (stmt_has_disallowed_unlocker_control_flow(vd->getInit())) return true;
+                }
+            }
+            return false;
+        }
+        if (const auto* ce = dyn_cast<ConstantExpr>(s)) {
+            if (ce->isImmediateInvocation() || ce->hasAPValueResult()) return false;
+        }
+        for (const Stmt* child : s->children()) {
+            if (stmt_has_disallowed_unlocker_control_flow(child)) return true;
+        }
+        return false;
+    }
+
     CustomUnlockerDtorInfo analyze_custom_unlocker_dtor(const CXXDestructorDecl* dtor) {
         CustomUnlockerDtorInfo info;
         if (!dtor || dtor->isTrivial()) return info;
@@ -26368,8 +26409,17 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             collect_unlocker_field_writes(st, written_fields, unknown_mutation);
             if (const auto* ifs = dyn_cast<IfStmt>(st); ifs && !ifs->getElse()) {
-                if (context.getLangOpts().CXXExceptions && ifs->getInit() &&
-                    stmt_may_throw(ifs->getInit(), empty_cfg_stmts))
+                if ((ifs->getInit() &&
+                     stmt_has_disallowed_unlocker_control_flow(ifs->getInit())) ||
+                    (ifs->getConditionVariableDeclStmt() &&
+                     stmt_has_disallowed_unlocker_control_flow(
+                         ifs->getConditionVariableDeclStmt())) ||
+                    (ifs->getCond() &&
+                     stmt_has_disallowed_unlocker_control_flow(ifs->getCond())) ||
+                    (context.getLangOpts().CXXExceptions &&
+                     ((ifs->getInit() && stmt_may_throw(ifs->getInit(), empty_cfg_stmts)) ||
+                      (ifs->getConditionVariableDeclStmt() &&
+                       stmt_may_throw(ifs->getConditionVariableDeclStmt(), empty_cfg_stmts)))))
                     return CustomUnlockerDtorInfo{};
                 const Stmt* then_st = ifs->getThen();
                 if (const auto* tcs = dyn_cast_or_null<CompoundStmt>(then_st);
@@ -26387,9 +26437,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             }
             if (context.getLangOpts().CXXExceptions && stmt_may_throw(st, empty_cfg_stmts))
                 return CustomUnlockerDtorInfo{};
-            if (isa<ReturnStmt>(st) || isa<IfStmt>(st) || isa<SwitchStmt>(st) ||
-                isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st) ||
-                isa<GotoStmt>(st) || isa<CXXThrowExpr>(st) || isa<CXXTryStmt>(st)) {
+            if (stmt_has_disallowed_unlocker_control_flow(st)) {
                 return CustomUnlockerDtorInfo{};
             }
         }
@@ -26574,9 +26622,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             llvm::DenseSet<const Stmt*> empty_cfg_stmts;
             for (const Stmt* st : cs->body()) {
                 if (!st) continue;
-                if (isa<ReturnStmt>(st) || isa<IfStmt>(st) || isa<SwitchStmt>(st) ||
-                    isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st) ||
-                    isa<GotoStmt>(st) || isa<CXXThrowExpr>(st) || isa<CXXTryStmt>(st)) {
+                if (stmt_has_disallowed_unlocker_control_flow(st)) {
                     return;
                 }
                 const Stmt* inner = st;

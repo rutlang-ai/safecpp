@@ -26620,4 +26620,219 @@ void good_plain_ptr_exchange(std::mutex& m) {
 
 }  // namespace r72_custom_unlocker_field_exchange_and_escape
 
+// ---------------------------------------------------------------------------
+// Round 73: inspect nested early exits before granting destructor/lambda cleanup
+// ---------------------------------------------------------------------------
+namespace r73_unlocker_nested_early_exit {
+
+template <typename F>
+struct ScopeGuard {
+    F fn;
+    ~ScopeGuard() noexcept(false) { fn(); }
+};
+template <typename F>
+ScopeGuard(F) -> ScopeGuard<F>;
+
+struct RefNestedIfReturn {
+    std::mutex& m;
+    bool skip;
+    ~RefNestedIfReturn() {
+        {
+            if (skip) return;
+        }
+        m.unlock();
+    }
+};
+
+struct PtrNestedIfReturn {
+    std::mutex* p;
+    bool skip;
+    ~PtrNestedIfReturn() {
+        {
+            if (skip) return;
+        }
+        if (p) p->unlock();
+    }
+};
+
+struct RefRangeForReturn {
+    std::mutex& m;
+    ~RefRangeForReturn() {
+        int arr[1] = {0};
+        for (int x : arr) {
+            (void)x;
+            return;
+        }
+        m.unlock();
+    }
+};
+
+struct RefNestedGoto {
+    std::mutex& m;
+    bool skip;
+    ~RefNestedGoto() {
+        {
+            if (skip) goto done;
+        }
+        m.unlock();
+    done:;
+    }
+};
+
+struct RefAttributedIf {
+    std::mutex& m;
+    bool skip;
+    ~RefAttributedIf() {
+        [[likely]] if (skip) return;
+        m.unlock();
+    }
+};
+
+struct RefLabeledIf {
+    std::mutex& m;
+    bool skip;
+    ~RefLabeledIf() {
+    lbl:
+        if (skip) return;
+        (void)&&lbl;
+        m.unlock();
+    }
+};
+
+struct RefNestedTryCatch {
+    std::mutex& m;
+    ~RefNestedTryCatch() {
+        {
+            try {
+            } catch (...) {
+            }
+        }
+        m.unlock();
+    }
+};
+
+struct PtrInitStmtExprReturn {
+    std::mutex* p;
+    bool skip;
+    ~PtrInitStmtExprReturn() {
+        if (const bool early = ({
+                if (skip) return;
+                true;
+            });
+            p) {
+            (void)early;
+            p->unlock();
+        }
+    }
+};
+
+struct RefBenignLocalLambda {
+    std::mutex& m;
+    ~RefBenignLocalLambda() {
+        auto f = []() noexcept { return; };
+        f();
+        m.unlock();
+    }
+};
+
+struct RefBenignNestedBlock {
+    std::mutex& m;
+    ~RefBenignNestedBlock() {
+        {
+            int x = 1;
+            (void)x;
+        }
+        m.unlock();
+    }
+};
+
+struct PtrStandardIf {
+    std::mutex* p;
+    ~PtrStandardIf() {
+        if (p) {
+            p->unlock();
+        }
+    }
+};
+
+void bad_ref_nested_if_return(std::mutex& m) {
+    m.lock();
+    { RefNestedIfReturn g{m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ptr_nested_if_return(std::mutex& m) {
+    m.lock();
+    { PtrNestedIfReturn g{&m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ref_range_for_return(std::mutex& m) {
+    m.lock();
+    { RefRangeForReturn g{m}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ref_nested_goto(std::mutex& m) {
+    m.lock();
+    { RefNestedGoto g{m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ref_attributed_if(std::mutex& m) {
+    m.lock();
+    { RefAttributedIf g{m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ref_labeled_if(std::mutex& m) {
+    m.lock();
+    { RefLabeledIf g{m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ref_nested_try_catch(std::mutex& m) {
+    m.lock();
+    { RefNestedTryCatch g{m}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_ptr_init_stmtexpr_return(std::mutex& m) {
+    m.lock();
+    { PtrInitStmtExprReturn g{&m, true}; }
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void bad_scope_guard_nested_if_return(std::mutex& m, bool skip) {
+    m.lock();
+    ScopeGuard g{[&]() {
+        {
+            if (skip) return;
+        }
+        m.unlock();
+    }};
+}  // expected-warning {{mutex locked without matching unlock on exit path}}
+
+void good_ref_benign_local_lambda(std::mutex& m) {
+    m.lock();
+    { RefBenignLocalLambda g{m}; }
+}
+
+void good_ref_benign_nested_block(std::mutex& m) {
+    m.lock();
+    { RefBenignNestedBlock g{m}; }
+}
+
+void good_ptr_standard_if(std::mutex& m) {
+    m.lock();
+    { PtrStandardIf g{&m}; }
+}
+
+void good_scope_guard_benign_lambda_and_block(std::mutex& m) {
+    m.lock();
+    ScopeGuard g{[&]() noexcept {
+        {
+            auto helper = []() noexcept { return; };
+            helper();
+            int x = 1;
+            (void)x;
+        }
+        m.unlock();
+    }};
+}
+
+}  // namespace r73_unlocker_nested_early_exit
+
 #pragma clang diagnostic pop

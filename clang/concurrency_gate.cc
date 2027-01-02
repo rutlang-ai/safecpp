@@ -16045,6 +16045,17 @@ RValueParamEffect analyze_rvalue_param_effect(
 // Signal-handler callable-wrapper resolution & flow-sensitive local tracker
 // ---------------------------------------------------------------------------
 
+template <typename PtrVec>
+bool same_signal_ptr_set(const PtrVec& a, const PtrVec& b) {
+    for (const auto* x : a) {
+        if (std::find(b.begin(), b.end(), x) == b.end()) return false;
+    }
+    for (const auto* y : b) {
+        if (std::find(a.begin(), a.end(), y) == a.end()) return false;
+    }
+    return true;
+}
+
 struct SignalCallableValue {
     static constexpr unsigned kMaxEntries = 16;
     llvm::SmallVector<const FunctionDecl*, 2> fns;
@@ -16053,6 +16064,14 @@ struct SignalCallableValue {
     llvm::SmallVector<const CallExpr*, 1> bind_factories;
 
     bool empty() const { return fns.empty() && records.empty() && var_refs.empty() && bind_factories.empty(); }
+
+    bool operator==(const SignalCallableValue& other) const {
+        return same_signal_ptr_set(fns, other.fns) && same_signal_ptr_set(records, other.records) &&
+               same_signal_ptr_set(var_refs, other.var_refs) &&
+               same_signal_ptr_set(bind_factories, other.bind_factories);
+    }
+
+    bool operator!=(const SignalCallableValue& other) const { return !(*this == other); }
 
     void add_fn(const FunctionDecl* fn) {
         if (!fn || fns.size() >= kMaxEntries) return;
@@ -16151,6 +16170,70 @@ struct SignalCallableState {
     llvm::DenseMap<const VarDecl*, const VarDecl*> ref_aliases;
     llvm::DenseSet<const VarDecl*> escaped;
 
+    static bool tuple_entry_empty(const llvm::DenseMap<unsigned, SignalCallableValue>& entries) {
+        for (const auto& elem : entries) {
+            if (!elem.second.empty()) return false;
+        }
+        return true;
+    }
+
+    template <typename KeyT>
+    static bool same_value_map(const llvm::DenseMap<KeyT, SignalCallableValue>& a,
+                               const llvm::DenseMap<KeyT, SignalCallableValue>& b) {
+        size_t count_a = 0;
+        for (const auto& kv : a) {
+            if (kv.second.empty()) continue;
+            ++count_a;
+            auto it = b.find(kv.first);
+            if (it == b.end() || kv.second != it->second) return false;
+        }
+        size_t count_b = 0;
+        for (const auto& kv : b) {
+            if (!kv.second.empty()) ++count_b;
+        }
+        return count_a == count_b;
+    }
+
+    bool empty() const {
+        for (const auto& kv : vars) {
+            if (!kv.second.empty()) return false;
+        }
+        for (const auto& kv : tuple_vars) {
+            if (!tuple_entry_empty(kv.second)) return false;
+        }
+        return ref_aliases.empty() && escaped.empty();
+    }
+
+    bool operator==(const SignalCallableState& other) const {
+        if (!same_value_map(vars, other.vars)) return false;
+        size_t tuple_a = 0;
+        for (const auto& kv : tuple_vars) {
+            if (tuple_entry_empty(kv.second)) continue;
+            ++tuple_a;
+            auto it = other.tuple_vars.find(kv.first);
+            if (it == other.tuple_vars.end() || !same_value_map(kv.second, it->second)) {
+                return false;
+            }
+        }
+        size_t tuple_b = 0;
+        for (const auto& kv : other.tuple_vars) {
+            if (!tuple_entry_empty(kv.second)) ++tuple_b;
+        }
+        if (tuple_a != tuple_b) return false;
+        if (ref_aliases.size() != other.ref_aliases.size()) return false;
+        for (const auto& kv : ref_aliases) {
+            auto it = other.ref_aliases.find(kv.first);
+            if (it == other.ref_aliases.end() || it->second != kv.second) return false;
+        }
+        if (escaped.size() != other.escaped.size()) return false;
+        for (const VarDecl* vd : escaped) {
+            if (!other.escaped.count(vd)) return false;
+        }
+        return true;
+    }
+
+    bool operator!=(const SignalCallableState& other) const { return !(*this == other); }
+
     bool join_from(const SignalCallableState& other) {
         bool changed = false;
         for (const auto& kv : other.vars) {
@@ -16182,6 +16265,13 @@ struct SignalCallableState {
         return changed;
     }
 };
+
+bool same_signal_callable_state(const SignalCallableState* a, const SignalCallableState* b) {
+    if (a == b) return true;
+    if (!a) return b->empty();
+    if (!b) return a->empty();
+    return *a == *b;
+}
 
 bool is_std_forwarding_cast_call(const Expr* e, const Expr*& inner_arg) {
     const auto* call = dyn_cast_or_null<CallExpr>(strip_wrappers(e));
@@ -19106,11 +19196,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         return out;
     }
 
+    struct ActiveSignalFrame {
+        const FunctionDecl* fn = nullptr;
+        const SignalCallableState* state = nullptr;
+    };
+
     bool scan_type_destructor(QualType ty,
                               unsigned depth,
                               SourceLocation rloc,
                               SourceRange rrange,
-                              llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                              llvm::SmallVectorImpl<ActiveSignalFrame>& active,
                               llvm::SmallPtrSetImpl<const CXXRecordDecl*>& visited_records) {
         if (ty.isNull() || ty->isDependentType()) return false;
         ty = unwrap_array_type(context, ty);
@@ -19160,7 +19255,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                             unsigned depth,
                             SourceLocation root_loc,
                             SourceRange root_range,
-                            llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                            llvm::SmallVectorImpl<ActiveSignalFrame>& active,
                             const SignalCallableState* initial_state = nullptr) {
         if (!fn || depth > 4 || fn->isConsteval()) return false;
         const FunctionDecl* def = fn->getDefinition();
@@ -19168,7 +19263,16 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
         const auto* ctor_def = dyn_cast<CXXConstructorDecl>(def);
         const bool has_ctor_inits = ctor_def && ctor_def->getNumCtorInitializers() > 0;
         if (!def->hasBody() && !has_ctor_inits) return false;
-        if (!active.insert(def).second) return false;
+        for (const ActiveSignalFrame& frame : active) {
+            if (frame.fn == def && same_signal_callable_state(frame.state, initial_state)) {
+                return false;
+            }
+        }
+        active.push_back(ActiveSignalFrame{def, initial_state});
+        struct ActiveFrameGuard {
+            llvm::SmallVectorImpl<ActiveSignalFrame>& active;
+            ~ActiveFrameGuard() { active.pop_back(); }
+        } active_guard{active};
 
         SignalCallableCallMap call_targets;
         SignalCallableArgMap call_args;
@@ -19182,7 +19286,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
             bool use_root_loc;
             SourceLocation root_loc;
             SourceRange root_range;
-            llvm::SmallPtrSetImpl<const FunctionDecl*>& active;
+            llvm::SmallVectorImpl<ActiveSignalFrame>& active;
             const SignalCallableCallMap& call_targets;
             const SignalCallableArgMap& call_args;
             const SignalCallableState* initial_state;
@@ -19198,7 +19302,7 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                         unsigned depth,
                         SourceLocation root_loc,
                         SourceRange root_range,
-                        llvm::SmallPtrSetImpl<const FunctionDecl*>& active,
+                        llvm::SmallVectorImpl<ActiveSignalFrame>& active,
                         const SignalCallableCallMap& call_targets,
                         const SignalCallableArgMap& call_args,
                         const SignalCallableState* initial_state)
@@ -20636,7 +20740,6 @@ class ConcurrencyGateVisitor : public RecursiveASTVisitor<ConcurrencyGateVisitor
                 }
             }
         }
-        active.erase(def);
         return scanner.found_unsafe;
     }
 
@@ -33822,7 +33925,7 @@ public:
             const FunctionDecl* def = fn ? fn->getDefinition() : nullptr;
             if (!def || !def->hasBody()) continue;
             if (!safecpp_plugin::is_in_scope(context, checkout, def->getLocation())) continue;
-            llvm::SmallPtrSet<const FunctionDecl*, 16> active;
+            llvm::SmallVector<ActiveSignalFrame, 16> active;
             scan_signal_callee(def, /*depth=*/0, def->getLocation(), def->getSourceRange(), active);
         }
         return true;

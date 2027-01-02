@@ -26264,4 +26264,128 @@ void bad_scope_guard_unique_ptr_deleter_and_nested_lambda() {
 
 }  // namespace r70_deferred_async_nontrivial_dtor
 
+// ---------------------------------------------------------------------------
+// Round 71: recursive signal-handler scans account for changed callback state
+// ---------------------------------------------------------------------------
+namespace r71_signal_recursive_callback_cycle {
+
+int safe(const char*) { return 0; }
+int safe_alt(const char*) { return 1; }
+
+void run_change(int (*cb)(const char*), bool again) {
+    if (again)
+        run_change(&puts, false);
+    else
+        cb("x");
+}
+
+void run_same(int (*cb)(const char*), bool again) {
+    if (again)
+        run_same(&safe, false);
+    else
+        cb("x");
+}
+
+void run_repeat_unsafe(int (*cb)(const char*), int left) {
+    if (left > 0)
+        run_repeat_unsafe(&puts, left - 1);
+    else
+        cb("x");
+}
+
+void run_swap(int (*first)(const char*), int (*second)(const char*), bool again) {
+    if (again)
+        run_swap(second, first, false);
+    else
+        first("x");
+}
+
+void run_lambda(int (*cb)(const char*), bool again) {
+    auto call_cb = [cb]() { cb("x"); };
+    if (again)
+        run_lambda(&puts, false);
+    else
+        call_cb();
+}
+
+void run_set_same(int (*cb)(const char*), bool cond, bool again) {
+    if (again)
+        run_set_same(cond ? &safe_alt : &safe, cond, false);
+    else
+        cb("x");
+}
+
+void mutual_a(int (*cb)(const char*), bool again);
+void mutual_b(int (*cb)(const char*), bool again) {
+    if (again)
+        mutual_a(&puts, false);
+    else
+        cb("x");
+}
+void mutual_a(int (*cb)(const char*), bool again) {
+    if (again)
+        mutual_b(cb, true);
+    else
+        cb("x");
+}
+
+void mutual_a_ok(int (*cb)(const char*), bool again);
+void mutual_b_ok(int (*cb)(const char*), bool again) {
+    if (again)
+        mutual_a_ok(&safe, false);
+    else
+        cb("x");
+}
+void mutual_a_ok(int (*cb)(const char*), bool again) {
+    if (again)
+        mutual_b_ok(cb, true);
+    else
+        cb("x");
+}
+
+struct RecCtor {
+    RecCtor(int (*cb)(const char*), bool again) {
+        if (again) {
+            RecCtor next(&puts, false);
+            (void)next;
+        } else {
+            cb("x");
+        }
+    }
+};
+
+struct RecCtorOk {
+    RecCtorOk(int (*cb)(const char*), bool again) {
+        if (again) {
+            RecCtorOk next(&safe, false);
+            (void)next;
+        } else {
+            cb("x");
+        }
+    }
+};
+
+SAFECPP_SIGNAL_HANDLER void sig_recursive_callback_bad(int (*param_cb)(const char*), int) {
+    run_change(&safe, true);            // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    run_repeat_unsafe(&safe, 2);        // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    mutual_a(&safe, true);              // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    run_swap(&safe, &puts, true);       // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    run_lambda(&safe, true);            // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    run_change(param_cb, true);         // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    RecCtor rec(&safe, true);           // expected-warning {{call to non-async-signal-safe operation inside signal handler}}
+    (void)rec;
+}
+
+SAFECPP_SIGNAL_HANDLER void sig_recursive_callback_ok(int sig) {
+    const bool cond = sig != 0;
+    run_same(&safe, true);
+    mutual_a_ok(&safe, true);
+    run_swap(&safe, &safe_alt, true);
+    run_set_same(cond ? &safe : &safe_alt, cond, true);
+    RecCtorOk rec(&safe, true);
+    (void)rec;
+}
+
+}  // namespace r71_signal_recursive_callback_cycle
+
 #pragma clang diagnostic pop

@@ -8,6 +8,7 @@
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/checked_index_range.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/concurrency.h"
 #include "safecpp/crypto_safety.h"
 #include "safecpp/cstring_view.h"
 #include "safecpp/initialized_memory.h"
@@ -36,6 +37,18 @@ struct OverloadedAddrOf {
 };
 
 struct TagA {};
+
+struct SAFECPP_NOT_SEND FsNotSend {
+    safecpp::u32 id = 0;
+};
+
+struct SAFECPP_NOT_SYNC FsNotSync {
+    safecpp::u32 count = 0;
+};
+
+SAFECPP_SIGNAL_HANDLER void fs_signal_handler(int) noexcept {}
+
+SAFECPP_SPAWN_THREAD int fs_spawn_stub(int v) noexcept { return v; }
 
 // Constexpr checks across primitives.
 static_assert(safecpp::range_int{safecpp::u8{42}}.value() == 42);
@@ -161,6 +174,12 @@ extern "C" int safecpp_freestanding_exercise(safecpp::u8 (&buf)[32]) noexcept {
     if (!tu.is<1>() || tu.get_or_trap<1>().x != 34u) return -26;
     tu.reset();
     if (tu.has_value()) return -27;
+
+    // concurrency annotations
+    FsNotSend fs_ns{1u};
+    FsNotSync fs_nsy{2u};
+    fs_signal_handler(0);
+    if (fs_spawn_stub(static_cast<int>(fs_ns.id + fs_nsy.count)) != 3) return -28;
 
     return static_cast<int>(out[0] + obj->x);
 }

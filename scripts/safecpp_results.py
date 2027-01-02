@@ -177,6 +177,19 @@ RESOURCE_MESSAGES = frozenset((
     'resource handle released with mismatched releaser',
     'use of resource handle after close/release',
 ))
+CONCURRENCY_MESSAGES = frozenset((
+    'non-Send type transferred across thread boundary',
+    'non-Sync type shared across thread boundary',
+    'stack address or local reference passed across thread boundary',
+    'invalid memory_order for atomic load',
+    'invalid memory_order for atomic store',
+    'invalid failure memory_order for atomic compare_exchange',
+    'relaxed atomic_thread_fence has no synchronization effect',
+    'call to non-async-signal-safe operation inside signal handler',
+    'unnamed temporary lock guard is immediately destroyed',
+    'mutex locked without matching unlock on exit path',
+    'double lock of non-recursive mutex on same path',
+))
 
 
 def findings(result):
@@ -223,6 +236,8 @@ def findings(result):
             gate = 'stack'
         elif message.startswith('[type] '):
             gate = 'type'
+        elif message in CONCURRENCY_MESSAGES:
+            gate = 'concurrency'
         elif message in LIFETIME_EXT_MESSAGES:
             gate = 'lifetime-ext'
         if gate:

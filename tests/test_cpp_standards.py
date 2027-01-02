@@ -35,6 +35,7 @@ CXX14_HEADERS = (
     'safecpp/trap.h',
     'safecpp/linear_type.h',
     'safecpp/complete_reset.h',
+    'safecpp/concurrency.h',
     'safecpp/initialized_memory.h',
     'safecpp/checked_arithmetic.h',
     'safecpp/integer_conversion_base.h',
@@ -68,6 +69,7 @@ CXX14_RUNTIME_TEST = r'''
 #include "safecpp/async_ownership.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/concurrency.h"
 #include "safecpp/cstring_view.h"
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"
@@ -91,6 +93,17 @@ struct WireHdr {
     safecpp::u32 magic;
     safecpp::u32 len;
 };
+
+struct SAFECPP_NOT_SEND StdNotSend {
+    int id;
+};
+
+struct SAFECPP_NOT_SYNC StdNotSync {
+    int value;
+};
+
+SAFECPP_SIGNAL_HANDLER void std_signal_handler(int) noexcept {}
+SAFECPP_SPAWN_THREAD int std_spawn_stub(int v) noexcept { return v; }
 
 struct NonTrivialSlotVal {
     int x;
@@ -258,6 +271,12 @@ int main() {
     tu.emplace<1>(2.5);
     if (!tu.is<1>() || tu.try_get<0>() != nullptr) return 45;
 
+    // 11. concurrency annotations
+    StdNotSend c_ns{3};
+    StdNotSync c_nsy{4};
+    std_signal_handler(0);
+    if (std_spawn_stub(c_ns.id + c_nsy.value) != 7) return 46;
+
     return 0;
 }
 '''
@@ -349,6 +368,7 @@ bool f(safecpp::u64 v, safecpp::i64* out) { return safecpp::try_u64_to_i64<-1>(v
 CLI_MULTI_STD_TU = r'''
 #include "safecpp/linear_type.h"
 #include "safecpp/complete_reset.h"
+#include "safecpp/concurrency.h"
 #include "safecpp/cstring_view.h"
 #include "safecpp/crypto_safety.h"
 #include "safecpp/non_null.h"

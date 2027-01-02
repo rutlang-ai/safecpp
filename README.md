@@ -4,8 +4,8 @@
 
 ## Supported C++ Standards
 
-- **`safecpp check` / Clang plugin gates (14 default checks + 12 opt-in checks: `ptr-arith` and 11 numeric/style checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
-- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`, `stack_safety.h`, `tagged_union.h`.
+- **`safecpp check` / Clang plugin gates (14 default checks + 15 opt-in checks: `ptr-arith`, `resource`, `lifetime-ext`, `concurrency`, and 11 numeric/style checks)**: **C++14, C++17, C++20, C++23, and C++26**. Pass `--std c++14` (or `c++17` / `c++20` / `c++23` / `c++26`), `-- -std=...`, or use your project's `compile_commands.json` via `-p`.
+- **Core freestanding headers (C++14, C++17, C++20, C++23, C++26)**: `integer_types.h`, `trap.h`, `linear_type.h`, `complete_reset.h`, `concurrency.h`, `initialized_memory.h`, `checked_arithmetic.h`, `integer_conversion_base.h`, `async_ownership.h`, `validated_view.h`, `shard_affinity.h`, `object_lifetime.h`, `sensitive_context.h`, `cstring_view.h`, `non_null.h`, `crypto_safety.h`, `stack_safety.h`, `tagged_union.h`.
 - **Extended C++20+ headers (C++20, C++23, C++26)**: `range_int.h`, `modular_int.h`, `integer_conversion.h`, `checked_index_range.h`, `byte_span.h`, `semantic_int.h`, `bounded_io.h`, and hosted `bounded_io_span.h`.
 
 ## Check C++ lifetimes and initialization with `safecpp check`
@@ -33,8 +33,9 @@ build/safecpp/safecpp check --checks all example.cc
 
 By default all fourteen lifetime, initialization, and memory-safety visitors
 (`default`) run in one compiler invocation per command. Use `--checks` to select
-a comma-separated list of individual checks and/or group shorthands (`default`,
-`numeric`, `all`).
+a comma-separated list of individual checks (including opt-in `ptr-arith`,
+`resource`, `lifetime-ext`, `concurrency`, and numeric/style checks) and/or group shorthands
+(`default`, `numeric`, `all`).
 
 | Check / Group | What it covers |
 | --- | --- |
@@ -49,6 +50,7 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `crypto` | Crypto timing side-channel and DSE-safe secret erasure gate (CWE-208 / CWE-14 / CWE-226): rejects non-constant-time comparisons (`memcmp`, `bcmp`, `strcmp`, `strncmp`, `strcasecmp`, `strncasecmp`, `std::equal`, `std::lexicographical_compare`, and direct comparison operators) on sensitive data, DSE-vulnerable erasures (`memset`, `bzero`, `std::fill`, `std::fill_n`, non-volatile zeroing loops), secret-dependent control flow and cache-timing table lookups (`table[secret]`), and unwiped local raw `SAFECPP_SENSITIVE` buffers/structs exiting scope. |
 | `stack` | Stack safety and bounded recursion gate (CWE-121 / CWE-770 / CWE-674): bans `alloca`/`__builtin_alloca*`/`_alloca`/`strdupa`/`strndupa` and C99/GNU VLAs (including pointer/reference-to-VLA types), enforces conservative local + by-value parameter stack frame limits (default 16 KiB; 2 KiB for recursive functions; configurable via `max-stack-bytes=<N>` / `max-recursive-stack-bytes=<N>`; opt-out for non-recursive functions via `SAFECPP_ALLOW_LARGE_STACK_FRAME`), and checks all direct and mutual recursion cycles via TU-local call graph SCCs + CFG path proofs (`safecpp::recursion_budget::try_descend()`, guarded decreasing depth, or constant-bounded ascending depth), invalidating proofs on non-const reference/pointer/lambda escapes. `SAFECPP_BOUNDED_RECURSION` marks a function that must satisfy the CFG recursion proof without waiving checks; `SAFECPP_MAX_RECURSION_DEPTH(N)` additionally validates compile-time depth bounds against positive `N`. |
 | `type` | Type confusion gate (CWE-843 / CWE-704): path-sensitive CFG active-member tracking for untagged `union` objects (with C++ standard-layout common initial sequence support, placement-new/dtor tracking, and escape invalidation), unsafe downcast detection (`static_cast`, C-style, `reinterpret_cast` unless CRTP, `dynamic_cast`, `SAFECPP_CHECKED_DOWNCAST`, or guarded on all CFG paths by a verified type tag / `dynamic_cast` / `SAFECPP_TYPE_GUARD`), and unrelated record pointer/reference `reinterpret_cast` / `void*` round-trip casts. |
+| `concurrency` *(opt-in)* | Concurrency and thread safety gate (`safecpp-concurrency-gate`, CWE-479 / CWE-667 / CWE-833): checks cross-thread `SAFECPP_NOT_SEND` transfers, `SAFECPP_NOT_SYNC` sharing, and stack-address/local-reference escapes across `std::thread`, `std::jthread`, `std::async`, `pthread_create`, and `SAFECPP_SPAWN_THREAD`; rejects invalid `std::atomic` `memory_order` arguments and relaxed `std::atomic_thread_fence`; detects non-async-signal-safe calls (including transitive callees up to depth 4) inside `SAFECPP_SIGNAL_HANDLER` and `signal`/`sigaction`-registered handlers; and catches unnamed temporary lock guards, CFG mutex leaks on exit paths, and same-path double locks on non-recursive mutexes. |
 | `pointer` | Persistent fields containing restricted raw pointer types or borrowed spans. |
 | `heap` | Raw heap operations such as `malloc`, `free`, `new` and `delete`. |
 | `allocator` | Direct calls to restricted Rut pool methods and lease ownership operations. |
@@ -68,7 +70,9 @@ a comma-separated list of individual checks and/or group shorthands (`default`,
 | `mixed-sign-compare` | Opt-in: mixed signed/unsigned integer comparisons (`safecpp-mixed-sign-compare`). |
 | `default` | Group shorthand for the 14 default checks (`cfg,pointer,heap,allocator,init,reset,lifetime,shard,sensitive,cstring,null,crypto,stack,type`). |
 | `numeric` | Group shorthand for the 11 opt-in numeric and style gates (`u64-to-i64,overflow-result,integer-arithmetic,nodiscard,address-addition,cast-style,str-bound,numeric-accumulator,signed-buffer,u32-parameters,mixed-sign-compare`). |
-| `all` | Group shorthand enabling all 28 checks (`default` + `ptr-arith` + `resource` + `lifetime-ext` + `numeric`). |
+| `all` | Group shorthand enabling all 29 checks (`default` + `ptr-arith` + `resource` + `lifetime-ext` + `concurrency` + `numeric`). |
+
+For signal handlers that call `std::quick_exit`, safety includes visible `std::at_quick_exit` registrations in the current translation unit. Unknown callback targets are treated conservatively, and callback scanning retains the gate's existing recursion-depth limit.
 
 The existing `safecpp-cfg` command runs the same checks as
 `safecpp check --checks cfg`.
@@ -195,6 +199,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
 - `checked_index_range.h`: Checked half-open `[0, Cap)` loop iterator.
 - `linear_type.h`: Clang `-Wconsumed` linear typestate, region-level storage invalidation (`SAFECPP_VIEW_REGION`, `SAFECPP_INVALIDATES_REGION`, `SAFECPP_REBINDS`), reentrant callback / stable-lease contracts (`SAFECPP_OWNER_KIND`, `SAFECPP_MAY_REENTER`, `SAFECPP_NO_REENTER`, `SAFECPP_STABLE_LEASE`), and generic resource lifecycle contracts (`SAFECPP_ACQUIRE_RESOURCE`, `SAFECPP_RELEASE_RESOURCE`, `SAFECPP_ESCAPE_RESOURCE`).
 - `complete_reset.h`: Reusable object reset contracts (`SAFECPP_REUSABLE`, `SAFECPP_RESET_FIELD`, `SAFECPP_PRESERVE`, `SAFECPP_GENERATION`, `SAFECPP_RETIRE_FIELD`, `SAFECPP_RESET_CALLBACK`, `SAFECPP_ACQUIRE`, `SAFECPP_PUBLISH`).
+- `concurrency.h`: Freestanding C++14+ concurrency and thread-safety annotations (`SAFECPP_NOT_SEND`, `SAFECPP_NOT_SYNC`, `SAFECPP_SIGNAL_HANDLER`, `SAFECPP_SPAWN_THREAD`) consumed by `safecpp-concurrency-gate`.
 - `byte_span.h`: Overflow-safe byte-span containment and interval helpers.
 - `object_lifetime.h`: Type/alignment-checked byte loads/stores (`try_load_bytes`, `try_store_bytes`, `try_start_lifetime_as`) and construction-state-tracked inline storage (`typed_slot<T>`).
 - `semantic_int.h`: Strongly-typed `byte_count`, `element_count<T>`, `byte_offset`, `duration_*`, `timestamp`, `file_descriptor`, `opaque_token<Tag>`, and `flag_bits<Tag>` with checked unit conversions.
@@ -215,7 +220,7 @@ Zero C++ standard library runtime dependencies, no exceptions, no RTTI, no heap 
   - `safecpp-integer-arithmetic` / `safecpp-overflow-result` / `safecpp-mixed-sign-compare`
   - `safecpp-explicit-cast-style` / `safecpp-nodiscard` / `safecpp-u32-parameters`
   - `safecpp-signed-buffer-arithmetic` / `safecpp-address-addition` / `safecpp-numeric-accumulator` / `safecpp-str-bound`
-  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate` / `safecpp-resource-leak-gate` / `safecpp-lifetime-ext-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, and opt-in raw pointer arithmetic & bounds / resource-leak / extended lifetime & dangling gates
+  - `safecpp-uaf-pointer-gate` / `safecpp-uaf-allocator-gate` / `safecpp-uaf-heap-gate` / `safecpp-uaf-cfg-gate` / `safecpp-uaf-init-gate` / `safecpp-uaf-reset-gate` / `safecpp-uaf-lifetime-gate` / `safecpp-uaf-shard-gate` / `safecpp-uaf-sensitive-gate` / `safecpp-uaf-cstring-gate` / `safecpp-uaf-null-gate` / `safecpp-uaf-crypto-gate` / `safecpp-uaf-stack-gate` / `safecpp-uaf-type-gate` / `safecpp-ptr-arith-gate` / `safecpp-resource-leak-gate` / `safecpp-concurrency-gate`: compile-time UAF, definite-init, complete-reset, object-lifetime, shard-affinity, sensitive-data, C-string, null-safety, crypto side-channel, stack-safety, type-confusion, raw pointer arithmetic & bounds, resource-leak, and concurrency/thread-safety gates
 - Drivers & verification scripts (`scripts/`):
   - `check_ast_gates.py`, `check_32bit_types.py`, `check_runtime_arithmetic.py`, `check_uaf_inventory.py`, `check_range_int_codegen.py`, `bench_range_int_loop.py`, plus full gate self-test suites (`test_*_gate.py`).
 

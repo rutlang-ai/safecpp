@@ -15,7 +15,7 @@ from safecpp_results import Result, SuccessCache, write_sarif
 INCLUDE = Path(__file__).resolve().parents[1] / 'include'
 DEFAULT_GATES = ('cfg', 'pointer', 'heap', 'allocator', 'init', 'reset', 'lifetime', 'shard',
                  'sensitive', 'cstring', 'null', 'crypto', 'stack', 'type')
-OPT_IN_GATES = ('ptr-arith', 'resource', 'lifetime-ext')
+OPT_IN_GATES = ('ptr-arith', 'resource', 'lifetime-ext', 'concurrency')
 NUMERIC_GATES = (
     'u64-to-i64',
     'overflow-result',
@@ -54,6 +54,7 @@ GATE_PLUGINS = {
     'ptr-arith': 'safecpp-ptr-arith-gate',
     'resource': 'safecpp-resource-leak-gate',
     'lifetime-ext': 'safecpp-lifetime-ext-gate',
+    'concurrency': 'safecpp-concurrency-gate',
     **NUMERIC_PLUGINS,
 }
 BUILTIN_WARNING_GATES = frozenset({'cfg', 'ptr-arith', 'lifetime-ext'})
@@ -291,7 +292,7 @@ def main(argv, *, cfg_only=False):
                             help='comma-separated checks or groups: default (cfg, borrow, pointer, '
                                  'heap, allocator, init, reset, lifetime, shard, sensitive, '
                                  'cstring, null, crypto, stack, type), opt-in ptr-arith, resource, '
-                                 'and lifetime-ext, numeric (u64-to-i64, overflow-result, '
+                                 'lifetime-ext, and concurrency, numeric (u64-to-i64, overflow-result, '
                                  'integer-arithmetic, nodiscard, address-addition, cast-style, '
                                  'str-bound, numeric-accumulator, signed-buffer, u32-parameters, '
                                  'mixed-sign-compare), or all (default: default). '

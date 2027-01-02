@@ -122,6 +122,32 @@ class TestAuxiliaryScripts(unittest.TestCase):
             self.assertEqual(rules, ['init', 'reset', 'lifetime', 'shard', 'sensitive'])
             self.assertTrue(res.failed)
 
+            # Verify all 11 concurrency diagnostics and suppressed-warning fallback.
+            conc_msgs = sorted(safecpp_results.CONCURRENCY_MESSAGES)
+            self.assertEqual(len(conc_msgs), 11)
+            conc_res = safecpp_results.Result(
+                cwd=root,
+                source=root / 'conc.cc',
+                lines=[f'conc.cc:{i + 1}:3: warning: {msg}' for i, msg in enumerate(conc_msgs)],
+                counts={'concurrency': len(conc_msgs)},
+                returncode=0,
+            )
+            conc_parsed = list(safecpp_results.findings(conc_res))
+            self.assertEqual(len(conc_parsed), 11)
+            self.assertEqual({item[0] for item in conc_parsed}, {'concurrency'})
+
+            suppressed_res = safecpp_results.Result(
+                cwd=root,
+                source=root / 'conc.cc',
+                lines=[],
+                counts={'concurrency': 2},
+                returncode=0,
+            )
+            suppressed_parsed = list(safecpp_results.findings(suppressed_res))
+            self.assertEqual(len(suppressed_parsed), 1)
+            self.assertEqual(suppressed_parsed[0][0], 'concurrency')
+            self.assertIn('2 concurrency findings without diagnostic locations', suppressed_parsed[0][1])
+
     def test_check_ast_gates_message_registry(self):
         self.assertGreater(len(check_ast_gates.MESSAGES), 20)
         for gate_msg in (
